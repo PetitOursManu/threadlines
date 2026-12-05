@@ -1,0 +1,174 @@
+name: Sync with Threadlines releases
+
+# Keeps the Android app on the latest Threadlines release. Once a day it looks
+# at Threadlines/threadlines' latest release (vX.Y.Z); when this fork has no
+# mobile-vX.Y.Z yet, it merges that release into the `mobile` branch, sets the
+# app's version to it, tags mobile-vX.Y.Z and builds and publishes the APK
+# (mobile-android.yml).
+#
+# If the merge conflicts with the app's own changes, the run fails without
+# pushing anything (GitHub emails you about the failed run): merge the
+# release by hand, then run this workflow again or push the tag yourself.
+#
+# Run it by hand from the Actions tab; "dry run" does the merge and the build
+# on a throwaway branch (mobile-sync-dry-run) and publishes nothing.
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Threadlines tag to sync to (e.g. v0.14.0). Empty: the latest release."
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Merge and build on a test branch only; publish nothing."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge the Threadlines release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+      ref: ${{ steps.push.outputs.ref }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+    steps:
+      - name: Find the release
+        id: upstream
+        run: |
+          tag="${{ inputs.version }}"
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api repos/Threadlines/threadlines/releases/latest -q .tag_name)
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected Threadlines release tag: '$tag'"
+            exit 1
+          fi
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$DRY_RUN" != "true" ]] && gh api "repos/${{ github.repository }}/git/ref/tags/mobile-v${version}" > /dev/null 2>&1; then
+            echo "Already on Threadlines $tag (mobile-v${version} exists)." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout mobile
+        if: steps.upstream.outputs.needed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: mobile
+          fetch-depth: 0
+
+      - name: Merge the release
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Threadlines/threadlines.git
+          git fetch --no-tags upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          if ! git merge --no-ff --no-commit "$TAG"; then
+            conflicted=$(git diff --name-only --diff-filter=U)
+            # The lockfile is regenerated below; any other conflict needs a person.
+            if [[ "$conflicted" == "pnpm-lock.yaml" ]]; then
+              git checkout --theirs pnpm-lock.yaml
+              git add pnpm-lock.yaml
+            else
+              {
+                echo "### Threadlines ${TAG} conflicts with the app's changes"
+                echo
+                echo "Merge it by hand into \`mobile\`:"
+                echo
+                echo '```'
+                echo "git fetch upstream --tags && git merge ${TAG}"
+                echo '```'
+                echo
+                echo "Conflicting files:"
+                echo "$conflicted" | sed 's/^/- /'
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort
+              echo "::error::Threadlines ${TAG} conflicts with the app's changes. See the run summary."
+              exit 1
+            fi
+          fi
+
+      - name: Setup Vite+
+        if: steps.upstream.outputs.needed == 'true'
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: false
+          run-install: false
+
+      - name: Set the app version and lockfile
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          VERSION: ${{ steps.upstream.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = "apps/mobile/package.json";
+            const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          corepack enable
+          pnpm install --lockfile-only
+          git add apps/mobile/package.json pnpm-lock.yaml
+          if git rev-parse -q --verify MERGE_HEAD > /dev/null || ! git diff --cached --quiet; then
+            git commit --no-edit -m "Sync with Threadlines ${TAG}"
+          fi
+
+      - name: Check the web app still compiles
+        if: steps.upstream.outputs.needed == 'true'
+        run: |
+          vp install --frozen-lockfile
+          pnpm --filter @threadlines/web exec tsc --noEmit -p .
+
+      - name: Push
+        id: push
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          VERSION: ${{ steps.upstream.outputs.version }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          if [[ "$DRY_RUN" == "true" ]]; then
+            git push --force origin HEAD:refs/heads/mobile-sync-dry-run
+            echo "ref=mobile-sync-dry-run" >> "$GITHUB_OUTPUT"
+            echo "Dry run: merged Threadlines ${TAG} on mobile-sync-dry-run; nothing published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            git push origin HEAD:refs/heads/mobile
+            git tag -a "mobile-v${VERSION}" -m "Threadlines Mobile ${VERSION}"
+            git push origin "mobile-v${VERSION}"
+            echo "tag=mobile-v${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "Synced with Threadlines ${TAG}: building mobile-v${VERSION}." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    name: Build and publish
+    needs: sync
+    if: needs.sync.outputs.tag != '' || needs.sync.outputs.ref != ''
+    uses: ./.github/workflows/mobile-android.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      ref: ${{ needs.sync.outputs.ref }}
+    secrets: inherit

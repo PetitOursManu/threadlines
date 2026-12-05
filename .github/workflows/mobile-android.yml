@@ -2,7 +2,8 @@ name: Android app
 
 # Builds the Android app (apps/mobile): the Threadlines web UI bundled in a
 # native shell. A `mobile-v*` tag publishes a GitHub release with the APK;
-# any other run keeps the APK as a workflow artifact.
+# any other run keeps the APK as a workflow artifact. The upstream sync
+# (mobile-upstream-sync.yml) calls it with the tag it just made.
 #
 # Signing: add these repository secrets to sign release builds with your own
 # key (keep the same key for every release, or Android refuses the update):
@@ -24,12 +25,24 @@ on:
     branches:
       - mobile
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "mobile-v* tag to build and publish as a release."
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Branch to build without publishing (the sync's dry run)."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
 
 concurrency:
-  group: mobile-android-${{ github.ref }}
+  group: mobile-android-${{ inputs.tag || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -39,10 +52,13 @@ jobs:
     timeout-minutes: 40
     env:
       HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      # The release tag: the one passed by a caller, or the pushed tag.
+      RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/mobile-v') && github.ref_name || '') }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || inputs.ref || '' }}
           fetch-depth: 0
 
       - name: Setup Vite+
@@ -71,8 +87,8 @@ jobs:
       - name: App version
         id: version
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/mobile-v* ]]; then
-            echo "app_version=${GITHUB_REF#refs/tags/mobile-v}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            echo "app_version=${RELEASE_TAG#mobile-v}" >> "$GITHUB_OUTPUT"
           else
             echo "app_version=$(node -p "require('./apps/mobile/package.json').version")" >> "$GITHUB_OUTPUT"
           fi
@@ -100,9 +116,10 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/mobile-v')
+        if: env.RELEASE_TAG != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           name: Threadlines Mobile ${{ steps.version.outputs.app_version }}
           files: apps/mobile/dist/*.apk
           body: |
