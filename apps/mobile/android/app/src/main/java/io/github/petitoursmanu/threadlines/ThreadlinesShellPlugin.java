@@ -60,7 +60,7 @@ public class ThreadlinesShellPlugin extends Plugin {
 
     @PluginMethod
     public void startKeepAlive(PluginCall call) {
-        String title = call.getString("title", "Threadlines");
+        String title = call.getString("title", "Threadlines Mobile");
         String text = call.getString("text", "Connected to your computers.");
         try {
             KeepAliveService.start(getContext(), title, text);

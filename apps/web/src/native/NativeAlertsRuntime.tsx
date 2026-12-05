@@ -287,7 +287,7 @@ function NativeAlertsWatcher() {
       }
       notifications.push({
         id: notificationIdFor(threadKey),
-        title: info.thread.title || "Threadlines",
+        title: info.thread.title || "Threadlines Mobile",
         body: alertBody(kind, info),
         channelId: CHANNEL_BY_KIND[kind],
         smallIcon: "ic_stat_threadlines",

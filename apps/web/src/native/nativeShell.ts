@@ -118,7 +118,7 @@ function installKeepAlive() {
   const apply = (on: boolean) => {
     if (on) {
       void ThreadlinesShell.startKeepAlive({
-        title: "Threadlines",
+        title: "Threadlines Mobile",
         text: "Connected to your computers. Alerts arrive while the app is closed.",
       }).catch(() => {});
     } else {

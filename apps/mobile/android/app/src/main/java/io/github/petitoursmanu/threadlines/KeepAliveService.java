@@ -59,7 +59,7 @@ public class KeepAliveService extends Service {
         String title = intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
         String text = intent != null ? intent.getStringExtra(EXTRA_TEXT) : null;
         Notification notification = buildNotification(
-            title != null ? title : "Threadlines",
+            title != null ? title : "Threadlines Mobile",
             text != null ? text : "Connected to your computers."
         );
         int type = 0;

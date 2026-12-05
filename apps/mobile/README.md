@@ -60,7 +60,7 @@ Or set `ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`
 
 ### Releases on GitHub
 
-`.github/workflows/mobile-android.yml` builds the APK on every push to the `mobile` branch, and publishes a release when you push a `mobile-v<version>` tag (for example `mobile-v0.13.0`). Add the signing secrets listed at the top of the workflow to get signed releases.
+`.github/workflows/mobile-android.yml` builds the APK on every push to the `mobile` branch, and publishes a release when you push a `mobile-v<version>` tag (for example `mobile-v0.13.0`). Add the signing secrets listed at the top of the workflow to get signed releases. To ship an app-only fix on the same Threadlines version, add a revision: `mobile-v0.13.0-2` (up to `-9`) installs over `mobile-v0.13.0`.
 
 ## How it fits together
 
@@ -72,4 +72,4 @@ Or set `ANDROID_KEYSTORE_FILE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`
 | Native behaviour in the UI (back button, system bars, pairing links, QR) | `apps/web/src/native/`                                                                                                                  |
 | Alerts                                                                   | `apps/web/src/native/NativeAlertsRuntime.tsx`, built on the same change detection as the alert sound (`apps/web/src/lib/alertSound.ts`) |
 
-Updating to a new Threadlines release: merge the upstream tag, set `version` in `apps/mobile/package.json` to it, and build.
+Updating to a new Threadlines release is automatic: `.github/workflows/mobile-upstream-sync.yml` checks for one every day, merges it into `mobile`, sets `version` in `apps/mobile/package.json` and publishes `mobile-v<version>`. If the merge conflicts, the run fails without publishing and the run summary lists the files to merge by hand.
