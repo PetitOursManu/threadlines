@@ -25,6 +25,7 @@ import { CommandPalette, preloadCommandPaletteDialog } from "../components/Comma
 import { preloadDestinationLists } from "../components/sidebar/destinationLists";
 import { PushAlertsRuntime } from "../pushAlerts/PushAlertsRuntime";
 import { AlertSoundRuntime } from "../components/AlertSoundRuntime";
+import { NativeAlertsRuntimeSlot } from "../native/nativeComponents";
 import { BrowserProfileReconciler } from "../components/desktop/BrowserProfileReconciler";
 import { DesktopRootDialogsHost } from "../components/desktop/DesktopRootDialogsHost";
 import { ThreadDeleteDialogHost } from "../components/ThreadDeleteDialog";
@@ -283,6 +284,7 @@ function RootRouteView() {
         <PushAlertsRuntime />
         <InboxThreadsProvider>
           <AlertSoundRuntime />
+          <NativeAlertsRuntimeSlot />
           <DeviceSync />
           {isElectron ? <DesktopTaskbarStatusSync /> : null}
           {primaryEnvironmentAuthenticated ? <ScheduledTasksSync /> : null}

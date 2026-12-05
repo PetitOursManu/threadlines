@@ -19,6 +19,7 @@ import { isMacPlatform } from "./lib/utils";
 import { getRouter } from "./router";
 import { APP_DISPLAY_NAME } from "./branding";
 import { syncDocumentWindowControlsOverlayClass } from "./lib/windowControlsOverlay";
+import { IS_NATIVE_SHELL } from "./native/platform";
 
 // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
 const history = isElectron ? createHashHistory() : createBrowserHistory();
@@ -37,6 +38,12 @@ if (isElectron) {
 }
 
 document.title = APP_DISPLAY_NAME;
+
+// The Android app (apps/mobile): back button, system bars, pairing links,
+// background connection. A compile-time branch, absent from other builds.
+if (IS_NATIVE_SHELL) {
+  void import("./native/nativeShell").then((module) => module.startNativeShell(router));
+}
 
 installPopupPickGuard();
 installOnScreenKeyboardFlag();

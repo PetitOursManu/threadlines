@@ -59,6 +59,8 @@ import {
   useThemeChoice,
 } from "../../theme/themeStore";
 import { PushAlertsSettingsSection } from "../../pushAlerts/PushAlertsSettings";
+import { NativeAlertsSettingsSlot } from "../../native/nativeComponents";
+import { IS_NATIVE_SHELL } from "../../native/platform";
 import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readEnvironmentApi } from "../../environmentApi";
@@ -1501,7 +1503,7 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
     <SettingsSurfaceContext.Provider value={surface}>
       <SettingsPageContainer>
         <SettingsPageHeader section="/settings/general" />
-        <PushAlertsSettingsSection />
+        {IS_NATIVE_SHELL ? <NativeAlertsSettingsSlot /> : <PushAlertsSettingsSection />}
         <SettingsSection place="general.chatAndDiffs">
           {/* On a phone this one is the paired computer's: it sits under This Computer. */}
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}

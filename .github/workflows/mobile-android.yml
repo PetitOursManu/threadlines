@@ -1,0 +1,108 @@
+name: Android app
+
+# Builds the Android app (apps/mobile): the Threadlines web UI bundled in a
+# native shell. A `mobile-v*` tag publishes a GitHub release with the APK;
+# any other run keeps the APK as a workflow artifact.
+#
+# Signing: add these repository secrets to sign release builds with your own
+# key (keep the same key for every release, or Android refuses the update):
+#   ANDROID_KEYSTORE_BASE64   base64 of the .jks file
+#   ANDROID_KEYSTORE_PASSWORD
+#   ANDROID_KEY_ALIAS
+#   ANDROID_KEY_PASSWORD
+# Without them the workflow builds the debug variant, which installs fine but
+# can't be updated by a signed build later.
+
+on:
+  push:
+    tags:
+      - "mobile-v*"
+    paths:
+      - "apps/mobile/**"
+      - "apps/web/src/native/**"
+      - ".github/workflows/mobile-android.yml"
+    branches:
+      - mobile
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version: "24"
+          cache: true
+          run-install: false
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: App version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/mobile-v* ]]; then
+            echo "app_version=${GITHUB_REF#refs/tags/mobile-v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "app_version=$(node -p "require('./apps/mobile/package.json').version")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Signing key
+        if: env.HAS_SIGNING_KEY == 'true'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: apps/mobile
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: node scripts/build-apk.mjs ${{ env.HAS_SIGNING_KEY == 'true' && 'release' || 'debug' }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: threadlines-mobile-${{ steps.version.outputs.app_version }}
+          path: apps/mobile/dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/mobile-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Threadlines Mobile ${{ steps.version.outputs.app_version }}
+          files: apps/mobile/dist/*.apk
+          body: |
+            Android app for Threadlines ${{ steps.version.outputs.app_version }}.
+
+            Install: download the APK on your phone and open it (allow installing from your browser when Android asks).
+            Your computer needs Threadlines ${{ steps.version.outputs.app_version }} (desktop app or server).
