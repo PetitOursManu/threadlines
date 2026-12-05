@@ -45,7 +45,8 @@ const run = (command, cwd) => execSync(command, { cwd, stdio: "inherit", env });
 run("node scripts/build-web.mjs", mobileDir);
 run("pnpm exec cap sync android", mobileDir);
 
-const gradle = process.platform === "win32" ? `"${join(androidDir, "gradlew.bat")}"` : "sh ./gradlew";
+const gradle =
+  process.platform === "win32" ? `"${join(androidDir, "gradlew.bat")}"` : "sh ./gradlew";
 const task = variant === "release" ? "assembleRelease" : "assembleDebug";
 run(`${gradle} ${task} --console=plain`, androidDir);
 

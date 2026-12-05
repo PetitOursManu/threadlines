@@ -23,7 +23,9 @@ execSync("pnpm exec vp build", {
     ...process.env,
     VITE_HOSTED_APP_CHANNEL: "latest",
     VITE_NATIVE_SHELL: "android",
-    APP_VERSION: process.env.APP_VERSION || version,
+    // The Threadlines version the UI reports to the computer: an app revision
+    // (0.13.0-2) is the same Threadlines release, so it must read 0.13.0.
+    APP_VERSION: (process.env.APP_VERSION || version).replace(/-\d+$/, ""),
     THREADLINES_WEB_SOURCEMAP: "false",
   },
 });

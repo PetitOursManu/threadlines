@@ -92,6 +92,9 @@ jobs:
           else
             echo "app_version=$(node -p "require('./apps/mobile/package.json').version")" >> "$GITHUB_OUTPUT"
           fi
+          # The Threadlines release it bundles: the app version without an app revision (-2).
+          app_version=$(grep '^app_version=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          echo "threadlines_version=${app_version%-[0-9]}" >> "$GITHUB_OUTPUT"
 
       - name: Signing key
         if: env.HAS_SIGNING_KEY == 'true'
@@ -123,7 +126,7 @@ jobs:
           name: Threadlines Mobile ${{ steps.version.outputs.app_version }}
           files: apps/mobile/dist/*.apk
           body: |
-            Android app for Threadlines ${{ steps.version.outputs.app_version }}.
+            Android app for Threadlines ${{ steps.version.outputs.threadlines_version }}.
 
             Install: download the APK on your phone and open it (allow installing from your browser when Android asks).
-            Your computer needs Threadlines ${{ steps.version.outputs.app_version }} (desktop app or server).
+            Your computer needs Threadlines ${{ steps.version.outputs.threadlines_version }} (desktop app or server).
