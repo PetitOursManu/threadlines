@@ -63,6 +63,10 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The default also asks for the retired "tools" package, which fails.
+          # Gradle downloads the SDK platform and build tools it needs itself.
+          packages: platform-tools
 
       - name: App version
         id: version
