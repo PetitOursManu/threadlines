@@ -295,6 +295,13 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.realtime-start-requested"
       | "thread.realtime-stop-requested"
       | "thread.realtime-state-set"
+      | "thread.participant-added"
+      | "thread.participant-updated"
+      | "thread.participant-removed"
+      | "thread.side-turn-started"
+      | "thread.side-turn-interrupt-requested"
+      | "thread.side-turn-running"
+      | "thread.side-turn-settled"
       | "thread.agent-request-submitted"
       | "thread.agent-request-updated"
       | "thread.agent-request-settled"
@@ -325,6 +332,16 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   }
 > {
   return (
+    // Room roster and live side answers ride on the detail snapshot too: one
+    // read before a room change and delivered after it would undo that change
+    // unless the event follows the snapshot on the detail stream and on resume.
+    event.type === "thread.participant-added" ||
+    event.type === "thread.participant-updated" ||
+    event.type === "thread.participant-removed" ||
+    event.type === "thread.side-turn-started" ||
+    event.type === "thread.side-turn-interrupt-requested" ||
+    event.type === "thread.side-turn-running" ||
+    event.type === "thread.side-turn-settled" ||
     // Agent requests live only on the thread's detail, never on its shell,
     // so their events have to come this way for an open thread to see them.
     event.type === "thread.agent-request-submitted" ||
@@ -2918,6 +2935,12 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pagesRead, agentPages.read(input), {
             "rpc.aggregate": "pages",
           }),
+        [WS_METHODS.pagesReportViewerTheme]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.pagesReportViewerTheme,
+            agentPages.reportViewerTheme(viewerId, input),
+            { "rpc.aggregate": "pages" },
+          ),
         [WS_METHODS.commandRunsStart]: (input) =>
           observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
             "rpc.aggregate": "commandRuns",
@@ -3984,6 +4007,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
     const pushAlerts = yield* PushAlerts;
+    const agentPages = yield* AgentPages;
     const deviceChannels = yield* DeviceChannels;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -4210,6 +4234,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               .pipe(
                 Effect.andThen(terminalManager.releaseViewer(viewerId)),
                 Effect.andThen(pushAlerts.releaseViewer(viewerId)),
+                Effect.andThen(agentPages.releaseViewer(viewerId)),
                 Effect.andThen(deviceChannels.releaseConnection(viewerId)),
               ),
         );

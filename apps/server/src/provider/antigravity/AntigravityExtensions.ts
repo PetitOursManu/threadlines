@@ -36,7 +36,6 @@ import type {
   ProviderExtensionSkill,
 } from "@threadlines/contracts";
 import type * as EffectAcpSchema from "effect-acp/schema";
-import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
@@ -47,7 +46,7 @@ import { ArchiveError, extractArchive } from "../managedRuntime/ArchiveExtractor
 import { makeHttpsFetch } from "../managedRuntime/HttpsFetch.ts";
 import type { DownloadFetch } from "../managedRuntime/VerifiedDownload.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
-import { antigravityAgentDir } from "./AntigravityProfile.ts";
+import { ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV, antigravityAgentDir } from "./AntigravityProfile.ts";
 import {
   cleanupAntigravityProjectMcpServerOverrides,
   parseJsoncObject,
@@ -2048,7 +2047,7 @@ async function runAntigravityCliPluginInstall(input: {
       HOME: fakeHome,
       ...(process.platform === "win32" ? { USERPROFILE: fakeHome } : {}),
       GEMINI_HOME: input.profileDir,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      ...ANTIGRAVITY_DISABLE_AUTO_UPDATE_ENV,
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     };
 
@@ -2057,7 +2056,7 @@ async function runAntigravityCliPluginInstall(input: {
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
-        ...hideWindowsConsole,
+        windowsHide: true,
       });
       let stdout = "";
       let stderr = "";
