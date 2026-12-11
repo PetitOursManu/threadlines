@@ -2,8 +2,8 @@
   "name": "@threadlines/mobile",
   "version": "0.14.1",
   "private": true,
-  "type": "module",
   "description": "Android app for Threadlines: the Threadlines UI bundled in a native shell, connecting to your computer or server over Tailscale, an address or the relay.",
+  "type": "module",
   "scripts": {
     "build:web": "node scripts/build-web.mjs",
     "sync": "node scripts/build-web.mjs && cap sync android",

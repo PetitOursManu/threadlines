@@ -223,7 +223,9 @@ export default defineConfig({
     "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
     "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
     // "android" only in the Android app's build (apps/mobile): a constant, so other builds drop its code.
-    "import.meta.env.VITE_NATIVE_SHELL": JSON.stringify(process.env.VITE_NATIVE_SHELL?.trim() ?? ""),
+    "import.meta.env.VITE_NATIVE_SHELL": JSON.stringify(
+      process.env.VITE_NATIVE_SHELL?.trim() ?? "",
+    ),
   },
   resolve: {
     tsconfigPaths: true,
