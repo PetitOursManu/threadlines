@@ -23,6 +23,11 @@ export interface ChatFindRowContext {
   /** The timeline sits in a thread, so Codex inline visualizations render. */
   readonly visualizations: boolean;
   readonly sideAnswerRequests: { has(requestId: NonNullable<ChatMessage["requestId"]>): boolean };
+  readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
+  readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+  readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
 }
 
 const blocksCache = new WeakMap<object, { readonly key: string; readonly blocks: string[] }>();
@@ -60,12 +65,19 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: streaming,
           visualizations: context.visualizations,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
+          allowedAzureDevOpsHosts: context.allowedAzureDevOpsHosts,
+          allowedGiteaHosts: context.allowedGiteaHosts,
         }),
       );
     }
     case "user":
       return cached(message, `${view}|${contextKey}`, () => {
-        const displayed = deriveDisplayedUserMessageState(message.text);
+        const displayed = deriveDisplayedUserMessageState(message.text, {
+          hasAttachments: (message.attachments?.length ?? 0) > 0,
+        });
         return findableUserMessageBlocks({
           text: displayed.visibleText,
           terminalContexts: displayed.contexts,
@@ -84,6 +96,11 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
+          allowedAzureDevOpsHosts: context.allowedAzureDevOpsHosts,
+          allowedGiteaHosts: context.allowedGiteaHosts,
         }),
       );
     case "outside-message":
@@ -97,6 +114,11 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
+          allowedAzureDevOpsHosts: context.allowedAzureDevOpsHosts,
+          allowedGiteaHosts: context.allowedGiteaHosts,
         }),
       );
     case "thread-message":
@@ -108,6 +130,11 @@ function messageBlocks(
           skills: context.skills,
           isStreaming: false,
           visualizations: false,
+          allowedPullRequestHosts: context.allowedPullRequestHosts,
+          allowedGitLabHosts: context.allowedGitLabHosts,
+          allowedBitbucketHosts: context.allowedBitbucketHosts,
+          allowedAzureDevOpsHosts: context.allowedAzureDevOpsHosts,
+          allowedGiteaHosts: context.allowedGiteaHosts,
         }),
       );
     case "invite": {
@@ -122,7 +149,22 @@ function messageBlocks(
  * much as on its own words.
  */
 export function chatFindContextKey(context: ChatFindRowContext): string {
-  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}`;
+  const hosts = context.allowedPullRequestHosts
+    ? [...context.allowedPullRequestHosts].toSorted().join(",")
+    : "";
+  const gitlabHosts = context.allowedGitLabHosts
+    ? [...context.allowedGitLabHosts].toSorted().join(",")
+    : "";
+  const bitbucketHosts = context.allowedBitbucketHosts
+    ? [...context.allowedBitbucketHosts].toSorted().join(",")
+    : "";
+  const azureDevOpsHosts = context.allowedAzureDevOpsHosts
+    ? [...context.allowedAzureDevOpsHosts].toSorted().join(",")
+    : "";
+  const giteaHosts = context.allowedGiteaHosts
+    ? [...context.allowedGiteaHosts].toSorted().join(",")
+    : "";
+  return `${context.cwd ?? ""}|${context.visualizations}|${skillsKey(context.skills)}|${hosts}|${gitlabHosts}|${bitbucketHosts}|${azureDevOpsHosts}|${giteaHosts}`;
 }
 
 /**
@@ -147,6 +189,11 @@ export function findableRowBlocks(
         skills: [],
         isStreaming: false,
         visualizations: context.visualizations,
+        allowedPullRequestHosts: context.allowedPullRequestHosts,
+        allowedGitLabHosts: context.allowedGitLabHosts,
+        allowedBitbucketHosts: context.allowedBitbucketHosts,
+        allowedAzureDevOpsHosts: context.allowedAzureDevOpsHosts,
+        allowedGiteaHosts: context.allowedGiteaHosts,
       }),
     ]);
   }

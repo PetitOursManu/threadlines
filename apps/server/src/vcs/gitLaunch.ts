@@ -4,8 +4,14 @@ import { statSync } from "node:fs";
 import { win32 as WindowsPath } from "node:path";
 
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import { makeCommandPathResolver } from "@threadlines/shared/shell";
+import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
+import { resolveCommandPath } from "@threadlines/shared/shell";
+
+export class InvalidGitBinaryPathError extends Data.TaggedError("InvalidGitBinaryPathError")<{
+  readonly message: string;
+}> {}
 
 /**
  * How the server starts git on Windows, where every process start is felt.
@@ -32,6 +38,13 @@ export interface GitLaunch {
   readonly command: string;
   readonly detached?: true;
   readonly windowsHide?: true;
+  /**
+   * True when the user configured a custom git executable path explicitly.
+   * Explicit paths fail directly on spawn error instead of falling back to PATH `git`.
+   */
+  readonly explicit?: true;
+  /** Set when a configured custom `gitBinaryPath` fails safety validation (for example a relative path). */
+  readonly invalidReason?: string;
   readonly env: Readonly<Record<string, string>>;
 }
 
@@ -93,32 +106,180 @@ const REV_PARSE_OPTIONS = new Set([
 const GIT_VAR_READ_NAMES = new Set(["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"]);
 const REV_LIST_OPTIONS = new Set(["--count", "--left-right"]);
 const SHOW_REF_OPTIONS = new Set(["--verify", "--quiet", "-q"]);
+const WORKTREE_LIST_OPTIONS = new Set(["--porcelain", "-z"]);
+const LS_FILES_INDEX_OPTIONS = new Set([
+  "-s",
+  "--stage",
+  "-v",
+  "-z",
+  "-c",
+  "--cached",
+  "--full-name",
+  "--error-unmatch",
+]);
+const LS_FILES_WORKTREE_OPTIONS = new Set([
+  ...LS_FILES_INDEX_OPTIONS,
+  "-o",
+  "--others",
+  "-i",
+  "--ignored",
+  "--exclude-standard",
+]);
+const CHECK_IGNORE_OPTIONS = new Set(["-z", "--stdin", "--no-index", "-v", "--non-matching"]);
+const LS_TREE_OPTIONS = new Set([
+  "-r",
+  "-z",
+  "--full-tree",
+  "--name-only",
+  "-d",
+  "-t",
+  "-l",
+  "--long",
+]);
+const CAT_FILE_SAFE_OPTIONS = new Set(["-t", "-s", "-e"]);
+const CAT_FILE_SAFE_TYPES = new Set(["commit", "blob", "tree"]);
+const CAT_FILE_BATCH_SAFE_ATOMS = new Set([
+  "objectname",
+  "objecttype",
+  "objectsize",
+  "objectsize:disk",
+  "deltabase",
+  "rest",
+]);
+const FOR_EACH_REF_SAFE_ATOMS = new Set([
+  "refname",
+  "refname:short",
+  "objectname",
+  "objecttype",
+  "*objecttype",
+  "objectsize",
+  "symref",
+  "upstream",
+  "upstream:short",
+  "committerdate:unix",
+  "committerdate:iso-strict",
+  "tree",
+  "contents",
+]);
+const FOR_EACH_REF_SAFE_SORTS = new Set(["refname", "-refname", "committerdate", "-committerdate"]);
+const DIFF_TREE_SAFE_OPTIONS = new Set([
+  "--no-commit-id",
+  "--name-only",
+  "--name-status",
+  "--numstat",
+  "--raw",
+  "-r",
+  "-z",
+  "--root",
+  "--no-renames",
+  "-M",
+  "--no-ext-diff",
+  "--no-textconv",
+]);
+const MERGE_BASE_OPTIONS = new Set(["--is-ancestor", "--all", "--octopus", "--fork-point"]);
 
 /** A revision that names a commit or ref: no `:path`, no tree or blob peeling. */
-function isCommitRevision(arg: string): boolean {
+function isCommitRevision(arg: string, allowTreePeel = false): boolean {
   if (arg.length === 0 || arg.includes(":") || /\s/.test(arg)) {
     return false;
   }
   const peel = arg.indexOf("^{");
-  return peel === -1 || arg.slice(peel) === "^{commit}";
+  return (
+    peel === -1 ||
+    arg.slice(peel) === "^{commit}" ||
+    (allowTreePeel && arg.slice(peel) === "^{tree}")
+  );
 }
 
 /**
- * True for the git commands that only read refs, config or commits and start
- * no other program: no hook, fsmonitor, filter, pager, signature check,
+ * Validates that a git `--format=` / `--batch-check=` template uses only
+ * allowlisted `%(atom)` placeholders, `%%` escapes, and `%XX` hex byte escapes
+ * (never signature checks, describe, trailers, or locale-sensitive dates).
+ */
+function hasOnlySafeFormatAtoms(format: string, allowedAtoms: ReadonlySet<string>): boolean {
+  let index = 0;
+  while (index < format.length) {
+    const pct = format.indexOf("%", index);
+    if (pct === -1) {
+      return true;
+    }
+    const next = format[pct + 1];
+    if (next === "%") {
+      index = pct + 2;
+      continue;
+    }
+    if (next === "(") {
+      const close = format.indexOf(")", pct + 2);
+      if (close === -1) {
+        return false;
+      }
+      const atom = format.slice(pct + 2, close);
+      if (!allowedAtoms.has(atom)) {
+        return false;
+      }
+      index = close + 1;
+      continue;
+    }
+    if (
+      next !== undefined &&
+      pct + 2 < format.length &&
+      /^[0-9a-fA-F]{2}$/u.test(format.slice(pct + 1, pct + 3))
+    ) {
+      index = pct + 3;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isSafeForEachRefOption(option: string): boolean {
+  if (option.startsWith("--format=")) {
+    return hasOnlySafeFormatAtoms(option.slice("--format=".length), FOR_EACH_REF_SAFE_ATOMS);
+  }
+  if (option.startsWith("--count=")) {
+    return /^--count=[1-9]\d*$/u.test(option);
+  }
+  if (option.startsWith("--sort=")) {
+    return FOR_EACH_REF_SAFE_SORTS.has(option.slice("--sort=".length));
+  }
+  return false;
+}
+
+function isSafeCatFileBatchOption(option: string): boolean {
+  if (option === "--batch" || option === "--batch-check") {
+    return true;
+  }
+  if (option.startsWith("--batch-check=")) {
+    return hasOnlySafeFormatAtoms(option.slice("--batch-check=".length), CAT_FILE_BATCH_SAFE_ATOMS);
+  }
+  return false;
+}
+
+/**
+ * True for the git commands that only read refs, config, index, or commits and
+ * start no other program: no hook, fsmonitor, filter, pager, signature check,
  * credential helper or fetch. Only these may skip the launcher and the
  * console.
  */
 export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
   let index = 0;
+  let noLazyFetch = false;
+  let fsmonitorDisabled = false;
   while (index < args.length) {
     const arg = args[index] ?? "";
     if (GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
+      if (arg === "-c" && (args[index + 1] ?? "").toLowerCase() === "core.fsmonitor=false") {
+        fsmonitorDisabled = true;
+      }
       index += 2;
       continue;
     }
     if (!arg.startsWith("-")) {
       break;
+    }
+    if (arg === "--no-lazy-fetch") {
+      noLazyFetch = true;
     }
     if (
       !QUIET_GLOBAL_FLAGS.has(arg) &&
@@ -139,7 +300,7 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
     case "rev-parse":
       return (
         options.every((option) => REV_PARSE_OPTIONS.has(option)) &&
-        positionals.every(isCommitRevision)
+        positionals.every((arg) => isCommitRevision(arg, noLazyFetch))
       );
     case "rev-list": {
       const [range] = positionals;
@@ -160,7 +321,7 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
     case "symbolic-ref":
       return (
         positionals.length === 1 &&
-        positionals.every(isCommitRevision) &&
+        positionals.every((arg) => isCommitRevision(arg)) &&
         options.every((option) => SYMBOLIC_REF_OPTIONS.has(option))
       );
     case "config": {
@@ -181,6 +342,87 @@ export function isPlainGitRead(args: ReadonlyArray<string>): boolean {
         positionals[0] === "get-url" &&
         positionals.length === 2 &&
         options.every((option) => option === "--push" || option === "--all")
+      );
+    case "worktree":
+      return (
+        positionals.length === 1 &&
+        positionals[0] === "list" &&
+        options.every((option) => WORKTREE_LIST_OPTIONS.has(option))
+      );
+    case "ls-files":
+      // Pure index reads (`-s`/`-v`/`-c`) never scan the working tree, invoke
+      // fsmonitor, or trigger promisor fetches. Worktree/ignore scans
+      // (`--others`/`--ignored`/`--exclude-standard`) are also safe direct
+      // reads once both `--no-lazy-fetch` and `-c core.fsmonitor=false` are set.
+      return (
+        options.length > 0 &&
+        positionals.length === 0 &&
+        (options.every((option) => LS_FILES_INDEX_OPTIONS.has(option)) ||
+          (noLazyFetch &&
+            fsmonitorDisabled &&
+            options.every((option) => LS_FILES_WORKTREE_OPTIONS.has(option))))
+      );
+    case "check-ignore":
+      return options.every((option) => CHECK_IGNORE_OPTIONS.has(option));
+    case "ls-tree":
+      return (
+        noLazyFetch &&
+        positionals.length === 1 &&
+        isCommitRevision(positionals[0] ?? "", true) &&
+        options.every((option) => LS_TREE_OPTIONS.has(option))
+      );
+    case "cat-file": {
+      if (!noLazyFetch) {
+        return false;
+      }
+      if (
+        options.length === 1 &&
+        options.every((option) => CAT_FILE_SAFE_OPTIONS.has(option)) &&
+        positionals.length === 1 &&
+        isCommitRevision(positionals[0] ?? "", true)
+      ) {
+        return true;
+      }
+      if (
+        options.length === 0 &&
+        positionals.length === 2 &&
+        CAT_FILE_SAFE_TYPES.has(positionals[0] ?? "") &&
+        isCommitRevision(positionals[1] ?? "", true)
+      ) {
+        return true;
+      }
+      if (
+        options.length === 1 &&
+        positionals.length === 0 &&
+        isSafeCatFileBatchOption(options[0] ?? "")
+      ) {
+        return true;
+      }
+      return false;
+    }
+    case "for-each-ref":
+      return (
+        noLazyFetch &&
+        positionals.length > 0 &&
+        positionals.every((ref) => ref.startsWith("refs/") && !/\s/.test(ref)) &&
+        options.every((option) => isSafeForEachRefOption(option))
+      );
+    case "merge-base":
+      return (
+        noLazyFetch &&
+        positionals.length >= 2 &&
+        positionals.every((arg) => isCommitRevision(arg)) &&
+        options.every((option) => MERGE_BASE_OPTIONS.has(option))
+      );
+    case "diff-tree":
+      return (
+        noLazyFetch &&
+        options.includes("--no-ext-diff") &&
+        options.includes("--no-textconv") &&
+        options.every((option) => DIFF_TREE_SAFE_OPTIONS.has(option)) &&
+        positionals.length >= 1 &&
+        positionals.length <= 2 &&
+        positionals.every((arg) => isCommitRevision(arg, true))
       );
     case "version":
       return options.length === 0 && positionals.length === 0;
@@ -221,7 +463,7 @@ export interface GitInstallProbeShape {
 
 const defaultProbe: GitInstallProbeShape = {
   platform: process.platform,
-  findOnPath: (env) => makeCommandPathResolver({ platform: "win32", env })("git"),
+  findOnPath: (env) => resolveCommandPath("git", { platform: "win32", env }),
   isFile: (path) => {
     try {
       return statSync(path).isFile();
@@ -366,13 +608,28 @@ export const forgetGitInstall = Effect.fnUntraced(function* (env: NodeJS.Process
 });
 
 /**
- * How to start `git <args>` with `env`. Only a plain read looks up the real
- * binary; everything else starts as it always has, with no probe first.
+ * How to start `git <args>` with `env`. An explicit custom `gitBinaryPath`
+ * runs directly with no PATH fallback; otherwise only a plain read looks up
+ * the real Windows binary.
  */
 export const resolveGitLaunch = Effect.fnUntraced(function* (
   args: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
+  gitBinaryPath?: string | null,
 ) {
+  const explicitBinary = gitBinaryPath?.trim() ?? "";
+  if (explicitBinary.length > 0 && explicitBinary !== "git") {
+    const invalidReason = validateCustomGitBinaryPath(
+      explicitBinary,
+      process.platform === "win32" ? "windows" : "posix",
+    );
+    return {
+      command: explicitBinary,
+      explicit: true,
+      ...(invalidReason !== null ? { invalidReason } : {}),
+      env: {},
+    } satisfies GitLaunch;
+  }
   if (!isPlainGitRead(args)) {
     return PLAIN_GIT_LAUNCH;
   }
@@ -380,16 +637,23 @@ export const resolveGitLaunch = Effect.fnUntraced(function* (
 });
 
 /**
- * Starts one git command as `launch` says, falling back to plain `git` when
- * the real binary cannot be started (Git upgraded or moved since the probe).
+ * Starts one git command as `launch` says, falling back to plain `git` only
+ * when the Windows direct-binary optimization could not be started (Git
+ * upgraded or moved since the probe). Explicit user-configured paths fail
+ * directly instead of silently running PATH `git`, and invalid relative paths
+ * are rejected before spawning anything.
  */
 export const spawnGitWithFallback = <A, E, R>(
   launch: GitLaunch,
   env: NodeJS.ProcessEnv,
   spawn: (launch: GitLaunch) => Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> =>
-  launch.command === PLAIN_GIT_LAUNCH.command
+): Effect.Effect<A, E | InvalidGitBinaryPathError, R> => {
+  if (launch.invalidReason !== undefined) {
+    return Effect.fail(new InvalidGitBinaryPathError({ message: launch.invalidReason }));
+  }
+  return launch.explicit === true || launch.command === PLAIN_GIT_LAUNCH.command
     ? spawn(launch)
     : spawn(launch).pipe(
         Effect.catch(() => forgetGitInstall(env).pipe(Effect.andThen(spawn(PLAIN_GIT_LAUNCH)))),
       );
+};

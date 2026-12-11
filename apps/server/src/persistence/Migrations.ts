@@ -153,6 +153,10 @@ import Migration0125 from "./Migrations/125_ThemeShowcaseUpdateBaseSha.ts";
 import Migration0126 from "./Migrations/126_DropRedundantIndexes.ts";
 import Migration0127 from "./Migrations/127_ProjectionRoomMainParticipant.ts";
 import Migration0128 from "./Migrations/128_StandbyWorktrees.ts";
+import Migration0129 from "./Migrations/129_PullRequestViewedFiles.ts";
+import Migration0130 from "./Migrations/130_IssuesSeenWatermarks.ts";
+import Migration0131 from "./Migrations/131_StorageMaintenanceCursors.ts";
+import Migration0132 from "./Migrations/132_ProjectionTurnsProviderInitiated.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -293,6 +297,10 @@ export const migrationEntries = [
   [126, "DropRedundantIndexes", Migration0126],
   [127, "ProjectionRoomMainParticipant", Migration0127],
   [128, "StandbyWorktrees", Migration0128],
+  [129, "PullRequestViewedFiles", Migration0129],
+  [130, "IssuesSeenWatermarks", Migration0130],
+  [131, "StorageMaintenanceCursors", Migration0131],
+  [132, "ProjectionTurnsProviderInitiated", Migration0132],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */
@@ -442,6 +450,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   let preparedHeavy = false;
   let appliedCacheBoost = false;
   let appliedMmap = false;
+  let previousMmapBytes = 0;
   const executedMigrations: Array<readonly [id: number, name: string]> = [];
 
   const prepareForHeavyMigration = Effect.gen(function* () {
@@ -462,7 +471,11 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         readAheadResult.fileBytes,
         readAheadResult.totalMemoryBytes,
       );
-      if (mmapBytes > 0) {
+      const currentMmapRows = yield* sql<{ readonly mmap_size: number }>`PRAGMA mmap_size`.pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly mmap_size: number }>),
+      );
+      previousMmapBytes = Math.max(0, Number(currentMmapRows[0]?.mmap_size ?? 0));
+      if (mmapBytes > previousMmapBytes) {
         yield* sql.unsafe(`PRAGMA mmap_size = ${mmapBytes};`);
         appliedMmap = true;
         yield* Effect.log(
@@ -479,7 +492,7 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
         .pipe(Effect.ignore);
     }
     if (appliedMmap) {
-      yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
+      yield* sql.unsafe(`PRAGMA mmap_size = ${previousMmapBytes};`).pipe(Effect.ignore);
     }
   });
 

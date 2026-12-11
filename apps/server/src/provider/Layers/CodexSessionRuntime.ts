@@ -4,6 +4,7 @@ import * as Fiber from "effect/Fiber";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -13,7 +14,9 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import {
   buildAgentPageInstructions,
@@ -92,6 +95,7 @@ import {
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
@@ -273,6 +277,8 @@ export interface CodexSessionRuntimeOptions {
   readonly commandRequests?: boolean;
   /** Attach the device tools (ProviderSessionStartInput.deviceTools). Never for a side runtime. */
   readonly deviceTools?: boolean;
+  /** Attach native Mac computer-use and real Chrome tools. Never for a side runtime. */
+  readonly computerTools?: boolean;
   /**
    * The project's brief (ProviderSessionStartInput.projectInstructions). The
    * provider thread keeps it as its developer instructions, set at every
@@ -417,6 +423,19 @@ export interface CodexSessionRuntimeShape {
     readonly cwds: ReadonlyArray<string>;
     readonly forceReload?: boolean | undefined;
   }) => Effect.Effect<EffectCodexSchema.V2SkillsListResponse, CodexSessionRuntimeError>;
+  /**
+   * Reads server-estimated per-thread usage (`account/usage/read`) for the
+   * session's current provider thread, returning the queried `providerThreadId`
+   * alongside the response so callers can discard replies superseded by a
+   * rollback.
+   */
+  readonly readThreadUsage?: () => Effect.Effect<
+    {
+      readonly providerThreadId: string;
+      readonly response: EffectCodexSchema.V2GetAccountTokenUsageResponse;
+    },
+    CodexSessionRuntimeError
+  >;
   /**
    * MCP Apps (docs/mcp-apps.md), through this thread's MCP servers with no
    * model turn: a server's `ui://` resource, a tool call (no approval prompt;
@@ -704,7 +723,7 @@ function buildThreadStartParams(input: {
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
-    ...(input.developerInstructions !== undefined && input.lockdown !== true
+    ...(input.developerInstructions !== undefined
       ? { developerInstructions: input.developerInstructions }
       : {}),
   };
@@ -790,6 +809,8 @@ function buildCodexCollaborationMode(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
+  /** The session has the computer-use and real Chrome tools. */
+  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -827,6 +848,7 @@ function buildCodexCollaborationMode(input: {
                 : []),
               ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
               ...(input.deviceTools ? [buildDeviceInstructions()] : []),
+              ...(input.computerTools ? [buildComputerInstructions()] : []),
               ...(input.scheduleTools
                 ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
                 : []),
@@ -860,6 +882,8 @@ export function buildTurnStartParams(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
+  /** The session has the computer-use and real Chrome tools. */
+  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -897,6 +921,7 @@ export function buildTurnStartParams(input: {
       : {}),
     ...(input.commandRequests && !input.lockdown ? { commandRequests: true } : {}),
     ...(input.deviceTools && !input.lockdown ? { deviceTools: true } : {}),
+    ...(input.computerTools && !input.lockdown ? { computerTools: true } : {}),
     ...(input.scheduleTools && !input.lockdown ? { scheduleTools: true } : {}),
     ...(input.guide && !input.lockdown ? { guide: true } : {}),
     ...(input.lockdown ? { lockdown: true } : {}),
@@ -2180,6 +2205,7 @@ const makeCodexSessionRuntimeIn = (
     const agentPages = options.agentPages === true && lockdown === undefined;
     const commandRequests = options.commandRequests === true && lockdown === undefined;
     const deviceTools = options.deviceTools === true && lockdown === undefined;
+    const computerTools = options.computerTools === true && lockdown === undefined;
     const credential =
       lockdown === undefined || roomGrant.attach
         ? yield* mcpSessionRegistry.credentialFor({
@@ -2189,6 +2215,7 @@ const makeCodexSessionRuntimeIn = (
             pages: agentPages,
             commands: commandRequests,
             device: deviceTools,
+            computer: computerTools,
             ...(lockdown !== undefined ? { sideKind: lockdown.kind } : {}),
             scheduledRun: options.scheduledRunTools === true,
             guideOnly: roomGrant.guideOnly,
@@ -2250,6 +2277,14 @@ const makeCodexSessionRuntimeIn = (
                   device: {
                     url: mcpDeviceEndpointUrl(options.serverPort),
                     serverName: DEVICE_MCP_SERVER_NAME,
+                  },
+                }
+              : {}),
+            ...(computerTools
+              ? {
+                  computer: {
+                    url: mcpComputerEndpointUrl(options.serverPort),
+                    serverName: COMPUTER_MCP_SERVER_NAME,
                   },
                 }
               : {}),
@@ -2629,6 +2664,21 @@ const makeCodexSessionRuntimeIn = (
             return {
               decision: "decline",
             } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
+          }
+          if (
+            payload.kind !== "writeStdin" &&
+            typeof payload.command === "string" &&
+            payload.command.trim().length > 0
+          ) {
+            const verdict = yield* agentGitGuardLookup.checkCommand({
+              sessionKey: options.threadId,
+              command: payload.command,
+            });
+            if (!verdict.allowed) {
+              return {
+                decision: "decline",
+              } satisfies EffectCodexSchema.CommandExecutionRequestApprovalResponse;
+            }
           }
           const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
           const turnId = TurnId.make(payload.turnId);
@@ -3119,13 +3169,20 @@ const makeCodexSessionRuntimeIn = (
       // The reactor owes a session that came up without its conversation the
       // thread's history (ProviderSession.resumeFailed).
       let resumeFailed = false;
+      // Side answers run in an isolated CODEX_HOME without the user's config,
+      // so pass the trimmed project brief directly instead of calling config/read.
+      const lockdownBrief = effectiveProjectInstructions?.trim();
       threadDeveloperInstructions =
-        lockdown === undefined && effectiveProjectInstructions !== undefined
-          ? codexThreadDeveloperInstructions({
-              projectInstructions: effectiveProjectInstructions,
-              config: yield* readConfiguredDeveloperInstructions(effectiveCwd),
-            })
-          : undefined;
+        lockdown !== undefined
+          ? lockdownBrief !== undefined && lockdownBrief.length > 0
+            ? lockdownBrief
+            : undefined
+          : effectiveProjectInstructions !== undefined
+            ? codexThreadDeveloperInstructions({
+                projectInstructions: effectiveProjectInstructions,
+                config: yield* readConfiguredDeveloperInstructions(effectiveCwd),
+              })
+            : undefined;
       const opened = yield* openCodexThread({
         client,
         threadId: options.threadId,
@@ -3158,8 +3215,16 @@ const makeCodexSessionRuntimeIn = (
       if (threadDeveloperInstructions !== undefined || effectiveProjectInstructions === undefined) {
         // Left alone when Codex's config could not be read: the brief was
         // left out, so what the conversation holds is unknown.
-        const resumed = resumeThreadId !== undefined && providerThreadId === resumeThreadId;
-        const heldBefore = resumed
+        const resumedNormal = resumeThreadId !== undefined && providerThreadId === resumeThreadId;
+        // A forked side answer resumes a copy of the parent's rollout, which
+        // keeps its opening developer context; inject the current brief so
+        // edits made after the parent started reach the side answer too.
+        const resumedLockdown =
+          lockdown?.rolloutPath !== undefined &&
+          lockdown.sourceProviderThreadId !== undefined &&
+          providerThreadId === lockdown.sourceProviderThreadId;
+        const resumed = resumedNormal || resumedLockdown;
+        const heldBefore = resumedNormal
           ? readResumeCursorProjectBriefHash(effectiveResumeCursor)
           : undefined;
         const preface = projectBriefPreface({
@@ -3284,6 +3349,7 @@ const makeCodexSessionRuntimeIn = (
             ...(agentPageAssetsDir !== undefined ? { agentPageAssetsDir } : {}),
             ...(commandRequests ? { commandRequests: true } : {}),
             ...(deviceTools ? { deviceTools: true } : {}),
+            ...(computerTools ? { computerTools: true } : {}),
             ...(roomTools && options.scheduleTools === true && lockdown === undefined
               ? { scheduleTools: true }
               : {}),
@@ -3549,6 +3615,17 @@ const makeCodexSessionRuntimeIn = (
             ...(input.forceReload !== undefined ? { forceReload: input.forceReload } : {}),
           }),
         ),
+      readThreadUsage: () =>
+        Effect.gen(function* () {
+          const providerThreadId = yield* readProviderThreadId;
+          const response = yield* withCodexRequestTimeout(
+            "read Codex thread usage",
+            client.request("account/usage/read", {
+              threadId: providerThreadId,
+            }),
+          );
+          return { providerThreadId, response };
+        }),
       readMcpResource: (input) =>
         Effect.gen(function* () {
           const providerThreadId = yield* readProviderThreadId;

@@ -39,6 +39,17 @@ const gitStatusListeners = new Set<(event: VcsStatusResult) => void>();
 
 const rpcClientMock = {
   dispose: vi.fn(),
+  computer: {
+    getState: vi.fn(),
+    subscribeState: vi.fn(() => () => undefined),
+    respondApproval: vi.fn(),
+    refreshApprovalTabs: vi.fn(),
+    pauseGrant: vi.fn(),
+    stopGrant: vi.fn(),
+    stopAll: vi.fn(),
+    updateAppList: vi.fn(),
+    disconnectChrome: vi.fn(),
+  },
   device: {
     list: vi.fn(),
     updateTool: vi.fn(),
@@ -144,6 +155,23 @@ const rpcClientMock = {
     activity: vi.fn(),
     diff: vi.fn(),
     comment: vi.fn(),
+  },
+  issues: {
+    list: vi.fn(),
+    detail: vi.fn(),
+    comments: vi.fn(),
+    candidates: vi.fn(),
+    create: vi.fn(),
+    comment: vi.fn(),
+    update: vi.fn(),
+    updateComment: vi.fn(),
+    setState: vi.fn(),
+    setReaction: vi.fn(),
+    subscribeSeen: vi.fn(() => () => {}),
+    updateSeen: vi.fn(),
+    jiraStatus: vi.fn(),
+    jiraSaveCredentials: vi.fn(),
+    jiraClearCredentials: vi.fn(),
   },
   server: {
     getConfig: vi.fn(),
@@ -547,6 +575,8 @@ describe("wsApi", () => {
       themeMotion: "live" as const,
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
+      githubStarPromptStatus: "pending" as const,
+      githubStarProgress: { days: [], turnKeys: [] },
     };
     const getClientSettings = vi.fn().mockResolvedValue({
       ...clientSettings,
@@ -956,6 +986,8 @@ describe("wsApi", () => {
       themeMotion: "live" as const,
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
+      githubStarPromptStatus: "pending" as const,
+      githubStarProgress: { days: [], turnKeys: [] },
     };
 
     await expect(api.persistence.updateClientSettings(clientSettings)).resolves.toEqual(

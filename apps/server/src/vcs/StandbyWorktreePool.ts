@@ -48,6 +48,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
+import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
@@ -61,6 +63,9 @@ import {
   GitVcsDriver,
   STANDBY_WORKTREE_LOCK_PREFIX,
 } from "./GitVcsDriver.ts";
+import { writeWorktreeOriginMarker } from "./worktreeRoots.ts";
+import { findNearestVcsMarkerSync, resolveJjWorkspaceLayoutSync } from "./jjLayout.ts";
+import { readRepoRootConfiguredVcsKindSync } from "./VcsProjectConfig.ts";
 
 export const DEFAULT_MAX_STANDBYS_PER_SERVER = 2;
 export const DEFAULT_STANDBY_IDLE_MS = 15 * 60_000;
@@ -411,6 +416,8 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
   Effect.gen(function* () {
     const poolScope = yield* Effect.scope;
     const serverConfig = yield* ServerConfig;
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettingsService);
+    const projectResolver = yield* makeCheckoutProjectResolver();
     const git = yield* GitVcsDriver;
     const repository = yield* StandbyWorktreeRepository;
     const snapshots = yield* ProjectionSnapshotQuery;
@@ -501,8 +508,101 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           Effect.catch(() => Effect.succeed(null)),
         );
 
+    /**
+     * Standby worktrees live in the default `worktreesDir` and skip submodule
+     * initialization and `.worktreeinclude` copying, so fall back to normal
+     * `gitWorkflow.createWorktree` whenever any of those options apply.
+     */
+    const hasCustomWorktreeSetup = (
+      repoRoot: string,
+      baseCommitSha: string,
+    ): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (Option.isSome(serverSettingsOption)) {
+          const settings = yield* serverSettingsOption.value.readStored.pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          );
+          if (settings !== null) {
+            if (settings.worktreesDirectory.trim().length > 0) {
+              return true;
+            }
+            const effectiveSubmodules = yield* projectResolver.resolveWorktreeSubmodulesForRepoRoot(
+              {
+                settings,
+                repoRoot,
+                resolveMainCheckoutPath: (candidateCwd) =>
+                  git
+                    .execute({
+                      operation: "StandbyWorktreePool.eligibility.resolveMainCheckout",
+                      cwd: candidateCwd,
+                      args: ["rev-parse", "--git-common-dir"],
+                      allowNonZeroExit: true,
+                      timeoutMs: GIT_QUICK_TIMEOUT_MS,
+                    })
+                    .pipe(
+                      Effect.map((result) => {
+                        if (result.exitCode !== 0) {
+                          return null;
+                        }
+                        const raw = result.stdout.trim();
+                        if (raw.length === 0) {
+                          return null;
+                        }
+                        const resolved = NodePath.isAbsolute(raw)
+                          ? NodePath.normalize(raw)
+                          : NodePath.normalize(NodePath.resolve(candidateCwd, raw));
+                        return NodePath.basename(resolved) === ".git"
+                          ? NodePath.dirname(resolved)
+                          : null;
+                      }),
+                      Effect.catch(() => Effect.succeed(null)),
+                    ),
+              },
+            );
+            if (effectiveSubmodules !== "none") {
+              return true;
+            }
+          }
+        }
+        if (
+          yield* Effect.promise(() =>
+            fileOrSymlinkExists(NodePath.join(repoRoot, ".worktreeinclude")),
+          )
+        ) {
+          return true;
+        }
+        const includeInBase = yield* git
+          .execute({
+            operation: "StandbyWorktreePool.eligibility.worktreeinclude",
+            cwd: repoRoot,
+            args: ["cat-file", "-e", `${baseCommitSha}:.worktreeinclude`],
+            allowNonZeroExit: true,
+            timeoutMs: GIT_QUICK_TIMEOUT_MS,
+          })
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        return includeInBase !== null && includeInBase.exitCode === 0;
+      });
+
+    const isJujutsuManagedRepo = (repoRoot: string): boolean => {
+      const marker = findNearestVcsMarkerSync(repoRoot);
+      const layout = resolveJjWorkspaceLayoutSync(repoRoot);
+      const hasJj = marker?.hasJj === true || layout !== null;
+      if (!hasJj) {
+        return false;
+      }
+      const configRoot =
+        marker?.hasJj === true ? marker.rootDir : (layout?.realWorkspaceRoot ?? repoRoot);
+      return readRepoRootConfiguredVcsKindSync(configRoot) !== "git";
+    };
+
     const checkRepoEligible = (repoRoot: string, baseCommitSha: string): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        if (isJujutsuManagedRepo(repoRoot)) {
+          return false;
+        }
+        if (yield* hasCustomWorktreeSetup(repoRoot, baseCommitSha)) {
+          return false;
+        }
         const freeBytes = yield* Effect.promise(() => readFreeDiskBytes(serverConfig.worktreesDir));
         if (freeBytes !== null && freeBytes < minFreeDiskBytes) {
           return false;
@@ -956,7 +1056,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           cwd: repoRoot,
           args: ["-c", "core.longpaths=true", "worktree", "remove", worktreePath],
           allowNonZeroExit: true,
-          timeoutMs: WORKTREE_ADD_TIMEOUT_MS,
+          timeoutMs: process.platform === "win32" ? 5 * 60_000 : WORKTREE_ADD_TIMEOUT_MS,
           env: { LC_ALL: "C" },
         })
         .pipe(
@@ -1557,6 +1657,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
         if (shuttingDown) return null;
+        if (isJujutsuManagedRepo(input.repoRoot)) {
+          return null;
+        }
+        if (yield* hasCustomWorktreeSetup(input.repoRoot, input.expectedBaseCommitSha)) {
+          return null;
+        }
         const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
 
         // Join an in-flight creation if it is already building the exact commit we need.
@@ -1790,6 +1896,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         if (git.invalidateListRefsCache !== undefined) {
           yield* git.invalidateListRefsCache(picked.record.repoRoot).pipe(Effect.ignore);
         }
+        // Stamp a fresh Threadlines provenance marker so automatic cleanup and
+        // manual cleanup know when this checkout was claimed for a thread.
+        yield* writeWorktreeOriginMarker({
+          worktreePath: picked.record.worktreePath,
+          copyWorktreeInclude: false,
+        }).pipe(Effect.ignore);
         entriesById.delete(picked.entryId);
         yield* repository.deleteById(picked.entryId).pipe(Effect.ignore);
         return { path: picked.record.worktreePath, branch: input.newBranch };

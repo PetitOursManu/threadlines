@@ -79,6 +79,14 @@
       "types": "./src/agentPages.ts",
       "import": "./src/agentPages.ts"
     },
+    "./agentGitGuardrails": {
+      "types": "./src/agentGitGuardrails.ts",
+      "import": "./src/agentGitGuardrails.ts"
+    },
+    "./agentDeviceGuardrails": {
+      "types": "./src/agentDeviceGuardrails.ts",
+      "import": "./src/agentDeviceGuardrails.ts"
+    },
     "./themeGlassLevel": {
       "types": "./src/themes/glassLevel.ts",
       "import": "./src/themes/glassLevel.ts"
@@ -174,6 +182,10 @@
     "./reportIssue": {
       "types": "./src/reportIssue.ts",
       "import": "./src/reportIssue.ts"
+    },
+    "./githubStarState": {
+      "types": "./src/githubStarState.ts",
+      "import": "./src/githubStarState.ts"
     },
     "./appThreadLinks": {
       "types": "./src/appThreadLinks.ts",
@@ -578,6 +590,18 @@
     "./markdownBlocks": {
       "types": "./src/markdownBlocks.ts",
       "import": "./src/markdownBlocks.ts"
+    },
+    "./worktreeAutoCleanup": {
+      "types": "./src/worktreeAutoCleanup.ts",
+      "import": "./src/worktreeAutoCleanup.ts"
+    },
+    "./deviceAccessibility": {
+      "types": "./src/deviceAccessibility.ts",
+      "import": "./src/deviceAccessibility.ts"
+    },
+    "./windowsPowerShellWorker": {
+      "types": "./src/windowsPowerShellWorker.ts",
+      "import": "./src/windowsPowerShellWorker.ts"
     }
   },
   "scripts": {

@@ -174,16 +174,21 @@ export function useGitPull(input: {
       if (repositorySafetyReason !== null) {
         return;
       }
+      const isJj = status?.vcsKind === "jj";
       const requestTarget: GitPullTarget = { environmentId, cwd };
       const promise = pullMutation.mutateAsync(options);
       void toastManager.promise<Awaited<ReturnType<typeof pullMutation.mutateAsync>>>(promise, {
         loading: {
           title: options?.historyReconciliation
-            ? "Updating from rewritten upstream..."
+            ? isJj
+              ? "Updating bookmark from rewritten upstream..."
+              : "Updating from rewritten upstream..."
             : options?.stashLocalChanges
               ? "Stashing, pulling, and restoring..."
               : kind === "resolve_divergence"
-                ? "Checking branch history..."
+                ? isJj
+                  ? "Checking bookmark history..."
+                  : "Checking branch history..."
                 : "Pulling...",
           data: threadToastData,
         },
@@ -211,13 +216,15 @@ export function useGitPull(input: {
                     data: threadToastData,
                   }
                 : {
-                    title: "Branch history needs review",
+                    title: isJj ? "Bookmark history needs review" : "Branch history needs review",
                     description: `Review ${result.refName} against ${result.upstreamRef} before updating.`,
                     data: threadToastData,
                   };
             case "reconciled":
               return {
-                title: "Updated from rewritten upstream",
+                title: isJj
+                  ? "Updated bookmark from rewritten upstream"
+                  : "Updated from rewritten upstream",
                 description: `Backed up ${result.refName} to ${result.recoveryRef}, then updated it from ${result.upstreamRef}.`,
                 data: threadToastData,
               };
@@ -340,6 +347,7 @@ export function useGitPull(input: {
       pullMutation,
       queryClient,
       repositorySafetyReason,
+      status?.vcsKind,
       threadToastData,
     ],
   );
@@ -401,6 +409,7 @@ export function GitPullDialogs({
 }) {
   const { status, stashRecovery, historyReconciliation, authFailure, isPending, disabledReason } =
     pull;
+  const isJj = status?.vcsKind === "jj";
   const changedFileCount = status?.workingTree.files.length ?? 0;
   const behindCount = status?.behindCount ?? 0;
   const firstConflict = stashRecovery?.conflictedPaths[0];
@@ -453,7 +462,7 @@ export function GitPullDialogs({
         <DialogPopup className="max-w-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <TriangleAlertIcon className="size-4 text-amber-500" />
+              <TriangleAlertIcon className="size-4 text-warning-foreground" />
               {stashRecovery?.title ?? "Protected changes need attention"}
             </DialogTitle>
             <DialogDescription>{stashRecovery?.detail}</DialogDescription>
@@ -522,8 +531,8 @@ export function GitPullDialogs({
         <AlertDialogPopup className="max-w-lg">
           <AlertDialogHeader>
             <AlertDialogTitle className="flex items-center gap-2">
-              <TriangleAlertIcon className="size-4 text-amber-500" />
-              Branch histories are unrelated
+              <TriangleAlertIcon className="size-4 text-warning-foreground" />
+              {isJj ? "Bookmark histories are unrelated" : "Branch histories are unrelated"}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {historyReconciliation ? (
@@ -532,7 +541,8 @@ export function GitPullDialogs({
                     <span className="font-mono">{historyReconciliation.result.upstreamRef}</span> no
                     longer shares commit history with your local{" "}
                     <span className="font-mono">{historyReconciliation.result.refName}</span>. This
-                    usually means the upstream branch was force-pushed or recreated.
+                    usually means the {isJj ? "remote bookmark" : "upstream branch"} was
+                    force-pushed or recreated.
                   </span>
                   {historyReconciliation.result.equivalentUpstreamCommitSha ? (
                     <span className="block">
@@ -540,14 +550,18 @@ export function GitPullDialogs({
                       <span className="font-mono">
                         {historyReconciliation.result.equivalentUpstreamCommitSha.slice(0, 12)}
                       </span>
-                      . It can save your local HEAD under a recovery ref, then update the branch to
-                      the rewritten upstream.
+                      .{" "}
+                      {isJj
+                        ? `It can create a local backup bookmark for your current commits, then move ${historyReconciliation.result.refName} to the upstream revision.`
+                        : "It can save your local HEAD under a recovery ref, then update the branch to the rewritten upstream."}
                     </span>
                   ) : (
                     <span className="block">
                       Threadlines could not match your current file snapshot in the rewritten
-                      upstream. Continuing saves your current HEAD under a recovery ref, then
-                      replaces the local branch with the upstream version.
+                      upstream.{" "}
+                      {isJj
+                        ? `Continuing creates a local backup bookmark for your current commits, then moves ${historyReconciliation.result.refName} to the upstream revision.`
+                        : "Continuing saves your current HEAD under a recovery ref, then replaces the local branch with the upstream version."}
                     </span>
                   )}
                   <span className="block">

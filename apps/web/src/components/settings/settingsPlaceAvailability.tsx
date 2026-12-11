@@ -1,5 +1,5 @@
 import type { AppPlace } from "@threadlines/shared/appPlaces";
-import { placeById } from "@threadlines/shared/appPlaces";
+import { placeById, placeRoute } from "@threadlines/shared/appPlaces";
 import {
   createContext,
   type ReactNode,
@@ -15,17 +15,22 @@ import {
   usePrimaryEnvironmentDescriptor,
   usePrimaryEnvironmentId,
 } from "../../environments/primary/context";
-import { useSavedEnvironmentRegistryStore } from "../../environments/runtime";
+import {
+  useSavedEnvironmentRegistryStore,
+  useSavedEnvironmentRuntimeStore,
+} from "../../environments/runtime";
 import { isElectron } from "../../env";
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
 import { useSettings } from "../../hooks/useSettings";
 import { pushAlertsSupport, relayLinkOf, usePushAlertsStore } from "../../pushAlerts/pushAlerts";
+import { useStore } from "../../store";
 import {
   canSetDesktopBackgroundOptions,
   useDesktopBackgroundOptions,
 } from "./desktopBackgroundOptions";
 import { isRemotelyReachable } from "./connections/serverReach";
 import { deriveMaintainedProviderRows, isProviderRowEnabled } from "./providerEnablement";
+import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
 
 /**
@@ -81,14 +86,26 @@ export interface PlaceSignals {
   readonly remotelyReachable: boolean;
   /** This computer keeps project briefs and notes. */
   readonly projectContext: boolean;
+  /** This computer's server supports configuring a custom worktrees directory. */
+  readonly customWorktreesDirectory: boolean;
+  /** This computer's server supports opt-in automatic cleanup of safe unused worktrees. */
+  readonly automaticWorktreeCleanup: boolean;
+  /** This computer's server supports scoped Agent Git rules. */
+  readonly sourceControlAgentGitRules: boolean;
+  /** This computer's server supports Jujutsu (jj) VCS repositories and settings. */
+  readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
+  /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
+  readonly computerControl: boolean;
   /** At least one Claude Code instance is turned on. */
   readonly claudeEnabled: boolean;
   /** At least one Codex instance is turned on. */
   readonly codexEnabled: boolean;
   /** At least one Antigravity instance is turned on. */
   readonly antigravityEnabled: boolean;
+  /** At least one OpenCode instance is turned on. */
+  readonly opencodeEnabled: boolean;
 }
 
 /**
@@ -105,13 +122,24 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "general.alertsQuietAtComputer": (s) => s.alertKindsShown,
   // On a phone the panel covers the conversation, so it never opens itself.
   "general.agentsPanel": (s) => !s.phone,
+  "sourceControl.panel": (s) => !s.phone,
+  "sourceControl.openPanelByDefault": (s) => !s.phone,
+  "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,
+  "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
+  "sourceControl.autoCleanupWorktrees": (s) => s.automaticWorktreeCleanup,
+  "sourceControl.autoCleanupWorktreesDeleteBranch": (s) => s.automaticWorktreeCleanup,
+  "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitCommits": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitPullRequests": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitForcePush": (s) => s.sourceControlAgentGitRules,
+  "sourceControl.agentGitTrailers": (s) => s.sourceControlAgentGitRules,
   "general.speechModel": (s) => s.dictationSupported,
   "general.holdToRecord": (s) => s.dictationSupported,
   "general.downloadedModels": (s) => s.dictationSupported && s.dictationModelsDownloaded,
   "general.keepAwakeForScheduledTasks": (s) => !s.phone && s.keepAwakeForTasks,
   "general.runInBackground": (s) => !s.phone && s.runInBackground,
   "general.clearBrowserData": (s) => !s.phone,
-  "general.diagnostics": (s) => !s.phone,
   "general.phoneSettings": (s) => s.phone,
   "settings.keybindings": (s) => !s.phone,
   "connections.thisComputer": (s) => !s.phone,
@@ -132,17 +160,36 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "connections.tailscale": (s) => !s.phone && s.owner,
   "connections.oneTimeLink": (s) => !s.phone && s.owner && s.remotelyReachable,
   "instructions.notesMode": (s) => s.projectContext,
+  "abilities.projectNotes": (s) => s.projectContext,
+  "worktrees.cleanup": (s) => s.automaticWorktreeCleanup,
   // The phone app has no Devices page; a server without devices draws only a note there.
   "settings.devices": (s) => !s.phone && s.devices,
   "devices.simulators": (s) => !s.phone && s.devices,
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
+  // Only a Mac whose server offers computer control has this page. The phone
+  // app has no Computer & Chrome page, so the phone rule in placeShown keeps
+  // it out of phone search.
+  "settings.computer": (s) => s.computerControl,
+  "computer.mac": (s) => s.computerControl,
+  "computer.enableMac": (s) => s.computerControl,
+  "computer.chrome": (s) => s.computerControl,
+  "computer.enableChrome": (s) => s.computerControl,
+  "computer.apps": (s) => s.computerControl,
+  "computer.alwaysAllowed": (s) => s.computerControl,
+  "computer.blocked": (s) => s.computerControl,
   // Providers › Suggestions: only providers the user currently has turned on.
-  "providers.suggestions": (s) => s.claudeEnabled || s.codexEnabled || s.antigravityEnabled,
+  "providers.suggestions": (s) =>
+    s.claudeEnabled || s.codexEnabled || s.antigravityEnabled || s.opencodeEnabled,
   "providers.claudeSuggestions": (s) => s.claudeEnabled,
   "providers.codexSuggestions": (s) => s.codexEnabled,
   "providers.antigravitySuggestions": (s) => s.antigravityEnabled,
+  "providers.opencodeSuggestions": (s) => s.opencodeEnabled,
+  // Providers › Claude: settings in the Claude card, shown while Claude is on.
+  "providers.claude": (s) => s.claudeEnabled,
+  "threads.claudeWorkflowSize": (s) => s.claudeEnabled,
+  "threads.claudeCodeMode": (s) => s.claudeEnabled,
 };
 
 /**
@@ -150,7 +197,7 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
  * answer from what is known without asking: rows that depend on live facts
  * still check those themselves.
  */
-const STATIC_SIGNALS: PlaceSignals = {
+export const STATIC_SIGNALS: PlaceSignals = {
   phone: false,
   desktopApp: isElectron,
   keepAwakeForTasks: true,
@@ -163,10 +210,16 @@ const STATIC_SIGNALS: PlaceSignals = {
   outsideAgents: true,
   remotelyReachable: true,
   projectContext: true,
+  customWorktreesDirectory: true,
+  automaticWorktreeCleanup: true,
+  sourceControlAgentGitRules: true,
+  vcsJujutsu: true,
   devices: true,
+  computerControl: true,
   claudeEnabled: true,
   codexEnabled: true,
   antigravityEnabled: true,
+  opencodeEnabled: true,
 };
 
 const PlaceSignalsContext = createContext<PlaceSignals | null>(null);
@@ -221,13 +274,15 @@ function useEnabledSuggestionProviders() {
     let claudeEnabled = false;
     let codexEnabled = false;
     let antigravityEnabled = false;
+    let opencodeEnabled = false;
     for (const row of rows) {
       if (!isProviderRowEnabled(row)) continue;
       if (row.driver === "claudeAgent") claudeEnabled = true;
       else if (row.driver === "codex") codexEnabled = true;
       else if (row.driver === "antigravity") antigravityEnabled = true;
+      else if (row.driver === "opencode") opencodeEnabled = true;
     }
-    return { claudeEnabled, codexEnabled, antigravityEnabled };
+    return { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled };
   }, [providerInstances, providers]);
 }
 
@@ -244,14 +299,38 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
     isElectron && !phone && role === "owner" && host.searchActive,
     host.searchSession,
   );
-  const primaryCapabilities = usePrimaryEnvironmentDescriptor()?.capabilities;
-  const outsideAgents = primaryCapabilities?.outsideAgents === true;
-  const projectContext = primaryCapabilities?.projectContext === true;
-  const devices = primaryCapabilities?.devices === true;
+  const primaryDescriptor = usePrimaryEnvironmentDescriptor();
+  const activeEnvironmentId = useStore((state) => (phone ? state.activeEnvironmentId : null));
+  const activeSavedDescriptor = useSavedEnvironmentRuntimeStore((state) => {
+    if (!phone || !activeEnvironmentId) return null;
+    const runtime = state.byId[activeEnvironmentId];
+    if (
+      runtime?.connectionState !== "connected" ||
+      runtime.serverConfig === null ||
+      runtime.serverConfigStale
+    ) {
+      return null;
+    }
+    return runtime.descriptor ?? runtime.serverConfig.environment ?? null;
+  });
+  const effectiveDescriptor = phone
+    ? (primaryDescriptor ?? activeSavedDescriptor)
+    : primaryDescriptor;
+  const capabilities = effectiveDescriptor?.capabilities;
+  const outsideAgents = capabilities?.outsideAgents === true;
+  const projectContext = capabilities?.projectContext === true;
+  const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
+  const automaticWorktreeCleanup = capabilities?.automaticWorktreeCleanup === true;
+  const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
+  const vcsJujutsu = capabilities?.vcsJujutsu === true;
+  const devices = capabilities?.devices === true;
+  const computerControl =
+    capabilities?.computerControl === true && effectiveDescriptor?.platform.os === "darwin";
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
-  const { claudeEnabled, codexEnabled, antigravityEnabled } = useEnabledSuggestionProviders();
+  const { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled } =
+    useEnabledSuggestionProviders();
   return useMemo(
     () => ({
       phone,
@@ -270,10 +349,16 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       outsideAgents,
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
+      customWorktreesDirectory,
+      automaticWorktreeCleanup,
+      sourceControlAgentGitRules,
+      vcsJujutsu,
       devices,
+      computerControl,
       claudeEnabled,
       codexEnabled,
       antigravityEnabled,
+      opencodeEnabled,
     }),
     [
       alertsEnabled,
@@ -282,25 +367,35 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       alertsSupport,
       antigravityEnabled,
       authPolicy,
+      automaticWorktreeCleanup,
       background,
       canSetBackground,
       claudeEnabled,
       codexEnabled,
+      computerControl,
+      customWorktreesDirectory,
       desktopReach,
       devices,
       dictation,
+      opencodeEnabled,
       outsideAgents,
       phone,
       projectContext,
       role,
+      sourceControlAgentGitRules,
+      vcsJujutsu,
     ],
   );
 }
 
 /** Whether a place is on screen under these facts. */
-function placeShown(signals: PlaceSignals, id: SettingsPlaceSearchId): boolean {
+export function placeShown(signals: PlaceSignals, id: SettingsPlaceSearchId): boolean {
   const place = placeById(id);
   if ("appliesWhen" in place && place.appliesWhen === "desktop" && !signals.desktopApp) {
+    return false;
+  }
+  // The phone app opens only its own pages; anything else would land on General.
+  if (signals.phone && !isHostedStaticSettingsSectionPath(placeRoute(id).to)) {
     return false;
   }
   return SHOWN_WHEN[id]?.(signals) ?? true;

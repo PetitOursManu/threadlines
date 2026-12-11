@@ -4,7 +4,7 @@
  * A link in what an agent wrote is nearly always about the work in front of
  * you -- the dev server it just started, the docs page it just cited -- so by
  * default the plain click keeps it in the thread rather than throwing it at
- * another app. Settings › General › Open links in can send it to the
+ * another app. Settings › Browser › Open links in can send it to the
  * computer's own browser instead; Cmd or Ctrl on the click always goes to the
  * other place, so neither is ever more than a modifier away.
  *
@@ -37,6 +37,7 @@ import {
   readBrowserSiteAccess,
 } from "./browserApprovals";
 import { nextBrowserApprovalId } from "./browserApprovalRequests";
+import { reclaimThreadBrowserIfNeeded } from "./browserHostClaim";
 import { hostOf, normalizePreviewUrl } from "./previewUrl";
 
 /** Only web pages belong in the panel; a mailto: or vscode: link is the shell's. */
@@ -81,7 +82,7 @@ export function isPlainPrimaryClick(event: {
 
 /**
  * Where a plain click on a web link opens on this computer (Settings ›
- * General › Open links in). Read when the click happens, for the same reason
+ * Browser › Open links in). Read when the click happens, for the same reason
  * as `resolveThreadProject`.
  */
 export function readLinkOpenTarget(): LinkOpenTarget {
@@ -183,6 +184,7 @@ export function openUrlInBrowserPanel(threadRef: ScopedThreadRef, rawUrl: string
   if (!panel.open) {
     store.setBrowserOpen(threadRef, true);
   }
+  reclaimThreadBrowserIfNeeded(threadRef);
 
   const activeTab = selectActiveTab(panel);
   if (activeTab === null || activeTab.url !== null) {

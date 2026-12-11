@@ -17,6 +17,13 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { hideWindowsConsole } from "@threadlines/shared/childProcess";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+import {
+  readWindowsProcessNameFast,
+  readWindowsServerTreeDiagnosticsJson,
+  runWindowsPowerShellQuery,
+} from "@threadlines/shared/windowsPowerShellWorker";
+import { isWindowsNetstatListeningRow } from "../preview/parseListeningPorts.ts";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
 
 import { collectUint8StreamText } from "../stream/collectUint8StreamText.ts";
@@ -85,6 +92,20 @@ export interface ProcessSnapshotShape {
 export class ProcessSnapshot extends Context.Service<ProcessSnapshot, ProcessSnapshotShape>()(
   "threadlines/diagnostics/ProcessSnapshot",
 ) {}
+
+/**
+ * Optional test-only override forcing Windows diagnostics queries through
+ * `ChildProcessSpawner` instead of the shared warm PowerShell worker.
+ */
+export class UseChildProcessSpawnerForWindowsDiagnostics extends Context.Service<
+  UseChildProcessSpawnerForWindowsDiagnostics,
+  boolean
+>()("threadlines/diagnostics/UseChildProcessSpawnerForWindowsDiagnostics") {}
+
+export const useChildProcessSpawnerForWindowsLayer = Layer.succeed(
+  UseChildProcessSpawnerForWindowsDiagnostics,
+  true,
+);
 
 export class ProcessDiagnosticsError extends Schema.TaggedError<ProcessDiagnosticsError>()(
   "ProcessDiagnosticsError",
@@ -351,9 +372,12 @@ export function parseWindowsNetstatListeningPortRows(
     const parts = line.trim().split(/\s+/);
     if (parts.length < 5 || parts[0]?.toUpperCase() !== "TCP") continue;
     const localAddress = parts[1];
-    const state = parts[3];
+    const foreignAddress = parts[2] ?? "";
+    const state = parts[3] ?? "";
     const pidText = parts[4];
-    if (!localAddress || state?.toUpperCase() !== "LISTENING" || !pidText) continue;
+    if (!localAddress || !isWindowsNetstatListeningRow(foreignAddress, state) || !pidText) {
+      continue;
+    }
     const portMatch = /:(\d+)$/.exec(localAddress);
     const port = portMatch?.[1] ? parsePositiveInt(portMatch[1]) : null;
     const pid = parsePositiveInt(pidText);
@@ -605,31 +629,49 @@ export function buildWindowsProcessQueryCommand(serverPid = process.pid): string
   ].join(" ");
 }
 
+function shouldUseWarmWindowsWorker(): Effect.Effect<boolean> {
+  if (process.platform !== "win32") return Effect.succeed(false);
+  return Effect.serviceOption(UseChildProcessSpawnerForWindowsDiagnostics).pipe(
+    Effect.map((flag) => !Option.getOrElse(flag, () => false)),
+  );
+}
+
 function readWindowsProcessRows(): Effect.Effect<
   ReadonlyArray<ProcessRow>,
   ProcessDiagnosticsError,
   ChildProcessSpawner.ChildProcessSpawner
 > {
-  return runProcess({
-    command: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-Command", buildWindowsProcessQueryCommand()],
-    errorMessage: "Failed to query process diagnostics.",
-  }).pipe(
-    Effect.flatMap((result) =>
-      result.exitCode !== 0
-        ? Effect.fail(
-            toProcessDiagnosticsError(result.stderr.trim() || "PowerShell process query failed."),
-          )
-        : DateTime.now.pipe(
-            Effect.map((now) =>
-              windowsCpuTracker.apply(
-                parseWindowsProcessRows(result.stdout),
-                DateTime.toEpochMillis(now),
-              ),
-            ),
-          ),
-    ),
-  );
+  return Effect.gen(function* () {
+    const queryCommand = buildWindowsProcessQueryCommand();
+    const useWarmWorker = yield* shouldUseWarmWindowsWorker();
+    if (useWarmWorker) {
+      const warmStdout = yield* Effect.promise(() =>
+        readWindowsServerTreeDiagnosticsJson(process.pid, queryCommand, PROCESS_QUERY_TIMEOUT_MS),
+      );
+      if (warmStdout !== null && warmStdout.trim().length > 0) {
+        const now = yield* DateTime.now;
+        return windowsCpuTracker.apply(
+          parseWindowsProcessRows(warmStdout),
+          DateTime.toEpochMillis(now),
+        );
+      }
+    }
+    const result = yield* runProcess({
+      command: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", queryCommand],
+      errorMessage: "Failed to query process diagnostics.",
+    });
+    if (result.exitCode !== 0) {
+      return yield* Effect.fail(
+        toProcessDiagnosticsError(result.stderr.trim() || "PowerShell process query failed."),
+      );
+    }
+    const now = yield* DateTime.now;
+    return windowsCpuTracker.apply(
+      parseWindowsProcessRows(result.stdout),
+      DateTime.toEpochMillis(now),
+    );
+  });
 }
 
 function buildWindowsAllProcessQueryCommand(): string {
@@ -645,19 +687,29 @@ function readWindowsAllProcessRows(): Effect.Effect<
   ProcessDiagnosticsError,
   ChildProcessSpawner.ChildProcessSpawner
 > {
-  return runProcess({
-    command: "powershell.exe",
-    args: ["-NoProfile", "-NonInteractive", "-Command", buildWindowsAllProcessQueryCommand()],
-    errorMessage: "Failed to query process diagnostics.",
-  }).pipe(
-    Effect.flatMap((result) =>
-      result.exitCode !== 0
-        ? Effect.fail(
-            toProcessDiagnosticsError(result.stderr.trim() || "PowerShell process query failed."),
-          )
-        : Effect.succeed(parseWindowsProcessRows(result.stdout)),
-    ),
-  );
+  return Effect.gen(function* () {
+    const queryCommand = buildWindowsAllProcessQueryCommand();
+    const useWarmWorker = yield* shouldUseWarmWindowsWorker();
+    if (useWarmWorker) {
+      const warmStdout = yield* Effect.promise(() =>
+        runWindowsPowerShellQuery(queryCommand, PROCESS_QUERY_TIMEOUT_MS),
+      );
+      if (warmStdout !== null && warmStdout.trim().length > 0) {
+        return parseWindowsProcessRows(warmStdout);
+      }
+    }
+    const result = yield* runProcess({
+      command: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", queryCommand],
+      errorMessage: "Failed to query process diagnostics.",
+    });
+    if (result.exitCode !== 0) {
+      return yield* Effect.fail(
+        toProcessDiagnosticsError(result.stderr.trim() || "PowerShell process query failed."),
+      );
+    }
+    return parseWindowsProcessRows(result.stdout);
+  });
 }
 
 function readAllProcessRows(
@@ -729,8 +781,9 @@ function readWindowsListeningPortRows(
   const safePorts = uniquePositivePorts(ports);
   if (safePorts.length === 0 && options?.all !== true) return Effect.succeed([]);
   const readPowerShellRows = runProcess({
-    command: "powershell.exe",
+    command: resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
     args: [
+      "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
       "-Command",
@@ -761,8 +814,9 @@ function readWindowsNetstatListeningPortRows(
   const safePorts = uniquePositivePorts(ports);
   if (safePorts.length === 0 && options?.all !== true) return Effect.succeed([]);
   return runProcess({
-    command: "netstat.exe",
-    args: ["-ano", "-p", "tcp"],
+    command: resolveWindowsSystemExecutable("netstat.exe"),
+    // Omit `-p tcp` on Windows because it excludes IPv6 (`[::1]`/`[::]`) TCP listeners.
+    args: ["-ano"],
     errorMessage: "Failed to query local listening ports with netstat.",
   }).pipe(
     Effect.flatMap((result) =>
@@ -861,14 +915,25 @@ export function readWindowsProcessName(
   pid: number,
 ): Effect.Effect<string | null, never, ChildProcessSpawner.ChildProcessSpawner> {
   if (!Number.isInteger(pid) || pid <= 0) return Effect.succeed(null);
-  return runProcess({
-    command: "tasklist.exe",
-    args: ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
-    errorMessage: "Failed to read the process name.",
-  }).pipe(
-    Effect.map((result) => parseTasklistProcessName(result.stdout, pid)),
-    Effect.catch(() => Effect.succeed(null)),
-  );
+  return Effect.gen(function* () {
+    const useWarmWorker = yield* shouldUseWarmWindowsWorker();
+    if (useWarmWorker) {
+      const fast = yield* Effect.promise(() =>
+        readWindowsProcessNameFast(pid, PROCESS_QUERY_TIMEOUT_MS),
+      );
+      if (fast !== undefined) {
+        return fast;
+      }
+    }
+    return yield* runProcess({
+      command: resolveWindowsSystemExecutable("tasklist.exe"),
+      args: ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+      errorMessage: "Failed to read the process name.",
+    }).pipe(
+      Effect.map((result) => parseTasklistProcessName(result.stdout, pid)),
+      Effect.catch(() => Effect.succeed(null)),
+    );
+  });
 }
 
 /** The image name of `pid` in `tasklist /FO CSV /NH` output. */
@@ -920,6 +985,10 @@ export const makeProcessSnapshot = Effect.fn("makeProcessSnapshot")(function* (
   options: MakeProcessSnapshotOptions = {},
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const forceSpawner = Option.getOrElse(
+    yield* Effect.serviceOption(UseChildProcessSpawnerForWindowsDiagnostics),
+    () => false,
+  );
   const platform = options.platform ?? process.platform;
   const ttlMs = Math.max(0, options.ttlMs ?? PROCESS_SNAPSHOT_TTL_MS);
   const initialFailureBackoffMs = Math.max(
@@ -930,18 +999,20 @@ export const makeProcessSnapshot = Effect.fn("makeProcessSnapshot")(function* (
     initialFailureBackoffMs,
     options.maxFailureBackoffMs ?? PROCESS_SNAPSHOT_MAX_FAILURE_BACKOFF_MS,
   );
-  const queryTree =
-    options.queryTree ??
-    (() =>
-      readProcessRows(platform).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      ));
-  const queryAll =
-    options.queryAll ??
-    (() =>
-      readAllProcessRows(platform).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      ));
+  const provideSnapshotEnv = <A, E>(
+    effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
+  ) => {
+    const withSpawner = Effect.provideService(
+      effect,
+      ChildProcessSpawner.ChildProcessSpawner,
+      spawner,
+    );
+    return forceSpawner
+      ? Effect.provideService(withSpawner, UseChildProcessSpawnerForWindowsDiagnostics, true)
+      : withSpawner;
+  };
+  const queryTree = options.queryTree ?? (() => provideSnapshotEnv(readProcessRows(platform)));
+  const queryAll = options.queryAll ?? (() => provideSnapshotEnv(readAllProcessRows(platform)));
   const state = yield* Ref.make<ProcessSnapshotState>({
     tree: emptyProcessSnapshotEntry(),
     all: emptyProcessSnapshotEntry(),
@@ -1529,9 +1600,25 @@ export function resolveBackgroundRunsFromListeningPorts(input: {
 
 export const make = Effect.fn("makeProcessDiagnostics")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const forceSpawner = Option.getOrElse(
+    yield* Effect.serviceOption(UseChildProcessSpawnerForWindowsDiagnostics),
+    () => false,
+  );
   const processSnapshot = yield* ProcessSnapshot;
   const detectedCommandRunFingerprints = yield* Ref.make(new Map<number, string>());
   const backgroundRunResolutionSemaphore = yield* Semaphore.make(1);
+  const provideSpawnerEnv = <A, E>(
+    effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
+  ) => {
+    const withSpawner = Effect.provideService(
+      effect,
+      ChildProcessSpawner.ChildProcessSpawner,
+      spawner,
+    );
+    return forceSpawner
+      ? Effect.provideService(withSpawner, UseChildProcessSpawnerForWindowsDiagnostics, true)
+      : withSpawner;
+  };
 
   const read: ProcessDiagnosticsShape["read"] = Effect.gen(function* () {
     const readAt = yield* DateTime.now;
@@ -1550,7 +1637,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
   const signal: ProcessDiagnosticsShape["signal"] = Effect.fn("ProcessDiagnostics.signal")(
     function* (input) {
       return yield* assertDescendantPid(input.pid).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        provideSpawnerEnv,
         Effect.flatMap(() =>
           Effect.try({
             try: () => {
@@ -1642,7 +1729,7 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
     if (input.port === null) {
       const rows = yield* readAllProcessRows().pipe(
         Effect.withTracerEnabled(false),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        provideSpawnerEnv,
         Effect.catch((error: ProcessDiagnosticsError) =>
           Effect.succeed<ReadonlyArray<ProcessRow>>([]).pipe(
             Effect.tap(() =>

@@ -56,8 +56,13 @@ export function formatDrawingDescriptor(context: DrawingContext): string {
 // page would try to find them in the source.
 const DRAWING_IMAGE_SENTENCE =
   "The attached image is a screenshot of this page with the user's drawing on top.";
+const DEVICE_DRAWING_IMAGE_SENTENCE =
+  "The attached image is a screenshot of this device with the user's drawing on top.";
 
 export function formatDrawingContextBlock(context: DrawingContext): string {
+  const imageSentence = context.url.startsWith("device://")
+    ? DEVICE_DRAWING_IMAGE_SENTENCE
+    : DRAWING_IMAGE_SENTENCE;
   const lines = [
     ...(context.note === null ? [] : [`note: ${context.note}`]),
     `url: ${context.url}`,
@@ -68,7 +73,7 @@ export function formatDrawingContextBlock(context: DrawingContext): string {
             .map((element) => `${formatPickedElementDescriptor(element)} (${element.selector})`)
             .join("; ")}`,
         ]),
-    DRAWING_IMAGE_SENTENCE,
+    imageSentence,
   ];
   return `<drawing>\n${lines.join("\n")}\n</drawing>`;
 }
@@ -85,7 +90,7 @@ export function appendDrawingContextsToPrompt(
 
 // The body must not cross a closing tag, or two adjacent blocks read as one.
 const TRAILING_DRAWING_BLOCK_PATTERN =
-  /\n*<drawing>\n((?:(?!<\/drawing>)[\s\S])*)\n<\/drawing>\s*$/;
+  /\n*<drawing>\n((?:(?!<drawing>\n|<\/drawing>)[\s\S])*)\n<\/drawing>\s*$/;
 
 /**
  * A drawing read back out of a sent message. The picture travelled as an
@@ -110,7 +115,7 @@ function parseDrawingContextBlock(block: string): ParsedDrawingContextEntry {
   let circled: string[] = [];
   let inNote = false;
   for (const line of block.split("\n")) {
-    if (line === DRAWING_IMAGE_SENTENCE) {
+    if (line === DRAWING_IMAGE_SENTENCE || line === DEVICE_DRAWING_IMAGE_SENTENCE) {
       inNote = false;
     } else if (line.startsWith("url: ")) {
       url = line.slice("url: ".length);

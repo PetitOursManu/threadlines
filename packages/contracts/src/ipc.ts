@@ -27,6 +27,12 @@ import type {
   GitAuthRemediationPlanInput,
   GitGenerateCommitMessageInput,
   GitGenerateCommitMessageResult,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   GitPullRequestRefInput,
@@ -50,12 +56,47 @@ import type {
   VcsPullInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsPreviewWorktreeCleanupInput,
+  VcsPreviewWorktreeCleanupResult,
+  VcsRunWorktreeCleanupInput,
+  VcsRunWorktreeCleanupResult,
+  VcsListWorktreeSnapshotsInput,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   VcsRefreshRemoteStatusInput,
   VcsStatusInput,
   VcsStatusLocalResult,
   VcsStatusResult,
 } from "./git.ts";
+import type {
+  IssueCandidates,
+  IssueCandidatesInput,
+  IssueCommentInput,
+  IssueCommentResult,
+  IssueCommentsInput,
+  IssueCommentsPage,
+  IssueCreateInput,
+  IssueCreateResult,
+  IssueDetail,
+  IssueDetailInput,
+  IssueListInput,
+  IssueListResult,
+  IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
+  IssueSetStateInput,
+  IssueSetStateResult,
+  IssueUpdateCommentInput,
+  IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
+} from "./issue.ts";
 import type {
   PullRequestActionInput,
   PullRequestActionResult,
@@ -78,12 +119,14 @@ import type {
   PullRequestReviewerRequestInput,
   PullRequestReviewInput,
   PullRequestReviewResult,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
 } from "./pullRequest.ts";
 import type { FilesystemBrowseInput, FilesystemBrowseResult } from "./filesystem.ts";
-import type { UsageBreakdownsResult, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import type { UsageSummary, UsageSummaryInput } from "./usage.ts";
 import type {
   ProjectFaviconInput,
   ProjectFaviconResult,
@@ -246,12 +289,30 @@ import type {
   DeviceDetail,
   DeviceDetailInput,
   DeviceListInput,
+  DeviceLogsInput,
+  DeviceLogsResult,
   DeviceOpenInput,
   DeviceServiceState,
   DeviceSession,
   DeviceShutdownInput,
   DeviceUpdateToolInput,
 } from "./device.ts";
+import type {
+  ComputerControlStatus,
+  ComputerDisconnectChromeInput,
+  ComputerDisconnectChromeResult,
+  ComputerRefreshApprovalTabsInput,
+  ComputerRefreshApprovalTabsResult,
+  ComputerGetStateInput,
+  ComputerPauseGrantInput,
+  ComputerRespondApprovalInput,
+  ComputerRespondApprovalResult,
+  ComputerStopAllInput,
+  ComputerStopAllResult,
+  ComputerStopGrantInput,
+  ComputerUpdateAppListInput,
+  ComputerUpdateAppListResult,
+} from "./computerUse.ts";
 import type {
   PreviewLocalServer,
   PreviewTunnelCredit,
@@ -273,11 +334,15 @@ import type {
   CommandRunStartResult,
   ClientOrchestrationCommand,
   OrchestrationGetFullThreadDiffInput,
+  OrchestrationEstimateThreadStorageInput,
+  OrchestrationEstimateThreadStorageResult,
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnFileInput,
   OrchestrationGetTurnFileResult,
   OrchestrationListProjectMediaInput,
   OrchestrationListProjectMediaResult,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
+  OrchestrationMeasureDeletedThreadRecoveryResult,
   OrchestrationReadChatMediaInput,
   OrchestrationReadChatMediaResult,
   OrchestrationGetRevertPlanInput,
@@ -329,12 +394,29 @@ import type {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
 } from "./sourceControl.ts";
 import type {
   ReportProblemAccount,
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import type {
+  GitHubStarTelemetryEvent,
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export interface ContextMenuItem<T extends string = string> {
   id: T;
@@ -555,6 +637,14 @@ export const DesktopTaskbarThreadSummarySchema = Schema.Struct({
   state: DesktopTaskbarThreadStateSchema,
   waitingOn: Schema.optionalKey(Schema.String),
 });
+
+/** The macOS privacy panes Settings › Computer & Chrome links to. */
+export const DesktopComputerPrivacyPaneSchema = Schema.Literals([
+  "accessibility",
+  "screen_recording",
+  "files_and_folders",
+]);
+export type DesktopComputerPrivacyPane = typeof DesktopComputerPrivacyPaneSchema.Type;
 
 export interface DesktopTaskbarStatusInput {
   /**
@@ -2056,6 +2146,18 @@ export interface DesktopBridge {
     position?: { x: number; y: number },
   ) => Promise<T | null>;
   openExternal: (url: string) => Promise<boolean>;
+  /**
+   * Opens one macOS System Settings privacy pane for agent computer control
+   * (docs/design/native-computer-use-and-chrome.md): Accessibility, Screen
+   * Recording, or Files & Folders (Chrome's folder). Fixed panes only, never a
+   * URL from the page. Absent on older desktop builds and outside macOS.
+   */
+  openComputerPrivacySettings?: (pane: DesktopComputerPrivacyPane) => Promise<void>;
+  /**
+   * Quits and reopens the app, for macOS permissions (Screen Recording) that
+   * only take effect after a restart. Absent on older desktop builds.
+   */
+  relaunchApp?: () => Promise<void>;
   setTaskbarStatus?: (input: DesktopTaskbarStatusInput) => Promise<void>;
   /**
    * Whether the app window has focus, as the window itself knows it; null
@@ -2185,12 +2287,35 @@ export interface LocalApi {
     updateSettings: (patch: ServerSettingsPatch) => Promise<ServerSettings>;
     discoverSourceControl: () => Promise<SourceControlDiscoveryResult>;
     getSourceControlSetup: () => Promise<SourceControlSetupState>;
-    startGitHubAuth: () => Promise<GitHubAuthState>;
-    cancelGitHubAuth: () => Promise<void>;
+    startGitHubAuth: (input?: StartGitHubAuthInput) => Promise<GitHubAuthState>;
+    cancelGitHubAuth: (input?: CancelGitHubAuthInput) => Promise<void>;
+    switchGitHubAccount: (input: GitHubAccountSwitchInput) => Promise<SourceControlHostAuthResult>;
+    startAzureDevOpsAuth: () => Promise<AzureDevOpsAuthState>;
+    cancelAzureDevOpsAuth: () => Promise<void>;
+    signInAzureDevOpsPat: (
+      input: AzureDevOpsPatSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutAzureDevOps: (input: AzureDevOpsSignOutInput) => Promise<SourceControlHostAuthResult>;
+    signInSourceControlToken: (
+      input: SourceControlTokenSignInInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    signOutSourceControlHost: (
+      input: SourceControlHostSignOutInput,
+    ) => Promise<SourceControlHostAuthResult>;
+    saveBitbucketCredentials: (
+      input: BitbucketCredentialsSaveInput,
+    ) => Promise<SourceControlProviderAuth>;
+    clearBitbucketCredentials: () => Promise<SourceControlProviderAuth>;
     /** Who "Report a problem" would post as. */
     getReportProblemAccount: () => Promise<ReportProblemAccount>;
     /** Posts a bug report to GitHub from this computer's GitHub account. */
     reportProblem: (input: ReportProblemInput) => Promise<ReportProblemResult>;
+    /** Whether the owner's GitHub account on this computer has starred Threadlines. */
+    getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
+    /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+    starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
+    /** Records an anonymous GitHub star prompt or external support link click. */
+    recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (
       input: SourceControlToolUpdateInput,
     ) => Promise<SourceControlToolUpdateResult>;
@@ -2315,6 +2440,32 @@ export interface EnvironmentApi {
     active: (activity: PreviewAutomationActivity) => Promise<void>;
   };
   /**
+   * Agent control of Mac apps and real Chrome tabs on the environment's
+   * machine (docs/design/native-computer-use-and-chrome.md). Only for servers
+   * that advertise `computerControl`. Answering approvals, resuming and
+   * settings changes fail unless the connection is a trusted client.
+   */
+  computer: {
+    getState: (input: ComputerGetStateInput) => Promise<ComputerControlStatus>;
+    /** The state now and after every change, followed again after a reconnect. */
+    subscribeState: (listener: (state: ComputerControlStatus) => void) => () => void;
+    respondApproval: (
+      input: ComputerRespondApprovalInput,
+    ) => Promise<ComputerRespondApprovalResult>;
+    refreshApprovalTabs: (
+      input: ComputerRefreshApprovalTabsInput,
+    ) => Promise<ComputerRefreshApprovalTabsResult>;
+    pauseGrant: (
+      input: ComputerPauseGrantInput,
+    ) => Promise<{ readonly grantId: string; readonly paused: boolean }>;
+    stopGrant: (input: ComputerStopGrantInput) => Promise<{ readonly revoked: boolean }>;
+    stopAll: (input: ComputerStopAllInput) => Promise<ComputerStopAllResult>;
+    updateAppList: (input: ComputerUpdateAppListInput) => Promise<ComputerUpdateAppListResult>;
+    disconnectChrome: (
+      input: ComputerDisconnectChromeInput,
+    ) => Promise<ComputerDisconnectChromeResult>;
+  };
+  /**
    * Simulators and emulators on the environment's machine
    * (docs/design/devices.md). Only for servers that advertise `devices`.
    */
@@ -2326,6 +2477,7 @@ export interface EnvironmentApi {
     shutdown: (input: DeviceShutdownInput) => Promise<void>;
     detail: (input: DeviceDetailInput) => Promise<DeviceDetail>;
     action: (input: DeviceActionInput) => Promise<DeviceDetail>;
+    logs: (input: DeviceLogsInput) => Promise<DeviceLogsResult>;
     /** The state now and after every change, followed again after a reconnect. */
     subscribeState: (listener: (state: DeviceServiceState) => void) => () => void;
     /**
@@ -2547,9 +2699,6 @@ export interface EnvironmentApi {
    */
   usage?: {
     summary: (input: UsageSummaryInput) => Promise<UsageSummary>;
-    /** What used each provider's limits, by the provider's own report.
-     *  Optional for servers from before it. */
-    breakdowns?: () => Promise<UsageBreakdownsResult>;
   };
   sourceControl: {
     lookupRepository: (
@@ -2577,6 +2726,18 @@ export interface EnvironmentApi {
     createWorktree: (input: VcsCreateWorktreeInput) => Promise<VcsCreateWorktreeResult>;
     listWorktrees: (input: VcsListWorktreesInput) => Promise<VcsListWorktreesResult>;
     removeWorktree: (input: VcsRemoveWorktreeInput) => Promise<void>;
+    previewWorktreeCleanup: (
+      input: VcsPreviewWorktreeCleanupInput,
+    ) => Promise<VcsPreviewWorktreeCleanupResult>;
+    runWorktreeCleanup: (input: VcsRunWorktreeCleanupInput) => Promise<VcsRunWorktreeCleanupResult>;
+    listWorktreeSnapshots: (
+      input: VcsListWorktreeSnapshotsInput,
+    ) => Promise<VcsListWorktreeSnapshotsResult>;
+    restoreWorktreeSnapshot: (
+      input: VcsRestoreWorktreeSnapshotInput,
+    ) => Promise<VcsRestoreWorktreeSnapshotResult>;
+    deleteWorktreeSnapshot: (input: VcsDeleteWorktreeSnapshotInput) => Promise<void>;
+    handoffCheckout: (input: VcsHandoffCheckoutInput) => Promise<VcsHandoffCheckoutResult>;
     createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
     createTag: (input: VcsCreateTagInput) => Promise<VcsCreateTagResult>;
     deleteBranch: (input: VcsDeleteBranchInput) => Promise<VcsDeleteBranchResult>;
@@ -2601,9 +2762,16 @@ export interface EnvironmentApi {
     ) => () => void;
   };
   git: {
+    inspectForcePush: (input: GitInspectForcePushInput) => Promise<GitInspectForcePushResult>;
     generateCommitMessage: (
       input: GitGenerateCommitMessageInput,
     ) => Promise<GitGenerateCommitMessageResult>;
+    preparePullRequestDraft: (
+      input: GitPreparePullRequestDraftInput,
+    ) => Promise<GitPreparePullRequestDraftResult>;
+    generatePullRequestDraft: (
+      input: GitGeneratePullRequestDraftInput,
+    ) => Promise<GitGeneratePullRequestDraftResult>;
     resolvePullRequest: (input: GitPullRequestRefInput) => Promise<GitResolvePullRequestResult>;
     preparePullRequestThread: (
       input: GitPreparePullRequestThreadInput,
@@ -2619,6 +2787,9 @@ export interface EnvironmentApi {
     detail: (input: PullRequestDetailInput) => Promise<PullRequestDetail>;
     activity: (input: PullRequestActivityInput) => Promise<PullRequestActivity>;
     diff: (input: PullRequestDiffInput) => Promise<PullRequestDiffResult>;
+    setFileViewed: (
+      input: PullRequestSetFileViewedInput,
+    ) => Promise<PullRequestSetFileViewedResult>;
     comment: (input: PullRequestCommentInput) => Promise<PullRequestCommentResult>;
     runAction: (input: PullRequestActionInput) => Promise<PullRequestActionResult>;
     submitReview: (input: PullRequestReviewInput) => Promise<PullRequestReviewResult>;
@@ -2629,6 +2800,22 @@ export interface EnvironmentApi {
     updateComment: (input: PullRequestCommentUpdateInput) => Promise<void>;
     reviewerCandidates: (input: PullRequestRef) => Promise<PullRequestReviewerCandidateList>;
     requestReviewers: (input: PullRequestReviewerRequestInput) => Promise<void>;
+  };
+  issues: {
+    list: (input: IssueListInput) => Promise<IssueListResult>;
+    detail: (input: IssueDetailInput) => Promise<IssueDetail>;
+    comments: (input: IssueCommentsInput) => Promise<IssueCommentsPage>;
+    candidates: (input: IssueCandidatesInput) => Promise<IssueCandidates>;
+    create: (input: IssueCreateInput) => Promise<IssueCreateResult>;
+    comment: (input: IssueCommentInput) => Promise<IssueCommentResult>;
+    update: (input: IssueUpdateInput) => Promise<void>;
+    updateComment: (input: IssueUpdateCommentInput) => Promise<void>;
+    setState: (input: IssueSetStateInput) => Promise<IssueSetStateResult>;
+    setReaction: (input: IssueReactionInput) => Promise<void>;
+    updateSeen: (input: IssueSeenUpdateInput) => Promise<IssueSeenSnapshot>;
+    jiraStatus: () => Promise<JiraAuthStatusResult>;
+    jiraSaveCredentials: (input: JiraCredentialsSaveInput) => Promise<JiraAuthStatusResult>;
+    jiraClearCredentials: (input: JiraCredentialsClearInput) => Promise<JiraAuthStatusResult>;
   };
   orchestration: {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
@@ -2657,6 +2844,12 @@ export interface EnvironmentApi {
       input: OrchestrationGetTurnActivitiesInput,
     ) => Promise<OrchestrationGetTurnActivitiesResult>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    estimateThreadStorage?: (
+      input: OrchestrationEstimateThreadStorageInput,
+    ) => Promise<OrchestrationEstimateThreadStorageResult>;
+    measureDeletedThreadRecovery?: (
+      input: OrchestrationMeasureDeletedThreadRecoveryInput,
+    ) => Promise<OrchestrationMeasureDeletedThreadRecoveryResult>;
     subscribeShell: (
       callback: (event: OrchestrationShellStreamItem) => void,
       options?: {

@@ -86,10 +86,21 @@ import { ChatWebLink } from "./chat/ChatWebLink";
 import {
   PullRequestHoverCard,
   PullRequestLinkRead,
+  useAllowedAzureDevOpsHosts,
+  useAllowedBitbucketHosts,
+  useAllowedGiteaHosts,
+  useAllowedGitHubHosts,
+  useAllowedGitLabHosts,
   usePullRequestChip,
 } from "./pull-requests/PullRequestHoverCard";
 import { pullRequestBadgeTone } from "./pull-requests/pullRequests.logic";
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import {
+  parseAzureDevOpsPullRequestUrl,
+  parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
+  parseGitLabMergeRequestUrl,
+  parsePullRequestUrl,
+} from "@threadlines/shared/sourceControl";
 import { isPlaceLinkHref } from "@threadlines/shared/placeHref";
 import { isBrowserPanelHref } from "./browser/openInBrowserPanel";
 import {
@@ -833,6 +844,11 @@ const InsideMarkdownLinkContext = createContext(false);
 
 function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRendererProps<"a">) {
   const documentContext = useContext(MarkdownDocumentContext);
+  const allowedGitHubHosts = useAllowedGitHubHosts();
+  const allowedGitLabHosts = useAllowedGitLabHosts();
+  const allowedBitbucketHosts = useAllowedBitbucketHosts();
+  const allowedAzureDevOpsHosts = useAllowedAzureDevOpsHosts();
+  const allowedGiteaHosts = useAllowedGiteaHosts();
   const { cwd, threadRef, searchHighlightQuery, markdownFileLinkMetaByHref } = documentContext;
   if (href && isPlaceLinkHref(href)) {
     return (
@@ -853,7 +869,28 @@ function MarkdownAnchor({ node: _node, href, children, ...props }: MarkdownRende
       resolveMarkdownFileLinkMeta(normalizedHref, cwd))
     : null;
   if (!fileLinkMeta) {
-    const pullRequest = href ? parsePullRequestUrl(href) : null;
+    const pullRequest = href
+      ? (parsePullRequestUrl(
+          href,
+          allowedGitHubHosts ? { allowedHosts: allowedGitHubHosts } : undefined,
+        ) ??
+        parseGitLabMergeRequestUrl(
+          href,
+          allowedGitLabHosts ? { allowedHosts: allowedGitLabHosts } : undefined,
+        ) ??
+        parseBitbucketPullRequestUrl(
+          href,
+          allowedBitbucketHosts ? { allowedHosts: allowedBitbucketHosts } : undefined,
+        ) ??
+        parseAzureDevOpsPullRequestUrl(
+          href,
+          allowedAzureDevOpsHosts ? { allowedHosts: allowedAzureDevOpsHosts } : undefined,
+        ) ??
+        parseGiteaPullRequestUrl(
+          href,
+          allowedGiteaHosts ? { allowedHosts: allowedGiteaHosts } : undefined,
+        ))
+      : null;
     if (href && pullRequest) {
       const label = pullRequestLinkLabel(markdownChildrenText(children), href);
       return (

@@ -1,4 +1,8 @@
-import type { GitStackedAction, VcsStatusResult } from "@threadlines/contracts";
+import type {
+  GitStackedAction,
+  SourceControlDefaultCommitAction,
+  VcsStatusResult,
+} from "@threadlines/contracts";
 import { isGitRepositoryMetadataCorruptionErrorMessage } from "@threadlines/shared/git";
 
 export type SourceControlPrimaryActionIcon = "sparkles" | "upload";
@@ -10,7 +14,7 @@ export interface CommitGraphErrorPresentation {
 }
 
 export interface SourceControlPrimaryAction {
-  readonly action: Extract<GitStackedAction, "commit_push" | "push">;
+  readonly action: Extract<GitStackedAction, "commit" | "commit_push" | "push">;
   readonly label: string;
   readonly disabledReason: string | null;
   readonly icon: SourceControlPrimaryActionIcon;
@@ -240,25 +244,32 @@ export function sourceControlActionDisabledReason(input: {
   if (input.repositorySafetyReason) {
     return input.repositorySafetyReason;
   }
-  if (input.isBusy) {
-    return "Git action in progress.";
-  }
   const status = input.status;
+  const isJj = status?.vcsKind === "jj";
+  if (input.isBusy) {
+    return isJj ? "Source control action in progress." : "Git action in progress.";
+  }
   if (!status?.isRepo) {
     return "No Git repository.";
   }
   if (input.action === "commit") {
+    if (status.jj?.hasConflicts) {
+      return "Resolve conflicts first.";
+    }
     return status.hasWorkingTreeChanges ? null : "No working tree changes.";
   }
   if (input.action === "commit_push") {
+    if (status.jj?.hasConflicts) {
+      return "Resolve conflicts first.";
+    }
     if (!status.hasWorkingTreeChanges) {
       return "No working tree changes.";
     }
     if (status.refName === null) {
-      return "Detached HEAD.";
+      return isJj ? "No active bookmark." : "Detached HEAD.";
     }
-    if (status.behindCount > 0) {
-      return "Branch is behind upstream.";
+    if ((status.pushBehindCount ?? status.behindCount) > 0) {
+      return isJj ? "Bookmark is behind upstream." : "Branch is behind upstream.";
     }
     if (!status.hasUpstream && !status.hasPrimaryRemote) {
       return "No primary remote.";
@@ -267,7 +278,10 @@ export function sourceControlActionDisabledReason(input: {
   }
   if (input.action === "pull") {
     if (status.refName === null) {
-      return "Detached HEAD.";
+      return isJj ? "No active bookmark." : "Detached HEAD.";
+    }
+    if (status.jj?.hasConflicts) {
+      return "Resolve conflicts first.";
     }
     if (status.hasWorkingTreeChanges) {
       if (
@@ -278,49 +292,73 @@ export function sourceControlActionDisabledReason(input: {
         return "Resolve merge conflicts first.";
       }
       if (status.aheadCount > 0 && status.behindCount > 0) {
-        return "Commit or stash changes before resolving branch divergence.";
+        return isJj
+          ? "Commit changes before resolving bookmark divergence."
+          : "Commit or stash changes before resolving branch divergence.";
       }
     }
-    return status.behindCount > 0 ? null : "Branch is up to date.";
+    return status.behindCount > 0
+      ? null
+      : isJj
+        ? "Bookmark is up to date."
+        : "Branch is up to date.";
   }
 
+  const effectivePushAheadCount = status.pushAheadCount ?? status.aheadCount;
+  const effectivePushBehindCount = status.pushBehindCount ?? status.behindCount;
+
   if (status.refName === null) {
-    return "Detached HEAD.";
+    return isJj ? "No active bookmark." : "Detached HEAD.";
+  }
+  if (status.jj?.hasConflicts && (input.action === "push" || status.pr?.state !== "open")) {
+    return "Resolve conflicts first.";
   }
   if (status.hasWorkingTreeChanges) {
     return "Commit changes first.";
   }
-  if (status.behindCount > 0) {
-    return "Branch is behind upstream.";
+  if (effectivePushBehindCount > 0) {
+    return isJj ? "Bookmark is behind upstream." : "Branch is behind upstream.";
   }
   if (!status.hasUpstream && !status.hasPrimaryRemote) {
     return "No primary remote.";
   }
   if (input.action === "push") {
-    if (!status.hasUpstream && status.hasPrimaryRemote && !status.isDefaultRef) {
+    const needsPublishToPushRemote =
+      (!status.hasUpstream || status.pushRef === null) &&
+      (status.hasUpstream || status.hasPrimaryRemote) &&
+      !status.isDefaultRef;
+    if (needsPublishToPushRemote) {
       return null;
     }
-    return status.aheadCount > 0 ? null : "No local commits to push.";
+    return effectivePushAheadCount > 0 ? null : "No local commits to push.";
   }
   if (status.pr?.state === "open") {
     return null;
   }
-  return (status.aheadOfDefaultCount ?? status.aheadCount) > 0
+  const prCommitCount = status.isDefaultRef
+    ? effectivePushAheadCount
+    : (status.aheadOfDefaultCount ?? status.aheadCount);
+  return prCommitCount > 0
     ? null
-    : "No branch commits to include.";
+    : isJj
+      ? "No bookmark commits to include."
+      : "No branch commits to include.";
 }
 
 /**
- * How a pull goes from this status. `pull` fast-forwards. `stash_and_pull`
- * sets uncommitted changes aside around the fast-forward, after the user
- * confirms. `resolve_divergence` is a branch with commits on both sides,
- * which the server checks before anything moves (a rewritten upstream asks
- * to back up the local branch first).
+ * How a pull goes from this status. `pull` fast-forwards (or rebases `@` on
+ * Jujutsu). `stash_and_pull` sets uncommitted Git changes aside around the
+ * fast-forward, after the user confirms. `resolve_divergence` is a branch or
+ * bookmark with commits on both sides, which the server checks before anything
+ * moves (a rewritten upstream asks to back up first).
  */
 export type SourceControlPullKind = "pull" | "stash_and_pull" | "resolve_divergence";
 
 export function resolveSourceControlPullKind(
-  status: Pick<VcsStatusResult, "aheadCount" | "behindCount" | "hasWorkingTreeChanges"> | null,
+  status: Pick<
+    VcsStatusResult,
+    "aheadCount" | "behindCount" | "hasWorkingTreeChanges" | "vcsKind"
+  > | null,
 ): SourceControlPullKind {
   if (status === null || status.behindCount === 0) {
     return "pull";
@@ -328,34 +366,84 @@ export function resolveSourceControlPullKind(
   if (status.aheadCount > 0) {
     return "resolve_divergence";
   }
+  if (status.vcsKind === "jj") {
+    return "pull";
+  }
   return status.hasWorkingTreeChanges ? "stash_and_pull" : "pull";
 }
 
 export function resolveSourceControlPrimaryAction(input: {
   readonly status: VcsStatusResult | null;
   readonly hasCommitMessage: boolean;
+  readonly hasStagedChanges?: boolean;
+  readonly defaultCommitAction?: SourceControlDefaultCommitAction;
+  readonly commitDisabledReason?: string | null;
   readonly commitAndPushDisabledReason: string | null;
   readonly pushDisabledReason: string | null;
 }): SourceControlPrimaryAction {
   const status = input.status;
+  const isJj = status?.vcsKind === "jj";
   if (status?.isRepo && !status.hasWorkingTreeChanges && input.pushDisabledReason === null) {
+    const effectivePushAheadCount = status.pushAheadCount ?? status.aheadCount;
     const shouldPublishBranch =
-      !status.hasUpstream && status.hasPrimaryRemote && !status.isDefaultRef;
+      (!status.hasUpstream || status.pushRef === null) &&
+      (status.hasUpstream || status.hasPrimaryRemote) &&
+      !status.isDefaultRef;
     return {
       action: "push",
       label: shouldPublishBranch
-        ? "Publish branch"
-        : status.aheadCount > 0
-          ? `Push ${formatCommitCount(status.aheadCount)}`
+        ? isJj
+          ? "Publish bookmark"
+          : "Publish branch"
+        : effectivePushAheadCount > 0
+          ? `Push ${formatCommitCount(effectivePushAheadCount)}`
           : "Push",
       disabledReason: input.pushDisabledReason,
       icon: "upload",
     };
   }
 
+  const hasChanges = Boolean(status?.hasWorkingTreeChanges);
+  if (input.defaultCommitAction === "commit") {
+    const label =
+      !hasChanges || isJj
+        ? input.hasCommitMessage
+          ? "Commit"
+          : "Generate & commit"
+        : input.hasStagedChanges
+          ? input.hasCommitMessage
+            ? "Commit staged"
+            : "Generate & commit staged"
+          : input.hasCommitMessage
+            ? "Commit all"
+            : "Generate & commit all";
+    return {
+      action: "commit",
+      label,
+      disabledReason:
+        input.commitDisabledReason !== undefined
+          ? input.commitDisabledReason
+          : input.commitAndPushDisabledReason,
+      icon: "sparkles",
+    };
+  }
+
+  const label =
+    !hasChanges || isJj
+      ? input.hasCommitMessage
+        ? "Commit & push"
+        : "Generate, commit & push"
+      : input.hasStagedChanges
+        ? input.hasCommitMessage
+          ? "Commit staged & push"
+          : "Generate, commit staged & push"
+        : input.hasCommitMessage
+          ? "Commit all & push"
+          : "Generate, commit all & push";
+
   return {
     action: "commit_push",
-    label: input.hasCommitMessage ? "Commit & push" : "Generate, commit & push",
+    label,
     disabledReason: input.commitAndPushDisabledReason,
     icon: "sparkles",
   };
@@ -455,7 +543,8 @@ export function normalizeCommitGraphRefName(refName: string): string {
     .replace(/^refs\/heads\//, "")
     .replace(/^refs\/remotes\//, "")
     .replace(/^refs\/tags\//, "")
-    .replace(/^tags\//, "");
+    .replace(/^tags\//, "")
+    .replace(/^tag:\s*/, "");
 }
 
 export function isVisibleCommitGraphRef(refName: string): boolean {
@@ -484,10 +573,12 @@ export function getVisibleCommitGraphRefs(refs: readonly string[]): string[] {
 }
 
 function isTagCommitGraphRef(refName: string): boolean {
-  const normalized = normalizeCommitGraphRefName(refName);
+  const trimmed = refName.trim();
+  const normalized = normalizeCommitGraphRefName(trimmed);
   return (
-    refName.startsWith("refs/tags/") ||
-    refName.startsWith("tags/") ||
+    trimmed.startsWith("refs/tags/") ||
+    trimmed.startsWith("tags/") ||
+    trimmed.startsWith("tag:") ||
     normalized.startsWith("tag/") ||
     /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(normalized)
   );

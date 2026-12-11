@@ -4257,13 +4257,36 @@ routing.layer("ProviderServiceLive routing", (it) => {
             provider?: string;
             cwd?: string;
             resumeCursor?: unknown;
+            resumeCursorCwd?: string;
             threadId?: string;
           };
           assert.equal(startPayload.provider, "claudeAgent");
           assert.equal(startPayload.cwd, "/tmp/project-claude-cwd");
+          assert.equal(startPayload.resumeCursorCwd, "/tmp/project-claude-cwd");
           assert.deepEqual(startPayload.resumeCursor, initial.resumeCursor);
           assert.equal(startPayload.threadId, initial.threadId);
         }
+
+        // Switching to a new cwd still passes the persisted binding's old cwd as resumeCursorCwd
+        // even when resumeCursor is explicitly null, so cwd-bound adapters catch legacy switches.
+        secondClaude.startSession.mockClear();
+        yield* Effect.gen(function* () {
+          const provider = yield* ProviderService;
+          yield* provider.startSession(initial.threadId, {
+            provider: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: claudeAgentInstanceId,
+            threadId: initial.threadId,
+            cwd: "/tmp/project-claude-main",
+            resumeCursor: null,
+            runtimeMode: "full-access",
+          });
+        }).pipe(Effect.provide(secondProviderLayer));
+
+        const switchedStartInput = secondClaude.startSession.mock.calls[0]?.[0] as
+          | { cwd?: string; resumeCursorCwd?: string }
+          | undefined;
+        assert.equal(switchedStartInput?.cwd, "/tmp/project-claude-main");
+        assert.equal(switchedStartInput?.resumeCursorCwd, "/tmp/project-claude-cwd");
 
         fs.rmSync(tempDir, { recursive: true, force: true });
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -5448,6 +5471,39 @@ startingOver.layer("ProviderServiceLive forgetting a conversation", (it) => {
             | undefined
         )?.forkFrom;
         assert.isUndefined(secondFork?.sourceResumeCursor);
+
+        // Claude's cursor names its conversation `resume`; the fork gets it
+        // too, so a side answer can see the source ran in Code Mode.
+        const claudeSource = asThreadId("thread-fork-source-claude");
+        const claudeCursor = {
+          threadId: claudeSource,
+          resume: "550e8400-e29b-41d4-a716-446655440000",
+          turnCount: 3,
+          codeMode: true,
+        };
+        yield* directory.upsert({
+          threadId: claudeSource,
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          status: "stopped",
+          resumeCursor: claudeCursor,
+        });
+        startingOver.agent.startSession.mockClear();
+        const claudeBranch = asThreadId("thread-fork-child-claude");
+        yield* provider.startSession(claudeBranch, {
+          provider: startingOver.ANTIGRAVITY,
+          providerInstanceId: instanceId,
+          threadId: claudeBranch,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+          forkFrom: { providerThreadId: claudeCursor.resume },
+        });
+        const claudeFork = (
+          startingOver.agent.startSession.mock.calls.at(-1)?.[0] as
+            | { readonly forkFrom?: { readonly sourceResumeCursor?: unknown } }
+            | undefined
+        )?.forkFrom;
+        assert.deepEqual(claudeFork?.sourceResumeCursor, claudeCursor);
       }),
   );
 });

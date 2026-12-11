@@ -15,12 +15,19 @@
  */
 import type {
   PullRequestChecksState,
+  PullRequestMergeGate,
   PullRequestObservation,
   PullRequestState,
   SourceControlProviderKind,
 } from "@threadlines/contracts";
 import { normalizeGitRemoteUrl } from "@threadlines/shared/git";
-import { pullRequestIdentityKey } from "@threadlines/shared/sourceControl";
+import {
+  canonicalAzureDevOpsRepositoryScope,
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -35,6 +42,8 @@ const MAX_RECORDS = 1_000;
 /** What one read of the host said about one pull request. */
 export interface PullRequestRead {
   readonly provider: SourceControlProviderKind;
+  /** Canonical lowercase host, e.g. `github.com` or `github.acme.internal`. */
+  readonly host?: string | undefined;
   /** `owner/name`, as the host spells it. */
   readonly repository: string;
   readonly number: number;
@@ -47,6 +56,12 @@ export interface PullRequestRead {
   readonly settledAt?: string | null | undefined;
   /** Armed or queued to merge; absent where the read does not say. */
   readonly autoMergeEnabled?: boolean | undefined;
+  /** True when the pull request originates from a fork / cross-repository source. */
+  readonly isCrossRepository?: boolean | undefined;
+  /** Branch-rule gate; absent where the read does not say. */
+  readonly mergeGate?: PullRequestMergeGate | undefined;
+  /** Whether the branch must be updated before merging; absent where the read does not know. */
+  readonly needsBranchUpdate?: boolean | undefined;
   /** Present only from a read of the pull request itself, which knows its head. */
   readonly checks?:
     | {
@@ -63,6 +78,10 @@ export interface StoredPullRequestRecord {
   /** Apart from the state: a read that cannot tell drafts apart says nothing about one. */
   readonly draftReadAtMs: number | null;
   readonly autoMergeReadAtMs: number | null;
+  readonly isCrossRepository?: boolean | undefined;
+  readonly isCrossRepositoryReadAtMs: number | null;
+  readonly mergeGateReadAtMs: number | null;
+  readonly needsBranchUpdateReadAtMs: number | null;
   readonly checksReadAtMs: number | null;
 }
 
@@ -92,10 +111,21 @@ export function recordPullRequestRead(
   const takesAutoMerge =
     read.autoMergeEnabled !== undefined &&
     (previous?.autoMergeReadAtMs == null || readAtMs >= previous.autoMergeReadAtMs);
+  const takesCrossRepository =
+    read.isCrossRepository !== undefined &&
+    (previous?.isCrossRepositoryReadAtMs == null || readAtMs >= previous.isCrossRepositoryReadAtMs);
+  const takesMergeGate =
+    read.mergeGate !== undefined &&
+    (previous?.mergeGateReadAtMs == null || readAtMs >= previous.mergeGateReadAtMs);
+  const takesNeedsBranchUpdate =
+    read.needsBranchUpdate !== undefined &&
+    (previous?.needsBranchUpdateReadAtMs == null || readAtMs >= previous.needsBranchUpdateReadAtMs);
   const takesChecks =
     read.checks !== undefined &&
     (previous?.checksReadAtMs == null || readAtMs >= previous.checksReadAtMs);
 
+  const state = takesState || before === undefined ? read.state : before.state;
+  const open = state === "open";
   const isDraft = takesDraft ? read.isDraft : before?.isDraft;
   const settledAt = takesState
     ? read.state === "open"
@@ -103,13 +133,26 @@ export function recordPullRequestRead(
       : (read.settledAt ?? (before?.state === read.state ? before.settledAt : undefined))
     : before?.settledAt;
   const autoMergeEnabled = takesAutoMerge ? read.autoMergeEnabled : before?.autoMergeEnabled;
+  const isCrossRepository = takesCrossRepository
+    ? read.isCrossRepository
+    : previous?.isCrossRepository;
+  const mergeGate = open ? (takesMergeGate ? read.mergeGate : before?.mergeGate) : undefined;
+  const needsBranchUpdate = open
+    ? takesNeedsBranchUpdate
+      ? read.needsBranchUpdate
+      : before?.needsBranchUpdate
+    : undefined;
   const checks =
     takesChecks && read.checks !== undefined
       ? { headSha: read.checks.headSha, state: read.checks.state, observedAt: iso }
       : before?.checks;
 
+  const host =
+    canonicalSourceControlHost(read.host) ?? canonicalHostFromUrl(read.url) ?? before?.host;
+
   const observation: PullRequestObservation = {
     provider: read.provider,
+    ...(host === undefined ? {} : { host }),
     repository: takesState || before === undefined ? read.repository : before.repository,
     number: read.number,
     sequence: before?.sequence ?? 0,
@@ -118,10 +161,12 @@ export function recordPullRequestRead(
     title: takesState || before === undefined ? read.title : before.title,
     url: takesState || before === undefined ? read.url : before.url,
     headBranch: takesState || before === undefined ? read.headBranch : before.headBranch,
-    state: takesState || before === undefined ? read.state : before.state,
+    state,
     ...(isDraft === undefined ? {} : { isDraft }),
     ...(settledAt == null ? {} : { settledAt }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
+    ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
     ...(checks === undefined ? {} : { checks }),
   };
   const record: StoredPullRequestRecord = {
@@ -129,6 +174,14 @@ export function recordPullRequestRead(
     stateReadAtMs: takesState ? readAtMs : (previous?.stateReadAtMs ?? readAtMs),
     draftReadAtMs: takesDraft ? readAtMs : (previous?.draftReadAtMs ?? null),
     autoMergeReadAtMs: takesAutoMerge ? readAtMs : (previous?.autoMergeReadAtMs ?? null),
+    ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
+    isCrossRepositoryReadAtMs: takesCrossRepository
+      ? readAtMs
+      : (previous?.isCrossRepositoryReadAtMs ?? null),
+    mergeGateReadAtMs: takesMergeGate ? readAtMs : (previous?.mergeGateReadAtMs ?? null),
+    needsBranchUpdateReadAtMs: takesNeedsBranchUpdate
+      ? readAtMs
+      : (previous?.needsBranchUpdateReadAtMs ?? null),
     checksReadAtMs: takesChecks ? readAtMs : (previous?.checksReadAtMs ?? null),
   };
   return { record, changed: before === undefined || !sameShownRecord(before, observation) };
@@ -137,6 +190,7 @@ export function recordPullRequestRead(
 /** Whether two records show the same thing, whatever their times. */
 function sameShownRecord(left: PullRequestObservation, right: PullRequestObservation): boolean {
   return (
+    left.host === right.host &&
     left.repository === right.repository &&
     left.title === right.title &&
     left.url === right.url &&
@@ -145,6 +199,8 @@ function sameShownRecord(left: PullRequestObservation, right: PullRequestObserva
     left.isDraft === right.isDraft &&
     left.settledAt === right.settledAt &&
     left.autoMergeEnabled === right.autoMergeEnabled &&
+    left.mergeGate === right.mergeGate &&
+    left.needsBranchUpdate === right.needsBranchUpdate &&
     left.checks?.headSha === right.checks?.headSha &&
     left.checks?.state === right.checks?.state
   );
@@ -179,6 +235,11 @@ export interface PullRequestObservationsShape {
     readonly branch: string | null;
     readonly urls: ReadonlyArray<string>;
   }) => Effect.Effect<ReadonlyArray<PullRequestObservation>>;
+  /**
+   * Drop all retained records and advance the generation so reads already in
+   * flight under a previous host account cannot repopulate observations.
+   */
+  readonly clear?: Effect.Effect<void>;
 }
 
 export class PullRequestObservations extends Context.Service<
@@ -187,16 +248,24 @@ export class PullRequestObservations extends Context.Service<
 >()("threadlines/pullRequest/PullRequestObservations") {}
 
 interface State {
+  readonly generation: number;
   readonly sequence: number;
   readonly records: ReadonlyMap<string, StoredPullRequestRecord>;
 }
 
 export const make = Effect.gen(function* () {
   const pubsub = yield* PubSub.unbounded<PullRequestObservation>();
-  const state = yield* Ref.make<State>({ sequence: 0, records: new Map() });
+  const state = yield* Ref.make<State>({ generation: 0, sequence: 0, records: new Map() });
 
-  const record = (reads: ReadonlyArray<PullRequestRead>, readAtMs: number) =>
+  const record = (
+    reads: ReadonlyArray<PullRequestRead>,
+    readAtMs: number,
+    expectedGeneration: number,
+  ) =>
     Ref.modify(state, (current): [ReadonlyArray<PullRequestObservation>, State] => {
+      if (current.generation !== expectedGeneration) {
+        return [[], current];
+      }
       const records = new Map(current.records);
       let sequence = current.sequence;
       const changed: PullRequestObservation[] = [];
@@ -219,20 +288,34 @@ export const make = Effect.gen(function* () {
         if (oldest === undefined) break;
         records.delete(oldest);
       }
-      return [changed, { sequence, records }];
-    }).pipe(Effect.flatMap((changed) => PubSub.publishAll(pubsub, changed)));
+      return [changed, { generation: current.generation, sequence, records }];
+    }).pipe(
+      Effect.flatMap((changed) =>
+        changed.length > 0 ? PubSub.publishAll(pubsub, changed) : Effect.void,
+      ),
+    );
 
   const observe: PullRequestObservationsShape["observe"] = (read, toReads) =>
     Effect.gen(function* () {
+      const startGeneration = (yield* Ref.get(state)).generation;
       const startedAtMs = yield* Clock.currentTimeMillis;
       const result = yield* read;
-      yield* Effect.suspend(() => record(toReads(result), startedAtMs)).pipe(
+      yield* Effect.suspend(() => record(toReads(result), startedAtMs, startGeneration)).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("pull request observation failed", { cause: String(cause) }),
         ),
       );
       return { result, observedAt: new Date(startedAtMs).toISOString() };
     });
+
+  const clear: NonNullable<PullRequestObservationsShape["clear"]> = Ref.update(
+    state,
+    (current) => ({
+      generation: current.generation + 1,
+      sequence: current.sequence,
+      records: new Map(),
+    }),
+  );
 
   // Subscribed before the snapshot is read, so nothing recorded in between is lost.
   const stream = Stream.unwrap(
@@ -254,23 +337,101 @@ export const make = Effect.gen(function* () {
   const known: PullRequestObservationsShape["known"] = (input) =>
     Ref.get(state).pipe(
       Effect.map((current) => {
-        // Matched on the address, host and whole path, so another host's or
-        // another group's `owner/name` with the same branch never answers.
-        const repositoryPrefix =
-          input.repositoryKey === null ? null : `${input.repositoryKey.toLowerCase()}/`;
+        // Matched on the address, host (including explicit non-default port)
+        // and whole path, so another host's, another port's, or another
+        // group's `owner/name` with the same branch never answers.
+        const repositoryKeyLower = input.repositoryKey?.trim().toLowerCase() ?? null;
+        const repositoryPrefix = repositoryKeyLower === null ? null : `${repositoryKeyLower}/`;
+        const azureRepositoryScope =
+          input.repositoryKey === null
+            ? null
+            : canonicalAzureDevOpsRepositoryScope(input.repositoryKey);
+        const repositoryKeyHost =
+          input.repositoryKey === null
+            ? null
+            : canonicalSourceControlHost(input.repositoryKey.split("/")[0]);
         const urls = new Set(input.urls);
-        return Array.from(current.records.values(), (entry) => entry.observation).filter(
-          (observation) =>
-            urls.has(observation.url) ||
-            (repositoryPrefix !== null &&
-              input.branch !== null &&
-              observation.headBranch === input.branch &&
-              normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)),
-        );
+        const urlIdentityKeys = new Set<string>();
+        for (const url of input.urls) {
+          const allowedHosts = new Set<string>();
+          if (repositoryKeyHost !== null) {
+            allowedHosts.add(repositoryKeyHost);
+          }
+          const urlHost = canonicalHostFromUrl(url);
+          if (urlHost !== null) {
+            allowedHosts.add(urlHost);
+          }
+          const parsed = parseChangeRequestUrl(
+            url,
+            allowedHosts.size > 0 ? { allowedHosts } : undefined,
+          );
+          if (parsed !== null) {
+            const key = pullRequestIdentityKey({
+              url,
+              host: parsed.host,
+              repository: parsed.repository,
+              number: parsed.number,
+            });
+            if (key !== null) {
+              urlIdentityKeys.add(key);
+            }
+          }
+        }
+        return Array.from(current.records.values())
+          .filter((entry) => {
+            const observation = entry.observation;
+            if (urls.has(observation.url)) {
+              return true;
+            }
+            if (urlIdentityKeys.size > 0) {
+              const obsKey = pullRequestIdentityKey(observation);
+              if (obsKey !== null && urlIdentityKeys.has(obsKey)) {
+                return true;
+              }
+            }
+            if (
+              entry.isCrossRepository === true ||
+              (observation.provider === "gitea" && entry.isCrossRepository !== false) ||
+              input.branch === null ||
+              observation.headBranch !== input.branch
+            ) {
+              return false;
+            }
+            if (azureRepositoryScope !== null && observation.provider === "azure-devops") {
+              const obsScope =
+                canonicalAzureDevOpsRepositoryScope(observation.url) ??
+                `dev.azure.com/${observation.repository.toLowerCase()}`;
+              return obsScope === azureRepositoryScope;
+            }
+            if (repositoryKeyLower !== null) {
+              const obsHost =
+                canonicalSourceControlHost(observation.host) ??
+                canonicalHostFromUrl(observation.url);
+              const requireExactAuthority =
+                observation.provider === "gitea" || (repositoryKeyHost?.includes(":") ?? false);
+              if (obsHost !== null) {
+                if (`${obsHost}/${observation.repository.toLowerCase()}` === repositoryKeyLower) {
+                  return true;
+                }
+                if (requireExactAuthority) {
+                  return false;
+                }
+              }
+              if (
+                !requireExactAuthority &&
+                repositoryPrefix !== null &&
+                normalizeGitRemoteUrl(observation.url).startsWith(repositoryPrefix)
+              ) {
+                return true;
+              }
+            }
+            return false;
+          })
+          .map((entry) => entry.observation);
       }),
     );
 
-  return { observe, stream, known } satisfies PullRequestObservationsShape;
+  return { observe, stream, known, clear } satisfies PullRequestObservationsShape;
 });
 
 export const layer = Layer.effect(PullRequestObservations, make);

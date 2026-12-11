@@ -146,6 +146,7 @@ import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
 } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionTurnRepository } from "./persistence/Services/ProjectionTurns.ts";
 import { ThreadSearch, type ThreadSearchShape } from "./orchestration/Services/ThreadSearch.ts";
 import { UsageService } from "./usage/UsageService.ts";
 import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
@@ -189,6 +190,7 @@ import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
 import { McpApps } from "./mcpApps/McpApps.ts";
 import { CommandRuns } from "./commandRuns/CommandRuns.ts";
+import { ComputerControlService } from "./computerUse/ComputerControlService.ts";
 import { DeviceChannels } from "./device/DeviceChannels.ts";
 import { DeviceService } from "./device/DeviceService.ts";
 import { AgentSettingsChanges } from "./settingsChanges/AgentSettingsChanges.ts";
@@ -199,6 +201,7 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import { IssueService } from "./issue/IssueService.ts";
 import { PullRequestService } from "./pullRequest/PullRequestService.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
@@ -809,6 +812,8 @@ const buildAppUnderTest = (options?: {
           // Devices are tested on their own (device/*.test.ts); the routes only need them built.
           Layer.mock(DeviceService)({}),
           Layer.mock(DeviceChannels)({ releaseConnection: () => Effect.void }),
+          // Computer and Chrome control are tested on their own (McpComputerServer.test.ts).
+          Layer.mock(ComputerControlService)({}),
           // The watched keys' registry, empty: the routes' doors read it.
           SecretScrubberLive,
           Layer.mock(CommandRuns)({
@@ -939,6 +944,7 @@ const buildAppUnderTest = (options?: {
           start: Effect.void,
           ready: Effect.void,
           getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          readStored: Effect.succeed(DEFAULT_SERVER_SETTINGS),
           updateSettings: () => Effect.succeed(DEFAULT_SERVER_SETTINGS),
           streamChanges: Stream.empty,
           subscribeChanges: Effect.succeed(Stream.empty),
@@ -1045,6 +1051,7 @@ const buildAppUnderTest = (options?: {
             ...options?.layers?.sourceControlRepositoryService,
           }),
           Layer.mock(PullRequestService)({}),
+          Layer.mock(IssueService)({}),
           PullRequestObservations.layer,
         ),
       ),
@@ -1074,6 +1081,7 @@ const buildAppUnderTest = (options?: {
       Layer.provide(
         Layer.mock(OrchestrationEngineService)({
           readEvents: () => Stream.empty,
+          readThreadEvents: () => Effect.succeed([]),
           dispatch: () => Effect.succeed({ sequence: 0 }),
           getCommandReceipt: () => Effect.succeed(Option.none()),
           streamDomainEvents: Stream.empty,
@@ -1082,40 +1090,45 @@ const buildAppUnderTest = (options?: {
         }),
       ),
       Layer.provide(
-        Layer.mock(ProjectionSnapshotQuery)({
-          getProjectCatalog: () => Effect.succeed(makeDefaultProjectCatalog()),
-          getCommandReadModel: () => Effect.succeed(makeDefaultOrchestrationReadModel()),
-          getSnapshot: () => Effect.succeed(makeDefaultOrchestrationReadModel()),
-          getShellSnapshot: () =>
-            Effect.succeed({
-              snapshotSequence: 0,
-              projects: [],
-              threads: [],
-              updatedAt: "1970-01-01T00:00:00.000Z",
-            }),
-          getArchivedShellSnapshot: () =>
-            Effect.succeed({
-              snapshotSequence: 0,
-              projects: [],
-              threads: [],
-              updatedAt: "1970-01-01T00:00:00.000Z",
-            }),
-          getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 0 }),
-          getProjectShellById: () => Effect.succeed(Option.none()),
-          getThreadShellById: () => Effect.succeed(Option.none()),
-          getTurnActivities: () => Effect.succeed([]),
-          getThreadMessage: () => Effect.succeed(Option.none()),
-          hasAssistantMessageForTurn: () => Effect.succeed(false),
-          getThreadIngestionContext: () => Effect.succeed(Option.none()),
-          listThreadsWithMove: () => Effect.succeed([]),
-          isThreadWorkspacePathInUse: () => Effect.succeed(false),
-          getThreadDetailById: () => Effect.succeed(Option.none()),
-          getCounts: () => Effect.succeed({ projectCount: 0, threadCount: 0 }),
-          getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
-          getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
-          getThreadCheckpointContext: () => Effect.succeed(Option.none()),
-          ...options?.layers?.projectionSnapshotQuery,
-        }),
+        Layer.mergeAll(
+          Layer.mock(ProjectionSnapshotQuery)({
+            getProjectCatalog: () => Effect.succeed(makeDefaultProjectCatalog()),
+            getCommandReadModel: () => Effect.succeed(makeDefaultOrchestrationReadModel()),
+            getSnapshot: () => Effect.succeed(makeDefaultOrchestrationReadModel()),
+            getShellSnapshot: () =>
+              Effect.succeed({
+                snapshotSequence: 0,
+                projects: [],
+                threads: [],
+                updatedAt: "1970-01-01T00:00:00.000Z",
+              }),
+            getArchivedShellSnapshot: () =>
+              Effect.succeed({
+                snapshotSequence: 0,
+                projects: [],
+                threads: [],
+                updatedAt: "1970-01-01T00:00:00.000Z",
+              }),
+            getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 0 }),
+            getProjectShellById: () => Effect.succeed(Option.none()),
+            getThreadShellById: () => Effect.succeed(Option.none()),
+            getTurnActivities: () => Effect.succeed([]),
+            getThreadMessage: () => Effect.succeed(Option.none()),
+            hasAssistantMessageForTurn: () => Effect.succeed(false),
+            getThreadIngestionContext: () => Effect.succeed(Option.none()),
+            listThreadsWithMove: () => Effect.succeed([]),
+            isThreadWorkspacePathInUse: () => Effect.succeed(false),
+            getThreadDetailById: () => Effect.succeed(Option.none()),
+            getCounts: () => Effect.succeed({ projectCount: 0, threadCount: 0 }),
+            getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
+            getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
+            getThreadCheckpointContext: () => Effect.succeed(Option.none()),
+            ...options?.layers?.projectionSnapshotQuery,
+          }),
+          Layer.mock(ProjectionTurnRepository)({
+            listByThreadId: () => Effect.succeed([]),
+          }),
+        ),
       ),
       Layer.provide(
         Layer.mock(CheckpointDiffQuery)({
@@ -5698,6 +5711,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         }
         assert.deepEqual(createWorktree.mock.calls[0]?.[0], {
           cwd: "/tmp/project",
+          projectId: defaultProjectId,
           refName: "main",
           newRefName: firstSendWorktreeBranch("cmd-bootstrap-turn-start"),
           path: null,
@@ -5917,6 +5931,83 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           ],
         );
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("moves a thread's browser to the desktop socket that sends a chat message", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            dispatch: () => Effect.succeed({ sequence: 1 }),
+            readEvents: () => Stream.empty,
+          },
+        },
+      });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const threadId = ThreadId.make("thread-browser-message-handoff");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (macClient) =>
+          withWsRpcClient(wsUrl, (windowsClient) =>
+            Effect.gen(function* () {
+              const macStream = macClient[WS_METHODS.previewAutomationConnectClient]({
+                hostId: "client:mac",
+                operations: ["tabs", "snapshot"],
+                features: ["cancel"],
+                machineLocal: true,
+              });
+              const windowsStream = windowsClient[WS_METHODS.previewAutomationConnectClient]({
+                hostId: "client:windows",
+                operations: ["tabs", "snapshot"],
+                features: ["cancel", "loopbackTunnel"],
+                machineLocal: false,
+              });
+
+              const macFiber = yield* Stream.runDrain(macStream).pipe(Effect.forkScoped);
+              const windowsRelease = yield* Stream.runHead(windowsStream).pipe(Effect.forkScoped);
+              yield* Effect.yieldNow;
+
+              // Ensure both subscriptions have reached the server, then claim on Windows.
+              yield* windowsClient[WS_METHODS.previewAutomationClaim]({
+                hostId: "client:windows",
+                threadId,
+                idleMs: 0,
+              });
+              yield* macClient[WS_METHODS.previewAutomationActive]({
+                hostId: "client:mac",
+                idleMs: 0,
+              });
+
+              // Sending a user message from the Mac socket hands the browser back immediately.
+              yield* macClient[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+                type: "thread.turn.start",
+                commandId: CommandId.make("cmd-mac-handoff"),
+                threadId,
+                message: {
+                  messageId: MessageId.make("msg-mac-handoff"),
+                  role: "user",
+                  text: "open that tab here on the mac",
+                  attachments: [],
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                createdAt,
+              });
+
+              const released = yield* Fiber.join(windowsRelease);
+              assert.isTrue(Option.isSome(released));
+              assert.deepEqual(Option.getOrUndefined(released), {
+                _tag: "release",
+                threadId,
+              });
+              yield* Fiber.interrupt(macFiber);
+            }),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect(

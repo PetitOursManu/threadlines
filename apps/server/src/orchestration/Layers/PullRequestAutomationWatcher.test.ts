@@ -53,6 +53,7 @@ import {
   ThreadActionGate,
   type ThreadActionGateShape,
 } from "../../moves/ThreadActionGate.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { makePullRequestAutomationWatcherLive } from "./PullRequestAutomationWatcher.ts";
 
 const NOW_ISO = "2026-05-04T10:00:00.000Z";
@@ -260,11 +261,11 @@ interface HostScript {
    */
   readonly worktrees?: ReadonlyArray<GitWorktreeEntry> | null;
   readonly detail: PullRequestDetail;
-  readonly activity: PullRequestActivity;
+  readonly activity: PullRequestActivity | "fail";
   /** What a merge, or arming one, does; an action the test did not expect fails it. */
   readonly merge?: () => Effect.Effect<{ state: "merged" | "open" }, PullRequestServiceError>;
   /** What the host reports once `merge` has run, where that differs from `detail`. */
-  readonly detailAfterMerge?: PullRequestDetail;
+  readonly detailAfterMerge?: PullRequestDetail | "fail";
   /** The repository the host answers from, where it has been renamed since. */
   readonly renamedTo?: string;
 }
@@ -476,8 +477,10 @@ describe("PullRequestAutomationWatcher", () => {
     readonly onEventHeard?: () => void;
     /** The gate the watcher shares with moves; its own when absent. */
     readonly gate?: ThreadActionGateShape;
+    readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
   }) {
     let script = input.script;
+    let detailFailed = false;
     let threads = input.threads;
     let snapshotReads = 0;
     let threadReads = 0;
@@ -538,7 +541,10 @@ describe("PullRequestAutomationWatcher", () => {
       resolvePullRequest: () => Effect.die("unused"),
       preparePullRequestThread: () => Effect.die("unused"),
       runStackedAction: () => Effect.die("unused"),
+      inspectForcePush: () => Effect.die("unused"),
       generateCommitMessage: () => Effect.die("unused"),
+      preparePullRequestDraft: () => Effect.die("unused"),
+      generatePullRequestDraft: () => Effect.die("unused"),
     };
 
     const pullRequestService: PullRequestServiceShape = {
@@ -546,15 +552,51 @@ describe("PullRequestAutomationWatcher", () => {
       lookup: () => Effect.die("unused"),
       // The host answers for the pull request that was asked for, as the
       // script says one looks.
-      detail: ({ repository, number }) =>
-        Effect.sync(() => ({
-          ...script.detail,
-          repository,
-          number,
-          url: `https://github.com/${script.renamedTo ?? repository}/pull/${number}`,
-        })),
-      activity: () => Effect.sync(() => script.activity),
+      detail: ({ host, repository, number }) =>
+        Effect.suspend(() => {
+          if (detailFailed) {
+            return Effect.fail(
+              new PullRequestServiceError({
+                operation: "detail",
+                detail: "HTTP 504 Gateway Timeout",
+              }),
+            );
+          }
+          return Effect.succeed({
+            ...script.detail,
+            ...(host !== undefined ? { host } : {}),
+            repository,
+            number,
+            url:
+              script.detail.provider === "gitlab"
+                ? `https://${host ?? "gitlab.com"}/${script.renamedTo ?? repository}/-/merge_requests/${number}`
+                : script.detail.provider === "bitbucket"
+                  ? `https://${host ?? "bitbucket.org"}/${script.renamedTo ?? repository}/pull-requests/${number}`
+                  : script.detail.provider === "azure-devops"
+                    ? (() => {
+                        const parts = (script.renamedTo ?? repository).split("/");
+                        return parts.length === 3
+                          ? `https://${host ?? "dev.azure.com"}/${parts[0]}/${parts[1]}/_git/${parts[2]}/pullrequest/${number}`
+                          : `https://${host ?? "dev.azure.com"}/${script.renamedTo ?? repository}/pullrequest/${number}`;
+                      })()
+                    : script.detail.provider === "gitea"
+                      ? `https://${host ?? "codeberg.org"}/${script.renamedTo ?? repository}/pulls/${number}`
+                      : `https://${host ?? "github.com"}/${script.renamedTo ?? repository}/pull/${number}`,
+          });
+        }),
+      activity: () =>
+        Effect.suspend(() =>
+          script.activity === "fail"
+            ? Effect.fail(
+                new PullRequestServiceError({
+                  operation: "activity",
+                  detail: "HTTP 503 Service Unavailable",
+                }),
+              )
+            : Effect.succeed(script.activity),
+        ),
       diff: () => Effect.die("unused"),
+      setFileViewed: () => Effect.die("unused"),
       comment: () => Effect.die("unused"),
       runAction: (action) =>
         Effect.suspend(() => {
@@ -563,7 +605,9 @@ describe("PullRequestAutomationWatcher", () => {
             return Effect.die("unexpected merge");
           }
           const merged = script.merge();
-          if (script.detailAfterMerge) {
+          if (script.detailAfterMerge === "fail") {
+            detailFailed = true;
+          } else if (script.detailAfterMerge) {
             script = { ...script, detail: script.detailAfterMerge };
           }
           return merged.pipe(Effect.map((result) => ({ ...result, isDraft: false })));
@@ -614,6 +658,7 @@ describe("PullRequestAutomationWatcher", () => {
       ),
       Layer.provideMerge(Layer.succeed(PullRequestService, pullRequestService)),
       Layer.provideMerge(Layer.succeed(ThreadActionGate, input.gate ?? makeThreadActionGate())),
+      Layer.provideMerge(ServerSettingsService.layerTest(input.settings)),
     );
     runtime = ManagedRuntime.make(layer);
     const watcher = await runtime.runPromise(Effect.service(PullRequestAutomationWatcher));
@@ -1238,6 +1283,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: PR_NUMBER,
           action: "enable-auto-merge",
@@ -1488,6 +1534,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: 294,
           action: "merge",
@@ -1740,6 +1787,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: PR_NUMBER,
           action: "merge",
@@ -1945,6 +1993,7 @@ describe("PullRequestAutomationWatcher", () => {
       expect(actions).toEqual([
         {
           projectId: PROJECT_ID,
+          host: "github.com",
           repository: REPOSITORY,
           number: 294,
           action: "merge",
@@ -2123,6 +2172,858 @@ describe("PullRequestAutomationWatcher", () => {
       } finally {
         await stop();
       }
+    });
+  });
+
+  describe("server auto-fix defaults", () => {
+    it("respects pullRequestAutoFixMaxRounds when capping fix rounds", async () => {
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread()],
+        settings: { pullRequestAutoFixMaxRounds: 1 },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([]),
+          activity: activity(),
+        },
+      });
+
+      await sweep();
+      for (let index = 1; index <= 3; index += 1) {
+        setScript({
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([]),
+          activity: activity(
+            Array.from({ length: index }, (_unused, position) =>
+              reviewerComment(`c${position + 1}`, `Remark ${position + 1}`),
+            ),
+          ),
+        });
+        await sweep();
+      }
+      expect(dispatched).toHaveLength(1);
+    });
+
+    it("ignores reviewer comments in checks mode and advances comment watermarks while deferred", async () => {
+      const { dispatched, setScript, setThreads, sweep } = await createHarness({
+        threads: [thread()],
+        settings: { pullRequestAutoFixDefault: "checks" },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep
+      await sweep();
+
+      // Reviewer comment arrives while a turn is running (deferred path) — must NOT trigger
+      setThreads([thread({ latestTurn: RUNNING_TURN })]);
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([reviewerComment("c-ignored", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Turn finishes, same comment is still present — still ignored in checks mode
+      setThreads([thread()]);
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // A failing check DOES trigger in checks mode, without replaying the comment
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([FAILING_CHECK]),
+        activity: activity([reviewerComment("c-ignored", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+      expect(dispatched[0]?.message.text).not.toContain("Please rename this helper");
+    });
+
+    it("does not match a linked pull request from github.com when the project belongs to a GHES host", async () => {
+      const ghesProject = project({
+        repositoryIdentity: {
+          canonicalKey: "github.acme.internal/acme/widgets",
+          host: "github.acme.internal",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://github.acme.internal/acme/widgets.git",
+          },
+          displayName: REPOSITORY,
+          provider: "github",
+          owner: "acme",
+          name: "widgets",
+        },
+      });
+      const linkedThread = thread({
+        pullRequestAutoFix: false,
+        pullRequestAutoMerge: null,
+        linkedPullRequests: [
+          {
+            number: PR_NUMBER,
+            url: `https://github.com/${REPOSITORY}/pull/${PR_NUMBER}`,
+            autoFix: true,
+            autoMerge: "squash",
+          },
+        ],
+      });
+      const { actions, dispatched, sweep } = await createHarness({
+        projects: [ghesProject],
+        threads: [linkedThread],
+        script: {
+          remote: null,
+          detail: mergeable([PASSING_CHECK]),
+          activity: activity([reviewerComment("c-cross-host", "Please fix this")]),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+
+      await sweep();
+      expect(actions).toEqual([]);
+      expect(dispatched).toEqual([]);
+    });
+
+    it("watches GitLab merge requests, resets carried failures on new headSha, and sends expectedHeadSha on auto-merge", async () => {
+      const gitlabRepo = "acme/platform/widgets";
+      const gitlabProject = project({
+        repositoryIdentity: {
+          canonicalKey: `gitlab.acme.internal/${gitlabRepo}`,
+          host: "gitlab.acme.internal",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://gitlab.acme.internal/${gitlabRepo}.git`,
+          },
+          displayName: gitlabRepo,
+          provider: "gitlab",
+          owner: "acme/platform",
+          name: "widgets",
+        },
+      });
+      const gitlabUrl = `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/${PR_NUMBER}`;
+      const gitlabRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: gitlabUrl,
+        },
+      };
+      const gitlabDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => ({
+        ...detail(checks),
+        provider: "gitlab",
+        host: "gitlab.acme.internal",
+        repository: gitlabRepo,
+        url: gitlabUrl,
+        headSha: "sha-commit-1",
+        mergeGate: "clear",
+        capabilities: {
+          ...detail(checks).capabilities,
+          actions: ["merge", "enable-auto-merge", "disable-auto-merge"],
+        },
+        ...overrides,
+      });
+
+      const { actions, dispatched, setScript, sweep } = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: gitlabRemote,
+          detail: gitlabDetail([FAILING_CHECK], { headSha: "sha-commit-1" }),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep observes failing check on sha-commit-1.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // New commit pushed (sha-commit-2) fails the SAME job name quickly without an intermediate passing poll.
+      setScript({
+        remote: gitlabRemote,
+        detail: gitlabDetail([FAILING_CHECK], { headSha: "sha-commit-2" }),
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain(`Merge request !${PR_NUMBER} on ${gitlabRepo}`);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+
+      // Now test SHA-guarded GitLab auto-merge on a settled passing MR.
+      const settled = "2026-05-04T09:50:00.000Z";
+      const mergeHarness = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: gitlabDetail([PASSING_CHECK], {
+            headSha: "sha-commit-3",
+            updatedAt: settled,
+            mergeGate: "clear",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([
+        expect.objectContaining({
+          host: "gitlab.acme.internal",
+          repository: gitlabRepo,
+          number: PR_NUMBER,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: "sha-commit-3",
+        }),
+      ]);
+      expect(actions).toEqual([]);
+    });
+
+    it("preserves armed auto-merge when GitLab rejects merge with 409 SHA mismatch", async () => {
+      const gitlabRepo = "acme/platform/widgets";
+      const gitlabProject = project({
+        repositoryIdentity: {
+          canonicalKey: `gitlab.com/${gitlabRepo}`,
+          host: "gitlab.com",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://gitlab.com/${gitlabRepo}.git`,
+          },
+          displayName: gitlabRepo,
+          provider: "gitlab",
+          owner: "acme/platform",
+          name: "widgets",
+        },
+      });
+      const gitlabUrl = `https://gitlab.com/${gitlabRepo}/-/merge_requests/${PR_NUMBER}`;
+      const gitlabRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: gitlabUrl,
+        },
+      };
+      const baseDetail: PullRequestDetail = {
+        ...detail([PASSING_CHECK]),
+        provider: "gitlab",
+        host: "gitlab.com",
+        repository: gitlabRepo,
+        url: gitlabUrl,
+        headSha: "sha-before-push",
+        updatedAt: "2026-05-04T09:50:00.000Z",
+        mergeGate: "clear",
+        capabilities: {
+          ...detail([PASSING_CHECK]).capabilities,
+          actions: ["merge"],
+        },
+      };
+      const { actions, commands, sweep } = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: baseDetail,
+          detailAfterMerge: { ...baseDetail, headSha: "sha-after-push" },
+          activity: activity(),
+          merge: () =>
+            Effect.fail(
+              new PullRequestServiceError({
+                operation: "runAction",
+                detail: "HTTP 409: SHA does not match HEAD of source branch",
+              }),
+            ),
+        },
+      });
+
+      await sweep();
+      expect(actions).toHaveLength(1);
+      expect(actions[0]?.expectedHeadSha).toBe("sha-before-push");
+      // Must NOT disarm auto-merge or emit a merge-failed error activity on head race.
+      expect(commands.filter((c) => c.type === "thread.pull-request-automation.set")).toEqual([]);
+      expect(commands.filter((c) => c.type === "thread.activity.append")).toEqual([]);
+
+      // Also keeps auto-merge armed when the follow-up detail read after a 409 SHA mismatch fails.
+      const timeoutHarness = await createHarness({
+        projects: [gitlabProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: gitlabRemote,
+          detail: baseDetail,
+          detailAfterMerge: "fail",
+          activity: activity(),
+          merge: () =>
+            Effect.fail(
+              new PullRequestServiceError({
+                operation: "runAction",
+                detail: "HTTP 409: SHA does not match HEAD of source branch",
+              }),
+            ),
+        },
+      });
+      await timeoutHarness.sweep();
+      expect(
+        timeoutHarness.commands.filter((c) => c.type === "thread.pull-request-automation.set"),
+      ).toEqual([]);
+      expect(timeoutHarness.commands.filter((c) => c.type === "thread.activity.append")).toEqual(
+        [],
+      );
+    });
+
+    it("preserves prior headSha across an intervening read without headSha so a new commit's repeat failure still triggers auto-fix", async () => {
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-a" },
+          activity: activity(),
+        },
+      });
+
+      // Baseline observes failure on commit A.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Intervening read omits headSha.
+      const { headSha: _omitted, ...detailWithoutHeadSha } = detail([FAILING_CHECK]);
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detailWithoutHeadSha,
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Commit B fails the same check name: must detect headSha change from A -> B.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: { ...detail([FAILING_CHECK]), headSha: "sha-commit-b" },
+        activity: activity(),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+    });
+
+    it("honors per-project pullRequestAutoFixDefault and pullRequestAutoFixMaxRounds overrides", async () => {
+      // Computer default is `checks` only and maxRounds = 5, while this project overrides to
+      // `checks_and_comments` with maxRounds = 1.
+      const { dispatched, setScript, sweep } = await createHarness({
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        settings: {
+          pullRequestAutoFixDefault: "checks",
+          pullRequestAutoFixMaxRounds: 5,
+          sourceControlProjectOverrides: {
+            [PROJECT_ID]: {
+              pullRequestAutoFixDefault: "checks_and_comments",
+              pullRequestAutoFixMaxRounds: 1,
+            },
+          },
+        },
+        script: {
+          remote: OPEN_PULL_REQUEST,
+          detail: detail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep records clean state.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // New reviewer comment triggers round 1 because project overrode default to checks_and_comments.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([reviewerComment("c1", "Please rename this helper")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("Please rename this helper");
+
+      // A second reviewer comment is blocked by the project's maxRounds = 1 cap.
+      setScript({
+        remote: OPEN_PULL_REQUEST,
+        detail: detail([PASSING_CHECK]),
+        activity: activity([
+          reviewerComment("c1", "Please rename this helper"),
+          reviewerComment("c2", "Also add a unit test"),
+        ]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+    });
+
+    it("watches Bitbucket Cloud PRs, matches 12-char short headSha, ignores empty vote rows, and skips comments when viewer is unknown", async () => {
+      const bitbucketRepo = "acme/widgets";
+      const bitbucketProject = project({
+        repositoryIdentity: {
+          canonicalKey: `bitbucket.org/${bitbucketRepo}`,
+          host: "bitbucket.org",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: `https://bitbucket.org/${bitbucketRepo}.git`,
+          },
+          displayName: bitbucketRepo,
+          provider: "bitbucket",
+          owner: "acme",
+          name: "widgets",
+        },
+      });
+      const bitbucketUrl = `https://bitbucket.org/${bitbucketRepo}/pull-requests/${PR_NUMBER}`;
+      const fullSha = "9e0b7a1f3c4d5e6f708192a3b4c5d6e7f8091a2b";
+      const bitbucketRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        upstreamHeadSha: fullSha,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: bitbucketUrl,
+        },
+      };
+      const bitbucketDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const { mergeGate: _mergeGate, ...base } = detail(checks);
+        return {
+          ...base,
+          provider: "bitbucket",
+          host: "bitbucket.org",
+          repository: bitbucketRepo,
+          url: bitbucketUrl,
+          headSha: "9e0b7a1f3c4d",
+          capabilities: {
+            ...base.capabilities,
+            actions: ["merge", "close"],
+          },
+          ...overrides,
+        };
+      };
+
+      const { dispatched, setScript, sweep } = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep records passing state; 12-char headSha matches 40-char upstreamHeadSha.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Empty-body approval vote entry from Bitbucket must NOT trigger a turn.
+      setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([PASSING_CHECK]),
+        activity: activity([reviewerComment("vote:alice", "")]),
+      });
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // Real failing check and reviewer comment trigger auto-fix when viewer is known.
+      setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([FAILING_CHECK]),
+        activity: activity([
+          reviewerComment("vote:alice", ""),
+          reviewerComment("c-bb-1", "Please tighten the null check"),
+        ]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("typecheck");
+      expect(dispatched[0]?.message.text).toContain("Please tighten the null check");
+
+      // Scoped Bitbucket access token (viewer unknown: viewerIsAuthor=false, canReview=false):
+      // skips comment auto-fix so it never self-replies, while still auto-fixing failing checks.
+      const scopedHarness = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK], {
+            viewerIsAuthor: false,
+            viewer: {
+              canWrite: false,
+              writeAccess: "unknown",
+              canReview: false,
+              canManage: false,
+            },
+          }),
+          activity: activity(),
+        },
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toEqual([]);
+
+      scopedHarness.setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([PASSING_CHECK], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("c-bb-unknown", "Could be viewer's own remark")]),
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toEqual([]);
+
+      scopedHarness.setScript({
+        remote: bitbucketRemote,
+        detail: bitbucketDetail([FAILING_CHECK], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("c-bb-unknown", "Could be viewer's own remark")]),
+      });
+      await scopedHarness.sweep();
+      expect(scopedHarness.dispatched).toHaveLength(1);
+      expect(scopedHarness.dispatched[0]?.message.text).toContain("typecheck");
+      expect(scopedHarness.dispatched[0]?.message.text).not.toContain("Could be viewer's own");
+
+      // Armed auto-merge on Bitbucket disarms safely without ever calling merge.
+      const mergeHarness = await createHarness({
+        projects: [bitbucketProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: bitbucketRemote,
+          detail: bitbucketDetail([PASSING_CHECK], {
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
+    });
+
+    it("watches Azure DevOps PRs, distinguishes duplicate check names by id, skips comments when viewer is unknown, and disarms server auto-merge", async () => {
+      const azureRepo = "acme/Platform/tools";
+      const azureProject = project({
+        repositoryIdentity: {
+          canonicalKey: "dev.azure.com/acme/platform/_git/tools",
+          host: "dev.azure.com",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+          },
+          displayName: "acme/Platform/_git/tools",
+          provider: "azure-devops",
+          owner: "acme/Platform",
+          name: "tools",
+        },
+      });
+      const azureUrl = `https://dev.azure.com/acme/Platform/_git/tools/pullrequest/${PR_NUMBER}`;
+      // Use a legacy visualstudio.com remote PR URL to verify alias matching in isSamePullRequest.
+      const azureRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: `https://acme.visualstudio.com/Platform/_git/tools/pullrequest/${PR_NUMBER}`,
+        },
+      };
+      const buildA: PullRequestCheck = {
+        id: "policy:10",
+        name: "Build",
+        status: "failure",
+        description: null,
+        url: "https://dev.azure.com/acme/Platform/_build/results?buildId=100",
+        required: true,
+      };
+      const buildBPassing: PullRequestCheck = {
+        id: "policy:11",
+        name: "Build",
+        status: "success",
+        description: null,
+        url: "https://dev.azure.com/acme/Platform/_build/results?buildId=101",
+        required: true,
+      };
+      const buildBFailing: PullRequestCheck = {
+        ...buildBPassing,
+        status: "failure",
+      };
+      const azureDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const base = detail(checks);
+        return {
+          ...base,
+          provider: "azure-devops",
+          host: "dev.azure.com",
+          repository: azureRepo,
+          url: azureUrl,
+          capabilities: {
+            ...base.capabilities,
+            actions: ["merge", "close", "enable-auto-merge", "disable-auto-merge"],
+          },
+          ...overrides,
+        };
+      };
+
+      const { dispatched, setScript, sweep } = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildA, buildBPassing]),
+          activity: activity(),
+        },
+      });
+
+      // Baseline sweep observes policy:10 already failing and policy:11 passing.
+      await sweep();
+      expect(dispatched).toEqual([]);
+
+      // policy:11 fails later with the exact same display name ("Build"): must still trigger a fix.
+      setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildA, buildBFailing]),
+        activity: activity([reviewerComment("12:1", "Please add a policy test")]),
+      });
+      await sweep();
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.message.text).toContain("Build");
+      expect(dispatched[0]?.message.text).toContain("Please add a policy test");
+
+      // Unknown viewer (e.g., 403 on connectionData) skips comment auto-fix while still fixing failing checks.
+      const unknownViewerHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], {
+            viewerIsAuthor: false,
+            viewer: {
+              canWrite: false,
+              writeAccess: "unknown",
+              canReview: false,
+              canManage: false,
+            },
+          }),
+          activity: activity(),
+        },
+      });
+      await unknownViewerHarness.sweep();
+      expect(unknownViewerHarness.dispatched).toEqual([]);
+
+      unknownViewerHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBFailing], {
+          viewerIsAuthor: false,
+          viewer: {
+            canWrite: false,
+            writeAccess: "unknown",
+            canReview: false,
+            canManage: false,
+          },
+        }),
+        activity: activity([reviewerComment("20:1", "Could be viewer comment")]),
+      });
+      await unknownViewerHarness.sweep();
+      expect(unknownViewerHarness.dispatched).toHaveLength(1);
+      expect(unknownViewerHarness.dispatched[0]?.message.text).toContain("Build");
+      expect(unknownViewerHarness.dispatched[0]?.message.text).not.toContain(
+        "Could be viewer comment",
+      );
+
+      // Armed server-side auto-merge on Azure DevOps disarms safely without calling merge.
+      const mergeHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], {
+            mergeGate: "clear",
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: activity(),
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
+
+      // B2: even when cached detail says viewerIsAuthor=true, activity.viewerKnown=false
+      // suppresses comment auto-fix so the watcher never replies to the viewer's own comment.
+      const staleViewerHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing], { viewerIsAuthor: true }),
+          activity: { ...activity(), viewerKnown: false },
+        },
+      });
+      await staleViewerHarness.sweep();
+      staleViewerHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBPassing], { viewerIsAuthor: true }),
+        activity: {
+          ...activity([reviewerComment("30:1", "Viewer own comment mislabeled during 403")]),
+          viewerKnown: false,
+        },
+      });
+      await staleViewerHarness.sweep();
+      expect(staleViewerHarness.dispatched).toEqual([]);
+
+      // B3: in checks-only mode, a failing activity read does NOT block check auto-fix.
+      const checksOnlyHarness = await createHarness({
+        projects: [azureProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        settings: { pullRequestAutoFixDefault: "checks" },
+        script: {
+          remote: azureRemote,
+          detail: azureDetail([buildBPassing]),
+          activity: "fail",
+        },
+      });
+      await checksOnlyHarness.sweep();
+      expect(checksOnlyHarness.dispatched).toEqual([]);
+
+      checksOnlyHarness.setScript({
+        remote: azureRemote,
+        detail: azureDetail([buildBFailing]),
+        activity: "fail",
+      });
+      await checksOnlyHarness.sweep();
+      expect(checksOnlyHarness.dispatched).toHaveLength(1);
+      expect(checksOnlyHarness.dispatched[0]?.message.text).toContain("Build");
+    });
+
+    it("watches Gitea/Forgejo PRs on custom ports for check and comment auto-fix, disarms auto-merge, and matches /files URLs", async () => {
+      const giteaProject = project({
+        repositoryIdentity: {
+          canonicalKey: "git.corp.internal:8443/team/app",
+          host: "git.corp.internal:8443",
+          locator: {
+            source: "git-remote",
+            remoteName: "origin",
+            remoteUrl: "https://git.corp.internal:8443/team/app.git",
+          },
+          displayName: "team/app",
+          provider: "gitea",
+          owner: "team",
+          name: "app",
+        },
+      });
+      const giteaUrl = `https://git.corp.internal:8443/team/app/pulls/${PR_NUMBER}`;
+      const giteaRemote: VcsStatusRemoteResult = {
+        ...OPEN_PULL_REQUEST,
+        pr: {
+          ...OPEN_PULL_REQUEST.pr!,
+          url: `${giteaUrl}/files`,
+        },
+      };
+      const passingCheck: PullRequestCheck = {
+        id: "1",
+        name: "ci/build",
+        status: "success",
+        description: "Passed",
+        url: "https://ci.corp.internal/1",
+      };
+      const failingCheck: PullRequestCheck = {
+        id: "2",
+        name: "ci/build",
+        status: "failure",
+        description: "Failed",
+        url: "https://ci.corp.internal/2",
+      };
+      const giteaDetail = (
+        checks: readonly PullRequestCheck[],
+        overrides: Partial<PullRequestDetail> = {},
+      ): PullRequestDetail => {
+        const base = detail(checks);
+        return {
+          ...base,
+          provider: "gitea",
+          host: "git.corp.internal:8443",
+          repository: "team/app",
+          url: giteaUrl,
+          headSha: "gitea-sha-1",
+          checksState: checks.some((entry) => entry.status === "failure") ? "failure" : "success",
+          ...overrides,
+        };
+      };
+
+      const harness = await createHarness({
+        projects: [giteaProject],
+        threads: [thread({ pullRequestAutoFix: true, pullRequestAutoMerge: null })],
+        script: {
+          remote: giteaRemote,
+          detail: giteaDetail([passingCheck]),
+          activity: { ...activity(), viewerKnown: true },
+        },
+      });
+      await harness.sweep();
+      expect(harness.dispatched).toEqual([]);
+
+      harness.setScript({
+        remote: giteaRemote,
+        detail: giteaDetail([failingCheck]),
+        activity: {
+          ...activity([reviewerComment("401", "Please fix this edge case")]),
+          viewerKnown: true,
+        },
+      });
+      await harness.sweep();
+      expect(harness.dispatched).toHaveLength(1);
+      expect(harness.dispatched[0]?.message.text).toContain("ci/build");
+      expect(harness.dispatched[0]?.message.text).toContain("Please fix this edge case");
+
+      // Armed server-side auto-merge on Gitea disarms cleanly without calling merge.
+      const mergeHarness = await createHarness({
+        projects: [giteaProject],
+        threads: [thread({ pullRequestAutoFix: false, pullRequestAutoMerge: "squash" })],
+        script: {
+          remote: giteaRemote,
+          detail: giteaDetail([passingCheck], {
+            mergeGate: "clear",
+            updatedAt: "2026-05-04T09:50:00.000Z",
+          }),
+          activity: { ...activity(), viewerKnown: true },
+          merge: () => Effect.succeed({ state: "merged" }),
+        },
+      });
+      await mergeHarness.sweep();
+      expect(mergeHarness.actions).toEqual([]);
+      expect(
+        mergeHarness.commands.some(
+          (command) => command.type === "thread.pull-request-automation.set",
+        ),
+      ).toBe(true);
     });
   });
 });

@@ -2,6 +2,7 @@ import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
 import {
   type DesktopPreviewBrowserCommand,
   type DesktopPreviewPermissionPromptRequest,
+  type EnvironmentApi,
   EnvironmentId,
   type ProjectId,
   ThreadId,
@@ -16,7 +17,16 @@ import {
   type PreviewWebviewHandle,
 } from "../../browserPanelStore";
 import { BrowserPanel } from "./BrowserPanel";
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "../../environmentApi";
 import { useBrowserLiveStore } from "../../browserLiveStore";
+import {
+  markThreadBrowserReleased,
+  registerEnvironmentBrowserHost,
+  resetBrowserHostClaimForTests,
+} from "./browserHostClaim";
 import { useBrowserPermissionStore } from "./browserPermissionStore";
 import { useActiveBrowserRecordingStore } from "./browserRecorder";
 import { useBrowserVisualDiffStore } from "./BrowserVisualDiff";
@@ -56,6 +66,8 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
     useBrowserPanelStore.setState({ browserStateByThreadKey: {}, agentStateByThreadKey: {} });
     useBrowserPermissionStore.getState().reset();
     useActiveBrowserRecordingStore.setState({ byThreadKey: {} });
+    resetBrowserHostClaimForTests();
+    __resetEnvironmentApiOverridesForTests();
     Reflect.deleteProperty(window, "desktopBridge");
   });
 
@@ -699,6 +711,134 @@ describe("BrowserPanel desktop controls and annotation teardown", () => {
       useBrowserVisualDiffStore.setState({ pinnedByKey: {} });
       overlayHost.remove();
       registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
+
+  it("waits for navigation policy and loads the stored tab URL when Reload or Hard reload runs on about:blank", async () => {
+    const tab = { ...makeBrowserTab(), url: "https://supabase.com/dashboard/project/demo" };
+    const loadURL = vi.fn(async () => {});
+    const reload = vi.fn();
+    const reloadIgnoringCache = vi.fn();
+    let currentUrl = "about:blank";
+    const firstPolicyGate = deferred<void>();
+    const previewSetNavigationPolicy = vi
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(firstPolicyGate.promise)
+      .mockResolvedValue(undefined);
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+      previewSetNavigationPolicy,
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+    registerPreviewWebview(
+      THREAD,
+      tab.id,
+      Object.assign(fakeWebviewHandle(401, { loadURL }), {
+        getURL: () => currentUrl,
+        reload,
+        reloadIgnoringCache,
+      }),
+    );
+
+    const screen = await render(
+      <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />,
+    );
+    try {
+      const reloadButton = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Reload"]',
+      )!;
+      reloadButton.click();
+      await vi.waitFor(() => expect(previewSetNavigationPolicy).toHaveBeenCalledTimes(1));
+      expect(loadURL).not.toHaveBeenCalled();
+
+      firstPolicyGate.resolve();
+      await vi.waitFor(() =>
+        expect(loadURL).toHaveBeenCalledWith("https://supabase.com/dashboard/project/demo"),
+      );
+      expect(reload).not.toHaveBeenCalled();
+
+      // Overflow menu "Hard reload" also recovers a tab still at about:blank.
+      document.querySelector<HTMLButtonElement>('[data-testid="browser-overflow"]')!.click();
+      const hardReloadItem = await vi.waitFor(() => {
+        const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+          (el) => el.textContent?.trim() === "Hard reload",
+        );
+        expect(item).toBeDefined();
+        return item!;
+      });
+      hardReloadItem.click();
+      await vi.waitFor(() => expect(loadURL).toHaveBeenCalledTimes(2));
+      expect(reloadIgnoringCache).not.toHaveBeenCalled();
+
+      currentUrl = "https://supabase.com/dashboard/project/demo";
+      reloadButton.click();
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      registerPreviewWebview(THREAD, tab.id, null);
+      screen.unmount();
+    }
+  });
+
+  it("re-claims an already-mounted panel on pointer interaction after release", async () => {
+    const claim = vi.fn(async () => undefined);
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT, {
+      previewAutomation: { claim },
+    } as unknown as EnvironmentApi);
+    registerEnvironmentBrowserHost(ENVIRONMENT, {
+      hostId: "client:mac",
+      clientHosts: true,
+      presence: true,
+    });
+    window.desktopBridge = {
+      setTheme: () => Promise.resolve(),
+      getSystemIdleMs: vi.fn(async () => 0),
+      previewProfilePartition: () =>
+        Promise.resolve({
+          partition: `persist:threadlines-preview-${"a".repeat(32)}`,
+          scope: `persist:threadlines-preview-${"a".repeat(32)}`,
+        }),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    const tab = { ...makeBrowserTab(), url: "https://example.com/" };
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [tab], activeTabId: tab.id },
+      },
+    });
+
+    const screen = await render(
+      <BrowserPanel threadRef={THREAD} projectId={PROJECT} flexGrow={1} onClose={() => {}} />,
+    );
+    try {
+      await vi.waitFor(() => expect(claim).toHaveBeenCalledTimes(1));
+
+      const panel = document.querySelector<HTMLElement>('[data-testid="browser-panel"]')!;
+      // Clicking while already owned does not send redundant claims.
+      panel.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await Promise.resolve();
+      expect(claim).toHaveBeenCalledTimes(1);
+
+      // Another computer took the thread; clicking inside the already-open panel re-claims it.
+      markThreadBrowserReleased(THREAD);
+      panel.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      await vi.waitFor(() => expect(claim).toHaveBeenCalledTimes(2));
+      expect(claim).toHaveBeenLastCalledWith({
+        hostId: "client:mac",
+        threadId: THREAD.threadId,
+        idleMs: 0,
+      });
+    } finally {
       screen.unmount();
     }
   });

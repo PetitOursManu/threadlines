@@ -1,9 +1,12 @@
 import {
   ArchiveIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
+  HeartIcon,
   LoaderIcon,
   PlusIcon,
   RefreshCwIcon,
+  StarIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -17,23 +20,22 @@ import {
   BrowserSearchEngine,
   defaultInstanceIdForDriver,
   type DesktopUpdateChannel,
+  type EnvironmentId,
+  type OrchestrationEstimateThreadStorageResult,
+  type OrchestrationMeasureDeletedThreadRecoveryResult,
   ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-  THEME_GLASS_LEVEL_DEFAULT,
+  type ThreadId,
   type UsageWindowDays,
 } from "@threadlines/contracts";
 import { scopeThreadRef } from "@threadlines/client-runtime";
-import { themeGlassLevel } from "@threadlines/shared/themeGlassLevel";
-import {
-  agentInvitesChoice,
-  agentThreadsMode,
-  agentThreadsShareWorktrees,
-} from "@threadlines/shared/serverSettings";
+import { findWorktreeBlockingThreads } from "@threadlines/shared/worktreeUsage";
 import {
   FOLLOW_UP_DELIVERY_LABELS,
   OPEN_LINKS_IN_LABELS,
   placeById,
+  type PlaceId,
   TIMESTAMP_FORMAT_LABELS,
 } from "@threadlines/shared/appPlaces";
 import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
@@ -41,8 +43,6 @@ import {
   PROVIDER_ACCOUNT_DRIVER_KINDS,
   supportsProviderAccounts,
 } from "@threadlines/shared/providerAccounts";
-import * as Duration from "effect/Duration";
-import * as Equal from "effect/Equal";
 import { placeIdFromArrivalHash } from "../../appPlaceLinks";
 import { APP_VERSION } from "../../branding";
 import { getDesktopUpdateButtonTooltip } from "../../components/desktopUpdate.logic";
@@ -58,14 +58,10 @@ import {
   useSystemPair,
   useThemeChoice,
 } from "../../theme/themeStore";
-import { PushAlertsSettingsSection } from "../../pushAlerts/PushAlertsSettings";
-import { NativeAlertsSettingsSlot } from "../../native/nativeComponents";
-import { IS_NATIVE_SHELL } from "../../native/platform";
 import { updateSettingsAndPersist, useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readEnvironmentApi } from "../../environmentApi";
 import { setDesktopUpdateStateQueryData } from "../../lib/desktopUpdateReactQuery";
-import { openExternalUrl } from "../../lib/externalLinks";
 import {
   deriveUsageWindow,
   usageSummaryQueryOptions,
@@ -82,8 +78,14 @@ import {
   selectProjectsAcrossEnvironments,
   selectSidebarThreadSummaryByRef,
   selectSidebarThreadsAcrossEnvironments,
+  selectThreadsForEnvironment,
   useStore,
 } from "../../store";
+import {
+  gitRemoveWorktreeMutationOptions,
+  invalidateGitQueries,
+  runGitMutation,
+} from "../../lib/gitReactQuery";
 import {
   refreshArchivedThreadsForEnvironment,
   useArchivedThreadSnapshots,
@@ -98,6 +100,18 @@ import {
 import { Button } from "../ui/button";
 import { openReportProblemDialog } from "../ReportProblemDialog";
 import { openWhatsNewDialog } from "../WhatsNewDialog";
+import {
+  recordGitHubStarEvent,
+  THREADLINES_GITHUB_URL,
+  THREADLINES_SPONSOR_URL,
+  useEnsureGitHubStarStatus,
+  useGitHubStarSurfaceState,
+} from "../../lib/githubStar";
+import {
+  formatStarLoginTooltip,
+  STAR_BUTTON_LABEL,
+  starRepositoryWithFeedback,
+} from "../../lib/githubStarActions";
 import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -140,6 +154,7 @@ import {
   ShownPlace,
   type SettingsRowPlaceId,
 } from "./settingsPlaceAvailability";
+import { ArchivedBulkDeleteDialog } from "./ArchivedBulkDeleteDialog";
 import {
   type ArchivedThreadItem,
   type ArchivedThreadProject,
@@ -157,6 +172,7 @@ import {
   type SuggestionDriverKind,
 } from "./ProviderSuggestionsSection";
 import { addAccountMenuLabel, isThreadlinesAccountFolder } from "./providerAccounts.logic";
+import { CLAUDE_CONFIGURATION_PLACES } from "./ProviderClaudeSection";
 import { formatProviderInstanceName } from "../../providerInstances";
 import { isRetiredProviderDriver } from "../../retiredProviders";
 import { getDriverOption } from "./providerDriverMeta";
@@ -179,16 +195,18 @@ import { usePrimaryEnvironmentDescriptor } from "../../environments/primary/cont
 import {
   ARCHIVED_THREAD_DELETE_AGE_OPTIONS,
   type ArchivedThreadDeleteAgeDays,
-  buildArchivedThreadBulkDeleteConfirmationMessage,
+  aggregateArchivedStorageEstimates,
   buildProviderInstanceUpdatePatch,
   buildRestoreDefaultsConfirmationMessage,
   compareArchivedThreadsNewestFirst,
   deriveRetiredProviderSettingsRows,
+  formatArchivedBulkDeleteRecoverySummary,
+  formatArchivedDeleteRowStatus,
   formatArchivedThreadDeleteAgeLabel,
   formatAutoArchiveCandidateSummary,
   formatAutoArchiveDaysLabel,
-  formatDiagnosticsDescription,
   formatThreadCount,
+  isArchiveChangedRefusalError,
   isArchivedThreadOlderThan,
   parseArchivedThreadDeleteAgeDays,
   parseAutoArchiveDays,
@@ -204,9 +222,9 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
-import { useServerObservability, useServerProviders } from "../../rpc/serverState";
+import { useServerProviders } from "../../rpc/serverState";
 import { newCommandId } from "../../lib/utils";
-import { roomsEnabledFor } from "../../hooks/useRoomsEnabled";
+import { settingsRestoreEntriesForPage } from "./settingsRestoreRegistry";
 
 const INACTIVE_THREAD_ARCHIVE_COMMAND_DELAY_MS = 25;
 const ARCHIVED_THREAD_DELETE_COMMAND_DELAY_MS = 25;
@@ -423,304 +441,42 @@ export function UpdateTrackRow() {
   );
 }
 
-export function useSettingsRestore(onRestored?: () => void) {
+/**
+ * Restore defaults for one page: only the settings whose home is on it
+ * (settingsRestoreRegistry.ts).
+ */
+export function useSettingsRestore(pageId: PlaceId, onRestored?: () => void) {
   const themeChoice = useThemeChoice();
   const systemPair = useSystemPair();
-  // Plain System, with no light and dark themes of the user's for it.
   const themeIsDefault =
     themeChoice.kind === "builtin" && themeChoice.id === "system" && systemPair === null;
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
-  const glassLevel = themeGlassLevel(settings);
-
-  const isGitWritingModelDirty = !Equal.equals(
-    settings.textGenerationModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection ?? null,
-  );
-  const isGitWritingBackupModelDirty = !Equal.equals(
-    settings.textGenerationBackupModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.textGenerationBackupModelSelection ?? null,
-  );
-  const writingStyle = settings.sourceControlWritingStyle;
-  const defaultWritingStyle = DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle;
-  const isSourceControlWritingStyleDirty =
-    writingStyle.mode !== defaultWritingStyle.mode ||
-    writingStyle.customInstructions !== defaultWritingStyle.customInstructions ||
-    writingStyle.followPrTemplates !== defaultWritingStyle.followPrTemplates;
-  const isSourceControlWriterModelDirty = !Equal.equals(
-    settings.sourceControlWriterModelSelection ?? null,
-    DEFAULT_UNIFIED_SETTINGS.sourceControlWriterModelSelection ?? null,
-  );
+  const entries = useMemo(() => settingsRestoreEntriesForPage(pageId), [pageId]);
 
   const changedSettingLabels = useMemo(
-    () => [
-      ...(!themeIsDefault ? ["Theme"] : []),
-      ...(glassLevel !== THEME_GLASS_LEVEL_DEFAULT ? ["Glass"] : []),
-      ...(settings.themeMotion !== DEFAULT_UNIFIED_SETTINGS.themeMotion ? ["Motion"] : []),
-      ...(settings.themeSameEverywhere !== DEFAULT_UNIFIED_SETTINGS.themeSameEverywhere
-        ? ["Same theme on all my devices"]
-        : []),
-      ...(settings.timestampFormat !== DEFAULT_UNIFIED_SETTINGS.timestampFormat
-        ? ["Time format"]
-        : []),
-      ...(settings.sidebarThreadPreviewCount !== DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount
-        ? ["Visible threads"]
-        : []),
-      ...(settings.diffWordWrap !== DEFAULT_UNIFIED_SETTINGS.diffWordWrap
-        ? ["Wrap diff lines"]
-        : []),
-      ...(settings.diffIgnoreWhitespace !== DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace
-        ? ["Diff whitespace changes"]
-        : []),
-      ...(settings.diffChangesOnly !== DEFAULT_UNIFIED_SETTINGS.diffChangesOnly
-        ? ["Diff changes-only view"]
-        : []),
-      ...(settings.chatChangedFilesDefaultExpanded !==
-      DEFAULT_UNIFIED_SETTINGS.chatChangedFilesDefaultExpanded
-        ? ["Changed files in chat"]
-        : []),
-      ...(settings.alertSound !== DEFAULT_UNIFIED_SETTINGS.alertSound ? ["Play a sound"] : []),
-      ...(settings.autoOpenAgentsPanel !== DEFAULT_UNIFIED_SETTINGS.autoOpenAgentsPanel
-        ? ["Agents panel"]
-        : []),
-      ...(settings.autoArchiveInactiveThreadsDays !==
-      DEFAULT_UNIFIED_SETTINGS.autoArchiveInactiveThreadsDays
-        ? ["Auto-archive inactive threads"]
-        : []),
-      ...(settings.enableAssistantStreaming !== DEFAULT_UNIFIED_SETTINGS.enableAssistantStreaming
-        ? ["Stream replies"]
-        : []),
-      ...(settings.preventSleepDuringActiveTurns !==
-      DEFAULT_UNIFIED_SETTINGS.preventSleepDuringActiveTurns
-        ? ["Keep awake during turns"]
-        : []),
-      ...(settings.usageAnalyticsEnabled !== DEFAULT_UNIFIED_SETTINGS.usageAnalyticsEnabled
-        ? ["Usage analytics"]
-        : []),
-      ...(Duration.toMillis(settings.automaticGitFetchInterval) !==
-      Duration.toMillis(DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval)
-        ? ["Automatic Git fetch interval"]
-        : []),
-      ...(settings.sourceControlPanelDefaultOpen !==
-      DEFAULT_UNIFIED_SETTINGS.sourceControlPanelDefaultOpen
-        ? ["Source control panel default"]
-        : []),
-      ...(settings.defaultThreadEnvMode !== DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode
-        ? ["Start in"]
-        : []),
-      ...(settings.newWorktreeBase.from !== DEFAULT_UNIFIED_SETTINGS.newWorktreeBase.from
-        ? ["New worktrees from"]
-        : []),
-      ...(settings.addProjectBaseDirectory !== DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory
-        ? ["Add project base directory"]
-        : []),
-      ...(settings.confirmThreadArchive !== DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive
-        ? ["Confirm archive"]
-        : []),
-      ...(settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete
-        ? ["Confirm delete"]
-        : []),
-      ...(settings.wrapUpIdleThreads !== DEFAULT_UNIFIED_SETTINGS.wrapUpIdleThreads
-        ? ["Wrap up idle threads"]
-        : []),
-      ...(settings.generalChatsPlacement !== DEFAULT_UNIFIED_SETTINGS.generalChatsPlacement
-        ? [placeById("threads.generalChats").title]
-        : []),
-      ...(settings.wrapUpThreadsOnPullRequestSettled !==
-      DEFAULT_UNIFIED_SETTINGS.wrapUpThreadsOnPullRequestSettled
-        ? ["Wrap up merged threads"]
-        : []),
-      ...(settings.newThreadModelSelection !== null ? ["New thread agent"] : []),
-      ...(settings.newThreadRoomAgents.length > 0 ? ["New thread room"] : []),
-      ...(settings.newThreadInteractionMode !== DEFAULT_UNIFIED_SETTINGS.newThreadInteractionMode
-        ? ["Build or Plan"]
-        : []),
-      ...(settings.newThreadRuntimeMode !== DEFAULT_UNIFIED_SETTINGS.newThreadRuntimeMode
-        ? ["New thread access"]
-        : []),
-      ...(settings.openLinksIn !== DEFAULT_UNIFIED_SETTINGS.openLinksIn ? ["Open links in"] : []),
-      ...(settings.browserNewTabSize !== null ? ["Browser page size"] : []),
-      ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine
-        ? ["Browser search engine"]
-        : []),
-      ...(settings.terminalFontSize !== DEFAULT_UNIFIED_SETTINGS.terminalFontSize
-        ? ["Terminal text size"]
-        : []),
-      ...(settings.terminalScreenReaderMode !== DEFAULT_UNIFIED_SETTINGS.terminalScreenReaderMode
-        ? ["Terminal screen reader support"]
-        : []),
-      ...(settings.agentBrowserSitePolicy !== DEFAULT_UNIFIED_SETTINGS.agentBrowserSitePolicy
-        ? ["Sites agents can visit"]
-        : []),
-      ...(!roomsEnabledFor(settings) ? [placeById("threads.enableRooms").title] : []),
-      ...(settings.enableAgentPages === false ? [placeById("threads.agentPages").title] : []),
-      ...(settings.enableClaudeArtifacts === true ? ["Claude artifacts"] : []),
-      ...(settings.claudeWorkflowSize !== DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize
-        ? ["Claude workflow size"]
-        : []),
-      ...(settings.claudeSuggestions !== DEFAULT_UNIFIED_SETTINGS.claudeSuggestions
-        ? [placeById("providers.claudeSuggestions").title]
-        : []),
-      ...(settings.codexSuggestions !== DEFAULT_UNIFIED_SETTINGS.codexSuggestions
-        ? [placeById("providers.codexSuggestions").title]
-        : []),
-      ...(settings.antigravitySuggestions !== DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions
-        ? [placeById("providers.antigravitySuggestions").title]
-        : []),
-      ...(settings.continueAfterUsageLimits !== DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits
-        ? ["Continue after usage limits"]
-        : []),
-      ...(settings.continueAfterRestart !== DEFAULT_UNIFIED_SETTINGS.continueAfterRestart
-        ? [placeById("threads.continueAfterRestart").title]
-        : []),
-      ...(settings.enableCommandRequests === false
-        ? [placeById("threads.commandRequests").title]
-        : []),
-      ...(settings.startAgentsWhileTyping === false
-        ? [placeById("threads.startWhileTyping").title]
-        : []),
-      ...(agentInvitesChoice(settings) !== "ask" ? [placeById("threads.agentInvites").title] : []),
-      ...(agentThreadsMode(settings) !== "ask" ? [placeById("threads.agentThreads").title] : []),
-      ...(agentThreadsShareWorktrees(settings)
-        ? [placeById("threads.agentThreadsShareWorktrees").title]
-        : []),
-      ...(settings.wrapUpChildThreadsOnFinish !==
-      DEFAULT_UNIFIED_SETTINGS.wrapUpChildThreadsOnFinish
-        ? ["Wrap up finished child threads"]
-        : []),
-      ...(isGitWritingModelDirty ? ["Writing model"] : []),
-      ...(isGitWritingBackupModelDirty ? ["Backup writing model"] : []),
-      ...(isSourceControlWritingStyleDirty ? ["Source control writing style"] : []),
-      ...(isSourceControlWriterModelDirty ? ["Source control writer model"] : []),
-    ],
-    [
-      isGitWritingBackupModelDirty,
-      isGitWritingModelDirty,
-      isSourceControlWriterModelDirty,
-      isSourceControlWritingStyleDirty,
-      settings.alertSound,
-      settings.autoArchiveInactiveThreadsDays,
-      settings.autoOpenAgentsPanel,
-      settings.chatChangedFilesDefaultExpanded,
-      settings.confirmThreadArchive,
-      settings.confirmThreadDelete,
-      settings.wrapUpIdleThreads,
-      settings.generalChatsPlacement,
-      settings.wrapUpThreadsOnPullRequestSettled,
-      settings.newThreadModelSelection,
-      settings.newThreadRoomAgents,
-      settings.newThreadInteractionMode,
-      settings.newThreadRuntimeMode,
-      settings.enableRooms,
-      settings.enableAgentPages,
-      settings.enableClaudeArtifacts,
-      settings.claudeWorkflowSize,
-      settings.claudeSuggestions,
-      settings.codexSuggestions,
-      settings.antigravitySuggestions,
-      settings.continueAfterUsageLimits,
-      settings.continueAfterRestart,
-      settings.enableCommandRequests,
-      settings.startAgentsWhileTyping,
-      settings.agentInvites,
-      settings.agentThreads,
-      settings.agentThreadsShareWorktrees,
-      settings.wrapUpChildThreadsOnFinish,
-      settings.addProjectBaseDirectory,
-      settings.openLinksIn,
-      settings.browserNewTabSize,
-      settings.browserSearchEngine,
-      settings.terminalFontSize,
-      settings.terminalScreenReaderMode,
-      settings.agentBrowserSitePolicy,
-      settings.defaultThreadEnvMode,
-      settings.newWorktreeBase.from,
-      settings.diffChangesOnly,
-      settings.diffIgnoreWhitespace,
-      settings.diffWordWrap,
-      settings.automaticGitFetchInterval,
-      settings.enableAssistantStreaming,
-      settings.preventSleepDuringActiveTurns,
-      settings.sourceControlPanelDefaultOpen,
-      settings.usageAnalyticsEnabled,
-      settings.sidebarThreadPreviewCount,
-      glassLevel,
-      settings.themeMotion,
-      settings.themeSameEverywhere,
-      settings.timestampFormat,
-      themeIsDefault,
-    ],
+    () =>
+      entries
+        .filter((entry) => entry.changed({ settings, themeIsDefault }))
+        .map((entry) => entry.label),
+    [entries, settings, themeIsDefault],
   );
 
   const restoreDefaults = useCallback(async () => {
     if (changedSettingLabels.length === 0) return;
     const api = readLocalApi();
     const confirmed = await (api ?? ensureLocalApi()).dialogs.confirm(
-      buildRestoreDefaultsConfirmationMessage({ changedSettingLabels, settings }),
+      buildRestoreDefaultsConfirmationMessage({ changedSettingLabels, settings, pageId }),
     );
     if (!confirmed) return;
 
-    rememberSystemPair(null);
-    chooseTheme({ kind: "builtin", id: "system" });
-    updateSettings({
-      themeGlass: THEME_GLASS_LEVEL_DEFAULT,
-      themeMotion: DEFAULT_UNIFIED_SETTINGS.themeMotion,
-      themeSameEverywhere: DEFAULT_UNIFIED_SETTINGS.themeSameEverywhere,
-      timestampFormat: DEFAULT_UNIFIED_SETTINGS.timestampFormat,
-      diffChangesOnly: DEFAULT_UNIFIED_SETTINGS.diffChangesOnly,
-      diffWordWrap: DEFAULT_UNIFIED_SETTINGS.diffWordWrap,
-      diffIgnoreWhitespace: DEFAULT_UNIFIED_SETTINGS.diffIgnoreWhitespace,
-      chatChangedFilesDefaultExpanded: DEFAULT_UNIFIED_SETTINGS.chatChangedFilesDefaultExpanded,
-      alertSound: DEFAULT_UNIFIED_SETTINGS.alertSound,
-      autoOpenAgentsPanel: DEFAULT_UNIFIED_SETTINGS.autoOpenAgentsPanel,
-      sidebarThreadPreviewCount: DEFAULT_UNIFIED_SETTINGS.sidebarThreadPreviewCount,
-      autoArchiveInactiveThreadsDays: DEFAULT_UNIFIED_SETTINGS.autoArchiveInactiveThreadsDays,
-      enableAssistantStreaming: DEFAULT_UNIFIED_SETTINGS.enableAssistantStreaming,
-      preventSleepDuringActiveTurns: DEFAULT_UNIFIED_SETTINGS.preventSleepDuringActiveTurns,
-      usageAnalyticsEnabled: DEFAULT_UNIFIED_SETTINGS.usageAnalyticsEnabled,
-      automaticGitFetchInterval: DEFAULT_UNIFIED_SETTINGS.automaticGitFetchInterval,
-      sourceControlPanelDefaultOpen: DEFAULT_UNIFIED_SETTINGS.sourceControlPanelDefaultOpen,
-      defaultThreadEnvMode: DEFAULT_UNIFIED_SETTINGS.defaultThreadEnvMode,
-      newWorktreeBase: DEFAULT_UNIFIED_SETTINGS.newWorktreeBase,
-      addProjectBaseDirectory: DEFAULT_UNIFIED_SETTINGS.addProjectBaseDirectory,
-      confirmThreadArchive: DEFAULT_UNIFIED_SETTINGS.confirmThreadArchive,
-      confirmThreadDelete: DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete,
-      wrapUpIdleThreads: DEFAULT_UNIFIED_SETTINGS.wrapUpIdleThreads,
-      generalChatsPlacement: DEFAULT_UNIFIED_SETTINGS.generalChatsPlacement,
-      wrapUpThreadsOnPullRequestSettled: DEFAULT_UNIFIED_SETTINGS.wrapUpThreadsOnPullRequestSettled,
-      newThreadModelSelection: DEFAULT_UNIFIED_SETTINGS.newThreadModelSelection,
-      newThreadRoomAgents: DEFAULT_UNIFIED_SETTINGS.newThreadRoomAgents,
-      newThreadInteractionMode: DEFAULT_UNIFIED_SETTINGS.newThreadInteractionMode,
-      newThreadRuntimeMode: DEFAULT_UNIFIED_SETTINGS.newThreadRuntimeMode,
-      openLinksIn: DEFAULT_UNIFIED_SETTINGS.openLinksIn,
-      browserNewTabSize: DEFAULT_UNIFIED_SETTINGS.browserNewTabSize,
-      browserSearchEngine: DEFAULT_UNIFIED_SETTINGS.browserSearchEngine,
-      terminalFontSize: DEFAULT_UNIFIED_SETTINGS.terminalFontSize,
-      terminalScreenReaderMode: DEFAULT_UNIFIED_SETTINGS.terminalScreenReaderMode,
-      agentBrowserSitePolicy: DEFAULT_UNIFIED_SETTINGS.agentBrowserSitePolicy,
-      enableRooms: true,
-      enableAgentPages: true,
-      enableClaudeArtifacts: false,
-      claudeWorkflowSize: DEFAULT_UNIFIED_SETTINGS.claudeWorkflowSize,
-      claudeSuggestions: DEFAULT_UNIFIED_SETTINGS.claudeSuggestions,
-      codexSuggestions: DEFAULT_UNIFIED_SETTINGS.codexSuggestions,
-      antigravitySuggestions: DEFAULT_UNIFIED_SETTINGS.antigravitySuggestions,
-      continueAfterUsageLimits: DEFAULT_UNIFIED_SETTINGS.continueAfterUsageLimits,
-      continueAfterRestart: DEFAULT_UNIFIED_SETTINGS.continueAfterRestart,
-      enableCommandRequests: true,
-      startAgentsWhileTyping: true,
-      agentInvites: "ask",
-      agentThreads: "ask",
-      agentThreadsShareWorktrees: false,
-      wrapUpChildThreadsOnFinish: DEFAULT_UNIFIED_SETTINGS.wrapUpChildThreadsOnFinish,
-      textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
-      textGenerationBackupModelSelection:
-        DEFAULT_UNIFIED_SETTINGS.textGenerationBackupModelSelection,
-      sourceControlWritingStyle: DEFAULT_UNIFIED_SETTINGS.sourceControlWritingStyle,
-      sourceControlWriterModelSelection: DEFAULT_UNIFIED_SETTINGS.sourceControlWriterModelSelection,
-    });
+    if (entries.some((entry) => entry.resetsThemeChoice)) {
+      rememberSystemPair(null);
+      chooseTheme({ kind: "builtin", id: "system" });
+    }
+    updateSettings(Object.assign({}, ...entries.map((entry) => entry.patch)));
     onRestored?.();
-  }, [changedSettingLabels, onRestored, settings, updateSettings]);
+  }, [changedSettingLabels, entries, onRestored, settings, updateSettings]);
 
   return {
     changedSettingLabels,
@@ -1443,27 +1199,6 @@ export function AddProjectStartsInRow() {
   );
 }
 
-export function DiagnosticsRow() {
-  const observability = useServerObservability();
-  return (
-    <SettingsRow
-      place="general.diagnostics"
-      description={formatDiagnosticsDescription({
-        localTracingEnabled: observability?.localTracingEnabled ?? false,
-        otlpTracesEnabled: observability?.otlpTracesEnabled ?? false,
-        otlpTracesUrl: observability?.otlpTracesUrl,
-        otlpMetricsEnabled: observability?.otlpMetricsEnabled ?? false,
-        otlpMetricsUrl: observability?.otlpMetricsUrl,
-      })}
-      control={
-        <Button render={<Link to="/settings/diagnostics" />} size="xs" variant="outline">
-          View diagnostics
-        </Button>
-      }
-    />
-  );
-}
-
 /** Opens the "Report a problem" form. */
 export function ReportProblemRow() {
   return (
@@ -1478,21 +1213,159 @@ export function ReportProblemRow() {
   );
 }
 
+/** Links to Threadlines on GitHub to star (in one click when signed in) or sponsor. */
+export function GitHubRepositoryRow() {
+  const { starred, sponsoring, isOwner, login, environmentId } = useGitHubStarSurfaceState();
+  const [starring, setStarring] = useState(false);
+
+  useEnsureGitHubStarStatus({ enabled: isOwner, environmentId });
+
+  const canStarInPlace = !starred && isOwner && login !== null;
+
+  const handleStarClick = async () => {
+    if (!login || starring) return;
+    setStarring(true);
+    try {
+      await starRepositoryWithFeedback({ login, environmentId, placement: "settings" });
+    } finally {
+      setStarring(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      place="general.github"
+      control={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {sponsoring ? (
+            <Button
+              render={
+                <a href={THREADLINES_SPONSOR_URL} target="_blank" rel="noopener noreferrer" />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              tooltip="Thank you for sponsoring Threadlines"
+            >
+              <HeartIcon aria-hidden="true" className="size-3 mx-0! fill-current" />
+              Sponsoring
+            </Button>
+          ) : (
+            <Button
+              render={
+                <a
+                  href={THREADLINES_SPONSOR_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        { kind: "link_clicked", placement: "settings", target: "sponsor" },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              Sponsor
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
+          {starred ? (
+            <Button
+              render={<a href={THREADLINES_GITHUB_URL} target="_blank" rel="noopener noreferrer" />}
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              View on GitHub
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          ) : canStarInPlace ? (
+            <Button
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+              disabled={starring}
+              tooltip={formatStarLoginTooltip(login)}
+              onClick={() => void handleStarClick()}
+            >
+              <StarIcon aria-hidden="true" className="size-3 mx-0!" />
+              {starring ? "Starring…" : STAR_BUTTON_LABEL}
+            </Button>
+          ) : (
+            <Button
+              render={
+                <a
+                  href={THREADLINES_GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    void recordGitHubStarEvent(
+                      {
+                        kind: "link_clicked",
+                        placement: "settings",
+                        target: "star",
+                        fallback: false,
+                      },
+                      environmentId,
+                    );
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      void recordGitHubStarEvent(
+                        {
+                          kind: "link_clicked",
+                          placement: "settings",
+                          target: "star",
+                          fallback: false,
+                        },
+                        environmentId,
+                      );
+                    }
+                  }}
+                />
+              }
+              size="xs"
+              variant="outline"
+              className="gap-1.5"
+            >
+              {STAR_BUTTON_LABEL}
+              <ExternalLinkIcon aria-hidden="true" className="size-3 mx-0!" />
+            </Button>
+          )}
+        </div>
+      }
+    />
+  );
+}
+
 export function PhoneSettingsRow() {
   return (
     <SettingsRow
       place="general.phoneSettings"
       description={
-        'Appearance, chat and thread-closing preferences are stored in this browser. Settings under "This Computer", and the Threads page\'s new-thread, Rooms and writing settings, apply to your paired computer.'
+        'Appearance, alerts, chat and thread-closing preferences are stored in this browser. Settings under "This computer", the Threads page\'s new-thread, keeping-going and writing settings, and the Agent abilities page apply to your paired computer.'
       }
     />
   );
 }
 
 /**
- * Settings › General: alerts, chat and diff display, the terminal, dictation,
- * this computer, privacy and version. Themes live on the Appearance page, how
- * threads start and end on the Threads page. On a phone, settings stored with the paired computer sit under
+ * Settings › General: chat and diff display, the terminal, dictation, this
+ * computer, privacy and version. Themes live on the Appearance page, alerts
+ * on Alerts, the built-in browser on Browser, how threads start and end on
+ * the Threads page. On a phone, settings stored with the paired computer sit under
  * "This Computer"; the rest are stored in the phone's browser. Rows a surface
  * doesn't draw are left out through `ShownPlace`, which the settings search
  * asks too.
@@ -1503,7 +1376,6 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
     <SettingsSurfaceContext.Provider value={surface}>
       <SettingsPageContainer>
         <SettingsPageHeader section="/settings/general" />
-        {IS_NATIVE_SHELL ? <NativeAlertsSettingsSlot /> : <PushAlertsSettingsSection />}
         <SettingsSection place="general.chatAndDiffs">
           {/* On a phone this one is the paired computer's: it sits under This Computer. */}
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}
@@ -1537,24 +1409,6 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <AddProjectStartsInRow />
           </ShownPlace>
           {isPhoneSurface ? <UsageAnalyticsRow /> : null}
-          <ShownPlace place="general.openLinksIn">
-            <OpenLinksRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserPageSize">
-            <BrowserPageSizeRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserSearchEngine">
-            <BrowserSearchEngineRow />
-          </ShownPlace>
-          <ShownPlace place="general.sitesAgentsCanVisit">
-            <AgentBrowserSitesRow />
-          </ShownPlace>
-          <ShownPlace place="general.browserSignIns">
-            <BrowserSignInsRow />
-          </ShownPlace>
-          <ShownPlace place="general.clearBrowserData">
-            <ClearBrowserDataRow />
-          </ShownPlace>
         </SettingsSection>
 
         {/* A phone has no privacy rows here, so the section is only "About". */}
@@ -1564,10 +1418,8 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
             <UpdateTrackRow />
           </ShownPlace>
           {!isPhoneSurface ? <UsageAnalyticsRow /> : null}
-          <ShownPlace place="general.diagnostics">
-            <DiagnosticsRow />
-          </ShownPlace>
           <ReportProblemRow />
+          <GitHubRepositoryRow />
           <ShownPlace place="general.phoneSettings">
             <PhoneSettingsRow />
           </ShownPlace>
@@ -1983,17 +1835,19 @@ export function ProviderSettingsPanel({
   const arrivalSuggestionDriver =
     arrivalPlace !== null && arrivalPlace in SUGGESTION_PLACE_DRIVER
       ? SUGGESTION_PLACE_DRIVER[arrivalPlace as keyof typeof SUGGESTION_PLACE_DRIVER]
-      : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
-        ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
-            const anchorId = suggestionAnchorByDriver.get(driver);
-            const anchorRow = rows.find((row) => row.instanceId === anchorId);
-            return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
-          }) ??
-          (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
-            suggestionAnchorByDriver.has(driver),
-          ) ??
-          null)
-        : null;
+      : arrivalPlace !== null && CLAUDE_CONFIGURATION_PLACES.has(arrivalPlace)
+        ? "claudeAgent"
+        : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
+          ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
+              const anchorId = suggestionAnchorByDriver.get(driver);
+              const anchorRow = rows.find((row) => row.instanceId === anchorId);
+              return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
+            }) ??
+            (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
+              suggestionAnchorByDriver.has(driver),
+            ) ??
+            null)
+          : null;
   const arrivalAnchorId =
     arrivalSuggestionDriver !== null
       ? suggestionAnchorByDriver.get(arrivalSuggestionDriver)
@@ -2468,15 +2322,47 @@ function AutoArchiveCandidatePreview({
 }
 
 export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: boolean }) {
+  const queryClient = useQueryClient();
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const sidebarThreads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
   const { unarchiveThread, deleteThread, confirmAndDeleteThread } = useThreadActions();
+  const usageEnvironmentTargets = useUsageEnvironmentTargets();
+  const environmentNameById = useMemo(
+    () => new Map(usageEnvironmentTargets.map((target) => [target.environmentId, target.label])),
+    [usageEnvironmentTargets],
+  );
   const [isArchivingInactiveThreads, setIsArchivingInactiveThreads] = useState(false);
   const [isDeletingArchivedThreads, setIsDeletingArchivedThreads] = useState(false);
   const [archivedThreadDeleteAgeDays, setArchivedThreadDeleteAgeDays] =
     useState<ArchivedThreadDeleteAgeDays>(DEFAULT_ARCHIVED_THREAD_DELETE_AGE_DAYS);
+  const [rowStorageEstimateState, setRowStorageEstimateState] = useState<{
+    readonly selectionKey: string;
+    readonly byEnvironment: ReadonlyMap<
+      EnvironmentId,
+      OrchestrationEstimateThreadStorageResult | null
+    >;
+  } | null>(null);
+  const [isEstimatingRowStorage, setIsEstimatingRowStorage] = useState(false);
+  const [bulkDeleteDialog, setBulkDeleteDialog] = useState<{
+    readonly sessionId: number;
+    readonly days: ArchivedThreadDeleteAgeDays;
+    readonly threads: ReadonlyArray<ArchivedThreadItem>;
+    readonly groups: ReadonlyArray<{
+      readonly projectKey: string;
+      readonly projectName: string | null;
+      readonly count: number;
+    }>;
+    readonly environmentIds: ReadonlyArray<EnvironmentId>;
+    readonly estimatesByEnvironment: ReadonlyMap<
+      EnvironmentId,
+      OrchestrationEstimateThreadStorageResult | null
+    >;
+    readonly isEstimatingBase: boolean;
+    readonly isMeasuringWorktrees: boolean;
+  } | null>(null);
+  const bulkDeleteDialogSessionCounterRef = useRef(0);
   const environmentIds = useMemo(
     () => [...new Set(projects.map((project) => project.environmentId))],
     [projects],
@@ -2546,10 +2432,14 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
         nowMs,
       }),
     );
-    const groupsByProjectKey = new Map<string, { projectName: string; count: number }>();
+    const groupsByProjectKey = new Map<
+      string,
+      { projectKey: string; projectName: string; count: number }
+    >();
     for (const thread of threads) {
       const group = groupsByProjectKey.get(thread.project.key);
       groupsByProjectKey.set(thread.project.key, {
+        projectKey: thread.project.key,
         projectName: thread.project.name,
         count: (group?.count ?? 0) + 1,
       });
@@ -2557,6 +2447,189 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
 
     return { groups: [...groupsByProjectKey.values()], threads };
   }, [archivedThreads, archivedThreadDeleteAgeDays]);
+
+  const archivedDeleteSelectionByEnvironment = useMemo(() => {
+    const grouped = new Map<EnvironmentId, Array<ThreadId>>();
+    for (const thread of archivedDeleteSelection.threads) {
+      const list = grouped.get(thread.environmentId) ?? [];
+      list.push(thread.id);
+      grouped.set(thread.environmentId, list);
+    }
+    return grouped;
+  }, [archivedDeleteSelection.threads]);
+
+  const archivedDeleteSelectionKey = useMemo(
+    () =>
+      archivedDeleteSelection.threads
+        .map((thread) => `${thread.environmentId}:${thread.id}`)
+        .toSorted()
+        .join(","),
+    [archivedDeleteSelection.threads],
+  );
+
+  const isBulkDeleteFrozen = bulkDeleteDialog !== null || isDeletingArchivedThreads;
+
+  useEffect(() => {
+    if (isBulkDeleteFrozen) {
+      return;
+    }
+    if (archivedDeleteSelection.threads.length === 0) {
+      setRowStorageEstimateState(null);
+      setIsEstimatingRowStorage(false);
+      return;
+    }
+    if (rowStorageEstimateState?.selectionKey === archivedDeleteSelectionKey) {
+      return;
+    }
+
+    let cancelled = false;
+    setIsEstimatingRowStorage(true);
+
+    const entries = [...archivedDeleteSelectionByEnvironment.entries()];
+    void Promise.all(
+      entries.map(async ([environmentId, threadIds]) => {
+        const api = readEnvironmentApi(environmentId);
+        if (!api?.orchestration.estimateThreadStorage) {
+          return [environmentId, null] as const;
+        }
+        try {
+          const result = await api.orchestration.estimateThreadStorage({
+            threadIds,
+            includeWorktrees: false,
+          });
+          return [environmentId, result] as const;
+        } catch {
+          return [environmentId, null] as const;
+        }
+      }),
+    ).then((resolved) => {
+      if (cancelled) return;
+      setRowStorageEstimateState({
+        selectionKey: archivedDeleteSelectionKey,
+        byEnvironment: new Map(resolved),
+      });
+      setIsEstimatingRowStorage(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    archivedDeleteSelection.threads.length,
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
+    isBulkDeleteFrozen,
+    rowStorageEstimateState?.selectionKey,
+  ]);
+
+  const aggregatedRowStorageEstimate = useMemo(() => {
+    if (
+      rowStorageEstimateState === null ||
+      rowStorageEstimateState.selectionKey !== archivedDeleteSelectionKey
+    ) {
+      return null;
+    }
+    const environments = [...archivedDeleteSelectionByEnvironment.keys()].map((environmentId) => ({
+      environmentId,
+      environmentName: environmentNameById.get(environmentId) ?? null,
+      estimate: rowStorageEstimateState.byEnvironment.get(environmentId) ?? null,
+    }));
+    return aggregateArchivedStorageEstimates({ environments });
+  }, [
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
+    environmentNameById,
+    rowStorageEstimateState,
+  ]);
+
+  const bulkDeleteDialogSessionId = bulkDeleteDialog?.sessionId ?? null;
+
+  useEffect(() => {
+    if (bulkDeleteDialogSessionId === null) {
+      return;
+    }
+    const snapshot = bulkDeleteDialog;
+    if (!snapshot) {
+      return;
+    }
+
+    const threadIdsByEnv = new Map<EnvironmentId, Array<ThreadId>>();
+    for (const thread of snapshot.threads) {
+      const list = threadIdsByEnv.get(thread.environmentId) ?? [];
+      list.push(thread.id);
+      threadIdsByEnv.set(thread.environmentId, list);
+    }
+
+    const environmentsToMeasure = snapshot.environmentIds.filter((environmentId) => {
+      if (snapshot.isEstimatingBase) return true;
+      const existing = snapshot.estimatesByEnvironment.get(environmentId);
+      return (
+        existing !== null &&
+        existing !== undefined &&
+        existing.orphanedWorktrees.some((wt) => wt.bytes === null)
+      );
+    });
+
+    if (environmentsToMeasure.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.all(
+      environmentsToMeasure.map(async (environmentId) => {
+        const api = readEnvironmentApi(environmentId);
+        const threadIds = threadIdsByEnv.get(environmentId) ?? [];
+        if (!api?.orchestration.estimateThreadStorage || threadIds.length === 0) {
+          return [environmentId, null] as const;
+        }
+        try {
+          const result = await api.orchestration.estimateThreadStorage({
+            threadIds,
+            includeWorktrees: true,
+          });
+          return [environmentId, result] as const;
+        } catch {
+          return [
+            environmentId,
+            snapshot.estimatesByEnvironment.get(environmentId) ?? null,
+          ] as const;
+        }
+      }),
+    ).then((measured) => {
+      if (cancelled) return;
+      setBulkDeleteDialog((current) => {
+        if (!current || current.sessionId !== bulkDeleteDialogSessionId) {
+          return current;
+        }
+        const nextMap = new Map(current.estimatesByEnvironment);
+        for (const [environmentId, result] of measured) {
+          nextMap.set(environmentId, result);
+        }
+        return {
+          ...current,
+          estimatesByEnvironment: nextMap,
+          isEstimatingBase: false,
+          isMeasuringWorktrees: false,
+        };
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // Trigger once per dialog open session; snapshot fields are frozen at open time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bulkDeleteDialogSessionId]);
+
+  const aggregatedDialogEstimate = useMemo(() => {
+    if (!bulkDeleteDialog) return null;
+    const environments = bulkDeleteDialog.environmentIds.map((environmentId) => ({
+      environmentId,
+      environmentName: environmentNameById.get(environmentId) ?? null,
+      estimate: bulkDeleteDialog.estimatesByEnvironment.get(environmentId) ?? null,
+    }));
+    return aggregateArchivedStorageEstimates({ environments });
+  }, [bulkDeleteDialog, environmentNameById]);
 
   const handleAutoArchiveDaysChange = useCallback(
     async (value: string) => {
@@ -2700,83 +2773,289 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
     }
   }, []);
 
-  const deleteArchivedThreadsByAge = useCallback(async () => {
+  const openBulkDeleteDialog = useCallback(() => {
     const threads = archivedDeleteSelection.threads;
     if (threads.length === 0 || isDeletingArchivedThreads) {
       return;
     }
-
-    const confirmed = await ensureLocalApi().dialogs.confirm(
-      buildArchivedThreadBulkDeleteConfirmationMessage({
-        days: archivedThreadDeleteAgeDays,
-        groups: archivedDeleteSelection.groups,
-      }),
-    );
-    if (!confirmed) {
-      return;
-    }
-
-    setIsDeletingArchivedThreads(true);
-    let deletedCount = 0;
-    let failedCount = 0;
-
-    try {
-      for (const thread of threads) {
-        const api = readEnvironmentApi(thread.environmentId);
-        if (!api) {
-          failedCount += 1;
-          continue;
-        }
-
-        try {
-          await deleteThread(scopeThreadRef(thread.environmentId, thread.id));
-          deletedCount += 1;
-        } catch (error) {
-          failedCount += 1;
-          console.warn("Failed to delete archived thread", {
-            threadId: thread.id,
-            environmentId: thread.environmentId,
-            error,
-          });
-        }
-
-        await waitForArchivedThreadDeleteCommandSlot();
-      }
-
-      if (deletedCount > 0) {
-        toastManager.add({
-          type: "success",
-          title:
-            deletedCount === 1
-              ? "Deleted one archived thread"
-              : `Deleted ${deletedCount} archived threads`,
-          description: `Deleted threads archived for ${archivedThreadDeleteAgeDays}+ days.`,
-        });
-        refreshArchivedThreads();
-      }
-
-      if (failedCount > 0) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "warning",
-            title:
-              failedCount === 1
-                ? "One archived thread couldn't be deleted"
-                : `${failedCount} archived threads couldn't be deleted`,
-            description: "Some computers may still be reconnecting.",
-          }),
+    const selectionEnvironmentIds = [...archivedDeleteSelectionByEnvironment.keys()];
+    const hasCurrentRowEstimate =
+      rowStorageEstimateState !== null &&
+      rowStorageEstimateState.selectionKey === archivedDeleteSelectionKey;
+    const initialEstimates = hasCurrentRowEstimate
+      ? new Map(rowStorageEstimateState.byEnvironment)
+      : new Map<EnvironmentId, OrchestrationEstimateThreadStorageResult | null>();
+    const needsWorktreeMeasurement =
+      !hasCurrentRowEstimate ||
+      selectionEnvironmentIds.some((environmentId) => {
+        const entry = initialEstimates.get(environmentId);
+        return (
+          entry !== null &&
+          entry !== undefined &&
+          entry.orphanedWorktrees.some((wt) => wt.bytes === null)
         );
-      }
-    } finally {
-      setIsDeletingArchivedThreads(false);
-    }
+      });
+
+    bulkDeleteDialogSessionCounterRef.current += 1;
+    setBulkDeleteDialog({
+      sessionId: bulkDeleteDialogSessionCounterRef.current,
+      days: archivedThreadDeleteAgeDays,
+      threads,
+      groups: archivedDeleteSelection.groups,
+      environmentIds: selectionEnvironmentIds,
+      estimatesByEnvironment: initialEstimates,
+      isEstimatingBase: !hasCurrentRowEstimate,
+      isMeasuringWorktrees: needsWorktreeMeasurement,
+    });
   }, [
     archivedDeleteSelection,
+    archivedDeleteSelectionByEnvironment,
+    archivedDeleteSelectionKey,
     archivedThreadDeleteAgeDays,
-    deleteThread,
     isDeletingArchivedThreads,
-    refreshArchivedThreads,
+    rowStorageEstimateState,
   ]);
+
+  const executeBulkDeleteArchivedThreads = useCallback(
+    async (options: { readonly deleteOrphanedWorktrees: boolean }) => {
+      const dialogSnapshot = bulkDeleteDialog;
+      if (!dialogSnapshot || isDeletingArchivedThreads) {
+        return;
+      }
+
+      setBulkDeleteDialog(null);
+      setIsDeletingArchivedThreads(true);
+
+      let deletedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      let removedWorktreeCount = 0;
+      let failedWorktreeCount = 0;
+      const succeededThreadIdsByEnv = new Map<EnvironmentId, Set<ThreadId>>();
+      const removedWorktreePathsByEnv = new Map<EnvironmentId, Array<string>>();
+
+      try {
+        for (const thread of dialogSnapshot.threads) {
+          const api = readEnvironmentApi(thread.environmentId);
+          if (!api) {
+            failedCount += 1;
+            continue;
+          }
+          const supportsStorageRpc =
+            dialogSnapshot.estimatesByEnvironment.get(thread.environmentId) !== null &&
+            dialogSnapshot.estimatesByEnvironment.get(thread.environmentId) !== undefined;
+
+          try {
+            await deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
+              orphanedWorktreePolicy: "keep",
+              skipArchiveRefresh: true,
+              ...(supportsStorageRpc && thread.archivedAt !== null
+                ? { expectedArchivedAt: thread.archivedAt }
+                : {}),
+            });
+            deletedCount += 1;
+            const succeeded = succeededThreadIdsByEnv.get(thread.environmentId) ?? new Set();
+            succeeded.add(thread.id);
+            succeededThreadIdsByEnv.set(thread.environmentId, succeeded);
+          } catch (error) {
+            if (isArchiveChangedRefusalError(error)) {
+              skippedCount += 1;
+            } else {
+              failedCount += 1;
+              console.warn("Failed to delete archived thread", {
+                threadId: thread.id,
+                environmentId: thread.environmentId,
+                error,
+              });
+            }
+          }
+
+          await waitForArchivedThreadDeleteCommandSlot();
+        }
+
+        // Remove orphaned worktrees once upfront choice was enabled, only when
+        // every referencing batch thread succeeded and a fresh live + archived
+        // ownership check confirms the folder is still unreferenced.
+        if (options.deleteOrphanedWorktrees) {
+          for (const environmentId of dialogSnapshot.environmentIds) {
+            const estimate = dialogSnapshot.estimatesByEnvironment.get(environmentId);
+            if (!estimate || estimate.orphanedWorktrees.length === 0) continue;
+            const succeededSet = succeededThreadIdsByEnv.get(environmentId);
+            if (!succeededSet || succeededSet.size === 0) continue;
+
+            const eligibleWorktrees = estimate.orphanedWorktrees.filter((wt) =>
+              wt.threadIds.every((id) => succeededSet.has(id)),
+            );
+            if (eligibleWorktrees.length === 0) continue;
+
+            const api = readEnvironmentApi(environmentId);
+            if (!api) {
+              failedWorktreeCount += eligibleWorktrees.length;
+              continue;
+            }
+
+            // Fail closed if archived thread ownership cannot be verified.
+            const freshArchivedSnapshot = await api.orchestration
+              .getArchivedShellSnapshot()
+              .catch(() => null);
+            if (!freshArchivedSnapshot) {
+              failedWorktreeCount += eligibleWorktrees.length;
+              continue;
+            }
+            const latestStoreState = useStore.getState();
+            const liveThreads = selectThreadsForEnvironment(latestStoreState, environmentId);
+            const projectRootById = new Map<string, string>();
+            for (const project of selectProjectsAcrossEnvironments(latestStoreState)) {
+              if (project.environmentId === environmentId) {
+                projectRootById.set(project.id, project.cwd);
+              }
+            }
+            for (const project of freshArchivedSnapshot.projects) {
+              projectRootById.set(project.id, project.workspaceRoot);
+            }
+            const allSurvivingThreads = [
+              ...[...liveThreads, ...freshArchivedSnapshot.threads].map((thread) => ({
+                ...thread,
+                worktreePath: thread.worktreePath ?? projectRootById.get(thread.projectId) ?? null,
+              })),
+              ...[...projectRootById.entries()].map(([projectId, workspaceRoot]) => ({
+                id: `project:${projectId}`,
+                worktreePath: workspaceRoot,
+              })),
+            ];
+
+            let removedAnyInEnv = false;
+            for (const worktree of eligibleWorktrees) {
+              const blocking = findWorktreeBlockingThreads({
+                worktreePath: worktree.worktreePath,
+                threads: allSurvivingThreads,
+              });
+              if (blocking.length > 0) {
+                continue;
+              }
+              try {
+                await runGitMutation(
+                  queryClient,
+                  gitRemoveWorktreeMutationOptions({ environmentId }),
+                  {
+                    cwd: worktree.projectCwd,
+                    path: worktree.worktreePath,
+                    force: true,
+                    onlyIfUnreferenced: true,
+                  },
+                );
+                removedAnyInEnv = true;
+                removedWorktreeCount += 1;
+                const removedList = removedWorktreePathsByEnv.get(environmentId) ?? [];
+                removedList.push(worktree.worktreePath);
+                removedWorktreePathsByEnv.set(environmentId, removedList);
+              } catch (error) {
+                failedWorktreeCount += 1;
+                console.warn("Failed to remove orphaned worktree during bulk archive cleanup", {
+                  environmentId,
+                  worktreePath: worktree.worktreePath,
+                  error,
+                });
+              }
+            }
+
+            if (removedAnyInEnv) {
+              await invalidateGitQueries(queryClient, { environmentId });
+            }
+          }
+        }
+
+        // Verify actual disk and database cleanup outcomes per environment.
+        const recoveries: Array<OrchestrationMeasureDeletedThreadRecoveryResult> = [];
+        let uncoveredEnvironmentCount = 0;
+
+        for (const [environmentId, succeededSet] of succeededThreadIdsByEnv) {
+          const estimate = dialogSnapshot.estimatesByEnvironment.get(environmentId);
+          const api = readEnvironmentApi(environmentId);
+          if (!estimate || !api?.orchestration.measureDeletedThreadRecovery) {
+            uncoveredEnvironmentCount += 1;
+            continue;
+          }
+          try {
+            const recovery = await api.orchestration.measureDeletedThreadRecovery({
+              estimateToken: estimate.estimateToken,
+              deletedThreadIds: [...succeededSet],
+              removedWorktreePaths: removedWorktreePathsByEnv.get(environmentId) ?? [],
+            });
+            recoveries.push(recovery);
+          } catch {
+            uncoveredEnvironmentCount += 1;
+          }
+        }
+
+        if (deletedCount > 0) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "success",
+              title:
+                deletedCount === 1
+                  ? "Deleted one archived thread"
+                  : `Deleted ${deletedCount} archived threads`,
+              description: formatArchivedBulkDeleteRecoverySummary({
+                days: dialogSnapshot.days,
+                recoveries,
+                uncoveredEnvironmentCount,
+                skippedCount,
+                requestedWorktreesRemoved: removedWorktreeCount,
+              }),
+            }),
+          );
+          refreshArchivedThreads();
+        } else if (skippedCount > 0 && failedCount === 0) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "info",
+              title: "No archived threads deleted",
+              description: `Skipped ${formatThreadCount(skippedCount)} that changed before deletion.`,
+            }),
+          );
+          refreshArchivedThreads();
+        }
+
+        if (failedCount > 0 || failedWorktreeCount > 0) {
+          const warningParts: Array<string> = [];
+          if (failedCount > 0) {
+            warningParts.push(
+              failedCount === 1
+                ? "1 archived thread couldn't be deleted"
+                : `${failedCount} archived threads couldn't be deleted`,
+            );
+          }
+          if (failedWorktreeCount > 0) {
+            warningParts.push(
+              failedWorktreeCount === 1
+                ? "1 orphaned worktree couldn't be removed"
+                : `${failedWorktreeCount} orphaned worktrees couldn't be removed`,
+            );
+          }
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: warningParts.join(" and "),
+              description:
+                failedWorktreeCount > 0 && failedCount === 0
+                  ? "Open Worktree Cleanup in Source Control to inspect remaining folders."
+                  : "Some computers may still be reconnecting.",
+            }),
+          );
+        }
+      } finally {
+        setIsDeletingArchivedThreads(false);
+      }
+    },
+    [
+      bulkDeleteDialog,
+      deleteThread,
+      isDeletingArchivedThreads,
+      queryClient,
+      refreshArchivedThreads,
+    ],
+  );
 
   const deleteArchivedThread = useCallback(
     async (thread: ArchivedThreadItem) => {
@@ -2920,7 +3199,12 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
         />
         <SettingsRow
           place="archived.deleteOld"
-          status={`${formatThreadCount(archivedDeleteSelection.threads.length)} archived for ${archivedThreadDeleteAgeDays}+ days.`}
+          status={formatArchivedDeleteRowStatus({
+            threadCount: archivedDeleteSelection.threads.length,
+            days: archivedThreadDeleteAgeDays,
+            isEstimating: isEstimatingRowStorage,
+            estimate: aggregatedRowStorageEstimate,
+          })}
           control={
             <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:justify-end">
               <Select
@@ -2950,7 +3234,7 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
                 size="sm"
                 className="h-7 shrink-0 cursor-pointer gap-1.5 px-2.5"
                 disabled={archivedDeleteSelection.threads.length === 0 || isDeletingArchivedThreads}
-                onClick={() => void deleteArchivedThreadsByAge()}
+                onClick={openBulkDeleteDialog}
               >
                 {isDeletingArchivedThreads ? (
                   <LoaderIcon className="size-3.5 animate-spin" />
@@ -2969,6 +3253,18 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
           }
         />
       </SettingsSection>
+      <ArchivedBulkDeleteDialog
+        open={bulkDeleteDialog !== null}
+        days={bulkDeleteDialog?.days ?? archivedThreadDeleteAgeDays}
+        threadCount={bulkDeleteDialog?.threads.length ?? 0}
+        groups={bulkDeleteDialog?.groups ?? []}
+        estimate={aggregatedDialogEstimate}
+        isEstimating={bulkDeleteDialog?.isEstimatingBase ?? false}
+        isMeasuringWorktrees={bulkDeleteDialog?.isMeasuringWorktrees ?? false}
+        showEnvironmentNames={(bulkDeleteDialog?.environmentIds.length ?? 0) > 1}
+        onCancel={() => setBulkDeleteDialog(null)}
+        onConfirm={(options) => void executeBulkDeleteArchivedThreads(options)}
+      />
       <ArchivedThreadsSection
         threads={archivedThreads}
         isLoading={isLoadingArchive || isWorkspaceLoading}

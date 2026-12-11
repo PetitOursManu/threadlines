@@ -163,13 +163,13 @@ function stringifyUpdaterLogMessage(message: unknown): string {
   }
 }
 
-function redactUpdaterLogMessage(message: unknown): string {
+export function redactUpdaterLogMessage(message: unknown): string {
   return stringifyUpdaterLogMessage(message)
     .replace(
       /\bauthorization\b\s*[:=]\s*["']?token\s+[^"',\s}]+/gi,
       "authorization: token [redacted]",
     )
-    .replace(/\btoken\s+[A-Za-z0-9_]{20,}/gi, "token [redacted]")
+    .replace(/\btoken\s+[A-Za-z0-9_][A-Za-z0-9._-]{18,}[A-Za-z0-9_-]/gi, "token [redacted]")
     .replace(/https?:\/\/[^\s"')]+/g, (candidate) => {
       try {
         const url = new URL(candidate);
@@ -692,6 +692,7 @@ const make = Effect.gen(function* () {
 
     yield* Ref.set(updateDownloadInFlightRef, true);
     return yield* Effect.gen(function* () {
+      yield* Ref.set(lastLoggedDownloadMilestoneRef, -1);
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
       yield* electronUpdater.setDisableDifferentialDownload(
         isArm64HostRunningIntelBuild(environment.runtimeInfo),
@@ -706,12 +707,18 @@ const make = Effect.gen(function* () {
         Effect.catch((error) =>
           classifyUpdaterRequestFailure(error.cause) === "other"
             ? Effect.fail(error)
-            : logUpdaterInfo("download failed, trying once more").pipe(
+            : logUpdaterInfo("download failed, trying once more", {
+                message: describeUpdaterRequestFailure(error.cause, error.message),
+              }).pipe(
                 Effect.andThen(Effect.sleep(UPDATE_DOWNLOAD_RETRY_DELAY)),
                 // The app may have started quitting during the wait.
                 Effect.andThen(Ref.get(desktopState.quitting)),
                 Effect.flatMap((quitting) =>
-                  quitting ? Effect.fail(error) : electronUpdater.downloadUpdate,
+                  quitting
+                    ? Effect.fail(error)
+                    : Ref.set(lastLoggedDownloadMilestoneRef, -1).pipe(
+                        Effect.andThen(electronUpdater.downloadUpdate),
+                      ),
                 ),
               ),
         ),
@@ -900,7 +907,7 @@ const make = Effect.gen(function* () {
           }
           const milestone = percent - (percent % 10);
           const lastLoggedMilestone = yield* Ref.get(lastLoggedDownloadMilestoneRef);
-          if (milestone > lastLoggedMilestone) {
+          if (milestone !== lastLoggedMilestone) {
             yield* Ref.set(lastLoggedDownloadMilestoneRef, milestone);
             yield* logUpdaterInfo("download progress", { percent });
           }
@@ -943,29 +950,22 @@ const make = Effect.gen(function* () {
         void Effect.runPromiseWith(context)(effect);
       };
 
-      yield* electronUpdater.setLogger({
-        info: (message) => {
-          runEffect(
-            logUpdaterInfo("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
-        },
-        warn: (message) => {
-          runEffect(
-            logUpdaterWarning("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
-        },
-        error: (message) => {
-          runEffect(
-            logUpdaterError("electron updater log", {
-              updaterMessage: redactUpdaterLogMessage(message),
-            }),
-          );
-        },
-      });
+      const logElectronUpdater = (
+        log: (
+          message: string,
+          annotations?: DesktopObservability.DesktopLogAnnotations,
+        ) => Effect.Effect<void>,
+        message: unknown,
+      ) => {
+        // Wrap in a fresh span: `context` holds the configure span, which ends
+        // before updater callbacks fire, and Effect's tracerLogger ignores
+        // logs written onto an already-ended span.
+        runEffect(
+          log("electron updater log", {
+            updaterMessage: redactUpdaterLogMessage(message),
+          }).pipe(Effect.withSpan("desktop.updates.electronUpdaterLog")),
+        );
+      };
 
       const appUpdateYmlConfig = yield* readAppUpdateYml;
       yield* Ref.set(appUpdateYmlConfigRef, appUpdateYmlConfig);
@@ -1001,17 +1001,31 @@ const make = Effect.gen(function* () {
         );
       }
 
+      const enabled = yield* shouldEnableAutoUpdates;
+      yield* setState(createBaseUpdateState(settings.updateChannel, enabled, environment));
+      if (!enabled) {
+        return;
+      }
+
+      // Defer touching electronUpdater (which dynamically imports the entire
+      // electron-updater module tree, ~180 ms cold on Windows NTFS) until we
+      // know auto-updates are actually enabled for this launch.
+      yield* electronUpdater.setLogger({
+        info: (message) => {
+          logElectronUpdater(logUpdaterInfo, message);
+        },
+        warn: (message) => {
+          logElectronUpdater(logUpdaterWarning, message);
+        },
+        error: (message) => {
+          logElectronUpdater(logUpdaterError, message);
+        },
+      });
       if (config.mockUpdates) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
           url: `http://localhost:${config.mockUpdateServerPort}`,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
-      }
-
-      const enabled = yield* shouldEnableAutoUpdates;
-      yield* setState(createBaseUpdateState(settings.updateChannel, enabled, environment));
-      if (!enabled) {
-        return;
       }
       yield* Ref.set(updaterConfiguredRef, true);
 

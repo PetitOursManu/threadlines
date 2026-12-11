@@ -118,7 +118,14 @@ export function ThemeBackdropLayer(props: {
     phone,
   });
 
-  const liveArtActive = conditions.motion === "live" && conditions.visible;
+  // Match the backdrop frame's own mayRun() gate so the main-process 2s CPU
+  // watchdog stops waking up when the user is idle or thermally throttled.
+  const liveArtActive =
+    conditions.motion === "live" &&
+    conditions.visible &&
+    !conditions.idle &&
+    conditions.thermal !== "serious" &&
+    conditions.thermal !== "critical";
   useEffect(() => {
     const bridge = window.desktopBridge;
     if (!bridge?.setBackdropActive) return;
@@ -169,11 +176,11 @@ export function ThemeBackdropLayer(props: {
 
 const EMPTY_LAYOUT: MeasuredBackdropLayout = { zones: [], artShown: true };
 
-/** The new-thread screen, in either layout: its zones are patches around its text. */
-const DRAFT_SCREEN_SELECTOR = "[data-draft-hero], [data-draft-stacked]";
+/** The new-thread screen: its zones are patches around its text. */
+const DRAFT_SCREEN_SELECTOR = "[data-draft-stacked]";
 
 /** Screens whose backdrop patches hug individual text blocks rather than fixed boxes. */
-const TEXT_PATCH_SCREEN_SELECTOR = "[data-draft-hero], [data-draft-stacked], [data-empty-home]";
+const TEXT_PATCH_SCREEN_SELECTOR = "[data-draft-stacked], [data-empty-home]";
 
 const MEASURED_SELECTORS = [
   '[data-slot="app-titlebar"]',
@@ -184,7 +191,6 @@ const MEASURED_SELECTORS = [
   "[data-timeline-root]",
   "[data-chat-composer-form]",
   "[data-glass-surface]",
-  "[data-draft-hero]",
   "[data-draft-stacked]",
   "[data-empty-home]",
   GLASS_PAGE_SELECTOR.content,
@@ -243,7 +249,6 @@ function useBackdropLayout(
         attributeFilter: [
           "data-state",
           "data-sidebar-state",
-          "data-draft-hero",
           "data-draft-stacked",
           "data-chat-composer-mobile-collapsed",
           "hidden",

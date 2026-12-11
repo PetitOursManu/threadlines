@@ -95,6 +95,30 @@ export interface AcpSpawnInput {
   readonly onSpawned?: (pid: number) => Effect.Effect<void>;
 }
 
+/**
+ * A launch that chose a shell keeps its choice: cmd.exe re-splits quoted
+ * argv (`bash -lc "fx acp"` → `bash -lc fx acp`), so wrappers like wsl.exe
+ * opt out. The rest start like every agent CLI (planCliSpawn).
+ */
+export function resolveAcpSpawnPlan(
+  spawn: Pick<AcpSpawnInput, "command" | "args" | "shell">,
+  env: NodeJS.ProcessEnv,
+) {
+  return spawn.shell === undefined
+    ? planCliSpawn(spawn.command, spawn.args, env)
+    : {
+        command: spawn.command,
+        args: spawn.args,
+        options: spawn.shell ? { shell: true as const } : {},
+      };
+}
+
+export interface AcpSessionSetup {
+  readonly meta?: Readonly<Record<string, Schema.Json>>;
+  readonly additionalDirectories?: ReadonlyArray<string>;
+  readonly systemPromptApplied?: boolean;
+}
+
 export interface AcpSessionRuntimeOptions {
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
@@ -164,21 +188,15 @@ export interface AcpSessionRuntimeOptions {
   /** Skip `session/close` during scope teardown (see `AcpProviderDescriptor.skipCloseSessionOnTeardown`). */
   readonly skipCloseSessionOnTeardown?: boolean;
   /**
-   * Builds per-session `_meta` (e.g. `systemPrompt.append`) and `additionalDirectories`
-   * once `initialize` capabilities and attached MCP servers are known, right before
-   * `session/new`, `session/load`, or `session/resume`.
+   * Builds per-session `_meta` (e.g. `systemPrompt.append`, `eagerMcpServers`) and
+   * `additionalDirectories` once `initialize` capabilities and attached MCP servers
+   * are known, right before `session/new`, `session/fork`, `session/load`, or `session/resume`.
    */
   readonly resolveSessionSetup?: (context: {
     readonly initializeResult: EffectAcpSchema.InitializeResponse;
     readonly attachedMcpServerNames: ReadonlySet<string>;
     readonly supportsAdditionalDirectories: boolean;
-  }) =>
-    | {
-        readonly meta?: Readonly<Record<string, Schema.Json>>;
-        readonly additionalDirectories?: ReadonlyArray<string>;
-        readonly systemPromptApplied?: boolean;
-      }
-    | undefined;
+  }) => Effect.Effect<AcpSessionSetup | undefined>;
   /** Each line the agent writes to stderr (see `AcpClientOptions.onStderrLine`). */
   readonly onStderrLine?: (line: string) => Effect.Effect<void, never>;
   /**
@@ -562,8 +580,19 @@ const makeAcpSessionRuntime = (
     let currentRequestLogger = options.requestLogger;
     let currentProtocolLogger = options.protocolLogging?.logger;
     let currentReportRevisedToolCalls = options.reportRevisedToolCalls;
-    const logRequest = (event: AcpSessionRequestLogEvent) =>
-      currentRequestLogger ? currentRequestLogger(event) : Effect.void;
+    const logRequest = (event: AcpSessionRequestLogEvent) => {
+      const requestLogger = currentRequestLogger;
+      if (!requestLogger) return Effect.void;
+      return Effect.suspend(() => requestLogger(event)).pipe(
+        Effect.catchDefect((defect) =>
+          Effect.logWarning("acp request logger failed", {
+            method: event.method,
+            status: event.status,
+            errorName: defect instanceof Error ? defect.name : typeof defect,
+          }),
+        ),
+      );
+    };
     // Set once a stderr line ended the process; requests then fail with it
     // rather than with the bare "process exited" the transport reports.
     const fatalRef = yield* Ref.make<string | undefined>(undefined);
@@ -633,17 +662,7 @@ const makeAcpSessionRuntime = (
         ? options.spawn.env
         : { ...process.env, ...options.spawn.env }
       : undefined;
-    // A launch that chose a shell keeps its choice: cmd.exe re-splits quoted
-    // argv (`bash -lc "fx acp"` → `bash -lc fx acp`), so wrappers like wsl.exe
-    // opt out. The rest start like every agent CLI (planCliSpawn).
-    const plan =
-      options.spawn.shell === undefined
-        ? planCliSpawn(options.spawn.command, options.spawn.args, spawnEnv ?? process.env)
-        : {
-            command: options.spawn.command,
-            args: options.spawn.args,
-            options: options.spawn.shell ? { shell: true as const } : {},
-          };
+    const plan = resolveAcpSpawnPlan(options.spawn, spawnEnv ?? process.env);
     const child = yield* spawner
       .spawn(
         makeCommandWithShell(
@@ -698,8 +717,19 @@ const makeAcpSessionRuntime = (
           : {}),
         ...(options.protocolLogging
           ? {
-              logger: (event: EffectAcpProtocol.AcpProtocolLogEvent) =>
-                currentProtocolLogger ? currentProtocolLogger(event) : Effect.void,
+              logger: (event: EffectAcpProtocol.AcpProtocolLogEvent) => {
+                const protocolLogger = currentProtocolLogger;
+                if (!protocolLogger) return Effect.void;
+                return Effect.suspend(() => protocolLogger(event)).pipe(
+                  Effect.catchDefect((defect) =>
+                    Effect.logWarning("acp protocol logger failed", {
+                      direction: event.direction,
+                      stage: event.stage,
+                      errorName: defect instanceof Error ? defect.name : typeof defect,
+                    }),
+                  ),
+                );
+              },
             }
           : {}),
         ...(options.onStderrLine || options.stderrFailure
@@ -792,6 +822,9 @@ const makeAcpSessionRuntime = (
       ...(options.clientCapabilities?.auth ? { auth: options.clientCapabilities.auth } : {}),
       ...(options.clientCapabilities?.elicitation
         ? { elicitation: options.clientCapabilities.elicitation }
+        : {}),
+      ...(options.clientCapabilities?.session
+        ? { session: options.clientCapabilities.session }
         : {}),
       ...(options.clientCapabilities?._meta ? { _meta: options.clientCapabilities._meta } : {}),
     } satisfies NonNullable<EffectAcpSchema.InitializeRequest["clientCapabilities"]>;
@@ -1220,11 +1253,13 @@ const makeAcpSessionRuntime = (
           initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !==
             undefined &&
           initializeResult.agentCapabilities?.sessionCapabilities?.additionalDirectories !== null;
-        const sessionSetup = effectiveResolveSessionSetup?.({
-          initializeResult,
-          attachedMcpServerNames: new Set(attachedMcpServerNames),
-          supportsAdditionalDirectories,
-        });
+        const sessionSetup = effectiveResolveSessionSetup
+          ? yield* effectiveResolveSessionSetup({
+              initializeResult,
+              attachedMcpServerNames: new Set(attachedMcpServerNames),
+              supportsAdditionalDirectories,
+            })
+          : undefined;
         const sessionMeta =
           sessionSetup?.meta !== undefined && Object.keys(sessionSetup.meta).length > 0
             ? { ...sessionSetup.meta }

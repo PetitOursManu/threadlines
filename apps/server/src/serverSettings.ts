@@ -17,6 +17,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   isProviderDriverKind,
   type ModelSelection,
+  type ProjectId,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   ProviderDriverKind,
@@ -53,7 +54,12 @@ import {
   CLAUDE_OAUTH_TOKEN_PATTERN,
 } from "@threadlines/shared/providerAuthCommands";
 import { isPiKeyEnvName } from "./provider/pi/PiBinary.ts";
-import { applyServerSettingsPatch } from "@threadlines/shared/serverSettings";
+import {
+  applyServerSettingsPatch,
+  getSourceControlProjectOverride,
+  isSourceControlProjectOverrideFieldSet,
+} from "@threadlines/shared/serverSettings";
+import { validateServerWorktreesDirectory } from "./vcs/worktreeRoots.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerSecretStore } from "./auth/Services/ServerSecretStore.ts";
 
@@ -394,6 +400,19 @@ export class ServerSettingsService extends Context.Service<
           updateSettings: (patch) =>
             Ref.get(currentSettingsRef).pipe(
               Effect.map((currentSettings) => applyServerSettingsPatch(currentSettings, patch)),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -406,6 +425,19 @@ export class ServerSettingsService extends Context.Service<
                   Effect.map((patch) => applyServerSettingsPatch(currentSettings, patch)),
                 ),
               ),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -419,6 +451,19 @@ export class ServerSettingsService extends Context.Service<
                   Effect.map((patch) => applyServerSettingsPatch(currentSettings, patch)),
                 ),
               ),
+              Effect.tap((proposed) => {
+                const worktreesDirError = validateServerWorktreesDirectory(
+                  proposed.worktreesDirectory,
+                );
+                return worktreesDirError === null
+                  ? Effect.void
+                  : Effect.fail(
+                      new ServerSettingsError({
+                        settingsPath: "<memory>",
+                        detail: worktreesDirError,
+                      }),
+                    );
+              }),
               Effect.flatMap(normalizeServerSettings),
               Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
               Effect.tap(publish),
@@ -576,8 +621,27 @@ function resolveTextGenerationProviders(settings: ServerSettings): ServerSetting
  * The model selection used for source control text (commit messages, PR
  * titles and bodies, branch names). Thread titles always use the primary
  * text generation selection.
+ *
+ * When `projectId` has a `writerModelSelection` override:
+ * - Explicit `null` uses `textGenerationModelSelection` (overriding any
+ *   computer-wide dedicated writer model back to Off).
+ * - A non-null selection uses that model if its provider is enabled, falling
+ *   back to the computer writer model or primary text generation selection.
  */
-export function resolveSourceControlWriterModelSelection(settings: ServerSettings): ModelSelection {
+export function resolveSourceControlWriterModelSelection(
+  settings: ServerSettings,
+  projectId?: ProjectId | null,
+): ModelSelection {
+  const override = getSourceControlProjectOverride(settings, projectId);
+  if (override && isSourceControlProjectOverrideFieldSet(override, "writerModelSelection")) {
+    const projectSelection = override.writerModelSelection ?? null;
+    if (projectSelection === null) {
+      return settings.textGenerationModelSelection;
+    }
+    if (textGenerationSelectionIsEnabled(settings, projectSelection)) {
+      return projectSelection;
+    }
+  }
   return settings.sourceControlWriterModelSelection ?? settings.textGenerationModelSelection;
 }
 
@@ -587,6 +651,8 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "textGenerationModelSelection",
   "textGenerationBackupModelSelection",
   "sourceControlWriterModelSelection",
+  "sourceControlReviewModelSelection",
+  "sourceControlProjectOverrides",
   "newThreadModelSelection",
 ]);
 
@@ -987,25 +1053,32 @@ const makeServerSettings = Effect.gen(function* () {
 
     const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
 
+    const samePath = (left: string, right: string): boolean =>
+      process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+
     // Debounce watch events so the file is fully written before we read it.
     // Editors emit multiple events per save (truncate, write, rename) and
     // `fs.watch` can fire before the content has been flushed to disk.
-    const debouncedSettingsEvents = fs.watch(settingsDir).pipe(
-      Stream.filter((event) => {
-        return (
-          event.path === settingsFile ||
-          event.path === settingsPath ||
-          pathService.resolve(settingsDir, event.path) === settingsPathResolved
+    const watchLoop = Effect.gen(function* () {
+      while (true) {
+        const debouncedSettingsEvents = fs.watch(settingsDir).pipe(
+          Stream.filter((event) => {
+            return (
+              samePath(event.path, settingsFile) ||
+              samePath(event.path, settingsPath) ||
+              samePath(pathService.resolve(settingsDir, event.path), settingsPathResolved)
+            );
+          }),
+          Stream.debounce(Duration.millis(100)),
         );
-      }),
-      Stream.debounce(Duration.millis(100)),
-    );
+        yield* Stream.runForEach(debouncedSettingsEvents, () => revalidateAndEmitSafely).pipe(
+          Effect.ignoreCause({ log: true }),
+        );
+        yield* Effect.sleep(Duration.seconds(1));
+      }
+    });
 
-    yield* Stream.runForEach(debouncedSettingsEvents, () => revalidateAndEmitSafely).pipe(
-      Effect.ignoreCause({ log: true }),
-      Effect.forkIn(watcherScope),
-      Effect.asVoid,
-    );
+    yield* watchLoop.pipe(Effect.forkIn(watcherScope), Effect.asVoid);
   });
 
   /** One settings write; callers hold `writeSemaphore`. `onWritten` runs the moment the file lands. */
@@ -1021,6 +1094,13 @@ const makeServerSettings = Effect.gen(function* () {
         return yield* new ServerSettingsError({
           settingsPath,
           detail: CLAUDE_TOKEN_REFUSED_DETAIL,
+        });
+      }
+      const worktreesDirError = validateServerWorktreesDirectory(proposed.worktreesDirectory);
+      if (worktreesDirError !== null) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          detail: worktreesDirError,
         });
       }
       const persisted = yield* persistProviderEnvironmentSecrets(

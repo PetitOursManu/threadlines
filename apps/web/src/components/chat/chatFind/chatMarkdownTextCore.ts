@@ -10,7 +10,13 @@ import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 
 import { placeIdFromHref } from "@threadlines/shared/appPlaces";
-import { parsePullRequestUrl } from "@threadlines/shared/sourceControl";
+import {
+  parseAzureDevOpsPullRequestUrl,
+  parseBitbucketPullRequestUrl,
+  parseGiteaPullRequestUrl,
+  parseGitLabMergeRequestUrl,
+  parsePullRequestUrl,
+} from "@threadlines/shared/sourceControl";
 
 import {
   buildFileLinkLabel,
@@ -138,6 +144,11 @@ interface DocumentContext {
   readonly bareImagePaths: boolean;
   readonly fileLinks: MarkdownDocumentFileLinks;
   readonly collector: BlockCollector;
+  readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
+  readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+  readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -264,7 +275,34 @@ function walkAnchor(element: HastElement, context: WalkContext) {
     document.collector.add(context.block, fileChipLabel(fileLinkMeta, document), "chip");
     return;
   }
-  const pullRequest = href ? parsePullRequestUrl(href) : null;
+  const pullRequest = href
+    ? (parsePullRequestUrl(
+        href,
+        document.allowedPullRequestHosts
+          ? { allowedHosts: document.allowedPullRequestHosts }
+          : undefined,
+      ) ??
+      parseGitLabMergeRequestUrl(
+        href,
+        document.allowedGitLabHosts ? { allowedHosts: document.allowedGitLabHosts } : undefined,
+      ) ??
+      parseBitbucketPullRequestUrl(
+        href,
+        document.allowedBitbucketHosts
+          ? { allowedHosts: document.allowedBitbucketHosts }
+          : undefined,
+      ) ??
+      parseAzureDevOpsPullRequestUrl(
+        href,
+        document.allowedAzureDevOpsHosts
+          ? { allowedHosts: document.allowedAzureDevOpsHosts }
+          : undefined,
+      ) ??
+      parseGiteaPullRequestUrl(
+        href,
+        document.allowedGiteaHosts ? { allowedHosts: document.allowedGiteaHosts } : undefined,
+      ))
+    : null;
   if (href && pullRequest) {
     document.collector.add(context.block, `#${pullRequest.number}`, "chip");
     document.collector.add(
@@ -359,6 +397,11 @@ export function collectMarkdownDocument(
     readonly collector: BlockCollector;
     readonly root: object;
     readonly writtenFilePaths: readonly string[];
+    readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+    readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
+    readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+    readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+    readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
   },
 ) {
   // MarkdownBlock: math normalized, and a streaming tail drawn with its open
@@ -375,6 +418,17 @@ export function collectMarkdownDocument(
       writtenFilePaths: options.writtenFilePaths,
     }),
     collector: options.collector,
+    ...(options.allowedPullRequestHosts
+      ? { allowedPullRequestHosts: options.allowedPullRequestHosts }
+      : {}),
+    ...(options.allowedGitLabHosts ? { allowedGitLabHosts: options.allowedGitLabHosts } : {}),
+    ...(options.allowedBitbucketHosts
+      ? { allowedBitbucketHosts: options.allowedBitbucketHosts }
+      : {}),
+    ...(options.allowedAzureDevOpsHosts
+      ? { allowedAzureDevOpsHosts: options.allowedAzureDevOpsHosts }
+      : {}),
+    ...(options.allowedGiteaHosts ? { allowedGiteaHosts: options.allowedGiteaHosts } : {}),
   };
   walkChildren(tree.children, { block: options.root, inlinePass: false, document });
 }

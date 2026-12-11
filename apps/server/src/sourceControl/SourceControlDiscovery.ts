@@ -1,11 +1,13 @@
 import { realpathSync } from "node:fs";
 
 import {
+  type GitDiscoveryDetails,
   type SourceControlDiscoveryResult,
   type SourceControlProviderDiscoveryItem,
   type VcsDiscoveryItem,
   type VcsDriverKind,
 } from "@threadlines/contracts";
+import { validateCustomGitBinaryPath, validateCustomJjBinaryPath } from "@threadlines/shared/git";
 import { isCommandAvailable, resolveCommandPath } from "@threadlines/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -14,6 +16,8 @@ import * as Option from "effect/Option";
 import { HttpClient } from "effect/http";
 
 import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { parseGitConfigList } from "../vcs/gitConfigSnapshot.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscovery.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
@@ -47,6 +51,7 @@ interface DiscoveryProbeResult<Kind extends string> {
   readonly version: Option.Option<string>;
   readonly installHint: string;
   readonly detail: Option.Option<string>;
+  readonly gitDetails?: GitDiscoveryDetails;
 }
 
 const VCS_PROBES: ReadonlyArray<VcsProbe> = [
@@ -63,8 +68,9 @@ const VCS_PROBES: ReadonlyArray<VcsProbe> = [
     label: "Jujutsu",
     executable: "jj",
     versionArgs: ["--version"],
-    implemented: false,
-    installHint: "Install Jujutsu with `brew install jj` or from https://github.com/jj-vcs/jj.",
+    implemented: true,
+    installHint:
+      "Install Jujutsu from https://docs.jj-vcs.dev/latest/install-and-setup/ or with your package manager.",
   },
 ];
 
@@ -111,8 +117,53 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
 ) {
   const config = yield* ServerConfig;
   const vcsProcess = yield* VcsProcess.VcsProcess;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const sourceControlProviders = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
+  type CustomBinaryPathReadResult =
+    | { readonly ok: true; readonly path: string }
+    | { readonly ok: false; readonly detail: string };
+
+  const readGitBinaryPath: Effect.Effect<CustomBinaryPathReadResult> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed<CustomBinaryPathReadResult>({ ok: true, path: "" }),
+      onSome: (service) =>
+        service.readStored.pipe(
+          Effect.map((settings): CustomBinaryPathReadResult => ({
+            ok: true,
+            path: settings.gitBinaryPath.trim(),
+          })),
+          Effect.catch((cause) =>
+            Effect.succeed<CustomBinaryPathReadResult>({
+              ok: false,
+              detail:
+                Option.getOrNull(SourceControlProviderDiscovery.detailFromCause(cause)) ??
+                "Could not read server settings for Git binary path.",
+            }),
+          ),
+        ),
+    },
+  );
+  const readJjBinaryPath: Effect.Effect<CustomBinaryPathReadResult> = Option.match(serverSettings, {
+    onNone: () => Effect.succeed<CustomBinaryPathReadResult>({ ok: true, path: "" }),
+    onSome: (service) =>
+      service.readStored.pipe(
+        Effect.map((settings): CustomBinaryPathReadResult => ({
+          ok: true,
+          path: settings.jjBinaryPath.trim(),
+        })),
+        Effect.catch((cause) =>
+          Effect.succeed<CustomBinaryPathReadResult>({
+            ok: false,
+            detail:
+              Option.getOrNull(SourceControlProviderDiscovery.detailFromCause(cause)) ??
+              "Could not read server settings for Jujutsu binary path.",
+          }),
+        ),
+      ),
+  });
   const platform = options?.platform ?? process.platform;
+  const binaryPathPlatform = platform === "win32" ? "windows" : "posix";
   const commandAvailable =
     options?.commandAvailable ?? ((command) => isCommandAvailable(command, { platform }));
   const latestVersionResolver =
@@ -141,72 +192,156 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
   // on kegs Homebrew itself installed, so the tool in use must resolve
   // into the Cellar — Apple's `/usr/bin/git` or a `gh` from its own installer
   // would make it fail with "Error: <formula> not installed".
+  const isCustomVcsBinary = (
+    item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
+  ): boolean =>
+    (item.kind === "git" && item.executable !== undefined && item.executable !== "git") ||
+    (item.kind === "jj" && item.executable !== undefined && item.executable !== "jj");
+
   const canRunToolUpdateFor = (
     item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
   ): boolean => {
-    if (platform === "win32" && item.status === "available" && item.kind === "git") return true;
+    if (isCustomVcsBinary(item)) {
+      return false;
+    }
+    if (platform === "win32" && item.status === "available" && item.kind === "git") {
+      return true;
+    }
     const manager = packageManager();
     if (manager === "winget") return true;
     if (manager !== "homebrew") return false;
     return item.executable !== undefined && homebrewManagedExecutable(item.executable);
   };
 
-  const probe = <Kind extends VcsDriverKind>(
-    input: DiscoveryProbe & { readonly kind: Kind },
-  ): Effect.Effect<DiscoveryProbeResult<Kind>> => {
-    const executable = input.executable;
-    const versionArgs = input.versionArgs;
-
-    if (!executable || !versionArgs) {
-      return Effect.succeed(missingProbeResult(input));
-    }
-
-    if (!commandAvailable(executable)) {
-      return Effect.succeed(
-        missingProbeResult(input, {
-          executable,
-          detail: Option.some(`${executable} was not found on the server PATH.`),
-        }),
-      );
-    }
-
-    return vcsProcess
+  const readGitDetails = (executable: string): Effect.Effect<GitDiscoveryDetails> =>
+    vcsProcess
       .run({
-        operation: "source-control.discovery.probe",
+        operation: "source-control.discovery.gitConfig",
         command: executable,
-        args: versionArgs,
+        args: ["config", "--global", "--includes", "-z", "--list"],
         cwd: config.cwd,
+        allowNonZeroExit: true,
         timeoutMs: 5_000,
-        maxOutputBytes: 8_000,
-        appendTruncationMarker: true,
+        maxOutputBytes: 128_000,
       })
       .pipe(
-        Effect.map(
-          (result) =>
-            ({
-              kind: input.kind,
-              label: input.label,
-              executable,
-              implemented: input.implemented,
-              status: "available" as const,
-              version: Option.orElse(
-                SourceControlProviderDiscovery.firstNonEmptyLine(result.stdout),
-                () => SourceControlProviderDiscovery.firstNonEmptyLine(result.stderr),
-              ),
-              installHint: input.installHint,
-              detail: Option.none<string>(),
-            }) satisfies DiscoveryProbeResult<Kind>,
-        ),
-        Effect.catch((cause) =>
-          Effect.succeed(
-            missingProbeResult(input, {
-              executable,
-              detail: SourceControlProviderDiscovery.detailFromCause(cause),
-            }),
-          ),
+        Effect.map((result) => {
+          const snapshot = parseGitConfigList(result.exitCode === 0 ? result.stdout : "");
+          const resolvedBinaryPath =
+            resolveCommandPath(executable, { platform }) ??
+            (executable !== "git" ? executable : null);
+          return {
+            userName: snapshot.get("user.name"),
+            userEmail: snapshot.get("user.email"),
+            commitSigning: snapshot.getBoolean("commit.gpgsign") === true,
+            signingFormat: snapshot.get("gpg.format"),
+            signingKeyConfigured: snapshot.get("user.signingkey") !== null,
+            resolvedBinaryPath,
+          } satisfies GitDiscoveryDetails;
+        }),
+        Effect.catch(() =>
+          Effect.succeed<GitDiscoveryDetails>({
+            userName: null,
+            userEmail: null,
+            commitSigning: false,
+            signingFormat: null,
+            signingKeyConfigured: false,
+            resolvedBinaryPath:
+              resolveCommandPath(executable, { platform }) ??
+              (executable !== "git" ? executable : null),
+          }),
         ),
       );
-  };
+
+  const probe = <Kind extends VcsDriverKind>(
+    input: DiscoveryProbe & { readonly kind: Kind },
+  ): Effect.Effect<DiscoveryProbeResult<Kind>> =>
+    Effect.gen(function* () {
+      const configuredBinaryRead: CustomBinaryPathReadResult =
+        input.kind === "git"
+          ? yield* readGitBinaryPath
+          : input.kind === "jj"
+            ? yield* readJjBinaryPath
+            : { ok: true, path: "" };
+      if (!configuredBinaryRead.ok) {
+        return missingProbeResult(input, {
+          detail: Option.some(configuredBinaryRead.detail),
+        });
+      }
+      const configuredBinary = configuredBinaryRead.path;
+      if (configuredBinary.length > 0) {
+        const invalidReason =
+          input.kind === "git"
+            ? validateCustomGitBinaryPath(configuredBinary, binaryPathPlatform)
+            : input.kind === "jj"
+              ? validateCustomJjBinaryPath(configuredBinary, binaryPathPlatform)
+              : null;
+        if (invalidReason !== null) {
+          return missingProbeResult(input, {
+            executable: configuredBinary,
+            detail: Option.some(invalidReason),
+          });
+        }
+      }
+      const executable = configuredBinary.length > 0 ? configuredBinary : input.executable;
+      const versionArgs = input.versionArgs;
+
+      if (!executable || !versionArgs) {
+        return missingProbeResult(input);
+      }
+
+      if (!commandAvailable(executable)) {
+        return missingProbeResult(input, {
+          executable,
+          detail: Option.some(
+            configuredBinary.length > 0
+              ? `${executable} was not found or is not executable.`
+              : `${executable} was not found on the server PATH.`,
+          ),
+        });
+      }
+
+      return yield* vcsProcess
+        .run({
+          operation: "source-control.discovery.probe",
+          command: executable,
+          args: versionArgs,
+          cwd: config.cwd,
+          timeoutMs: 5_000,
+          maxOutputBytes: 8_000,
+          appendTruncationMarker: true,
+        })
+        .pipe(
+          Effect.flatMap((result) =>
+            Effect.gen(function* () {
+              const gitDetails =
+                input.kind === "git" ? yield* readGitDetails(executable) : undefined;
+              return {
+                kind: input.kind,
+                label: input.label,
+                executable,
+                implemented: input.implemented,
+                status: "available" as const,
+                version: Option.orElse(
+                  SourceControlProviderDiscovery.firstNonEmptyLine(result.stdout),
+                  () => SourceControlProviderDiscovery.firstNonEmptyLine(result.stderr),
+                ),
+                installHint: input.installHint,
+                detail: Option.none<string>(),
+                ...(gitDetails !== undefined ? { gitDetails } : {}),
+              } satisfies DiscoveryProbeResult<Kind>;
+            }),
+          ),
+          Effect.catch((cause) =>
+            Effect.succeed(
+              missingProbeResult(input, {
+                executable,
+                detail: SourceControlProviderDiscovery.detailFromCause(cause),
+              }),
+            ),
+          ),
+        );
+    });
 
   const withVersionAdvisory = <Item extends VcsDiscoveryItem | SourceControlProviderDiscoveryItem>(
     item: Item,
@@ -222,6 +357,7 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
       canRunUpdate: canRunToolUpdateFor(item),
       packageManager: sourceControlToolPackageManager,
       canRunInstall:
+        !isCustomVcsBinary(item) &&
         sourceControlToolPackageManager !== null &&
         item.status !== "available" &&
         item.executable !== undefined &&

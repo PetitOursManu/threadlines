@@ -17,6 +17,11 @@ import { useCallback, useRef } from "react";
 import type { WsRpcClient } from "./wsRpcClient";
 import { appAtomRegistry, resetAppAtomRegistryForTests } from "./atomRegistry";
 import { applyServerConfigStreamEvent } from "./serverConfigEvents";
+import { getWsConnectionStatus } from "./wsConnectionState";
+import {
+  observeServerSourceControlAuthRevision,
+  resetSourceControlAuthEventsForTests,
+} from "../lib/sourceControlAuthEvents";
 
 export type ServerConfigUpdateSource = ServerConfigStreamEvent["type"];
 
@@ -63,6 +68,11 @@ export const welcomeAtom = makeStateAtom<ServerLifecycleWelcomePayload | null>(
   null,
 );
 export const serverConfigAtom = makeStateAtom<ServerConfig | null>("server-config", null);
+/** The primary WS `connectEpoch` when the latest full `serverConfig` snapshot landed. */
+export const primaryServerConfigConnectEpochAtom = makeStateAtom<number>(
+  "primary-server-config-connect-epoch",
+  0,
+);
 export const serverConfigUpdatedAtom = makeStateAtom<ServerConfigUpdatedNotification | null>(
   "server-config-updated",
   null,
@@ -76,6 +86,14 @@ export function getServerConfig(): ServerConfig | null {
   return appAtomRegistry.get(serverConfigAtom);
 }
 
+export function getPrimaryServerConfigConnectEpoch(): number {
+  return appAtomRegistry.get(primaryServerConfigConnectEpochAtom);
+}
+
+export function usePrimaryServerConfigConnectEpoch(): number {
+  return useAtomValue(primaryServerConfigConnectEpochAtom);
+}
+
 export function getServerKeybindings(): ServerConfig["keybindings"] {
   return selectKeybindings(getServerConfig());
 }
@@ -86,8 +104,18 @@ export function getServerConfigUpdatedNotification(): ServerConfigUpdatedNotific
 
 export function setServerConfigSnapshot(config: ServerConfig): void {
   resolveServerConfig(config);
+  appAtomRegistry.set(
+    primaryServerConfigConnectEpochAtom,
+    getWsConnectionStatus().connectEpoch ?? 0,
+  );
   emitProvidersUpdated({ providers: config.providers });
   emitServerConfigUpdated(toServerConfigUpdatedPayload(config), "snapshot");
+  if (config.environment?.environmentId) {
+    observeServerSourceControlAuthRevision(
+      config.environment.environmentId,
+      config.sourceControlAuthRevision,
+    );
+  }
 }
 
 export function applyServerConfigEvent(event: ServerConfigStreamEvent): void {
@@ -124,6 +152,7 @@ export function applySettingsUpdated(settings: ServerSettings): void {
  */
 export function clearServerConfig(): void {
   appAtomRegistry.set(serverConfigAtom, null);
+  appAtomRegistry.set(primaryServerConfigConnectEpochAtom, 0);
 }
 
 export function emitWelcome(payload: ServerLifecycleWelcomePayload): void {
@@ -183,6 +212,7 @@ export function startServerStateSync(client: ServerStateClient): () => void {
 
 export function resetServerStateForTests() {
   resetAppAtomRegistryForTests();
+  resetSourceControlAuthEventsForTests();
   nextServerConfigUpdatedNotificationId = 1;
 }
 

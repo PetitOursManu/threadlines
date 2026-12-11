@@ -13,7 +13,9 @@
  * not listed one by one: their section is the place, and its `about` says what
  * each row holds.
  */
+import { formatAgentGitBlockedScopesDescription } from "./agentGitGuardrails.ts";
 import { PLACE_HREF_SCHEME } from "./placeHref.ts";
+import { formatWorktreeAutoCleanupDaysLabel } from "./worktreeAutoCleanup.ts";
 import type {
   AgentInvitesMode,
   AgentThreadsMode,
@@ -28,13 +30,18 @@ import type {
   NewWorktreeBaseFrom,
   ProjectNotesMode,
   ProviderInteractionMode,
+  PullRequestAutoFixDefaultMode,
   PushAlertKinds,
   ServerSettings,
   ServerSettingsPatch,
+  SourceControlCloneProtocol,
+  SourceControlDefaultBranchPushPolicy,
+  SourceControlDefaultCommitAction,
   SourceControlWritingStyleMode,
   ThreadEnvMode,
   ThemeMotion,
   TimestampFormat,
+  WorktreeSubmodulesMode,
 } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 
@@ -92,6 +99,11 @@ export type AppPlaceValue =
       readonly read: (settings: ServerSettings) => number;
       /** Plural, as a value is said: "60 seconds". */
       readonly unit: string;
+    }
+  | {
+      readonly kind: "summary";
+      /** Plain-English summary of a structured setting value, matching the UI. */
+      readonly read: (settings: ServerSettings) => string;
     }
   | {
       readonly kind: "state";
@@ -162,7 +174,7 @@ export type EditControl =
        */
       readonly kind: "model";
       /** Which model setting this is: writing and its backup must stay on different providers. */
-      readonly role: "newThreads" | "writing" | "backupWriting" | "sourceControl";
+      readonly role: "newThreads" | "writing" | "backupWriting" | "sourceControl" | "review";
       /** The row's way to pick no model, which `NO_MODEL` asks for. Absent: it always has one. */
       readonly noneLabel?: string;
     };
@@ -394,6 +406,48 @@ export const SOURCE_CONTROL_WRITING_STYLE_LABELS: Readonly<
   custom: "Custom instructions",
 };
 
+/** "Preferred remote protocol", as its menu words each choice. */
+export const SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS: Readonly<
+  Record<SourceControlCloneProtocol, string>
+> = {
+  auto: "Match host CLI",
+  ssh: "SSH",
+  https: "HTTPS",
+};
+
+/** "Default commit action", as its menu words each choice. */
+export const SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS: Readonly<
+  Record<SourceControlDefaultCommitAction, string>
+> = {
+  commit_push: "Commit & push",
+  commit: "Commit only",
+};
+
+/** "Pushes to the default branch", as its menu words each choice. */
+export const SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS: Readonly<
+  Record<SourceControlDefaultBranchPushPolicy, string>
+> = {
+  ask: "Ask first",
+  feature_branch: "Always create a feature branch",
+  allow: "Allow",
+};
+
+/** "Worktree submodules", as its menu words each choice. */
+export const WORKTREE_SUBMODULES_LABELS: Readonly<Record<WorktreeSubmodulesMode, string>> = {
+  none: "None",
+  "top-level": "Top-level",
+  recursive: "Recursive",
+};
+
+/** "PR auto-fix default", as its menu words each choice. */
+export const PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS: Readonly<
+  Record<PullRequestAutoFixDefaultMode, string>
+> = {
+  off: "Off",
+  checks: "Failing checks only",
+  checks_and_comments: "Checks and review comments",
+};
+
 /** "Agents bringing in other agents", as its menu words each choice. */
 export const AGENT_INVITES_LABELS: Readonly<Record<AgentInvitesMode, string>> = {
   off: "Off",
@@ -443,6 +497,24 @@ const PAGES = [
     scope: "device",
   },
   {
+    id: "settings.alerts",
+    kind: "page",
+    title: "Alerts",
+    about:
+      "How this device tells you a thread needs you, finished or failed, and the web addresses that hear about it too.",
+    route: { to: "/settings/alerts" },
+    keywords: ["notifications", "push", "sound", "webhook"],
+  },
+  {
+    id: "settings.browser",
+    kind: "page",
+    title: "Browser",
+    about: "Where links open, the size browser pages open at, and which sites agents can visit.",
+    route: { to: "/settings/browser" },
+    keywords: ["links", "web", "sites", "cookies"],
+    appliesWhen: "desktop",
+  },
+  {
     id: "settings.threads",
     kind: "page",
     title: "Threads",
@@ -466,6 +538,14 @@ const PAGES = [
     value: { kind: "state", state: "providers" },
   },
   {
+    id: "settings.abilities",
+    kind: "page",
+    title: "Agent abilities",
+    about: "What agents may start, show and ask for inside your threads.",
+    route: { to: "/settings/abilities" },
+    keywords: ["permissions", "allow", "rooms", "notes"],
+  },
+  {
     id: "settings.plugins",
     kind: "page",
     title: "Plugins & Skills",
@@ -487,9 +567,28 @@ const PAGES = [
     id: "settings.sourceControl",
     kind: "page",
     title: "Source Control",
-    about: "How Threadlines works with Git and the sites that host your code.",
+    about: "Git on this computer, and the accounts for the sites that host your code.",
     route: { to: "/settings/source-control" },
+    target: "thread",
     keywords: ["git", "github", "pull request"],
+  },
+  {
+    id: "settings.commits",
+    kind: "page",
+    title: "Commits & pull requests",
+    about: "How commits and pull requests are made and written, and what agents may do with Git.",
+    route: { to: "/settings/commits" },
+    target: "thread",
+    keywords: ["git", "commit", "pr", "pull request", "review"],
+  },
+  {
+    id: "settings.worktrees",
+    kind: "page",
+    title: "Worktrees",
+    about: "Where worktrees live, how their branches are named, and when unused ones are removed.",
+    route: { to: "/settings/worktrees" },
+    target: "thread",
+    keywords: ["worktree", "checkout", "cleanup"],
   },
   {
     id: "settings.connections",
@@ -509,6 +608,23 @@ const PAGES = [
     keywords: ["simulator", "emulator", "iOS", "Android", "Xcode", "device tab", "agent-device"],
   },
   {
+    id: "settings.computer",
+    kind: "page",
+    title: "Computer & Chrome",
+    about:
+      "Whether agents can control Mac apps and a tab in your real Chrome, the macOS permissions that needs, and which apps they may use.",
+    route: { to: "/settings/computer" },
+    keywords: [
+      "computer use",
+      "mac apps",
+      "chrome",
+      "accessibility",
+      "screen recording",
+      "remote debugging",
+      "automation",
+    ],
+  },
+  {
     id: "settings.keybindings",
     kind: "page",
     title: "Keybindings",
@@ -522,6 +638,7 @@ const PAGES = [
     title: "Diagnostics",
     about: "CPU by thread, slow requests, live processes and recent failures on this computer.",
     route: { to: "/settings/diagnostics" },
+    keywords: ["logs", "traces", "otel"],
   },
   {
     id: "fleet",
@@ -576,6 +693,26 @@ const PAGES = [
     route: { to: "/pull-requests" },
     keywords: ["pr", "github", "checks"],
   },
+  {
+    id: "issues",
+    kind: "page",
+    title: "Issues",
+    about:
+      "Issues and work items across GitHub, GitLab, Azure DevOps, Gitea, Forgejo, Codeberg, and Jira Cloud, with search, filters, comments, and thread handoffs.",
+    route: { to: "/issues" },
+    keywords: [
+      "issue",
+      "issues",
+      "bug",
+      "bugs",
+      "work item",
+      "jira",
+      "ticket",
+      "gitea",
+      "forgejo",
+      "codeberg",
+    ],
+  },
 ] as const satisfies ReadonlyArray<AppPlaceSpec>;
 
 // ----- sections --------------------------------------------------------------------
@@ -595,9 +732,9 @@ const SECTIONS = [
   {
     id: "general.alerts",
     kind: "section",
-    parent: "settings.general",
-    title: "Alerts",
-    about: "How this device tells you a thread needs you, finished or failed.",
+    parent: "settings.alerts",
+    title: "On this device",
+    about: "The sound and the alerts this device gives when a thread needs you, finishes or fails.",
     scope: "device",
     keywords: ["notifications", "push", "sound"],
   },
@@ -630,16 +767,30 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.general",
     title: "This computer",
-    about:
-      "Keeping this computer awake, where new projects start, which browser opens links, the size its pages open at, and which sites agents can visit.",
+    about: "Keeping this computer awake, running in the background, and where new projects start.",
   },
   {
     id: "general.about",
     kind: "section",
     parent: "settings.general",
     title: "Privacy & about",
-    about: "The app's version and update track, usage analytics, and diagnostics.",
+    about: "The app's version and update track, usage analytics, and reporting a problem.",
     keywords: ["version", "update", "nightly", "stable"],
+  },
+  // Browser
+  {
+    id: "browser.linksAndPages",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Links and pages",
+    about: "Where links open, the size new tabs open at, and the address bar's search engine.",
+  },
+  {
+    id: "browser.sitesAndSignIns",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Sites and sign-ins",
+    about: "Which sites agents may open, how sign-ins are kept, and clearing them.",
   },
   // Appearance
   {
@@ -668,16 +819,39 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.threads",
     title: "New threads",
+    about: "The agent and room new threads start with, and where they start.",
+  },
+  {
+    id: "threads.keepingGoing",
+    kind: "section",
+    parent: "settings.threads",
+    title: "Keeping going",
     about:
-      "The agent and room new threads start with, where they start, and what agents in them may do.",
+      "What picks work back up after a usage limit or a restart, and warming agents up as you type.",
+  },
+  // Agent abilities
+  {
+    id: "abilities.agents",
+    kind: "section",
+    parent: "settings.abilities",
+    title: "What agents may do",
+    about: "What a thread's agent may start, show and ask for.",
   },
   {
     id: "threads.rooms",
     kind: "section",
-    parent: "settings.threads",
+    parent: "settings.abilities",
     title: "Rooms",
     about: "Threads with more than one agent, and whether agents may bring in others.",
   },
+  {
+    id: "abilities.projectNotes",
+    kind: "section",
+    parent: "settings.abilities",
+    title: "Project notes",
+    about: "Whether agents may leave notes for later threads in a project.",
+  },
+  // Threads
   {
     id: "threads.titlesAndWriting",
     kind: "section",
@@ -725,6 +899,13 @@ const SECTIONS = [
     about:
       "Suggested next messages in the composer after a reply, in each enabled agent's Configuration tab.",
     keywords: ["autocomplete", "prompt suggestions", "tab"],
+  },
+  {
+    id: "providers.claude",
+    kind: "section",
+    parent: "settings.providers",
+    title: "Claude",
+    about: "Claude-only settings, in Claude's Configuration tab.",
   },
   {
     id: "providers.community",
@@ -822,7 +1003,7 @@ const SECTIONS = [
   {
     id: "instructions.notesMode",
     kind: "row",
-    parent: "instructions.notes",
+    parent: "abilities.projectNotes",
     title: "Notes agents write",
     about:
       "Whether agents may write project notes: Off, Ask me first (each note is a suggestion you keep or discard), or Keep without asking. One setting for every project on this computer.",
@@ -855,22 +1036,86 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.sourceControl",
     title: "Version control",
-    about: "Git on this computer, and how often it fetches.",
+    about: "Git on this computer, background fetching, pruning, and remote protocol defaults.",
+  },
+  {
+    id: "sourceControl.commitsAndBranches",
+    kind: "section",
+    parent: "settings.commits",
+    title: "Commits and writing",
+    about:
+      "The default commit button, default-branch pushes, branch naming, and how commit and pull request text is written.",
   },
   {
     id: "sourceControl.providers",
     kind: "section",
     parent: "settings.sourceControl",
     title: "Source control providers",
-    about: "Sign-ins for the sites that host your code, like GitHub.",
-    keywords: ["github", "gitlab", "sign in"],
+    about:
+      "Sign-ins and credentials for GitHub, GitHub Enterprise Server, GitLab, Bitbucket Cloud, and Gitea / Forgejo.",
+    keywords: [
+      "github",
+      "github enterprise",
+      "ghes",
+      "gitlab",
+      "bitbucket",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "sign in",
+      "token",
+    ],
   },
   {
-    id: "sourceControl.textGeneration",
+    id: "sourceControl.issueTrackers",
     kind: "section",
     parent: "settings.sourceControl",
-    title: "Text generation",
-    about: "How commit messages and pull requests are written, and by which model.",
+    title: "Issue trackers",
+    about: "Connect Jira Cloud sites to work with Jira issues in Threadlines.",
+    keywords: ["jira", "jira cloud", "atlassian", "issue tracker", "tickets"],
+  },
+  {
+    id: "sourceControl.reviewsAndPullRequests",
+    kind: "section",
+    parent: "settings.commits",
+    title: "Reviews and pull requests",
+    about: "Default code reviewer, pull request auto-fix, templates, and GitHub merge trailers.",
+    keywords: ["code review", "pull request", "auto-fix", "co-author"],
+  },
+  {
+    id: "sourceControl.agentGitRules",
+    kind: "section",
+    parent: "settings.commits",
+    title: "Agent Git rules",
+    about:
+      "Limit commits, pushes, force-pushes, pull requests, and AI co-author trailers for agents by run type.",
+    keywords: [
+      "guardrails",
+      "block",
+      "force push",
+      "force-with-lease",
+      "co-authored-by",
+      "merge request",
+      "scheduled",
+      "goal",
+      "child threads",
+    ],
+  },
+  // Worktrees
+  {
+    id: "worktrees.newWorktrees",
+    kind: "section",
+    parent: "settings.worktrees",
+    title: "New worktrees",
+    about:
+      "Where new worktrees are created, how their branches are named, and whether submodules come along.",
+  },
+  {
+    id: "worktrees.cleanup",
+    kind: "section",
+    parent: "settings.worktrees",
+    title: "Cleanup",
+    about: "Removing unused worktrees automatically, and deleting their merged branches.",
   },
   // Connections
   {
@@ -939,11 +1184,10 @@ const SECTIONS = [
   {
     id: "connections.assistantAlerts",
     kind: "section",
-    parent: "settings.connections",
+    parent: "settings.alerts",
     title: "Alerts to a web address",
     about:
       "Web addresses (a Grok routine's webhook, say) this computer sends a signed alert to when a thread needs you, finishes or fails, each with the kinds and projects it gets; Finished can be only the turns you ask an agent to alert about. An alert carries only the kind, the project, the computer and a link, never a thread's title or what its agents wrote.",
-    route: { to: "/settings/connections", search: { section: "assistants" } },
     keywords: ["webhook", "grok routine", "routine", "notify", "signed", "authorization"],
     // It sends word of threads off this computer, to any address it's given.
     widensAgents: true,
@@ -983,6 +1227,33 @@ const SECTIONS = [
       "The device hub and agent-device that Threadlines installs for devices: each one's version, and Update when a newer one is needed.",
     keywords: ["expo-device-hub", "agent-device", "version", "update", "install"],
   },
+  // Computer & Chrome
+  {
+    id: "computer.mac",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Mac apps",
+    about:
+      "Whether agents can see and control Mac apps you approve, and the two macOS permissions that takes.",
+    keywords: ["accessibility", "screen recording", "permissions", "computer use"],
+  },
+  {
+    id: "computer.chrome",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Real Chrome",
+    about:
+      "Whether agents can use one tab you pick in Chrome, Brave or Edge, through the browser's own remote debugging switch.",
+    keywords: ["chrome", "brave", "edge", "remote debugging", "tab", "browser"],
+  },
+  {
+    id: "computer.apps",
+    kind: "section",
+    parent: "settings.computer",
+    title: "App permissions",
+    about: "Apps agents may use without asking, and apps they may never use.",
+    keywords: ["always allow", "blocked apps", "allow list", "block list"],
+  },
   // Fleet: a computer's page (/fleet/<computer>)
   {
     id: "fleet.connection",
@@ -1001,6 +1272,25 @@ const SECTIONS = [
     keywords: ["link", "pc", "mac", "windows", "start work", "permission", "unlink"],
     value: { kind: "state", state: "linkedComputers" },
     widensAgents: true,
+  },
+  {
+    id: "fleet.sourceControl",
+    kind: "section",
+    parent: "fleet",
+    title: "Source Control",
+    about: "Git tools, hosting accounts, and Source Control defaults for this computer.",
+    keywords: [
+      "git",
+      "github",
+      "gitlab",
+      "bitbucket",
+      "azure",
+      "gitea",
+      "forgejo",
+      "codeberg",
+      "pull request",
+      "worktree",
+    ],
   },
   {
     id: "fleet.devices",
@@ -1367,7 +1657,7 @@ const ROWS = [
   {
     id: "general.openLinksIn",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Open links in",
     about: "Where chat and terminal links open. Right-click a link for the other choice.",
     keywords: ["browser", "built-in browser", "external browser"],
@@ -1384,7 +1674,7 @@ const ROWS = [
   {
     id: "general.browserPageSize",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Browser page size",
     about:
       "The size new tabs in the browser panel open at. Responsive fills the panel; a set size shrinks to fit it.",
@@ -1414,7 +1704,7 @@ const ROWS = [
   {
     id: "general.browserSearchEngine",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.linksAndPages",
     title: "Browser search engine",
     about: "Where the browser's address bar searches when you type words instead of an address.",
     keywords: ["address bar", "google", "duckduckgo", "bing", "brave", "kagi"],
@@ -1431,7 +1721,7 @@ const ROWS = [
   {
     id: "general.sitesAgentsCanVisit",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Sites agents can visit",
     about: "Which sites agents may open in the browser panel without asking first.",
     keywords: ["browser", "allowed sites", "domains"],
@@ -1442,7 +1732,7 @@ const ROWS = [
   {
     id: "general.browserSignIns",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Browser sign-ins",
     about:
       "Shared: sign in to a site once for every project and its agents. Per project: each keeps its own sign-ins and site data.",
@@ -1454,7 +1744,7 @@ const ROWS = [
   {
     id: "general.clearBrowserData",
     kind: "row",
-    parent: "general.thisComputer",
+    parent: "browser.sitesAndSignIns",
     title: "Clear all browser data",
     about: "Signs you out of every site in the built-in browser, in every project.",
     keywords: ["cookies", "sign out"],
@@ -1492,14 +1782,6 @@ const ROWS = [
     value: onOff((settings) => settings.usageAnalyticsEnabled),
   },
   {
-    id: "general.diagnostics",
-    kind: "row",
-    parent: "general.about",
-    title: "Diagnostics",
-    about: "Where this computer's traces go, with a link to the Diagnostics page.",
-    keywords: ["logs", "traces", "otel"],
-  },
-  {
     id: "general.reportProblem",
     kind: "row",
     parent: "general.about",
@@ -1507,6 +1789,14 @@ const ROWS = [
     about:
       "Write a bug report here and post it to GitHub from your own GitHub account, or finish it on GitHub's form.",
     keywords: ["bug", "issue", "feedback", "github", "help", "crash"],
+  },
+  {
+    id: "general.github",
+    kind: "row",
+    parent: "general.about",
+    title: "Threadlines on GitHub",
+    about: "Threadlines is open source. Star the repository on GitHub or sponsor development.",
+    keywords: ["github", "star", "repository", "repo", "open source", "source code", "sponsor"],
   },
   {
     id: "general.phoneSettings",
@@ -1609,7 +1899,7 @@ const ROWS = [
   {
     id: "threads.agentThreads",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Agents can start threads",
     about:
       "Whether a thread's agent may start threads of its own and change scheduled tasks: Off, Ask me first, or Automatic.",
@@ -1624,7 +1914,7 @@ const ROWS = [
   {
     id: "threads.agentThreadsShareWorktrees",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Threads can share a checkout",
     about:
       "An agent can put a thread it starts or messages in another thread's checkout instead of a new worktree, so both work on the same files.",
@@ -1635,7 +1925,7 @@ const ROWS = [
   {
     id: "threads.agentPages",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Agent pages",
     about:
       "Agents can show a chart, diagram, mockup or document as a page in their reply. Pages already shown stay when this is off.",
@@ -1646,7 +1936,7 @@ const ROWS = [
   {
     id: "threads.claudeArtifacts",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Claude artifacts",
     about: "Claude can publish a page to claude.ai for a link you can share. Needs agent pages.",
     keywords: ["share", "publish"],
@@ -1654,11 +1944,22 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "threads.claudeCodeMode",
+    kind: "row",
+    parent: "providers.claude",
+    title: "Claude Code Mode",
+    about:
+      "In Claude's Configuration tab. Experimental. Claude writes a short script that runs several tools in one step, which uses less context. Applies to new Claude chats.",
+    keywords: ["code mode", "repl", "scripts", "experimental", "claude"],
+    value: onOff((settings) => settings.enableClaudeCodeMode === true),
+    widensAgents: true,
+  },
+  {
     id: "threads.claudeWorkflowSize",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "providers.claude",
     title: "Claude workflow size",
-    about: "How many agents Claude aims for in a workflow.",
+    about: "In Claude's Configuration tab. How many agents Claude aims for in a workflow.",
     widensAgents: true,
   },
   {
@@ -1692,9 +1993,19 @@ const ROWS = [
     ...editableServerSwitch("antigravitySuggestions"),
   },
   {
+    id: "providers.opencodeSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "OpenCode suggestions",
+    about:
+      "In OpenCode's Configuration tab. After a reply to your message, OpenCode suggests what you might send next using the thread's cached context until a usage limit is reached.",
+    keywords: ["autocomplete", "prompt suggestions", "opencode"],
+    ...editableServerSwitch("opencodeSuggestions"),
+  },
+  {
     id: "threads.continueAfterUsageLimits",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Continue after usage limits",
     about:
       "When a Claude or Codex usage limit stops a thread, it continues on its own once the limit resets, including threads an agent started, which answer it after. Each limit's notice above the composer also has a Continue at reset switch.",
@@ -1705,7 +2016,7 @@ const ROWS = [
   {
     id: "threads.continueAfterRestart",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Continue after a restart",
     about:
       "When Threadlines quits, updates or crashes while an agent works on something you asked for, the agent picks it back up when Threadlines starts again.",
@@ -1716,7 +2027,7 @@ const ROWS = [
   {
     id: "threads.commandRequests",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "abilities.agents",
     title: "Command requests",
     about:
       "Agents can ask you to run a command they can't run themselves, as a card you run from the chat. Cards already shown stay when this is off.",
@@ -1727,7 +2038,7 @@ const ROWS = [
   {
     id: "threads.startWhileTyping",
     kind: "row",
-    parent: "threads.newThreads",
+    parent: "threads.keepingGoing",
     title: "Start agents while you type",
     about:
       "Stopped agents warm up in the background as you type, so your message gets a faster first reply.",
@@ -1767,7 +2078,8 @@ const ROWS = [
     kind: "row",
     parent: "threads.titlesAndWriting",
     title: "Writing model",
-    about: "Writes thread titles. Also commit and PR text, unless Source Control picks its own.",
+    about:
+      "Writes thread titles. Also commit and PR text, unless Commits & pull requests picks its own.",
     keywords: ["title model", "text generation"],
     ...editableServerModel("textGenerationModelSelection", { role: "writing" }),
   },
@@ -1904,12 +2216,30 @@ const ROWS = [
   },
   // Source Control › Version control
   {
+    id: "sourceControl.gitBinaryPath",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Git binary path",
+    about: "Optional path to a custom git executable. Leave blank to use git from PATH.",
+    keywords: ["git", "binary", "executable", "path", "signing", "identity"],
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.jjBinaryPath",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Jujutsu binary path",
+    about: "Optional path to a custom jj executable. Leave blank to use jj from PATH.",
+    keywords: ["jj", "jujutsu", "binary", "executable", "path"],
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.fetchInterval",
     kind: "row",
     parent: "sourceControl.versionControl",
     title: "Fetch interval",
     about:
-      "How often Git checks remote branches in the background. 0 seconds leaves it to the Git actions you run.",
+      "How often Git checks remote branches in the background. Off leaves fetching to the Git actions you run.",
     keywords: ["git fetch", "background", "remote branches"],
     value: { kind: "count", read: (settings) => fetchIntervalSeconds(settings), unit: "seconds" },
     edit: {
@@ -1920,11 +2250,305 @@ const ROWS = [
       patch: (value) => ({ automaticGitFetchInterval: Duration.seconds(value as number) }),
     },
   },
+  {
+    id: "sourceControl.fetchPrune",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Prune deleted remote branches",
+    about: "Remove local remote-tracking refs when remote branches are deleted during fetch.",
+    keywords: ["git fetch", "prune", "stale branches", "remote"],
+    ...editableServerSwitch("gitFetchPrune"),
+  },
+  {
+    id: "sourceControl.remoteProtocol",
+    kind: "row",
+    parent: "sourceControl.versionControl",
+    title: "Preferred remote protocol",
+    about:
+      "Choose SSH or HTTPS when cloning or publishing repositories, or match your host CLI setting.",
+    keywords: ["clone", "publish", "ssh", "https", "remote"],
+    ...editableServerChoice("sourceControlRemoteProtocol", SOURCE_CONTROL_REMOTE_PROTOCOL_LABELS),
+  },
+  // Source Control › Commits and branches
+  {
+    id: "sourceControl.defaultCommitAction",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Default commit action",
+    about: "Whether the main button in the Source tab commits and pushes or commits locally only.",
+    keywords: ["commit", "push", "primary button", "source tab"],
+    ...editableServerChoice(
+      "sourceControlDefaultCommitAction",
+      SOURCE_CONTROL_DEFAULT_COMMIT_ACTION_LABELS,
+    ),
+  },
+  {
+    id: "sourceControl.defaultBranchPushPolicy",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Pushes to the default branch",
+    about:
+      "Whether pushing or committing and pushing on the default branch asks first, creates a feature branch automatically, or pushes directly.",
+    keywords: ["main", "master", "default branch", "feature branch", "push"],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.sourceControlDefaultBranchPushPolicy,
+      options: SOURCE_CONTROL_DEFAULT_BRANCH_PUSH_POLICY_LABELS,
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.branchPrefix",
+    kind: "row",
+    parent: "sourceControl.commitsAndBranches",
+    title: "Branch prefix",
+    about:
+      "Optional prefix prepended to generated worktree and feature branch names, such as will/.",
+    keywords: ["branch", "prefix", "naming", "worktree"],
+  },
+  {
+    id: "sourceControl.autoNameWorktreeBranches",
+    kind: "row",
+    parent: "worktrees.newWorktrees",
+    title: "Auto-name worktree branches",
+    about:
+      "Rename a new worktree's temporary branch automatically based on your first message in the thread.",
+    keywords: ["worktree", "branch name", "rename", "auto"],
+    ...editableServerSwitch("sourceControlAutoNameWorktreeBranches"),
+  },
+  {
+    id: "sourceControl.worktreeSubmodules",
+    kind: "row",
+    parent: "worktrees.newWorktrees",
+    title: "Worktree submodules",
+    about: "Initialize Git submodules automatically when creating a new worktree.",
+    keywords: ["submodules", "worktree", "gitmodules", "recursive"],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.worktreeSubmodules,
+      options: WORKTREE_SUBMODULES_LABELS,
+    },
+  },
+  {
+    id: "sourceControl.worktreesDirectory",
+    kind: "row",
+    parent: "worktrees.newWorktrees",
+    title: "Worktrees directory",
+    about:
+      "Folder where Threadlines creates new worktrees. Leave blank to use the default ~/.threadlines/worktrees folder.",
+    keywords: ["worktree", "directory", "folder", "path", "location"],
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.autoCleanupWorktrees",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Clean up unused worktrees",
+    about:
+      "Automatically remove unused Threadlines worktrees that have no uncommitted or ignored files and whose branch is already merged.",
+    keywords: ["worktree", "cleanup", "prune", "delete worktrees", "disk space", "unused"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        formatWorktreeAutoCleanupDaysLabel(settings.autoCleanupUnusedWorktreesDays),
+    },
+  },
+  {
+    id: "sourceControl.autoCleanupWorktreesDeleteBranch",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Delete merged branches during cleanup",
+    about:
+      "Also delete the local branch when automatic worktree cleanup removes a merged worktree.",
+    keywords: ["worktree", "cleanup", "prune", "delete worktrees", "disk space", "branches"],
+    value: {
+      kind: "switch",
+      read: (settings) => settings.autoCleanupUnusedWorktreesDeleteBranch,
+    },
+  },
+  // Source Control › Reviews and pull requests
+  {
+    id: "sourceControl.reviewModel",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Default code review agent",
+    about:
+      "Provider and model used when starting a code review from the Source tab. Ask each time opens the reviewer picker.",
+    keywords: ["code review", "reviewer", "model", "provider"],
+    ...editableServerModel("sourceControlReviewModelSelection", {
+      role: "review",
+      noneLabel: "Ask each time",
+    }),
+  },
+  {
+    id: "sourceControl.pullRequestAutoFixDefault",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "PR auto-fix default",
+    about:
+      "Automatically turns on PR auto-fix for GitHub, GitLab, Bitbucket Cloud, and Azure DevOps pull requests created in Threadlines, and chooses whether auto-fix responds to failing checks only or also review comments.",
+    keywords: [
+      "pull request",
+      "merge request",
+      "gitlab",
+      "bitbucket",
+      "azure",
+      "azure devops",
+      "auto-fix",
+      "checks",
+      "ci",
+      "comments",
+    ],
+    value: {
+      kind: "choice",
+      read: (settings) => settings.pullRequestAutoFixDefault,
+      options: PULL_REQUEST_AUTO_FIX_DEFAULT_LABELS,
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.pullRequestAutoFixMaxRounds",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Max auto-fix rounds",
+    about:
+      "Maximum autonomous fix turns Threadlines starts for one pull request before standing down.",
+    keywords: ["pull request", "auto-fix", "rounds", "limit", "retries"],
+    value: {
+      kind: "count",
+      read: (settings) => settings.pullRequestAutoFixMaxRounds,
+      unit: "rounds",
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.removeAgentCreditsOnMerge",
+    kind: "row",
+    parent: "sourceControl.reviewsAndPullRequests",
+    title: "Strip AI co-author trailers on merge",
+    about:
+      "Remove recognized AI Co-Authored-By trailers from GitHub merge and squash commits while keeping human co-authors.",
+    keywords: ["co-authored-by", "attribution", "merge", "squash", "github", "trailers"],
+    ...editableServerSwitch("removeAgentCreditsOnMerge"),
+  },
+  // Source Control › Agent Git rules
+  {
+    id: "sourceControl.agentGitCommits",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent commits",
+    about:
+      "Choose which run types allow agents to create or reshape commits with git commit or Jujutsu (jj) commit commands. Does not affect your own Source tab buttons.",
+    keywords: [
+      "commit",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockCommitsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pushes",
+    about:
+      "Choose which run types allow agents to push with git push, jj git push, or jj gerrit upload. Does not affect your own Source tab buttons.",
+    keywords: [
+      "push",
+      "jj",
+      "jujutsu",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockPushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitPullRequests",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent pull requests",
+    about:
+      "Choose which run types allow agents to create or merge pull requests and GitLab merge requests via gh, glab, az, or tea.",
+    keywords: [
+      "pull request",
+      "merge request",
+      "gh pr create",
+      "glab mr create",
+      "tea pr create",
+      "guardrails",
+      "block",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        formatAgentGitBlockedScopesDescription(settings.agentGitBlockPullRequestsIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitForcePush",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Agent force-pushes",
+    about:
+      "Choose which run types allow agents to force-push or rewrite remote refs (git push --force, --force-with-lease, --mirror, +ref, or jj git push).",
+    keywords: [
+      "force push",
+      "force-with-lease",
+      "jj git push",
+      "rewrite",
+      "guardrails",
+      "block",
+      "child threads",
+      "goal",
+      "scheduled",
+    ],
+    value: {
+      kind: "summary",
+      read: (settings) => formatAgentGitBlockedScopesDescription(settings.agentGitBlockForcePushIn),
+    },
+    widensAgents: true,
+  },
+  {
+    id: "sourceControl.agentGitTrailers",
+    kind: "row",
+    parent: "sourceControl.agentGitRules",
+    title: "Block AI co-author trailers",
+    about:
+      "Stop agents from adding AI Co-Authored-By or Generated-with trailers to commits and pull requests. Pair with Strip AI co-author trailers on merge for GitHub merges.",
+    keywords: [
+      "co-authored-by",
+      "co-author",
+      "trailers",
+      "attribution",
+      "generated with",
+      "guardrails",
+      "block",
+    ],
+    value: onOff((settings) => settings.agentGitBlockAiTrailers),
+    widensAgents: true,
+  },
   // Source Control › Text generation
   {
     id: "sourceControl.writingStyle",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.commitsAndBranches",
     title: "Source control writing style",
     about:
       "How commit messages and pull requests are written: in the repository's style, as Conventional Commits, or by your own instructions.",
@@ -1954,7 +2578,7 @@ const ROWS = [
   {
     id: "sourceControl.followPrTemplates",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.reviewsAndPullRequests",
     title: "Follow PR templates",
     about:
       "Structures PR descriptions using the repository's pull request template when one is available.",
@@ -1971,7 +2595,7 @@ const ROWS = [
   {
     id: "sourceControl.writerModel",
     kind: "row",
-    parent: "sourceControl.textGeneration",
+    parent: "sourceControl.commitsAndBranches",
     title: "Source control writer model",
     about:
       "Optional model override for commit messages, PR titles and descriptions, and branch names. Off uses the writing model from Settings › Threads.",
@@ -2094,6 +2718,49 @@ const ROWS = [
     value: onOff((settings) => settings.agentDeviceAccess),
     widensAgents: true,
   },
+  // Computer & Chrome › Mac apps
+  {
+    id: "computer.enableMac",
+    kind: "row",
+    parent: "computer.mac",
+    title: "Control Mac apps",
+    about:
+      "Agents can ask to see and control a Mac app. Each app needs your OK the first time, and new sessions get the tools.",
+    keywords: ["computer use", "computer_click", "mac", "apps", "turn on"],
+    value: onOff((settings) => settings.enableComputerUse),
+    widensAgents: true,
+  },
+  // Computer & Chrome › Real Chrome
+  {
+    id: "computer.enableChrome",
+    kind: "row",
+    parent: "computer.chrome",
+    title: "Control real Chrome",
+    about:
+      "Agents can ask to use one tab in your everyday browser. You pick the tab, and they can't see the others.",
+    keywords: ["chrome_connect", "chrome", "brave", "edge", "tab", "turn on"],
+    value: onOff((settings) => settings.enableChromeControl),
+    widensAgents: true,
+  },
+  // Computer & Chrome › App permissions
+  {
+    id: "computer.alwaysAllowed",
+    kind: "row",
+    parent: "computer.apps",
+    title: "Always allowed",
+    about:
+      "Agents use these apps without asking. Choose Always allow on an app's request to add one.",
+    keywords: ["always allow", "allow list", "approved apps", "bundle id"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.blocked",
+    kind: "row",
+    parent: "computer.apps",
+    title: "Blocked",
+    about: "Agents can never use these apps.",
+    keywords: ["block list", "deny", "blocked apps", "bundle id"],
+  },
   // Fleet › This app
   {
     id: "fleet.removeFromApp",
@@ -2136,6 +2803,10 @@ const MOVED_PLACES: ReadonlyMap<string, PlaceId> = new Map([
   // November 2026: provider suggestion toggles moved from Threads to Providers.
   ["threads.claudeSuggestions", "providers.claudeSuggestions"],
   ["threads.codexSuggestions", "providers.codexSuggestions"],
+  // December 2026: Settings rework. Diagnostics joined the menu, and Source
+  // Control's writing settings joined Commits and writing.
+  ["general.diagnostics", "settings.diagnostics"],
+  ["sourceControl.textGeneration", "sourceControl.commitsAndBranches"],
 ]);
 
 /** The place an id names now, following moves; null for an id this build doesn't know. */
@@ -2170,7 +2841,7 @@ const isSettingsPage = (page: AppPlaceSpec) => page.route?.to.startsWith("/setti
 
 /**
  * Where a place is, as the user reads it on screen:
- * "Settings › Threads › New threads › Agents can start threads", "Fleet › Works with other computers".
+ * "Settings › Agent abilities › What agents may do › Agents can start threads", "Fleet › Works with other computers".
  */
 export function placePathLabel(id: PlaceId): string {
   const chain = placeChain(id);

@@ -68,6 +68,11 @@ export const PI_TURN_COMMAND = "threadlines-turn";
 export const PI_PLAN_MODE_REASON =
   "Plan mode: Threadlines lets Pi read and search only. Describe the change instead of making it.";
 
+/** Default foreground timeout (in seconds) applied to Pi `bash` / `powershell`
+ *  tool calls when the model omits `timeout` (Pi's built-in tool otherwise has
+ *  no default timeout and can hang indefinitely on silent/stdin-blocked commands). */
+export const PI_DEFAULT_BASH_TIMEOUT_SECONDS = 600;
+
 /** Prepended to the system prompt while plan mode is on. */
 export const PI_PLAN_MODE_INSTRUCTION =
   "Threadlines is in plan mode. Read and search as much as you need, but do not change files, run commands that change anything, or call tools that write. Finish with a concrete plan the user can approve.";
@@ -84,6 +89,7 @@ const MODE_COMMAND = ${JSON.stringify(PI_MODE_COMMAND)};
 const TURN_COMMAND = ${JSON.stringify(PI_TURN_COMMAND)};
 const TURN_MARKER = ${JSON.stringify(PI_TURN_MARKER_TYPE)};
 const PLAN_REASON = ${JSON.stringify(PI_PLAN_MODE_REASON)};
+const DEFAULT_BASH_TIMEOUT_SECONDS = ${PI_DEFAULT_BASH_TIMEOUT_SECONDS};
 const PLAN_INSTRUCTION = ${JSON.stringify(PI_PLAN_MODE_INSTRUCTION)};
 const ALWAYS_LOAD_META_KEY = ${JSON.stringify(CLAUDE_ALWAYS_LOAD_META_KEY)};
 const PROTOCOL = "2025-06-18";
@@ -251,6 +257,7 @@ function modelContent(result: any) {
 export default async function threadlines(pi: ExtensionAPI) {
   const { nonce, token } = takeSecrets();
   const servers = parseServers(takeEnv(ENV.toolServers));
+  const gitGuardUrl = takeEnv(ENV.gitGuardUrl);
   const initialAccess = takeEnv(ENV.access);
   let access = initialAccess && ACCESS_LEVELS.has(initialAccess) ? initialAccess : "approval-required";
   let plan = takeEnv(ENV.plan) === "1";
@@ -345,6 +352,84 @@ export default async function threadlines(pi: ExtensionAPI) {
     }
   });
 
+  // Fast local prefilter so read-only commands (git status, git diff, gh pr view)
+  // never depend on the loopback guard endpoint.
+  const GIT_GUARD_CANDIDATE =
+    /\\bgit\\b[\\s\\S]*\\b(?:commit|push)\\b|\\bjj\\b[\\s\\S]*\\b(?:commit|ci|describe|desc|new|squash|split|metaedit|push|upload)\\b|\\bgh\\b[\\s\\S]*\\b(?:create|merge|edit|api)\\b|\\bglab\\b[\\s\\S]*\\b(?:create|merge|update|api)\\b|\\baz\\b[\\s\\S]*\\b(?:create|update)\\b|\\btea\\b[\\s\\S]*\\b(?:create|merge|edit)\\b/i;
+  const DEVICE_GUARD_CANDIDATE = /(?:emulator|qemu-system-|simulator|iphonesimulator)/i;
+  const hasDeviceTools = servers.some((server) => server.name === "threadlines_device");
+
+  async function checkAgentGitGuard(
+    command: string,
+    dialect: "posix" | "powershell",
+    signal?: AbortSignal,
+  ): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }> {
+    const normalized = command
+      .replace(/\\\\\\r?\\n/g, "")
+      .replace(/\\\\(.)/g, "$1")
+      .replace(/['"]/g, "");
+    const isGitCandidate = GIT_GUARD_CANDIDATE.test(normalized);
+    const isDeviceCandidate = hasDeviceTools && DEVICE_GUARD_CANDIDATE.test(normalized);
+    if (!gitGuardUrl || (!isGitCandidate && !isDeviceCandidate)) {
+      return { allowed: true };
+    }
+    if (!token) {
+      return isGitCandidate
+        ? {
+            allowed: false,
+            reason: "Blocked by Agent Git rules: Threadlines could not authenticate with the local guard.",
+          }
+        : { allowed: true };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const response = await fetch(gitGuardUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: \`Bearer \${token}\`,
+        },
+        body: JSON.stringify({
+          command,
+          dialect,
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        return isGitCandidate
+          ? {
+              allowed: false,
+              reason: "Blocked by Agent Git rules: Threadlines could not verify this command.",
+            }
+          : { allowed: true };
+      }
+      const data = (await response.json()) as { allowed?: unknown; reason?: unknown };
+      if (data?.allowed === true) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        reason:
+          typeof data?.reason === "string" && data.reason.trim().length > 0
+            ? data.reason
+            : "Blocked by Agent Git rules.",
+      };
+    } catch {
+      return isGitCandidate
+        ? {
+            allowed: false,
+            reason: "Blocked by Agent Git rules: Threadlines could not reach the local guard.",
+          }
+        : { allowed: true };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const name = event.toolName;
     const reads =
@@ -358,6 +443,31 @@ export default async function threadlines(pi: ExtensionAPI) {
         )) ||
       (ownTools.has(name) && readOnlyTools.has(name));
     if (plan && !reads) return { block: true, reason: PLAN_REASON };
+    if (name === "bash" || name === "powershell") {
+      const command =
+        event.input && typeof event.input === "object" && "command" in event.input
+          ? (event.input as { command?: unknown }).command
+          : undefined;
+      if (typeof command === "string" && command.trim().length > 0) {
+        const dialect =
+          name === "powershell"
+            ? "powershell"
+            : process.platform === "win32"
+              ? "powershell"
+              : "posix";
+        const verdict = await checkAgentGitGuard(command, dialect, ctx.signal);
+        if (!verdict.allowed) {
+          return { block: true, reason: verdict.reason };
+        }
+      }
+      if (event.input && typeof event.input === "object") {
+        const inputRecord = event.input as Record<string, unknown>;
+        const timeout = inputRecord.timeout;
+        if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
+          inputRecord.timeout = DEFAULT_BASH_TIMEOUT_SECONDS;
+        }
+      }
+    }
     if (access === "full-access" || reads) return;
     if (access === "auto-accept-edits" && EDIT_TOOLS.has(name)) return;
     const input = inputSummary(event.input);

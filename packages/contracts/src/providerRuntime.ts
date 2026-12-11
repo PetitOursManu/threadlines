@@ -487,6 +487,29 @@ export const SubagentMetadataUpdatedPayload = Schema.Struct({
 });
 export type SubagentMetadataUpdatedPayload = typeof SubagentMetadataUpdatedPayload.Type;
 
+/** One model/effort/speed slice of a provider's per-thread usage estimate. */
+export const ThreadUsageBreakdownGroup = Schema.Struct({
+  model: Schema.optional(TrimmedNonEmptyStringSchema),
+  reasoningEffort: Schema.optional(TrimmedNonEmptyStringSchema),
+  speed: Schema.optional(TrimmedNonEmptyStringSchema),
+  estimatedUsageCreditsMicros: NonNegativeInt,
+  inputTokens: Schema.optional(NonNegativeInt),
+  cachedInputTokens: Schema.optional(NonNegativeInt),
+  netNewInputTokens: Schema.optional(NonNegativeInt),
+  outputTokens: Schema.optional(NonNegativeInt),
+  totalTokens: Schema.optional(NonNegativeInt),
+});
+export type ThreadUsageBreakdownGroup = typeof ThreadUsageBreakdownGroup.Type;
+
+/** Provider-estimated cumulative credits and USD for one thread (Codex `account/usage/read`). */
+export const ThreadUsageEstimate = Schema.Struct({
+  estimatedUsageCreditsMicros: NonNegativeInt,
+  estimatedUsageUsdMicros: Schema.optional(NonNegativeInt),
+  nativeUsageUsdMicros: Schema.optional(NonNegativeInt),
+  groups: Schema.Array(ThreadUsageBreakdownGroup),
+});
+export type ThreadUsageEstimate = typeof ThreadUsageEstimate.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -513,6 +536,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
       }),
     ),
   ),
+  /** Provider-estimated cumulative usage for this thread (credits and USD). */
+  threadUsage: Schema.optional(ThreadUsageEstimate),
 });
 export type ThreadTokenUsageSnapshot = typeof ThreadTokenUsageSnapshot.Type;
 
@@ -703,7 +728,8 @@ const TurnProposedCompletedPayload = Schema.Struct({
 export type TurnProposedCompletedPayload = typeof TurnProposedCompletedPayload.Type;
 
 const TurnPromptSuggestionUpdatedPayload = Schema.Struct({
-  suggestion: TrimmedNonEmptyStringSchema,
+  /** Non-empty suggested next user prompt, or `null` to withdraw an earlier suggestion for the turn. */
+  suggestion: Schema.Union([TrimmedNonEmptyStringSchema, Schema.Null]),
 });
 export type TurnPromptSuggestionUpdatedPayload = typeof TurnPromptSuggestionUpdatedPayload.Type;
 
@@ -754,6 +780,11 @@ const RequestOpenedPayload = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyStringSchema),
   /** The file or folder that made the agent ask, when one did. */
   blockedPath: Schema.optional(TrimmedNonEmptyStringSchema),
+  /**
+   * Extra hosts a sandboxed command asked to reach for this run alone
+   * (Claude Code's `allowed_domains` on `Bash`, `PowerShell`, or `Monitor`).
+   */
+  allowedDomains: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
   /** The agent asks that this one not be approved by habit: Approve is not the highlighted answer. */
   defaultToNo: Schema.optional(Schema.Boolean),
   args: Schema.optional(Schema.Unknown),

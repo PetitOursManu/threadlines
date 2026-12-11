@@ -18,6 +18,7 @@
 import * as OS from "node:os";
 
 import type { DevicePlatform, DevicePlatformAvailability } from "@threadlines/contracts";
+import { ANDROID_EMULATOR_VALUE_FLAGS } from "@threadlines/shared/agentDeviceGuardrails";
 import { isCommandAvailable } from "@threadlines/shared/shell";
 import * as NetService from "@threadlines/shared/Net";
 import * as Clock from "effect/Clock";
@@ -143,6 +144,116 @@ export const parseAndroidBootInstance = (stdout: string): string | null => {
 };
 
 /**
+ * Checks `ps -axo command=` output for a running Android `qemu-system-*`
+ * process matching `device` that was launched with a desktop window (not the
+ * `-headless` binary and without `-no-window` / `-qt-hide-window`).
+ */
+export const parseAndroidEmulatorWindowed = (
+  psOutput: string,
+  device: { readonly id: string; readonly name: string },
+): boolean => {
+  const expectedPort = /^emulator-(\d+)$/i.exec(device.id.trim())?.[1];
+  const trimmedName = device.name.trim();
+  const expectedAvd = trimmedName.length > 0 && trimmedName !== device.id ? trimmedName : undefined;
+  if (expectedPort === undefined && expectedAvd === undefined) return false;
+
+  let avdFallbackWindowed: boolean | undefined;
+
+  for (const rawLine of psOutput.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const flagStart = line.search(/\s+(?=-|@)/);
+    if (flagStart <= 0) continue;
+
+    const execPath = line.slice(0, flagStart).trim();
+    // Reject shell wrappers or tools like `grep /path/qemu-system-... -avd x`.
+    if (/\s\//.test(execPath) || (!execPath.startsWith("/") && /\s/.test(execPath))) continue;
+    const basename = (execPath.split("/").pop() ?? execPath).toLowerCase();
+    if (!/^qemu-system-[a-z0-9_-]+$/.test(basename)) continue;
+    const isHeadlessBinary = basename.endsWith("-headless");
+
+    const tokens = line
+      .slice(flagStart)
+      .trim()
+      .split(/\s+/)
+      .filter((token) => token.length > 0);
+    let hasHeadlessFlag = isHeadlessBinary;
+    let procAvd: string | undefined;
+    let procPort: string | undefined;
+
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index]!;
+      const lower = token.toLowerCase();
+      if (lower === "-qemu" || lower === "--qemu") break;
+      if (lower === "-no-window" || lower === "--no-window" || lower === "-qt-hide-window") {
+        hasHeadlessFlag = true;
+        continue;
+      }
+      if (lower === "-avd" || lower === "--avd") {
+        const next = tokens[index + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          procAvd = next;
+          index += 1;
+        }
+        continue;
+      }
+      const avdEq = /^--?avd=(.+)$/i.exec(token);
+      if (avdEq?.[1]) {
+        procAvd = avdEq[1];
+        continue;
+      }
+      if (lower === "-port" || lower === "--port") {
+        const next = tokens[index + 1];
+        if (next !== undefined && /^\d+$/.test(next)) {
+          procPort = next;
+          index += 1;
+        }
+        continue;
+      }
+      const portEq = /^--?port=(\d+)$/i.exec(token);
+      if (portEq?.[1]) {
+        procPort = portEq[1];
+        continue;
+      }
+      if (lower === "-ports" || lower === "--ports") {
+        const next = tokens[index + 1];
+        const portsMatch = next ? /^(\d+),/.exec(next) : null;
+        if (portsMatch?.[1]) {
+          procPort = portsMatch[1];
+          index += 1;
+        }
+        continue;
+      }
+      const portsEq = /^--?ports=(\d+),/i.exec(token);
+      if (portsEq?.[1]) {
+        procPort = portsEq[1];
+        continue;
+      }
+      if (ANDROID_EMULATOR_VALUE_FLAGS.has(lower)) {
+        index += 1;
+        continue;
+      }
+      if (token.startsWith("@") && token.length > 1 && procAvd === undefined) {
+        procAvd = token.slice(1);
+      }
+    }
+
+    if (procPort !== undefined && expectedPort !== undefined) {
+      if (procPort !== expectedPort) continue;
+      if (procAvd !== undefined && expectedAvd !== undefined && procAvd !== expectedAvd) continue;
+      return !hasHeadlessFlag;
+    }
+    if (procPort === undefined && procAvd !== undefined && expectedAvd !== undefined) {
+      if (procAvd === expectedAvd) {
+        avdFallbackWindowed = !hasHeadlessFlag;
+      }
+    }
+  }
+
+  return avdFallbackWindowed ?? false;
+};
+
+/**
  * The hub's startup line with `--require-token` (expo-device-hub 0.22.1,
  * `startupMessage` in its cli.mjs): `  Local:   http://localhost:<port>/?token=<token>`.
  * The token is 32 random bytes in base64url.
@@ -185,20 +296,24 @@ interface AndroidSdk {
   readonly legacyAvdmanager: boolean;
   /**
    * A Java the SDK's command-line tools can run on (avdmanager is Java), or
-   * null. Without one, emulators that are already running can be watched, but
-   * the hub cannot list stopped ones or start them.
+   * null. Without one, existing emulators can still start and run, but
+   * avdmanager cannot read full AVD details.
    */
   readonly javaHome: string | null;
 }
 
-/** What starting an Android emulator needs when no Java is found. */
+/** What Android SDK command-line tools need when no Java is found. */
 export const ANDROID_JAVA_NOTE =
-  "Running emulators work. Starting one needs Java, which Android Studio includes. Install Android Studio or a JDK, then restart Threadlines.";
+  "Existing emulators can still start and run, but Android SDK tools (avdmanager) need Java for full AVD details. Install Android Studio or a JDK, then restart Threadlines.";
 
 /** Where the Android SDK is, the way Android Studio and the hub look for it. */
 export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(function* (
   environment: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  options?: {
+    readonly systemJvmDirs?: ReadonlyArray<readonly [string, boolean]>;
+    readonly defaultHomebrewPrefixes?: ReadonlyArray<string>;
+  },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -208,12 +323,19 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     (root): root is string => !!root,
   );
   const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
+  const isExecutableFile = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.map((info) => info.type === "File" && (windows || (info.mode & 0o111) !== 0)),
+      Effect.orElseSucceed(() => false),
+    );
   const adbBinary = windows ? "adb.exe" : "adb";
   const avdmanagerBinary = windows ? "avdmanager.bat" : "avdmanager";
   // The Java avdmanager runs on: JAVA_HOME, Android Studio's own, or an installed JDK.
   // The macOS /usr/bin/java is a stub that asks to install Java, so it never counts.
   const javaBinary = windows ? "java.exe" : "java";
   const hasJava = (javaHome: string) => exists(path.join(javaHome, "bin", javaBinary));
+  const hasExecutableJava = (javaHome: string) =>
+    isExecutableFile(path.join(javaHome, "bin", javaBinary));
   const listDirectory = (directory: string) =>
     fs.readDirectory(directory).pipe(Effect.orElseSucceed((): Array<string> => []));
   const findJavaHome = Effect.gen(function* () {
@@ -221,22 +343,105 @@ export const findAndroidSdk = Effect.fn("LocalDeviceHost.findAndroidSdk")(functi
     const fixed = [
       environment.JAVA_HOME?.trim(),
       "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
-      path.join(home, "Applications", "Android Studio.app", "Contents", "jbr", "Contents", "Home"),
+      home
+        ? path.join(
+            home,
+            "Applications",
+            "Android Studio.app",
+            "Contents",
+            "jbr",
+            "Contents",
+            "Home",
+          )
+        : undefined,
       path.join(programFiles, "Android", "Android Studio", "jbr"),
       "/opt/android-studio/jbr",
-      path.join(home, "android-studio", "jbr"),
+      home ? path.join(home, "android-studio", "jbr") : undefined,
     ].filter((candidate): candidate is string => !!candidate);
     for (const candidate of fixed) {
       if (yield* hasJava(candidate)) return candidate;
     }
-    for (const parent of ["/Library/Java/JavaVirtualMachines", "/usr/lib/jvm"]) {
-      for (const entry of (yield* listDirectory(parent)).toSorted().toReversed()) {
-        const candidate =
-          parent === "/usr/lib/jvm"
-            ? path.join(parent, entry)
-            : path.join(parent, entry, "Contents", "Home");
-        if (yield* hasJava(candidate)) return candidate;
+    const compareDescending = (a: string, b: string) =>
+      b.localeCompare(a, undefined, { numeric: true });
+    const findInJvmDir = (parent: string, macBundle: boolean) =>
+      Effect.gen(function* () {
+        for (const entry of (yield* listDirectory(parent)).toSorted(compareDescending)) {
+          const candidate = macBundle
+            ? path.join(parent, entry, "Contents", "Home")
+            : path.join(parent, entry);
+          if (yield* hasJava(candidate)) return candidate;
+        }
+        return null;
+      });
+    const findInHomebrew = (prefix: string) =>
+      Effect.gen(function* () {
+        const optDir = path.join(prefix, "opt");
+        const candidates = [
+          path.join(optDir, "openjdk", "libexec", "openjdk.jdk", "Contents", "Home"),
+          path.join(optDir, "openjdk"),
+        ];
+        for (const candidate of candidates) {
+          if (yield* hasJava(candidate)) return candidate;
+        }
+        const versioned = (yield* listDirectory(optDir))
+          .filter((entry) => /^openjdk@\d+$/.test(entry))
+          .toSorted(compareDescending);
+        for (const entry of versioned) {
+          for (const candidate of [
+            path.join(optDir, entry, "libexec", "openjdk.jdk", "Contents", "Home"),
+            path.join(optDir, entry),
+          ]) {
+            if (yield* hasJava(candidate)) return candidate;
+          }
+        }
+        return null;
+      });
+    if (platform === "darwin" && home) {
+      const userJvm = yield* findInJvmDir(
+        path.join(home, "Library", "Java", "JavaVirtualMachines"),
+        true,
+      );
+      if (userJvm) return userJvm;
+    }
+    const explicitBrewPrefix = environment.HOMEBREW_PREFIX?.trim();
+    if (explicitBrewPrefix) {
+      const brewJava = yield* findInHomebrew(explicitBrewPrefix);
+      if (brewJava) return brewJava;
+    }
+    const systemJvmDirs = options?.systemJvmDirs ?? [
+      ["/Library/Java/JavaVirtualMachines", true],
+      ["/usr/lib/jvm", false],
+    ];
+    for (const [parent, macBundle] of systemJvmDirs) {
+      const found = yield* findInJvmDir(parent, macBundle);
+      if (found) return found;
+    }
+    const defaultBrewPrefixes =
+      options?.defaultHomebrewPrefixes ??
+      (platform === "darwin" ? ["/opt/homebrew", "/usr/local"] : []);
+    for (const prefix of defaultBrewPrefixes) {
+      if (prefix === explicitBrewPrefix) continue;
+      const brewJava = yield* findInHomebrew(prefix);
+      if (brewJava) return brewJava;
+    }
+    // PATH entries can be slow to stat, so check them after standard install locations.
+    const searchPath = environment.PATH ?? environment.Path ?? "";
+    for (const directory of searchPath.split(windows ? ";" : ":")) {
+      if (!directory) continue;
+      if (platform === "darwin" && directory === "/usr/bin") continue;
+      const javaPath = path.join(directory, javaBinary);
+      if (!(yield* isExecutableFile(javaPath))) continue;
+      const resolved = yield* fs.realPath(javaPath).pipe(Effect.orElseSucceed(() => javaPath));
+      if (
+        platform === "darwin" &&
+        (resolved === "/usr/bin/java" ||
+          resolved.startsWith("/System/Library/Frameworks/JavaVM.framework/"))
+      ) {
+        continue;
       }
+      const candidate = path.dirname(path.dirname(resolved));
+      if (candidate === "/usr" || candidate === "/") continue;
+      if (yield* hasExecutableJava(candidate)) return candidate;
     }
     return null;
   });
@@ -408,7 +613,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const hasXcrun = platform === "ios" && hostPlatform === "darwin" && isCommandAvailable("xcrun");
     const reason = platformReason(platform, hostPlatform, sdk, hasXcrun);
     if (reason !== null) return { platform, available: false, reason };
-    // Available, with a note: running emulators work without Java, starting one does not.
+    // Available, with a note: existing emulators still work, but avdmanager needs Java.
     return platform === "android" && sdk.javaHome === null
       ? { platform, available: true, reason: ANDROID_JAVA_NOTE }
       : { platform, available: true };
@@ -989,12 +1194,14 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           ...(options?.maxOutputBytes === undefined
             ? {}
             : { maxOutputBytes: options.maxOutputBytes }),
+          ...(options?.outputMode === undefined ? {} : { outputMode: options.outputMode }),
         }),
       ),
       Effect.map((result) => ({
         stdout: result.stdout,
         stderr: result.stderr,
         code: result.timedOut ? 124 : Number(result.code ?? 127),
+        ...(result.stdoutTruncated ? { stdoutTruncated: true } : {}),
       })),
       Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
     );
@@ -1140,6 +1347,26 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       return { status: "unknown" } as const;
     });
 
+  const isAndroidEmulatorWindowed: NonNullable<
+    DeviceHost.DeviceHost["Service"]["isAndroidEmulatorWindowed"]
+  > = (device) =>
+    Effect.gen(function* () {
+      if (hostPlatform === "win32") return false;
+      const result = yield* runner
+        .run({
+          command: "ps",
+          args: ["-axo", "command="],
+          timeout: Duration.seconds(3),
+          timeoutBehavior: "timedOutResult",
+          maxOutputBytes: 16 * 1024 * 1024,
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(result) || result.value.timedOut || result.value.code !== 0) {
+        return false;
+      }
+      return parseAndroidEmulatorWindowed(result.value.stdout, device);
+    });
+
   const shutdownOwnedDevice: DeviceHost.DeviceHost["Service"]["shutdownOwnedDevice"] = (
     device,
     options,
@@ -1248,6 +1475,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     releaseAgentSession,
     stopAgent,
     inspectBootInstance,
+    isAndroidEmulatorWindowed,
     shutdownOwnedDevice,
     stop,
   });

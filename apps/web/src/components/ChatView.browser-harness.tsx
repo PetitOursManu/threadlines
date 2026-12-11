@@ -59,7 +59,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
@@ -413,6 +413,7 @@ export function createMockEnvironmentApi(input: {
     previewAutomation: input.previewAutomation ?? ({} as EnvironmentApi["previewAutomation"]),
     previewLoopback: {} as EnvironmentApi["previewLoopback"],
     device: {} as EnvironmentApi["device"],
+    computer: {} as EnvironmentApi["computer"],
     filesystem: {
       browse: input.browse,
     },
@@ -420,6 +421,7 @@ export function createMockEnvironmentApi(input: {
     vcs: {} as EnvironmentApi["vcs"],
     git: {} as EnvironmentApi["git"],
     pullRequests: {} as EnvironmentApi["pullRequests"],
+    issues: {} as EnvironmentApi["issues"],
     realtime: {} as EnvironmentApi["realtime"],
     dictation: {
       // The composer subscribes on mount, so this one has to be callable.
@@ -690,7 +692,15 @@ export function withPullRequestFixture(
   const capabilities = {
     repositoryIdentity: true,
     pullRequests: true,
-    ...(options.olderServer === true ? {} : { pullRequestSwitchesByNumber: true }),
+    ...(options.olderServer === true
+      ? {}
+      : {
+          pullRequestSwitchesByNumber: true,
+          gitLabPullRequestAutomation: true,
+          bitbucketPullRequestAutomation: true,
+          azureDevOpsPullRequestAutomation: true,
+          giteaPullRequestAutomation: true,
+        }),
   } as const;
   nextFixture.serverConfig = {
     ...nextFixture.serverConfig,
@@ -3491,6 +3501,10 @@ export function registerChatViewSuiteHooks(): void {
     // and threads, which a first run would leave for the setup screen.
     dismissFirstRunSetup(LOCAL_ENVIRONMENT_ID);
     await resetTestPage();
+    // Move Playwright's virtual pointer to the top-left corner so a previous
+    // spec that clicked or hovered a rail button does not leave it parked
+    // under the next spec's instant rail tooltip.
+    await userEvent.hover(document.documentElement, { position: { x: 0, y: 0 }, force: true });
     wsRequests.length = 0;
     customWsRpcResolver = null;
     suppressInitialShellSnapshot = false;
@@ -3563,5 +3577,6 @@ export function registerChatViewSuiteHooks(): void {
     customWsRpcResolver = null;
     suppressInitialShellSnapshot = false;
     await resetTestPage();
+    await userEvent.hover(document.documentElement, { position: { x: 0, y: 0 }, force: true });
   });
 }

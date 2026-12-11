@@ -14,6 +14,12 @@ import {
   type SourceControlRepositoryInfo,
 } from "@threadlines/contracts";
 import { deriveRepositoryDirectoryName, normalizeGitRemoteUrl } from "@threadlines/shared/git";
+import {
+  canonicalSourceControlHost,
+  defaultSourceControlHost,
+  normalizeSourceControlAuthHost,
+  resolveRemoteCloneProtocol,
+} from "@threadlines/shared/sourceControl";
 import { shortenHomePath } from "@threadlines/shared/path";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -74,6 +80,7 @@ import {
   resolveProjectPathForDispatch,
   validateNewProjectFolderName,
 } from "../../lib/projectPaths";
+import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
 import {
   getSourceControlDiscoverySnapshot,
   refreshSourceControlDiscovery,
@@ -101,7 +108,7 @@ import {
 import { CommandPaletteResults } from "../CommandPaletteResults";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
 import { editorLabel } from "../../editorLabels";
-import { AzureDevOpsIcon, BitbucketIcon, GitHubIcon, GitLabIcon } from "../Icons";
+import { AzureDevOpsIcon, BitbucketIcon, GiteaIcon, GitHubIcon, GitLabIcon } from "../Icons";
 import { Button } from "../ui/button";
 import {
   COMMAND_GROUP_CLASS,
@@ -133,8 +140,8 @@ import { NewProjectStep } from "./NewProjectStep";
 
 const EMPTY_BROWSE_ENTRIES: never[] = [];
 const BROWSE_STALE_TIME_MS = 30_000;
-const GITHUB_REPOSITORY_LIST_LIMIT = 100;
-const GITHUB_REPOSITORY_LIST_STALE_TIME_MS = 60_000;
+const REMOTE_REPOSITORY_LIST_LIMIT = 100;
+const REMOTE_REPOSITORY_LIST_STALE_TIME_MS = 60_000;
 
 /** A step of the dialog, and the computer it is adding on (null: the default one). */
 interface AddProjectView extends CommandPaletteView {
@@ -143,7 +150,7 @@ interface AddProjectView extends CommandPaletteView {
 
 type AddProjectRemoteProviderKind = Extract<
   SourceControlProviderKind,
-  "github" | "gitlab" | "bitbucket" | "azure-devops"
+  "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea"
 >;
 type AddProjectRemoteSource = AddProjectRemoteProviderKind | "url";
 
@@ -152,11 +159,13 @@ type AddProjectCloneFlow =
       readonly step: "repository";
       readonly environmentId: EnvironmentId;
       readonly source: AddProjectRemoteSource;
+      readonly host?: string;
     }
   | {
       readonly step: "confirm";
       readonly environmentId: EnvironmentId;
       readonly source: AddProjectRemoteSource;
+      readonly host?: string;
       readonly repositoryInput: string;
       readonly repository: SourceControlRepositoryInfo | null;
       readonly remoteUrl: string;
@@ -167,6 +176,7 @@ interface AddProjectCreateFlow {
   readonly name: string;
   readonly location: string;
   readonly initializeGit: boolean;
+  readonly vcsKind: "git" | "jj";
   readonly pickingLocation: boolean;
 }
 
@@ -176,12 +186,14 @@ const REMOTE_PROJECT_SOURCES: ReadonlyArray<AddProjectRemoteSource> = [
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 const REMOTE_PROJECT_PROVIDER_SOURCES: ReadonlyArray<AddProjectRemoteProviderKind> = [
   "github",
   "gitlab",
   "bitbucket",
   "azure-devops",
+  "gitea",
 ];
 
 function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
@@ -194,6 +206,8 @@ function remoteProjectSourceLabel(source: AddProjectRemoteSource): string {
       return "Bitbucket";
     case "azure-devops":
       return "Azure DevOps";
+    case "gitea":
+      return "Gitea / Forgejo";
     case "url":
       return "Git URL";
   }
@@ -208,7 +222,9 @@ function remoteProjectSourcePathHint(source: AddProjectRemoteSource): string {
     case "bitbucket":
       return "workspace/repository";
     case "azure-devops":
-      return "project/repository";
+      return "org/project/repository";
+    case "gitea":
+      return "owner/repo";
     case "url":
       return "URL";
   }
@@ -230,6 +246,8 @@ function remoteProjectSourceIcon(source: AddProjectRemoteSource, className: stri
       return <BitbucketIcon className={className} />;
     case "azure-devops":
       return <AzureDevOpsIcon className={className} />;
+    case "gitea":
+      return <GiteaIcon className={className} />;
     case "url":
       return <LinkIcon className={className} />;
   }
@@ -262,6 +280,62 @@ type AddProjectRemoteSourceReadiness = Record<
   { readonly ready: boolean; readonly hint: string | null }
 >;
 
+function normalizeAddProjectProviderHost(
+  provider: SourceControlProviderKind,
+  host: string | null | undefined,
+): string | null {
+  if (provider === "gitea") {
+    return typeof host === "string" ? normalizeSourceControlAuthHost(host) : null;
+  }
+  return canonicalSourceControlHost(host);
+}
+
+function authenticatedHostsForProvider(
+  discovery: SourceControlDiscoveryResult | null | undefined,
+  provider: AddProjectRemoteProviderKind,
+): ReadonlyArray<string> {
+  const discovered = discovery?.sourceControlProviders.find((item) => item.kind === provider);
+  if (!discovered) {
+    return [];
+  }
+  const defaultHost = defaultSourceControlHost(provider);
+  const byHost = new Map<string, { readonly host: string; readonly active: boolean }>();
+  for (const account of discovered.auth.accounts ?? []) {
+    if (account.status !== "authenticated") {
+      continue;
+    }
+    const host = normalizeAddProjectProviderHost(provider, account.host);
+    if (host === null) {
+      continue;
+    }
+    const existing = byHost.get(host);
+    if (!existing || account.active === true) {
+      byHost.set(host, { host, active: account.active === true });
+    }
+  }
+  if (byHost.size === 0 && discovered.auth.status === "authenticated") {
+    const singleHost = normalizeAddProjectProviderHost(
+      provider,
+      Option.getOrNull(discovered.auth.host),
+    );
+    if (singleHost !== null) {
+      byHost.set(singleHost, { host: singleHost, active: true });
+    }
+  }
+  return [...byHost.values()]
+    .toSorted((left, right) => {
+      if (defaultHost !== null) {
+        if (left.host === defaultHost && right.host !== defaultHost) return -1;
+        if (right.host === defaultHost && left.host !== defaultHost) return 1;
+      }
+      if (left.active !== right.active) {
+        return left.active ? -1 : 1;
+      }
+      return left.host.localeCompare(right.host);
+    })
+    .map((entry) => entry.host);
+}
+
 function buildAddProjectRemoteSourceReadiness(
   discovery: SourceControlDiscoveryResult | null,
 ): AddProjectRemoteSourceReadiness {
@@ -275,6 +349,7 @@ function buildAddProjectRemoteSourceReadiness(
     gitlab: unavailable,
     bitbucket: unavailable,
     "azure-devops": unavailable,
+    gitea: unavailable,
   };
 
   if (!discovery) {
@@ -298,12 +373,24 @@ function buildAddProjectRemoteSourceReadiness(
       readiness[source] = { ready: false, hint: provider.installHint };
       continue;
     }
-    if (provider.auth.status === "unauthenticated") {
+    const hasAuthenticatedAccount = (provider.auth.accounts ?? []).some(
+      (account) => account.status === "authenticated",
+    );
+    if (provider.auth.status === "unauthenticated" && !hasAuthenticatedAccount) {
       readiness[source] = {
         ready: false,
         hint:
           Option.getOrNull(provider.auth.detail) ??
           `${provider.label} is not authenticated. Open Settings -> Source Control for setup guidance.`,
+      };
+      continue;
+    }
+    if (kind === "gitea" && authenticatedHostsForProvider(discovery, "gitea").length === 0) {
+      readiness[source] = {
+        ready: false,
+        hint:
+          Option.getOrNull(provider.auth.detail) ??
+          "No reachable Gitea / Forgejo hosts. Open Settings -> Source Control to check your connection.",
       };
       continue;
     }
@@ -470,23 +557,27 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     [getEnvironmentBaseDirectory, getEnvironmentPlatform, projects],
   );
 
-  const existingGitHubRepositoryKeys = useMemo(() => {
+  const cloneFlowEnvironmentId = addProjectCloneFlow?.environmentId ?? null;
+  const existingRemoteRepositoryKeys = useMemo(() => {
     const keys = new Set<string>();
     for (const project of projects) {
+      if (cloneFlowEnvironmentId !== null && project.environmentId !== cloneFlowEnvironmentId) {
+        continue;
+      }
       const canonicalKey = project.repositoryIdentity?.canonicalKey?.trim().toLowerCase() ?? "";
-      if (canonicalKey.startsWith("github.com/")) {
+      if (canonicalKey.length > 0) {
         keys.add(canonicalKey);
       }
       const remoteUrl = project.repositoryIdentity?.locator.remoteUrl;
       if (remoteUrl) {
         const remoteKey = normalizeGitRemoteUrl(remoteUrl);
-        if (remoteKey.startsWith("github.com/")) {
+        if (remoteKey.length > 0) {
           keys.add(remoteKey);
         }
       }
     }
     return keys;
-  }, [projects]);
+  }, [cloneFlowEnvironmentId, projects]);
 
   // A relative path resolves against the open project's folder, and only on
   // that project's computer.
@@ -586,33 +677,146 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     () => filterBrowseEntries({ browseEntries, browseFilterQuery, highlightedItemValue }),
     [browseEntries, browseFilterQuery, highlightedItemValue],
   );
-  const isGitHubRepositorySelectionStep =
-    addProjectCloneFlow?.step === "repository" && addProjectCloneFlow.source === "github";
-  const gitHubRepositorySelectionEnvironmentId = isGitHubRepositorySelectionStep
-    ? addProjectCloneFlow.environmentId
-    : null;
-  const gitHubRepositoriesQuery = useQuery({
+  const repositorySelectionProvider =
+    addProjectCloneFlow?.step === "repository"
+      ? remoteProjectSourceProvider(addProjectCloneFlow.source)
+      : null;
+  const isProviderRepositorySelectionStep = repositorySelectionProvider !== null;
+  const repositorySelectionEnvironmentId =
+    isProviderRepositorySelectionStep && addProjectCloneFlow
+      ? addProjectCloneFlow.environmentId
+      : null;
+  const createFlowEnvironmentId =
+    addProjectCreateFlow && !addProjectCreateFlow.pickingLocation
+      ? addProjectCreateFlow.environmentId
+      : null;
+  const createFlowSupportsJujutsu = useConnectedComputerCapability(
+    createFlowEnvironmentId,
+    "vcsJujutsu",
+  );
+  const [createFlowJjAvailable, setCreateFlowJjAvailable] = useState(false);
+
+  useEffect(() => {
+    if (!createFlowEnvironmentId || !createFlowSupportsJujutsu) {
+      setCreateFlowJjAvailable(false);
+      return;
+    }
+    const isJjInstalled = (
+      discovery: ReturnType<typeof getSourceControlDiscoverySnapshot>["data"],
+    ) =>
+      discovery?.versionControlSystems.some(
+        (item) => item.kind === "jj" && item.implemented && item.status === "available",
+      ) === true;
+
+    const cached = getSourceControlDiscoverySnapshot({
+      environmentId: createFlowEnvironmentId,
+    }).data;
+    if (cached !== null) {
+      setCreateFlowJjAvailable(isJjInstalled(cached));
+      return;
+    }
+    setCreateFlowJjAvailable(false);
+    let cancelled = false;
+    void refreshSourceControlDiscovery({ environmentId: createFlowEnvironmentId }).then(
+      (discovery) => {
+        if (!cancelled) {
+          setCreateFlowJjAvailable(isJjInstalled(discovery));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [createFlowEnvironmentId, createFlowSupportsJujutsu]);
+
+  const supportsMultiHostBrowse = useConnectedComputerCapability(
+    repositorySelectionEnvironmentId,
+    "sourceControlMultiHostBrowse",
+  );
+  const canBrowseRepositoriesForProvider =
+    repositorySelectionProvider !== null &&
+    (supportsMultiHostBrowse || repositorySelectionProvider === "github");
+  const availableRepositoryHosts = useMemo(() => {
+    if (
+      !repositorySelectionEnvironmentId ||
+      !repositorySelectionProvider ||
+      !supportsMultiHostBrowse
+    ) {
+      return [];
+    }
+    const discovery = getSourceControlDiscoverySnapshot({
+      environmentId: repositorySelectionEnvironmentId,
+    }).data;
+    return authenticatedHostsForProvider(discovery, repositorySelectionProvider);
+  }, [repositorySelectionEnvironmentId, repositorySelectionProvider, supportsMultiHostBrowse]);
+  const activeRepositoryHost = useMemo(() => {
+    if (!repositorySelectionProvider) {
+      return null;
+    }
+    if (!supportsMultiHostBrowse) {
+      return defaultSourceControlHost(repositorySelectionProvider);
+    }
+    const requested = normalizeAddProjectProviderHost(
+      repositorySelectionProvider,
+      addProjectCloneFlow?.step === "repository" ? addProjectCloneFlow.host : undefined,
+    );
+    if (requested !== null && availableRepositoryHosts.includes(requested)) {
+      return requested;
+    }
+    return (
+      availableRepositoryHosts[0] ??
+      requested ??
+      defaultSourceControlHost(repositorySelectionProvider)
+    );
+  }, [
+    addProjectCloneFlow,
+    availableRepositoryHosts,
+    repositorySelectionProvider,
+    supportsMultiHostBrowse,
+  ]);
+  const repositoryListHostArg = useMemo(() => {
+    if (!supportsMultiHostBrowse || !repositorySelectionProvider || activeRepositoryHost === null) {
+      return undefined;
+    }
+    const defaultHost = defaultSourceControlHost(repositorySelectionProvider);
+    if (availableRepositoryHosts.length > 1 || activeRepositoryHost !== defaultHost) {
+      return activeRepositoryHost;
+    }
+    return undefined;
+  }, [
+    activeRepositoryHost,
+    availableRepositoryHosts.length,
+    repositorySelectionProvider,
+    supportsMultiHostBrowse,
+  ]);
+  const providerRepositoriesQuery = useQuery({
     queryKey: [
       "sourceControlRepositories",
-      gitHubRepositorySelectionEnvironmentId,
-      "github",
-      GITHUB_REPOSITORY_LIST_LIMIT,
+      repositorySelectionEnvironmentId,
+      repositorySelectionProvider,
+      repositoryListHostArg ?? "default",
+      REMOTE_REPOSITORY_LIST_LIMIT,
     ],
     queryFn: async () => {
-      if (!gitHubRepositorySelectionEnvironmentId) {
+      if (
+        !repositorySelectionEnvironmentId ||
+        !repositorySelectionProvider ||
+        !canBrowseRepositoriesForProvider
+      ) {
         return { repositories: [] };
       }
-      const api = readEnvironmentApi(gitHubRepositorySelectionEnvironmentId);
+      const api = readEnvironmentApi(repositorySelectionEnvironmentId);
       if (!api) {
         return { repositories: [] };
       }
       return api.sourceControl.listRepositories({
-        provider: "github",
-        limit: GITHUB_REPOSITORY_LIST_LIMIT,
+        provider: repositorySelectionProvider,
+        ...(repositoryListHostArg !== undefined ? { host: repositoryListHostArg } : {}),
+        limit: REMOTE_REPOSITORY_LIST_LIMIT,
       });
     },
-    staleTime: GITHUB_REPOSITORY_LIST_STALE_TIME_MS,
-    enabled: gitHubRepositorySelectionEnvironmentId !== null,
+    staleTime: REMOTE_REPOSITORY_LIST_STALE_TIME_MS,
+    enabled: repositorySelectionEnvironmentId !== null && canBrowseRepositoriesForProvider,
   });
 
   const prefetchBrowsePath = useCallback(
@@ -694,6 +898,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         name: "",
         location,
         initializeGit: true,
+        vcsKind: "git",
         pickingLocation: false,
       });
       setViewStack((previousViews) => [
@@ -735,7 +940,19 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     (environmentId: EnvironmentId, source: AddProjectRemoteSource): void => {
       setAddProjectCreateFlow(null);
       setNewProjectSubmitError(null);
-      setAddProjectCloneFlow({ step: "repository", environmentId, source });
+      const provider = remoteProjectSourceProvider(source);
+      const defaultHost = provider
+        ? authenticatedHostsForProvider(
+            getSourceControlDiscoverySnapshot({ environmentId }).data,
+            provider,
+          )[0]
+        : undefined;
+      setAddProjectCloneFlow({
+        step: "repository",
+        environmentId,
+        source,
+        ...(defaultHost !== undefined ? { host: defaultHost } : {}),
+      });
       setViewStack((previousViews) => [
         ...previousViews,
         {
@@ -827,11 +1044,22 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           </span>
         );
 
+        const extraSearchTerms = source === "gitea" ? ["gitea", "forgejo", "codeberg"] : [];
+
         if (!readiness.ready) {
           sourceItems.push({
             kind: "action",
             value: `action:add-project:${environmentId}:${source}:not-ready`,
-            searchTerms: ["clone", "remote", "repository", "repo", "git", label, "setup required"],
+            searchTerms: [
+              "clone",
+              "remote",
+              "repository",
+              "repo",
+              "git",
+              label,
+              ...extraSearchTerms,
+              "setup required",
+            ],
             title,
             description,
             disabled: true,
@@ -845,7 +1073,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         sourceItems.push({
           kind: "action",
           value: `action:add-project:${environmentId}:${source}`,
-          searchTerms: ["clone", "remote", "repository", "repo", "git", label],
+          searchTerms: ["clone", "remote", "repository", "repo", "git", label, ...extraSearchTerms],
           title,
           description,
           icon: remoteProjectSourceIcon(source, ITEM_ICON_CLASS),
@@ -1057,6 +1285,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       rawCwd: string,
       options?: {
         readonly initializeGit?: boolean;
+        readonly vcsKind?: "git" | "jj";
         readonly title?: string;
         readonly onInlineError?: (message: string) => void;
       },
@@ -1117,7 +1346,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           title,
           workspaceRoot: cwd,
           createWorkspaceRootIfMissing: true,
-          ...(options?.initializeGit ? { initializeGit: true } : {}),
+          ...(options?.initializeGit
+            ? {
+                initializeGit: true,
+                ...(options.vcsKind === "jj" ? { vcsKind: "jj" as const } : {}),
+              }
+            : {}),
           // Keep newly added projects on the provider's live default until
           // the user explicitly chooses a project/thread model.
           defaultModelSelection: null,
@@ -1131,21 +1365,26 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         // to the project's real identity. If it does not arrive in time the
         // draft is adopted (re-keyed) on the next new-thread call instead.
         const createdProject = await waitForProjectInStore(createdProjectRef);
-        // Verify and refresh Git status when initialization was requested:
-        // handles older Fleet servers that ignore `initializeGit` and surfaces
-        // a clear warning if Git is missing or `git init` failed.
+        // Verify and refresh VCS status when initialization was requested:
+        // handles older Fleet servers that ignore `initializeGit` / `vcsKind`
+        // and surfaces a clear warning if init failed.
         if (options?.initializeGit && createdProject) {
+          const requestedVcsKind = options.vcsKind ?? "git";
+          const vcsLabel = requestedVcsKind === "jj" ? "Jujutsu" : "Git";
           const status = await api.vcs
             .refreshLocalStatus({ cwd: createdProject.cwd })
             .catch(() => null);
           if (status?.isRepo === false) {
             try {
-              await api.vcs.init({ cwd: createdProject.cwd });
+              await api.vcs.init({
+                cwd: createdProject.cwd,
+                ...(requestedVcsKind === "jj" ? { kind: "jj" } : {}),
+              });
             } catch (gitInitError) {
               toastManager.add(
                 stackedThreadToast({
                   type: "warning",
-                  title: `Created ${title}, but couldn't initialize Git`,
+                  title: `Created ${title}, but couldn't initialize ${vcsLabel}`,
                   description: errorMessage(gitInitError),
                 }),
               );
@@ -1173,6 +1412,40 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     ],
   );
 
+  const resolveCloneUrlForRepository = useCallback(
+    (
+      environmentId: EnvironmentId,
+      repository: SourceControlRepositoryInfo,
+      host?: string | null,
+    ): string => {
+      const configuredProtocol =
+        primaryEnvironmentId !== null && environmentId === primaryEnvironmentId
+          ? settings.sourceControlRemoteProtocol
+          : (savedEnvironmentRuntimeById[environmentId]?.serverConfig?.settings
+              .sourceControlRemoteProtocol ?? "auto");
+      const discovered = getSourceControlDiscoverySnapshot({
+        environmentId,
+      }).data?.sourceControlProviders.find((item) => item.kind === repository.provider);
+      const normalizedHost = normalizeAddProjectProviderHost(repository.provider, host);
+      const hostAccountProtocol =
+        normalizedHost !== null
+          ? ((discovered?.auth.accounts ?? []).find(
+              (account) =>
+                normalizeAddProjectProviderHost(repository.provider, account.host) ===
+                normalizedHost,
+            )?.preferredProtocol ?? null)
+          : null;
+      const effectiveProtocol = resolveRemoteCloneProtocol({
+        configuredProtocol,
+        providerPreferredProtocol:
+          hostAccountProtocol ?? discovered?.auth.preferredProtocol ?? null,
+        fallbackProtocol: "https",
+      });
+      return effectiveProtocol === "https" ? repository.url : repository.sshUrl;
+    },
+    [primaryEnvironmentId, savedEnvironmentRuntimeById, settings.sourceControlRemoteProtocol],
+  );
+
   const continueAddProjectCloneFlowWithRepository = useCallback(
     (
       flow: Extract<AddProjectCloneFlow, { readonly step: "repository" }>,
@@ -1180,13 +1453,16 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         readonly repositoryInput: string;
         readonly repository: SourceControlRepositoryInfo | null;
         readonly remoteUrl: string;
+        readonly host?: string;
       },
     ): void => {
       const destinationPath = getAddProjectInitialQueryForEnvironment(flow.environmentId);
+      const nextHost = input.host ?? flow.host;
       setAddProjectCloneFlow({
         step: "confirm",
         environmentId: flow.environmentId,
         source: flow.source,
+        ...(nextHost !== undefined ? { host: nextHost } : {}),
         repositoryInput: input.repositoryInput,
         repository: input.repository,
         remoteUrl: input.remoteUrl,
@@ -1228,11 +1504,34 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         return;
       }
 
+      if (provider === "gitea") {
+        const segments = rawRepository.split("/");
+        const validSlug =
+          !rawRepository.includes("://") &&
+          !/\s/.test(rawRepository) &&
+          segments.length === 2 &&
+          segments.every(
+            (segment) =>
+              segment.length > 0 && segment !== "." && segment !== ".." && !segment.startsWith("-"),
+          );
+        if (!validSlug) {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't look up the repository",
+              reason: "Enter a Gitea / Forgejo repository as owner/repo.",
+            }),
+          );
+          return;
+        }
+      }
+
       setIsRemoteProjectLookingUp(true);
       try {
+        const lookupHost = repositoryListHostArg;
         const repository = await api.sourceControl.lookupRepository({
           provider,
           repository: rawRepository,
+          ...(lookupHost !== undefined ? { host: lookupHost } : {}),
         });
         if (cloneFlowRef.current !== addProjectCloneFlow) {
           return;
@@ -1240,7 +1539,12 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
         continueAddProjectCloneFlowWithRepository(addProjectCloneFlow, {
           repositoryInput: rawRepository,
           repository,
-          remoteUrl: repository.url,
+          ...(lookupHost !== undefined ? { host: lookupHost } : {}),
+          remoteUrl: resolveCloneUrlForRepository(
+            addProjectCloneFlow.environmentId,
+            repository,
+            activeRepositoryHost,
+          ),
         });
       } catch (error) {
         toastManager.add(
@@ -1301,6 +1605,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           remoteUrl: addProjectCloneFlow.remoteUrl,
           destinationPath,
           ...(provider ? { provider } : {}),
+          ...(addProjectCloneFlow.host ? { host: addProjectCloneFlow.host } : {}),
         },
       );
       // This session's handler: the clone's result belongs to the session
@@ -1363,25 +1668,36 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       ),
     [browseGroups],
   );
-  const gitHubRepositorySuggestionGroups = useMemo<CommandPaletteView["groups"]>(() => {
-    if (!isGitHubRepositorySelectionStep || addProjectCloneFlow?.step !== "repository") {
+  const providerRepositorySuggestionGroups = useMemo<CommandPaletteView["groups"]>(() => {
+    if (
+      !isProviderRepositorySelectionStep ||
+      !repositorySelectionProvider ||
+      addProjectCloneFlow?.step !== "repository"
+    ) {
       return [];
     }
 
-    const repositories = gitHubRepositoriesQuery.data?.repositories ?? [];
+    const sourceLabel = remoteProjectSourceLabel(repositorySelectionProvider);
+    const repositories = providerRepositoriesQuery.data?.repositories ?? [];
     const items: CommandPaletteActionItem[] = repositories
       .filter((repository) =>
         sourceControlRepositoryComparisonKeys(repository).every(
-          (key) => !existingGitHubRepositoryKeys.has(key),
+          (key) => !existingRemoteRepositoryKeys.has(key),
         ),
       )
       .map((repository) => ({
         kind: "action",
-        value: `github-repository:${repository.nameWithOwner}`,
-        searchTerms: [repository.nameWithOwner, repository.url, repository.sshUrl, "github"],
+        value: `remote-repository:${repository.provider}:${repository.nameWithOwner}`,
+        searchTerms: [
+          repository.nameWithOwner,
+          repository.url,
+          repository.sshUrl,
+          repository.provider,
+          ...(activeRepositoryHost ? [activeRepositoryHost] : []),
+        ],
         title: repository.nameWithOwner,
         description: repository.url,
-        icon: <GitHubIcon className={ITEM_ICON_CLASS} />,
+        icon: remoteProjectSourceIcon(repositorySelectionProvider, ITEM_ICON_CLASS),
         keepOpen: true,
         run: async () => {
           if (addProjectCloneFlow?.step !== "repository") {
@@ -1390,31 +1706,46 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           continueAddProjectCloneFlowWithRepository(addProjectCloneFlow, {
             repositoryInput: repository.nameWithOwner,
             repository,
-            remoteUrl: repository.url,
+            ...(repositoryListHostArg !== undefined ? { host: repositoryListHostArg } : {}),
+            remoteUrl: resolveCloneUrlForRepository(
+              addProjectCloneFlow.environmentId,
+              repository,
+              activeRepositoryHost,
+            ),
           });
         },
       }));
 
+    const groupLabel =
+      availableRepositoryHosts.length > 1 && activeRepositoryHost
+        ? `${sourceLabel} repositories (${activeRepositoryHost})`
+        : `${sourceLabel} repositories`;
+
     return items.length > 0
-      ? [{ value: "github-repositories", label: "GitHub repositories", items }]
+      ? [{ value: `${repositorySelectionProvider}-repositories`, label: groupLabel, items }]
       : [];
   }, [
+    activeRepositoryHost,
     addProjectCloneFlow,
+    availableRepositoryHosts.length,
     continueAddProjectCloneFlowWithRepository,
-    existingGitHubRepositoryKeys,
-    gitHubRepositoriesQuery.data?.repositories,
-    isGitHubRepositorySelectionStep,
+    existingRemoteRepositoryKeys,
+    isProviderRepositorySelectionStep,
+    providerRepositoriesQuery.data?.repositories,
+    repositoryListHostArg,
+    repositorySelectionProvider,
+    resolveCloneUrlForRepository,
   ]);
-  const filteredGitHubRepositorySuggestionGroups = useMemo(
+  const filteredProviderRepositorySuggestionGroups = useMemo(
     () =>
       filterCommandPaletteGroups({
-        activeGroups: gitHubRepositorySuggestionGroups,
+        activeGroups: providerRepositorySuggestionGroups,
         query: deferredQuery,
         isInSubmenu: true,
         projectSearchItems: [],
         threadSearchItems: [],
       }),
-    [deferredQuery, gitHubRepositorySuggestionGroups],
+    [deferredQuery, providerRepositorySuggestionGroups],
   );
   const filteredViewGroups = useMemo(
     () =>
@@ -1435,7 +1766,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
     return {
       title: addProjectCloneFlow.repository?.nameWithOwner ?? addProjectCloneFlow.repositoryInput,
-      description: addProjectCloneFlow.repository?.url ?? addProjectCloneFlow.remoteUrl,
+      description: addProjectCloneFlow.remoteUrl,
       icon: remoteProjectSourceIcon(addProjectCloneFlow.source, ITEM_ICON_CLASS),
     };
   }, [addProjectCloneFlow]);
@@ -1555,8 +1886,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
 
   let displayedGroups: CommandPaletteView["groups"] = filteredViewGroups;
   if (addProjectCloneFlow?.step === "repository") {
-    displayedGroups = isGitHubRepositorySelectionStep
-      ? filteredGitHubRepositorySuggestionGroups
+    displayedGroups = isProviderRepositorySelectionStep
+      ? filteredProviderRepositorySuggestionGroups
       : [];
   } else if (addProjectCloneFlow?.step === "confirm") {
     displayedGroups = relativePathNeedsActiveProject ? [] : cloneDestinationBrowseGroups;
@@ -1576,10 +1907,10 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
       : "Search...");
   const commandResultsLoading =
     viewStack.length === 0 ||
-    (isGitHubRepositorySelectionStep && gitHubRepositoriesQuery.isPending);
+    (isProviderRepositorySelectionStep && providerRepositoriesQuery.isPending);
   const hasHighlightedBrowseItem = highlightedItemValue?.startsWith("browse:") ?? false;
   const hasHighlightedRemoteRepositoryItem =
-    highlightedItemValue?.startsWith("github-repository:") ?? false;
+    highlightedItemValue?.startsWith("remote-repository:") ?? false;
   const canSubmitBrowsePath = isBrowsing && !relativePathNeedsActiveProject;
   const willCreateProjectPath =
     canSubmitBrowsePath &&
@@ -1614,14 +1945,21 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     addProjectCloneFlow?.step === "repository"
       ? addProjectCloneFlow.source === "url"
         ? "Enter a Git clone URL and press Enter to continue."
-        : isGitHubRepositorySelectionStep
-          ? gitHubRepositoriesQuery.isPending
-            ? "Loading GitHub repositories..."
-            : gitHubRepositoriesQuery.isError
-              ? "Could not load GitHub repositories. Enter owner/repo and press Enter to look it up."
-              : query.trim().length > 0
-                ? "No matching GitHub repositories. Press Enter to look up owner/repo."
-                : "No unadded GitHub repositories found. Enter owner/repo and press Enter to look it up."
+        : isProviderRepositorySelectionStep && repositorySelectionProvider
+          ? (() => {
+              const label = remoteProjectSourceLabel(repositorySelectionProvider);
+              const pathHint = remoteProjectSourcePathHint(repositorySelectionProvider);
+              if (providerRepositoriesQuery.isPending) {
+                return `Loading ${label} repositories...`;
+              }
+              if (providerRepositoriesQuery.isError) {
+                return `Could not load ${label} repositories. Enter ${pathHint} and press Enter to look it up.`;
+              }
+              if (query.trim().length > 0) {
+                return `No matching ${label} repositories. Press Enter to look up ${pathHint}.`;
+              }
+              return `No unadded ${label} repositories found. Enter ${pathHint} and press Enter to look it up.`;
+            })()
           : "Enter a repository path and press Enter to look it up."
       : null;
   const canUseDesktopFileManager =
@@ -1851,6 +2189,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           addProjectCreateFlow.initializeGit &&
           newProjectExistingFolderEntry === null &&
           newProjectAlreadyAddedProject === null,
+        ...(createFlowJjAvailable ? { vcsKind: addProjectCreateFlow.vcsKind } : {}),
         onInlineError: (message) => {
           setNewProjectSubmitError(message);
         },
@@ -1860,6 +2199,7 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
     }
   }, [
     addProjectCreateFlow,
+    createFlowJjAvailable,
     handleAddProject,
     isCreatingNewProject,
     newProjectAlreadyAddedProject,
@@ -2000,6 +2340,8 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           location={addProjectCreateFlow.location}
           locationPlaceholder={defaultHomeBrowsePath(browseEnvironmentPlatform)}
           initializeGit={addProjectCreateFlow.initializeGit}
+          vcsKind={addProjectCreateFlow.vcsKind}
+          canUseJujutsu={createFlowJjAvailable}
           previewPath={newProjectPreviewPath}
           validationError={newProjectValidationError}
           submitError={newProjectSubmitError}
@@ -2025,6 +2367,11 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
           onInitializeGitChange={(nextValue) => {
             setAddProjectCreateFlow((previous) =>
               previous ? { ...previous, initializeGit: nextValue } : null,
+            );
+          }}
+          onVcsKindChange={(nextKind) => {
+            setAddProjectCreateFlow((previous) =>
+              previous ? { ...previous, vcsKind: nextKind } : null,
             );
           }}
           onBrowseLocation={handleBrowseNewProjectLocation}
@@ -2147,6 +2494,30 @@ export function OpenAddProjectDialog({ session }: { session: AddProjectSession }
             ) : null}
           </div>
           <CommandPanel className="max-h-[min(480px,62vh)]">
+            {isProviderRepositorySelectionStep && availableRepositoryHosts.length > 1 ? (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 px-3 py-2">
+                <span className="text-[11px] font-medium text-muted-foreground">Host</span>
+                {availableRepositoryHosts.map((host) => {
+                  const selected = host === activeRepositoryHost;
+                  return (
+                    <Button
+                      key={host}
+                      aria-pressed={selected}
+                      size="xs"
+                      variant={selected ? "secondary" : "ghost"}
+                      onClick={() => {
+                        setAddProjectCloneFlow((previous) =>
+                          previous?.step === "repository" ? { ...previous, host } : previous,
+                        );
+                        setHighlightedItemValue(null);
+                      }}
+                    >
+                      {host}
+                    </Button>
+                  );
+                })}
+              </div>
+            ) : null}
             {remoteProjectContext ? (
               <div className="px-3">
                 <div className={COMMAND_SECTION_LABEL_CLASS}>Repository</div>

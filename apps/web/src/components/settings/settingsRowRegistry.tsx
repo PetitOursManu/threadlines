@@ -14,6 +14,7 @@ import {
 import { ThemeSystemPairRow } from "../theme/ui/ThemeSystemPairRow";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
 import { AgentDeviceAccessRow, UseDevicesRow } from "./DevicesSettings";
+import { ControlMacAppsRow, ControlRealChromeRow } from "./ComputerSettings";
 import { DownloadedModelsRow, HoldToRecordRow, SpeechModelRow } from "./DictationSettings";
 import type { SettingsRowPlaceId } from "./settingsPlaceAvailability";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
@@ -27,8 +28,8 @@ import {
   BrowserSearchEngineRow,
   ChangedFilesInChatRow,
   ClearBrowserDataRow,
-  DiagnosticsRow,
   FollowUpDeliveryRow,
+  GitHubRepositoryRow,
   ReportProblemRow,
   HideWhitespaceRow,
   OpenLinksRow,
@@ -43,9 +44,30 @@ import {
   WrapDiffLinesRow,
 } from "./SettingsPanels";
 import {
+  AgentGitCommitsRow,
+  AgentGitForcePushRow,
+  AgentGitPullRequestsRow,
+  AgentGitPushRow,
+  AgentGitTrailersRow,
+  AutoCleanupWorktreesDeleteBranchRow,
+  AutoCleanupWorktreesRow,
+  AutoNameWorktreeBranchesRow,
+  BranchPrefixRow,
+  DefaultBranchPushPolicyRow,
+  DefaultCommitActionRow,
   FetchIntervalRow,
+  FetchPruneRow,
   FollowPrTemplatesRow,
+  GitBinaryPathRow,
+  JjBinaryPathRow,
   OpenPanelByDefaultRow,
+  PullRequestAutoFixDefaultRow,
+  PullRequestAutoFixMaxRoundsRow,
+  RemoteProtocolRow,
+  RemoveAgentCreditsOnMergeRow,
+  ReviewModelRow,
+  WorktreeSubmodulesRow,
+  WorktreesDirectoryRow,
   WriterModelRow,
   WritingStyleRow,
 } from "./SourceControlSettings";
@@ -53,6 +75,7 @@ import {
   AntigravitySuggestionsRow,
   ClaudeSuggestionsRow,
   CodexSuggestionsRow,
+  OpenCodeSuggestionsRow,
 } from "./ProviderSuggestionsSection";
 import {
   AgentInvitesRow,
@@ -61,6 +84,7 @@ import {
   AgentThreadsShareWorktreesRow,
   BackupWritingModelRow,
   ClaudeArtifactsRow,
+  ClaudeCodeModeRow,
   ClaudeWorkflowSizeRow,
   CommandRequestsRow,
   ConfirmArchiveRow,
@@ -134,8 +158,8 @@ export const SETTINGS_ROWS = {
   "general.version": live(VersionRow),
   "general.updateTrack": live(UpdateTrackRow),
   "general.usageAnalytics": live(UsageAnalyticsRow),
-  "general.diagnostics": live(DiagnosticsRow),
   "general.reportProblem": live(ReportProblemRow),
+  "general.github": live(GitHubRepositoryRow),
   "general.phoneSettings": live(PhoneSettingsRow),
   // Appearance: the gallery's filter and dialogs are the page's, so a result opens it.
   "appearance.theme": LINK,
@@ -155,6 +179,7 @@ export const SETTINGS_ROWS = {
   "threads.agentPages": live(AgentPagesRow),
   "threads.claudeArtifacts": live(ClaudeArtifactsRow),
   "threads.claudeWorkflowSize": live(ClaudeWorkflowSizeRow),
+  "threads.claudeCodeMode": live(ClaudeCodeModeRow),
   "threads.continueAfterUsageLimits": live(ContinueAfterUsageLimitsRow),
   "threads.continueAfterRestart": live(ContinueAfterRestartRow),
   "threads.commandRequests": live(CommandRequestsRow),
@@ -169,7 +194,7 @@ export const SETTINGS_ROWS = {
   "threads.confirmArchive": live(ConfirmArchiveRow),
   "threads.confirmDelete": live(ConfirmDeleteRow),
   "threads.generalChats": live(GeneralChatsPlacementRow),
-  // Agent Instructions: one setting for every project on this computer.
+  // Agent abilities: one setting for every project on this computer.
   "instructions.notesMode": live(() => <ProjectNotesModeRow />),
   // Archives: each row reads the page's archived and inactive thread lists.
   "archived.autoArchive": LINK,
@@ -180,7 +205,28 @@ export const SETTINGS_ROWS = {
   "plugins.mcpContext": LINK,
   // Source Control
   "sourceControl.openPanelByDefault": live(OpenPanelByDefaultRow),
+  "sourceControl.gitBinaryPath": live(GitBinaryPathRow),
+  "sourceControl.jjBinaryPath": live(JjBinaryPathRow),
   "sourceControl.fetchInterval": live(FetchIntervalRow),
+  "sourceControl.fetchPrune": live(FetchPruneRow),
+  "sourceControl.remoteProtocol": live(RemoteProtocolRow),
+  "sourceControl.defaultCommitAction": live(DefaultCommitActionRow),
+  "sourceControl.defaultBranchPushPolicy": live(DefaultBranchPushPolicyRow),
+  "sourceControl.branchPrefix": live(BranchPrefixRow),
+  "sourceControl.autoNameWorktreeBranches": live(AutoNameWorktreeBranchesRow),
+  "sourceControl.worktreeSubmodules": live(WorktreeSubmodulesRow),
+  "sourceControl.worktreesDirectory": live(WorktreesDirectoryRow),
+  "sourceControl.autoCleanupWorktrees": live(AutoCleanupWorktreesRow),
+  "sourceControl.autoCleanupWorktreesDeleteBranch": live(AutoCleanupWorktreesDeleteBranchRow),
+  "sourceControl.reviewModel": live(ReviewModelRow),
+  "sourceControl.pullRequestAutoFixDefault": live(PullRequestAutoFixDefaultRow),
+  "sourceControl.pullRequestAutoFixMaxRounds": live(PullRequestAutoFixMaxRoundsRow),
+  "sourceControl.removeAgentCreditsOnMerge": live(RemoveAgentCreditsOnMergeRow),
+  "sourceControl.agentGitCommits": live(AgentGitCommitsRow),
+  "sourceControl.agentGitPush": live(AgentGitPushRow),
+  "sourceControl.agentGitPullRequests": live(AgentGitPullRequestsRow),
+  "sourceControl.agentGitForcePush": live(AgentGitForcePushRow),
+  "sourceControl.agentGitTrailers": live(AgentGitTrailersRow),
   "sourceControl.writingStyle": live(WritingStyleRow),
   "sourceControl.followPrTemplates": live(FollowPrTemplatesRow),
   "sourceControl.writerModel": live(WriterModelRow),
@@ -197,8 +243,14 @@ export const SETTINGS_ROWS = {
   // Devices
   "devices.enable": live(UseDevicesRow),
   "devices.agentAccess": live(AgentDeviceAccessRow),
+  // Computer & Chrome
+  "computer.enableMac": live(ControlMacAppsRow),
+  "computer.enableChrome": live(ControlRealChromeRow),
+  "computer.alwaysAllowed": LINK,
+  "computer.blocked": LINK,
   // Providers › Suggestions
   "providers.claudeSuggestions": live(ClaudeSuggestionsRow),
   "providers.codexSuggestions": live(CodexSuggestionsRow),
   "providers.antigravitySuggestions": live(AntigravitySuggestionsRow),
+  "providers.opencodeSuggestions": live(OpenCodeSuggestionsRow),
 } as const satisfies { readonly [Id in SettingsRowPlaceId]: SettingsRowEntry };

@@ -22,6 +22,7 @@ import {
 } from "./orchestration.ts";
 import { ProjectNotesMode } from "./projectContext.ts";
 import { ProviderInstanceConfig, ProviderInstanceId } from "./providerInstance.ts";
+import { SourceControlCloneProtocol } from "./sourceControl.ts";
 import { ThemeArtInThreads, ThemeGlassLevel, ThemeMotion } from "./themes.ts";
 import { ClaudeWorkflowSize } from "./workflow.ts";
 
@@ -87,9 +88,11 @@ export const DiffRenderMode = Schema.Literals(["stacked", "split"]);
 export type DiffRenderMode = typeof DiffRenderMode.Type;
 export const DEFAULT_DIFF_RENDER_MODE: DiffRenderMode = "stacked";
 
-export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 30, 60, 90, 180] as const;
+export const AUTO_ARCHIVE_INACTIVE_THREADS_DAY_OPTIONS = [0, 7, 14, 30, 60, 90, 180] as const;
 export const AutoArchiveInactiveThreadsDays = Schema.Union([
   Schema.Literal(0),
+  Schema.Literal(7),
+  Schema.Literal(14),
   Schema.Literal(30),
   Schema.Literal(60),
   Schema.Literal(90),
@@ -97,6 +100,19 @@ export const AutoArchiveInactiveThreadsDays = Schema.Union([
 ]);
 export type AutoArchiveInactiveThreadsDays = typeof AutoArchiveInactiveThreadsDays.Type;
 export const DEFAULT_AUTO_ARCHIVE_INACTIVE_THREADS_DAYS: AutoArchiveInactiveThreadsDays = 0;
+
+export const AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS = [0, 1, 3, 7, 14, 30] as const;
+export const AutoCleanupUnusedWorktreesDays = Schema.Union([
+  Schema.Literal(0),
+  Schema.Literal(1),
+  Schema.Literal(3),
+  Schema.Literal(7),
+  Schema.Literal(14),
+  Schema.Literal(30),
+]);
+export type AutoCleanupUnusedWorktreesDays = typeof AutoCleanupUnusedWorktreesDays.Type;
+export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS: AutoCleanupUnusedWorktreesDays = 0;
+export const DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH = false;
 
 /**
  * Where agents may take the built-in browser without asking: `ask` stops at a
@@ -160,6 +176,21 @@ export const BrowserPageSize = Schema.Struct({
   height: BrowserPageDimension,
 });
 export type BrowserPageSize = typeof BrowserPageSize.Type;
+
+export const GitHubStarPromptStatus = Schema.Literals(["pending", "shown", "dismissed", "starred"]);
+export type GitHubStarPromptStatus = typeof GitHubStarPromptStatus.Type;
+export const DEFAULT_GITHUB_STAR_PROMPT_STATUS: GitHubStarPromptStatus = "pending";
+
+export const GitHubStarProgress = Schema.Struct({
+  /** Distinct local calendar days (YYYY-MM-DD) with at least one completed turn. */
+  days: Schema.Array(TrimmedNonEmptyString).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Unique scoped turn keys counted toward star-prompt eligibility. */
+  turnKeys: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+export type GitHubStarProgress = typeof GitHubStarProgress.Type;
+export const DEFAULT_GITHUB_STAR_PROGRESS: GitHubStarProgress = { days: [], turnKeys: [] };
 
 export const ClientSettingsSchema = Schema.Struct({
   // Sites the browser panel may be driven to, per project, while that project
@@ -349,6 +380,16 @@ export const ClientSettingsSchema = Schema.Struct({
   // any device with it on, and its own picks become that theme
   // (docs/design/custom-themes.md, "Storage and devices"). On by default.
   themeSameEverywhere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // One-time GitHub star prompt state on this client. Monotonic:
+  // pending < shown < dismissed < starred.
+  githubStarPromptStatus: GitHubStarPromptStatus.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROMPT_STATUS)),
+  ),
+  // Completed turns and distinct local days observed on this client toward
+  // showing the one-time GitHub star prompt.
+  githubStarProgress: GitHubStarProgress.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_GITHUB_STAR_PROGRESS)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -687,7 +728,7 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Binary path",
         description:
-          "Leave empty to use the Antigravity CLI Threadlines installs. Set it to run your own `agy` (1.5.23 or newer).",
+          "Leave empty to use the Antigravity CLI Threadlines installs. Set it to run your own `agy` (1.5.24 or newer).",
         providerSettingsForm: { placeholder: "Managed by Threadlines", clearWhenEmpty: "omit" },
       }),
     ),
@@ -965,6 +1006,130 @@ export type SourceControlWritingStyleSettings = typeof SourceControlWritingStyle
 
 export const DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL = Duration.minutes(2);
 
+export const SourceControlDefaultCommitAction = Schema.Literals(["commit_push", "commit"]);
+export type SourceControlDefaultCommitAction = typeof SourceControlDefaultCommitAction.Type;
+
+export const SourceControlDefaultBranchPushPolicy = Schema.Literals([
+  "ask",
+  "feature_branch",
+  "allow",
+]);
+export type SourceControlDefaultBranchPushPolicy = typeof SourceControlDefaultBranchPushPolicy.Type;
+
+export const WorktreeSubmodulesMode = Schema.Literals(["none", "top-level", "recursive"]);
+export type WorktreeSubmodulesMode = typeof WorktreeSubmodulesMode.Type;
+
+export const PullRequestAutoFixDefaultMode = Schema.Literals([
+  "off",
+  "checks",
+  "checks_and_comments",
+]);
+export type PullRequestAutoFixDefaultMode = typeof PullRequestAutoFixDefaultMode.Type;
+
+export const PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN = 1;
+export const PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX = 10;
+export const DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS = 3;
+
+export const PullRequestAutoFixMaxRounds = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MIN),
+).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
+export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
+
+export const SourceControlWritingStyleOverride = Schema.Struct({
+  mode: SourceControlWritingStyleMode,
+  customInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+});
+export type SourceControlWritingStyleOverride = typeof SourceControlWritingStyleOverride.Type;
+
+export const AGENT_GIT_SCOPES = ["chats", "childThreads", "goals", "scheduledTasks"] as const;
+export const AgentGitScope = Schema.Literals(AGENT_GIT_SCOPES);
+export type AgentGitScope = typeof AgentGitScope.Type;
+
+export const AgentGitBlockedScopes = Schema.Array(AgentGitScope);
+export type AgentGitBlockedScopes = typeof AgentGitBlockedScopes.Type;
+
+export const SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS = [
+  "defaultCommitAction",
+  "defaultBranchPushPolicy",
+  "branchPrefix",
+  "autoNameWorktreeBranches",
+  "newWorktreeBase",
+  "worktreeSubmodules",
+  "reviewModelSelection",
+  "pullRequestAutoFixDefault",
+  "pullRequestAutoFixMaxRounds",
+  "removeAgentCreditsOnMerge",
+  "writingStyle",
+  "followPrTemplates",
+  "writerModelSelection",
+  "agentGitBlockCommitsIn",
+  "agentGitBlockPushIn",
+  "agentGitBlockPullRequestsIn",
+  "agentGitBlockForcePushIn",
+  "agentGitBlockAiTrailers",
+] as const;
+export const SourceControlProjectOverrideKey = Schema.Literals(
+  SOURCE_CONTROL_PROJECT_OVERRIDE_KEYS,
+);
+export type SourceControlProjectOverrideKey = typeof SourceControlProjectOverrideKey.Type;
+
+/**
+ * Per-project overrides for repo-specific Source Control settings. Every key
+ * is optional: an omitted key inherits the computer-wide setting, while an
+ * explicit `null` (`reviewModelSelection`, `writerModelSelection`) or `""`
+ * (`branchPrefix`) overrides the computer default to off or empty.
+ */
+export const SourceControlProjectOverride = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
+});
+export type SourceControlProjectOverride = typeof SourceControlProjectOverride.Type;
+
+/**
+ * Per-field patch for one project's Source Control override. Sending only the
+ * edited field avoids concurrent-edit clobbering across rows of the same
+ * project; `clear` removes listed keys so they inherit computer defaults again
+ * without colliding with explicit `null` values.
+ */
+export const SourceControlProjectOverridePatch = Schema.Struct({
+  defaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  defaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  branchPrefix: Schema.optionalKey(TrimmedString),
+  autoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  newWorktreeBase: Schema.optionalKey(NewWorktreeBaseSettings),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  reviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  writingStyle: Schema.optionalKey(SourceControlWritingStyleOverride),
+  followPrTemplates: Schema.optionalKey(Schema.Boolean),
+  writerModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
+  clear: Schema.optionalKey(Schema.Array(SourceControlProjectOverrideKey)),
+});
+export type SourceControlProjectOverridePatch = typeof SourceControlProjectOverridePatch.Type;
+
 /**
  * An agent every new thread on this computer starts with, beside its own
  * (Settings › Threads › Room). Becomes a `thread.create` participant with a
@@ -998,6 +1163,74 @@ export const ServerSettings = Schema.Struct({
       Effect.succeed(Duration.toMillis(DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL)),
     ),
   ),
+  /** Optional custom `git` executable path. Empty uses `git` from PATH. */
+  gitBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Optional custom `jj` executable path. Empty uses `jj` from PATH. */
+  jjBinaryPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Whether remote ref fetches prune deleted remote-tracking branches. */
+  gitFetchPrune: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Preferred remote protocol when cloning or publishing repositories. */
+  sourceControlRemoteProtocol: SourceControlCloneProtocol.pipe(
+    Schema.withDecodingDefault(Effect.succeed("auto" as const)),
+  ),
+  /** Primary commit button behavior in the Source tab when changes exist. */
+  sourceControlDefaultCommitAction: SourceControlDefaultCommitAction.pipe(
+    Schema.withDecodingDefault(Effect.succeed("commit_push" as const)),
+  ),
+  /** How pushes or commit-and-push actions on the default branch behave. */
+  sourceControlDefaultBranchPushPolicy: SourceControlDefaultBranchPushPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed("ask" as const)),
+  ),
+  /** Optional prefix prepended to generated worktree and feature branch names. */
+  sourceControlBranchPrefix: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Whether a new worktree's temporary branch is auto-renamed after its first turn. */
+  sourceControlAutoNameWorktreeBranches: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
+  /** Whether new worktrees initialize Git submodules automatically. */
+  worktreeSubmodules: WorktreeSubmodulesMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("none" as const)),
+  ),
+  /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
+  worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Automatically remove safe unused Threadlines worktrees after this many inactive days. `0` disables automatic cleanup. */
+  autoCleanupUnusedWorktreesDays: AutoCleanupUnusedWorktreesDays.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS)),
+  ),
+  /** Also delete shipped local branches when automatic worktree cleanup removes a merged worktree. */
+  autoCleanupUnusedWorktreesDeleteBranch: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DELETE_BRANCH)),
+  ),
+  /** Default provider and model for Source Control code reviews. `null` asks each time. */
+  sourceControlReviewModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Default PR auto-fix mode for newly created GitHub PRs and checks vs comments filtering. */
+  pullRequestAutoFixDefault: PullRequestAutoFixDefaultMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("off" as const)),
+  ),
+  /** Maximum autonomous PR auto-fix rounds per thread and pull request before standing down. */
+  pullRequestAutoFixMaxRounds: PullRequestAutoFixMaxRounds.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS)),
+  ),
+  /** Strip recognized AI Co-Authored-By trailers on GitHub merge and squash commits. */
+  removeAgentCreditsOnMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Run scopes where agents are blocked from creating commits with `git commit`. */
+  agentGitBlockCommitsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from pushing branches with `git push`. */
+  agentGitBlockPushIn: AgentGitBlockedScopes.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Run scopes where agents are blocked from creating or merging pull/merge requests. */
+  agentGitBlockPullRequestsIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Run scopes where agents are blocked from force-pushing or rewriting remote refs. */
+  agentGitBlockForcePushIn: AgentGitBlockedScopes.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Prevent agents from adding AI Co-Authored-By or Generated-with trailers to commits and PRs. */
+  agentGitBlockAiTrailers: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   defaultThreadEnvMode: ThreadEnvMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("local" as const satisfies ThreadEnvMode)),
   ),
@@ -1028,6 +1261,10 @@ export const ServerSettings = Schema.Struct({
   // `textGenerationModelSelection`. Thread titles never use this selection.
   sourceControlWriterModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Per-project overrides for repo-specific Source Control settings on this computer. */
+  sourceControlProjectOverrides: Schema.Record(ProjectId, SourceControlProjectOverride).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
 
   // Legacy single-instance-per-driver settings. Continues to be the source
@@ -1123,6 +1360,26 @@ export const ServerSettings = Schema.Struct({
    */
   agentDeviceAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
+   * Native macOS computer use: lets agents inspect and drive approved Mac apps
+   * through the local Threadlines desktop helper (docs/design/native-computer-use-and-chrome.md).
+   * Turning it off revokes active Mac app grants immediately. Default off.
+   */
+  enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Zero-extension real Chrome control via chrome://inspect/#remote-debugging
+   * and unified browser policy across native computer use. Turning it off
+   * revokes active Chrome tab grants and browser app grants immediately. Default off.
+   */
+  enableChromeControl: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Non-browser, non-hard-blocked macOS bundle IDs always approved for agent control. */
+  computerAlwaysAllowedApps: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Additional macOS bundle IDs explicitly blocked from agent control by the user. */
+  computerBlockedApps: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /**
    * How many agents Claude aims for when it writes a workflow, for every
    * Claude account. Read when a Claude session starts and before each turn,
    * so a change applies from the next message without a restart.
@@ -1130,6 +1387,15 @@ export const ServerSettings = Schema.Struct({
   claudeWorkflowSize: ClaudeWorkflowSize.pipe(
     Schema.withDecodingDefault(Effect.succeed("default" as const)),
   ),
+  /**
+   * Claude Code Mode (experimental): Claude writes JavaScript that makes
+   * several tool calls in one step, through Claude Code's `REPL` tool. Read
+   * when a Claude conversation starts, for every Claude account. A
+   * conversation keeps the mode it started in, because Claude Code resumes a
+   * Code Mode conversation only with Code Mode on (docs/providers/claude.md).
+   * Never chosen: off.
+   */
+  enableClaudeCodeMode: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
    * After a turn a person started, Claude suggests their next message. On
    * keeps suggestions coming until a usage limit is reached; off turns them
@@ -1154,6 +1420,14 @@ export const ServerSettings = Schema.Struct({
    * Antigravity suggestions while it is off. Never chosen: on.
    */
   antigravitySuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * After a turn a person started, OpenCode suggests their next message: one
+   * extra tool-free completion (`session.generate`) over the thread's cached
+   * context without mutating conversation history. Paused once an OpenCode
+   * usage limit or budget is reached (100% used). Read before each suggestion,
+   * and the composer hides OpenCode suggestions while it is off. Never chosen: on.
+   */
+  opencodeSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * "Continue at reset" for every thread a Claude or Codex usage limit stops,
    * when the limit names its reset time: the thread continues by itself once
@@ -1332,6 +1606,27 @@ export const ServerSettingsPatch = Schema.Struct({
   preventSleepDuringActiveTurns: Schema.optionalKey(Schema.Boolean),
   usageAnalyticsEnabled: Schema.optionalKey(Schema.Boolean),
   automaticGitFetchInterval: Schema.optionalKey(Schema.DurationFromMillis),
+  gitBinaryPath: Schema.optionalKey(TrimmedString),
+  jjBinaryPath: Schema.optionalKey(TrimmedString),
+  gitFetchPrune: Schema.optionalKey(Schema.Boolean),
+  sourceControlRemoteProtocol: Schema.optionalKey(SourceControlCloneProtocol),
+  sourceControlDefaultCommitAction: Schema.optionalKey(SourceControlDefaultCommitAction),
+  sourceControlDefaultBranchPushPolicy: Schema.optionalKey(SourceControlDefaultBranchPushPolicy),
+  sourceControlBranchPrefix: Schema.optionalKey(TrimmedString),
+  sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
+  worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
+  worktreesDirectory: Schema.optionalKey(TrimmedString),
+  autoCleanupUnusedWorktreesDays: Schema.optionalKey(AutoCleanupUnusedWorktreesDays),
+  autoCleanupUnusedWorktreesDeleteBranch: Schema.optionalKey(Schema.Boolean),
+  sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  pullRequestAutoFixDefault: Schema.optionalKey(PullRequestAutoFixDefaultMode),
+  pullRequestAutoFixMaxRounds: Schema.optionalKey(PullRequestAutoFixMaxRounds),
+  removeAgentCreditsOnMerge: Schema.optionalKey(Schema.Boolean),
+  agentGitBlockCommitsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockPullRequestsIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockForcePushIn: Schema.optionalKey(AgentGitBlockedScopes),
+  agentGitBlockAiTrailers: Schema.optionalKey(Schema.Boolean),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreeBase: Schema.optionalKey(
     Schema.Struct({
@@ -1351,6 +1646,10 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   sourceControlWriterModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelectionPatch)),
+  // Per-project, per-field patches; `null` clears all overrides for that project.
+  sourceControlProjectOverrides: Schema.optionalKey(
+    Schema.Record(ProjectId, Schema.NullOr(SourceControlProjectOverridePatch)),
+  ),
   observability: Schema.optionalKey(
     Schema.Struct({
       otlpTracesUrl: Schema.optionalKey(TrimmedString),
@@ -1384,10 +1683,16 @@ export const ServerSettingsPatch = Schema.Struct({
   enableClaudeArtifacts: Schema.optionalKey(Schema.Boolean),
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
+  enableComputerUse: Schema.optionalKey(Schema.Boolean),
+  enableChromeControl: Schema.optionalKey(Schema.Boolean),
+  computerAlwaysAllowedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  computerBlockedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   claudeWorkflowSize: Schema.optionalKey(ClaudeWorkflowSize),
+  enableClaudeCodeMode: Schema.optionalKey(Schema.Boolean),
   claudeSuggestions: Schema.optionalKey(Schema.Boolean),
   codexSuggestions: Schema.optionalKey(Schema.Boolean),
   antigravitySuggestions: Schema.optionalKey(Schema.Boolean),
+  opencodeSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),
@@ -1479,5 +1784,7 @@ export const ClientSettingsPatch = Schema.Struct({
   themeArtInThreads: Schema.optionalKey(ThemeArtInThreads),
   themeMotion: Schema.optionalKey(ThemeMotion),
   themeSameEverywhere: Schema.optionalKey(Schema.Boolean),
+  githubStarPromptStatus: Schema.optionalKey(GitHubStarPromptStatus),
+  githubStarProgress: Schema.optionalKey(GitHubStarProgress),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

@@ -4,12 +4,16 @@ import * as fsPromises from "node:fs/promises";
 
 import {
   CommandId,
+  DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   type OrchestrationProjectShell,
   type OrchestrationSession,
   type OrchestrationThreadShell,
+  type ProjectId,
   type PullRequestActivity,
+  type PullRequestAutoFixDefaultMode,
   type PullRequestDetail,
   type PullRequestMergeMethod,
   type PullRequestRef,
@@ -38,10 +42,16 @@ import {
   PULL_REQUEST_FRESH_PUSH_WATCH_MS,
   pullRequestChecksInMotion,
   pullRequestChecksWait,
+  sameCommitSha,
 } from "@threadlines/shared/pullRequestPolling";
 import {
+  canonicalHostFromUrl,
   changeRequestRepositoryName,
-  parsePullRequestUrl,
+  defaultSourceControlHost,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+  repositoryHostOf,
+  resolveChangeRequestPresentationForKind,
 } from "@threadlines/shared/sourceControl";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
@@ -63,6 +73,8 @@ import { forkPullRequestBranchPrefix, GitManager } from "../../git/GitManager.ts
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { ThreadActionGate } from "../../moves/ThreadActionGate.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
+import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import type { GitWorktreeEntry } from "../../vcs/GitVcsDriver.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -84,13 +96,6 @@ const DEFAULT_SWEEP_INTERVAL_MS = 120 * 1_000;
 const MAX_IN_MOTION_MS = 30 * 60 * 1_000;
 
 /**
- * How many turns one thread's pull request may start on its own before the
- * watcher stands down. A fix that keeps failing is a conversation for the user,
- * not a loop for the agent. Counted per server lifetime, like the baseline.
- */
-const MAX_AUTO_TURNS_PER_PULL_REQUEST = 3;
-
-/**
  * The longest a thread with nothing to watch goes without a look. Such a
  * thread is looked at again after a tenth of the time it has sat untouched, no
  * sooner than a sweep apart and no later than the first sweep after this: one
@@ -100,8 +105,18 @@ const MAX_AUTO_TURNS_PER_PULL_REQUEST = 3;
 const MAX_REST_MS = 30 * 60 * 1_000;
 const REST_SHARE_OF_IDLE_TIME = 10;
 
-/** Only GitHub answers the reads this needs; see `WRITE_ACCESS_HOSTS`. */
-const SUPPORTED_PROVIDER = "github";
+/** GitHub, GitLab, Bitbucket Cloud, Azure DevOps, and Gitea/Forgejo answer the reads this needs. */
+function toSupportedProvider(
+  provider: string | undefined,
+): "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | null {
+  return provider === "github" ||
+    provider === "gitlab" ||
+    provider === "bitbucket" ||
+    provider === "azure-devops" ||
+    provider === "gitea"
+    ? provider
+    : null;
+}
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -109,6 +124,8 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 interface AutoFixBaseline {
   /** Check names failing when the pull request was last looked at. */
   readonly failingCheckNames: ReadonlySet<string>;
+  /** Head commit SHA when `failingCheckNames` was recorded; a new commit clears carried failures. */
+  readonly headSha: string | null;
   /** Every comment id seen, the viewer's own included. */
   readonly commentIds: ReadonlySet<string>;
   /** The last time the merge queue gave the pull request back, which is news once. */
@@ -227,30 +244,44 @@ function mergeSwitchArmed(
   );
 }
 
-/** Every remark on a pull request: the conversation, then each diff thread's. */
+/** Every non-empty remark on a pull request: the conversation, then each diff thread's. */
 function listActivityComments(activity: PullRequestActivity): ReadonlyArray<AutoFixComment> {
-  return [
-    ...activity.comments.map((comment) => ({
+  const seen = new Set<string>();
+  const collected: AutoFixComment[] = [];
+  const push = (comment: {
+    readonly id: string;
+    readonly author: { readonly login: string } | null;
+    readonly body: string;
+    readonly viewerIsAuthor: boolean;
+  }) => {
+    if (seen.has(comment.id) || comment.body.trim().length === 0) {
+      return;
+    }
+    seen.add(comment.id);
+    collected.push({
       id: comment.id,
       author: comment.author?.login ?? null,
       body: comment.body,
       viewerIsAuthor: comment.viewerIsAuthor,
-    })),
-    ...activity.reviewThreads.flatMap((thread) =>
-      thread.comments.map((comment) => ({
-        id: comment.id,
-        author: comment.author?.login ?? null,
-        body: comment.body,
-        viewerIsAuthor: comment.viewerIsAuthor,
-      })),
-    ),
-  ];
+    });
+  };
+  for (const comment of activity.comments) {
+    push(comment);
+  }
+  for (const thread of activity.reviewThreads) {
+    for (const comment of thread.comments) {
+      push(comment);
+    }
+  }
+  return collected;
+}
+
+function checkBaselineKey(check: PullRequestDetail["checks"][number]): string {
+  return check.id ?? check.name;
 }
 
 function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
-  return new Set(
-    detail.checks.filter((check) => check.status === "failure").map((check) => check.name),
-  );
+  return new Set(detail.checks.filter((check) => check.status === "failure").map(checkBaselineKey));
 }
 
 /**
@@ -260,9 +291,43 @@ function failingCheckNames(detail: PullRequestDetail): ReadonlySet<string> {
  * that ended its turn in another repository's folder has a different pull
  * request there, under what may be the same number.
  */
-function isSamePullRequest(left: string, right: string): boolean {
+function isSamePullRequest(
+  left: string,
+  right: string,
+  options?: {
+    readonly provider?: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | undefined;
+    readonly allowedHosts?: ReadonlySet<string> | undefined;
+  },
+): boolean {
   const normalize = (url: string) => url.trim().replace(/\/+$/u, "").toLowerCase();
-  return normalize(left) === normalize(right);
+  if (normalize(left) === normalize(right)) {
+    return true;
+  }
+  const parseOptions =
+    options?.provider !== undefined || options?.allowedHosts !== undefined
+      ? {
+          ...(options.provider !== undefined ? { provider: options.provider } : {}),
+          ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
+        }
+      : undefined;
+  const leftParsed = parseChangeRequestUrl(left, parseOptions);
+  const rightParsed = parseChangeRequestUrl(right, parseOptions);
+  if (leftParsed === null || rightParsed === null || leftParsed.provider !== rightParsed.provider) {
+    return false;
+  }
+  const leftKey = pullRequestIdentityKey({
+    url: left,
+    host: leftParsed.host,
+    repository: leftParsed.repository,
+    number: leftParsed.number,
+  });
+  const rightKey = pullRequestIdentityKey({
+    url: right,
+    host: rightParsed.host,
+    repository: rightParsed.repository,
+    number: rightParsed.number,
+  });
+  return leftKey !== null && leftKey === rightKey;
 }
 
 /**
@@ -383,6 +448,8 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
 interface SweepCandidate {
   readonly thread: OrchestrationThreadShell;
   readonly project: OrchestrationProjectShell;
+  readonly provider: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea";
+  readonly host: string;
   readonly repository: string;
 }
 
@@ -391,11 +458,19 @@ function candidateOf(
   thread: OrchestrationThreadShell,
   project: OrchestrationProjectShell,
 ): SweepCandidate | null {
-  if (project.repositoryIdentity?.provider !== SUPPORTED_PROVIDER) {
+  const provider = toSupportedProvider(project.repositoryIdentity?.provider);
+  if (provider === null) {
     return null;
   }
   const repository = changeRequestRepositoryName(project.repositoryIdentity);
-  return repository === null ? null : { thread, project, repository };
+  if (repository === null) {
+    return null;
+  }
+  const host = repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
+  if (host === null) {
+    return null;
+  }
+  return { thread, project, provider, host, repository };
 }
 
 /** Where the thread's agent works, which is where its unpushed commits are. */
@@ -449,8 +524,9 @@ function landingAfterMerge(detail: PullRequestDetail | null): "merged" | "queued
   }
   if (
     detail?.state === "open" &&
-    detail.mergeQueue !== undefined &&
-    (detail.mergeQueue.position !== null || detail.autoMergeEnabled === true)
+    ((detail.mergeQueue !== undefined &&
+      (detail.mergeQueue.position !== null || detail.autoMergeEnabled === true)) ||
+      (detail.provider === "gitlab" && detail.autoMergeEnabled === true))
   ) {
     return "queued";
   }
@@ -475,6 +551,36 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     // Shared with the move: an act holds it from the read that decides it
     // through the act, so a freeze lands before it or after it, never during.
     const actionGate = yield* ThreadActionGate;
+    const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+    const readAutoFixSettings = (
+      projectId: ProjectId,
+    ): Effect.Effect<{
+      readonly mode: PullRequestAutoFixDefaultMode;
+      readonly maxRounds: number;
+    }> =>
+      Option.match(serverSettings, {
+        onNone: () =>
+          Effect.succeed({
+            mode: DEFAULT_SERVER_SETTINGS.pullRequestAutoFixDefault,
+            maxRounds: DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+          }),
+        onSome: (service) =>
+          service.readStored.pipe(
+            Effect.map((settings) => {
+              const effective = resolveEffectiveSourceControlSettings(settings, projectId);
+              return {
+                mode: effective.pullRequestAutoFixDefault,
+                maxRounds: effective.pullRequestAutoFixMaxRounds,
+              };
+            }),
+            Effect.catch(() =>
+              Effect.succeed({
+                mode: DEFAULT_SERVER_SETTINGS.pullRequestAutoFixDefault,
+                maxRounds: DEFAULT_PULL_REQUEST_AUTO_FIX_MAX_ROUNDS,
+              }),
+            ),
+          ),
+      });
 
     const sweepIntervalMs = Math.max(1, options?.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
     const inMotionIntervalMs = Math.max(
@@ -590,7 +696,11 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       threadId: ThreadId,
       reference: PullRequestRef,
       meant: string,
-      isMeant = (detail: PullRequestDetail) => isSamePullRequest(detail.url, meant),
+      isMeant = (detail: PullRequestDetail) =>
+        isSamePullRequest(detail.url, meant, {
+          provider: toSupportedProvider(detail.provider) ?? undefined,
+          allowedHosts: reference.host ? new Set([reference.host]) : undefined,
+        }),
     ) =>
       Effect.gen(function* () {
         const detail = yield* attempt(
@@ -859,10 +969,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             return yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "merge",
                 ...(mergeMethod === undefined ? {} : { mergeMethod }),
+                ...(detail.headSha === undefined ? {} : { expectedHeadSha: detail.headSha }),
               }),
             );
           }),
@@ -870,16 +982,53 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         if (outcome === null) {
           return false;
         }
+        const afterDetail =
+          Exit.isSuccess(outcome) && outcome.value.state === "merged"
+            ? null
+            : yield* attempt(
+                "detail-read",
+                thread.id,
+                pullRequestService.detail({ ...input.reference, force: true }),
+              );
         const landing =
           Exit.isSuccess(outcome) && outcome.value.state === "merged"
             ? "merged"
-            : landingAfterMerge(
-                yield* attempt(
-                  "detail-read",
-                  thread.id,
-                  pullRequestService.detail({ ...input.reference, force: true }),
-                ),
-              );
+            : landingAfterMerge(afterDetail);
+        const failure = Exit.isFailure(outcome) ? Cause.squash(outcome.cause) : null;
+        const failureText = isPullRequestServiceError(failure)
+          ? failure.detail
+          : failure instanceof Error
+            ? failure.message
+            : "";
+        // If a newer commit landed while the merge was in flight (or the host
+        // rejected the merge for a stale head SHA, even when the follow-up
+        // detail read times out), keep auto-merge armed so the next poll
+        // evaluates the new commit instead of silently disarming.
+        const isGitLabShaMismatch =
+          detail.provider === "gitlab" && /\b409\b|sha does not match/iu.test(failureText);
+        const isGitHubShaMismatch =
+          detail.provider === "github" &&
+          /head branch was modified|match-head-commit|expected head sha|\b409\b/iu.test(
+            failureText,
+          );
+        const headChangedWhileMerging =
+          landing === null &&
+          ((afterDetail?.state === "open" &&
+            detail.headSha !== undefined &&
+            afterDetail.headSha !== undefined &&
+            !sameCommitSha(afterDetail.headSha, detail.headSha)) ||
+            ((afterDetail === null || afterDetail.state === "open") &&
+              (isGitLabShaMismatch || isGitHubShaMismatch)));
+        if (headChangedWhileMerging) {
+          yield* Effect.logInfo("pull-request.auto-merge.head-changed", {
+            threadId: thread.id,
+            number,
+            previousHeadSha: detail.headSha,
+            currentHeadSha: afterDetail?.headSha,
+          });
+          yield* keepInMotion(thread.id, yield* Clock.currentTimeMillis);
+          return false;
+        }
         // A merge settles the pull request, so its fixing switch goes too.
         yield* landing === "merged"
           ? disarmSettled(thread, number, input.holders)
@@ -908,12 +1057,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           });
           return false;
         }
-        const failure = Exit.isFailure(outcome) ? Cause.squash(outcome.cause) : null;
-        const reason = isPullRequestServiceError(failure)
-          ? failure.detail
-          : failure instanceof Error
-            ? failure.message
-            : "GitHub did not merge it";
+        const hostName = resolveChangeRequestPresentationForKind(detail.provider).providerName;
+        const reason = failureText.length > 0 ? failureText : `${hostName} did not merge it`;
         yield* Effect.logWarning("pull-request.auto-merge.merge-failed", {
           threadId: thread.id,
           number,
@@ -1009,6 +1154,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             const outcome = yield* Effect.exit(
               pullRequestService.runAction({
                 projectId: input.reference.projectId,
+                ...(input.reference.host === undefined ? {} : { host: input.reference.host }),
                 repository: input.reference.repository,
                 number,
                 action: "enable-auto-merge",
@@ -1033,12 +1179,13 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           });
           return;
         }
+        const hostName = resolveChangeRequestPresentationForKind(detail.provider).providerName;
         const failure = Cause.squash(outcome.cause);
         const reason = isPullRequestServiceError(failure)
           ? failure.detail
           : failure instanceof Error
             ? failure.message
-            : "GitHub did not take it back into the queue";
+            : `${hostName} did not take it back into the queue`;
         yield* Effect.logWarning("pull-request.auto-fix.requeue-failed", {
           threadId: thread.id,
           number,
@@ -1068,7 +1215,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       const key = pairKey(thread.id, number);
       const turnCount = (yield* Ref.get(turnCountsRef)).get(key) ?? 0;
       const fixOn = fixSwitchOn(thread, number, holders);
-      const autoFixCapped = fixOn && turnCount >= MAX_AUTO_TURNS_PER_PULL_REQUEST;
+      const { maxRounds } = yield* readAutoFixSettings(thread.projectId);
+      const autoFixCapped = fixOn && turnCount >= maxRounds;
       if (autoFixCapped) {
         const alreadyLogged = yield* Ref.modify(cappedLoggedRef, (logged) => {
           const seen = logged.has(key);
@@ -1079,7 +1227,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           yield* Effect.logWarning("pull-request.auto-fix.cap-reached", {
             threadId: thread.id,
             number,
-            cap: MAX_AUTO_TURNS_PER_PULL_REQUEST,
+            cap: maxRounds,
           });
         }
       }
@@ -1210,18 +1358,23 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           return "watching";
         }
 
+        const { mode: autoFixMode } = yield* readAutoFixSettings(thread.projectId);
         const activity = yield* attempt(
           "activity-read",
           thread.id,
           pullRequestService.activity(reference),
         );
-        if (activity === null) {
+        if (activity === null && autoFixMode !== "checks") {
           return "watching";
         }
 
         const currentFailing = failingCheckNames(detail);
-        const comments = listActivityComments(activity);
-        const commentIds = new Set(comments.map((comment) => comment.id));
+        const comments = activity === null ? [] : listActivityComments(activity);
+        const storedBaseline = (yield* Ref.get(baselinesRef)).get(key);
+        const commentIds =
+          activity === null
+            ? (storedBaseline?.commentIds ?? new Set<string>())
+            : new Set(comments.map((comment) => comment.id));
         const queueRemoval = detail.mergeQueue?.removal ?? null;
         // A switch that just came on starts from no failing checks and no
         // removal from the merge queue, whatever it saw before. Remarks already
@@ -1232,9 +1385,10 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           const linked = watch.holders.linked && armed.delete(fixSwitchKey(thread.id, number));
           return [own || linked, armed];
         });
+        const headSha = detail.headSha ?? null;
         const baseline = freshlyArmed
-          ? { failingCheckNames: new Set<string>(), commentIds, queueRemovalId: null }
-          : (yield* Ref.get(baselinesRef)).get(key);
+          ? { failingCheckNames: new Set<string>(), headSha, commentIds, queueRemovalId: null }
+          : storedBaseline;
 
         // First sight of this pull request since the server started. Record it
         // and act on what happens next, not on what was already there.
@@ -1242,6 +1396,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           yield* Ref.update(baselinesRef, (map) =>
             map.set(key, {
               failingCheckNames: currentFailing,
+              headSha,
               commentIds,
               queueRemovalId: queueRemoval?.id ?? null,
             }),
@@ -1249,22 +1404,48 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           return "watching";
         }
 
-        // A check that has stopped failing leaves the baseline, so the same check
-        // failing again after a push is news again.
-        const carriedFailing = new Set(
-          [...baseline.failingCheckNames].filter((name) => currentFailing.has(name)),
-        );
+        // A check that stopped failing or belongs to a previous head commit
+        // leaves the baseline, so the same check failing again after a push is
+        // news again even when it failed quickly before an intermediate poll.
+        // Preserve the last known non-null head SHA across reads that omit it.
+        const sameHead =
+          baseline.headSha === null || headSha === null || sameCommitSha(baseline.headSha, headSha);
+        const nextHeadSha = headSha ?? baseline.headSha;
+        const carriedFailing = sameHead
+          ? new Set([...baseline.failingCheckNames].filter((name) => currentFailing.has(name)))
+          : new Set<string>();
         // A rollup still running is not a verdict: wait for it rather than send
         // the agent after a check that may pass on its own.
         const newlyFailing: PullRequestAutoFixCheck[] =
           detail.checksState === "pending" || awaitingPush
             ? []
             : detail.checks
-                .filter((check) => check.status === "failure" && !carriedFailing.has(check.name))
+                .filter(
+                  (check) =>
+                    check.status === "failure" && !carriedFailing.has(checkBaselineKey(check)),
+                )
                 .map((check) => ({ name: check.name, url: check.url }));
-        const newComments: PullRequestAutoFixComment[] = comments
-          .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))
-          .map((comment) => ({ author: comment.author, body: comment.body }));
+        // Bitbucket scoped access tokens cannot read `/user`, and some Azure
+        // DevOps sessions can omit viewer identity. Prefer the activity read's
+        // own `viewerKnown` flag (which classified `viewerIsAuthor` on these
+        // comments) over cached detail flags so an activity 403 never replies
+        // to the viewer's own remarks in a loop.
+        const viewerKnown =
+          activity?.viewerKnown !== undefined
+            ? activity.viewerKnown
+            : detail.viewerIsAuthor || detail.viewer.canReview;
+        const includeComments =
+          autoFixMode !== "checks" &&
+          activity !== null &&
+          (activity.viewerKnown !== undefined
+            ? activity.viewerKnown
+            : (detail.provider !== "bitbucket" && detail.provider !== "azure-devops") ||
+              viewerKnown);
+        const newComments: PullRequestAutoFixComment[] = includeComments
+          ? comments
+              .filter((comment) => !comment.viewerIsAuthor && !baseline.commentIds.has(comment.id))
+              .map((comment) => ({ author: comment.author, body: comment.body }))
+          : [];
         const newQueueRemoval =
           queueRemoval !== null && queueRemoval.id !== baseline.queueRemovalId
             ? queueRemoval
@@ -1280,6 +1461,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               ? { kind: "unknown", branch: detail.headBranch }
               : null;
         const text = buildPullRequestAutoFixPrompt({
+          provider: detail.provider,
           number,
           repository,
           failingChecks: newlyFailing,
@@ -1300,7 +1482,12 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           // Nothing new. Keep the checks that are still failing, and remember
           // every remark, the viewer's own included, so none of them fires later.
           yield* Ref.update(baselinesRef, (map) =>
-            map.set(key, { failingCheckNames: carriedFailing, commentIds, queueRemovalId }),
+            map.set(key, {
+              failingCheckNames: carriedFailing,
+              headSha: nextHeadSha,
+              commentIds,
+              queueRemovalId,
+            }),
           );
           return "watching";
         }
@@ -1348,7 +1535,16 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
           }),
         );
         if (turn === null) {
-          yield* Ref.update(baselinesRef, (map) => map.set(key, baseline));
+          // When checks-only mode suppressed comments on this look, still record
+          // the observed comment IDs so switching back to comments later does
+          // not replay historical remarks, while keeping failing checks queued.
+          const deferredBaseline = includeComments
+            ? baseline
+            : {
+                ...baseline,
+                commentIds: new Set([...baseline.commentIds, ...commentIds]),
+              };
+          yield* Ref.update(baselinesRef, (map) => map.set(key, deferredBaseline));
           return "watching";
         }
         const { requestedAt } = turn;
@@ -1357,6 +1553,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         yield* Ref.update(baselinesRef, (map) =>
           map.set(key, {
             failingCheckNames: newlyFailing.length > 0 ? currentFailing : carriedFailing,
+            headSha: nextHeadSha,
             commentIds,
             queueRemovalId,
           }),
@@ -1387,7 +1584,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         input: SweepCandidate,
         remote: VcsStatusRemoteResult | null,
       ): Effect.fn.Return<LookOutcome> {
-        const { thread, project, repository } = input;
+        const { thread, project, host, repository } = input;
         // No pull request is not known to be none: a lookup the host did not
         // answer reads the same, so the thread keeps the usual pace.
         if (remote === null || remote.pr === null) {
@@ -1396,6 +1593,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         const pullRequest = remote.pr;
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: pullRequest.number,
           force: true,
@@ -1458,9 +1656,16 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       detail: PullRequestDetail,
     ) =>
       Effect.gen(function* (): Effect.fn.Return<BranchCheckout | null> {
+        const compareOptions = {
+          provider: candidate.provider,
+          allowedHosts: new Set([candidate.host]),
+        };
         const threadCwd = threadWorkingCwd(candidate);
         const threadStatus = yield* reads.statusAt(threadCwd);
-        if (threadStatus?.pr != null && isSamePullRequest(threadStatus.pr.url, detail.url)) {
+        if (
+          threadStatus?.pr != null &&
+          isSamePullRequest(threadStatus.pr.url, detail.url, compareOptions)
+        ) {
           return { kind: "thread", status: threadStatus };
         }
         const searchWorktrees = (worktrees: ReadonlyArray<GitWorktreeEntry> | null) =>
@@ -1500,7 +1705,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               if (
                 !isThreadCheckout &&
                 status.pr !== null &&
-                isSamePullRequest(status.pr.url, detail.url)
+                isSamePullRequest(status.pr.url, detail.url, compareOptions)
               ) {
                 return { kind: "folder", path: entry.path, status };
               }
@@ -1536,12 +1741,14 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       reads: LookReads,
       ownUrl: string | null,
     ): Effect.fn.Return<LookOutcome> {
-      const { thread, project, repository } = candidate;
+      const { thread, project, host, repository } = candidate;
+      const allowedHosts = new Set([host]);
+      const compareOptions = { provider: candidate.provider, allowedHosts };
       let outcome: LookOutcome = "nothing";
       for (const linked of thread.linkedPullRequests) {
         const holders = {
           linked: true,
-          own: ownUrl !== null && isSamePullRequest(ownUrl, linked.url),
+          own: ownUrl !== null && isSamePullRequest(ownUrl, linked.url, compareOptions),
         };
         // A switch over its turn cap asks nothing of an open pull request, but
         // still has to notice it settle, which is what turns it off.
@@ -1554,21 +1761,32 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
         const reference = {
           projectId: project.id,
+          host,
           repository,
           number: linked.number,
           force: true,
         } as const;
+        const linkedHost = canonicalHostFromUrl(linked.url);
+        const linkedParsed = parseChangeRequestUrl(linked.url, {
+          provider: candidate.provider,
+          allowedHosts,
+        });
         // The one that was linked: still at the address stored then, or, where
-        // the host has since renamed the repository and moved its address,
-        // still in the repository it was matched to. A project that now points
-        // at another repository has another pull request under the number.
+        // the host has since renamed the repository and moved its address on
+        // the same host, still in the repository it was matched to. A project
+        // that moved to another host or repository has another pull request
+        // under the same number.
         const detail = yield* readDetail(
           thread.id,
           reference,
           linked.url,
           (read) =>
-            isSamePullRequest(read.url, linked.url) ||
-            parsePullRequestUrl(linked.url)?.repository.toLowerCase() === repository.toLowerCase(),
+            isSamePullRequest(read.url, linked.url, compareOptions) ||
+            (linkedHost !== null &&
+              linkedHost === host &&
+              canonicalHostFromUrl(read.url) === host &&
+              linkedParsed?.number === linked.number &&
+              linkedParsed.repository.toLowerCase() === repository.toLowerCase()),
         );
         if (detail === "unread" || detail === "elsewhere") {
           outcome = combineOutcomes(outcome, detail === "unread" ? "watching" : "nothing");
@@ -1661,9 +1879,15 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       const threadCwd = threadWorkingCwd(candidate);
       const ownStatus = ownArmed ? yield* reads.statusAt(threadCwd) : null;
       const ownUrl = ownStatus?.pr?.url ?? null;
+      const ownCompareOptions = {
+        provider: candidate.provider,
+        allowedHosts: new Set([candidate.host]),
+      };
       const ownHeld =
         ownUrl !== null &&
-        thread.linkedPullRequests.some((linked) => isSamePullRequest(linked.url, ownUrl));
+        thread.linkedPullRequests.some((linked) =>
+          isSamePullRequest(linked.url, ownUrl, ownCompareOptions),
+        );
       const missingOwnWorktree =
         ownArmed &&
         !ownHeld &&

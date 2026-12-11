@@ -56,7 +56,6 @@ import {
   readClaudeLaunchVersion,
   readClaudeNormalAuthEmail,
   readClaudeNormalSignInUsage,
-  readClaudeUsageBreakdown,
   seedClaudeProviderUsage,
   withClaudeSignInEnds,
 } from "../Layers/ClaudeProvider.ts";
@@ -86,6 +85,7 @@ import { readProviderStatusCache, resolveProviderStatusCachePath } from "../prov
 import {
   mergeProviderInstanceEnvironment,
   refreshProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
 } from "../ProviderInstanceEnvironment.ts";
 import { enrichProviderSnapshotWithVersionAdvisory } from "../providerMaintenance.ts";
 import { throwawayClaudeSpawnViolation } from "../claudeThrowawayIsolation.ts";
@@ -122,10 +122,6 @@ const CAPABILITIES_PROBE_TTL =
   process.platform === "win32" ? Duration.minutes(14) : Duration.minutes(4);
 // A probe or usage check that brought nothing back is asked again soon.
 const FAILED_PROBE_TTL = Duration.seconds(30);
-// Claude's usage report reads a week of transcripts, and it moves slowly: one
-// reading serves the Usage page for a while. One that failed is retried sooner.
-const USAGE_BREAKDOWN_TTL = Duration.minutes(10);
-const USAGE_BREAKDOWN_RETRY_TTL = Duration.minutes(1);
 const CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE = "Claude sign-in expired. Sign in again, then retry.";
 
 function hasTransientClaudeProbeStatus(provider: ServerProvider): boolean {
@@ -240,10 +236,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       const eventLoggers = yield* ProviderEventLoggers;
       const serverConfig = yield* ServerConfig;
       const serverSettings = yield* ServerSettingsService;
-      const processEnv = mergeProviderInstanceEnvironment(
-        environment,
-        claudeInstanceBaseEnvironment(config),
-      );
+      const baseEnvironment = () =>
+        withNonInteractiveAgentGitEnv(claudeInstanceBaseEnvironment(config));
+      const processEnv = mergeProviderInstanceEnvironment(environment, baseEnvironment());
       const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
         driverKind: DRIVER_KIND,
         instanceId,
@@ -417,22 +412,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
             exit.value.usage?._tag !== "Unavailable"
               ? CAPABILITIES_PROBE_TTL
               : FAILED_PROBE_TTL,
-        },
-      );
-      // One reading at a time: a Usage page opened twice shares the read.
-      // Always reads live stored sign-in rather than the check-pass memo so an
-      // on-demand Usage page refresh never observes a stale account credential.
-      const usageBreakdownCache = yield* Cache.makeWith(
-        () =>
-          readClaudeUsageBreakdown(effectiveConfig, processEnv, {
-            readStoredSignIn: rawReadStoredSignIn,
-          }).pipe(Effect.provideService(Path.Path, path)),
-        {
-          capacity: 1,
-          timeToLive: (exit) =>
-            Exit.isSuccess(exit) && exit.value.status === "ready"
-              ? USAGE_BREAKDOWN_TTL
-              : USAGE_BREAKDOWN_RETRY_TTL,
         },
       );
       const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
@@ -648,11 +627,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         getSettings: Effect.gen(function* () {
           // From the same filtered base the instance started with: an account
           // must not pick the server's ambient credentials back up.
-          refreshProviderInstanceEnvironment(
-            environment,
-            processEnv,
-            claudeInstanceBaseEnvironment(config),
-          );
+          refreshProviderInstanceEnvironment(environment, processEnv, baseEnvironment());
           maintenanceCapabilities = yield* resolveMaintenanceCapabilities;
           return effectiveConfig;
         }),
@@ -837,15 +812,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         snapshot,
         adapter,
         textGeneration,
-        // An account that shares the main folder's history would report the
-        // main instance's transcripts again, as with token usage above.
-        ...(accountFolder?.sharesMainHistory
-          ? {}
-          : {
-              accountUsage: {
-                readUsageBreakdown: Cache.get(usageBreakdownCache, "breakdown"),
-              },
-            }),
       } satisfies ProviderInstance;
     }),
 };

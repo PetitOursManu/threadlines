@@ -573,11 +573,30 @@ export interface ProviderServiceShape {
   }) => Effect.Effect<void, ProviderServiceError>;
 
   /**
+   * Measures on-disk provider stored sessions that deleting `threadIds` would
+   * remove, deduplicated by path across the whole batch, and lists thread IDs
+   * whose providers use native deletion without a local byte hook.
+   */
+  readonly inspectThreadStoredSessions?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ProviderThreadStoredSessionsInspection>;
+
+  /**
    * Every agent process the drivers run now, and whose it is, with the
    * driver that runs it (ProviderAdapterShape.listProcesses). A driver that
    * can't say contributes nothing.
    */
   readonly listAgentProcesses: Effect.Effect<ReadonlyArray<ProviderListedProcess>>;
+
+  /**
+   * Strict variant of {@link listAgentProcesses} that reports `complete: false`
+   * if any driver fails to enumerate its live processes, used by fail-closed
+   * callers such as automatic worktree cleanup.
+   */
+  readonly listAgentProcessesStrict?: Effect.Effect<{
+    readonly complete: boolean;
+    readonly processes: ReadonlyArray<ProviderListedProcess>;
+  }>;
 
   /**
    * Canonical provider runtime event stream.
@@ -591,6 +610,19 @@ export interface ProviderServiceShape {
 export type ProviderListedProcess = ProviderProcessOwner & {
   readonly provider: ProviderDriverKind;
 };
+
+/** One deduplicated stored-session file/directory and the threads that own it. */
+export interface ProviderStoredSessionTarget {
+  readonly path: string;
+  readonly bytes: number;
+  readonly threadIds: ReadonlyArray<ThreadId>;
+}
+
+/** Result of {@link ProviderServiceShape.inspectThreadStoredSessions}. */
+export interface ProviderThreadStoredSessionsInspection {
+  readonly targets: ReadonlyArray<ProviderStoredSessionTarget>;
+  readonly unmeasuredThreadIds: ReadonlyArray<ThreadId>;
+}
 
 /**
  * ProviderService - Service tag for provider orchestration.

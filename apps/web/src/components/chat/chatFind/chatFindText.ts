@@ -52,6 +52,11 @@ export interface FindableMarkdownInput {
   /** Codex inline visualizations render (ChatMarkdown draws them in a thread). */
   readonly visualizations: boolean;
   readonly html?: "github" | undefined;
+  readonly allowedPullRequestHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGitLabHosts?: ReadonlySet<string> | undefined;
+  readonly allowedBitbucketHosts?: ReadonlySet<string> | undefined;
+  readonly allowedAzureDevOpsHosts?: ReadonlySet<string> | undefined;
+  readonly allowedGiteaHosts?: ReadonlySet<string> | undefined;
 }
 
 const githubHtmlProcessor = unified()
@@ -88,6 +93,17 @@ export function findableMarkdownBlocks(input: FindableMarkdownInput): string[] {
         collector,
         root,
         writtenFilePaths,
+        ...(input.allowedPullRequestHosts
+          ? { allowedPullRequestHosts: input.allowedPullRequestHosts }
+          : {}),
+        ...(input.allowedGitLabHosts ? { allowedGitLabHosts: input.allowedGitLabHosts } : {}),
+        ...(input.allowedBitbucketHosts
+          ? { allowedBitbucketHosts: input.allowedBitbucketHosts }
+          : {}),
+        ...(input.allowedAzureDevOpsHosts
+          ? { allowedAzureDevOpsHosts: input.allowedAzureDevOpsHosts }
+          : {}),
+        ...(input.allowedGiteaHosts ? { allowedGiteaHosts: input.allowedGiteaHosts } : {}),
       });
     });
   });

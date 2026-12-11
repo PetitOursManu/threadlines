@@ -260,6 +260,13 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   artifacts: Schema.optional(Schema.Boolean),
   /**
+   * Start a new conversation in the provider's code mode (Claude Code Mode:
+   * one script makes several tool calls). Only a fresh conversation reads it;
+   * a resumed or forked one keeps the mode it started in, which the driver
+   * records in its resume cursor. Drivers without one ignore it.
+   */
+  codeMode: Schema.optional(Schema.Boolean),
+  /**
    * Attach `ask_user_to_run` (`threadlines_commands`,
    * docs/terminal-command-runs.md). Never for a locked-down side runtime.
    */
@@ -271,6 +278,12 @@ export const ProviderSessionStartInput = Schema.Struct({
    * a locked-down side runtime.
    */
   deviceTools: Schema.optional(Schema.Boolean),
+  /**
+   * Attach native macOS computer-use and real Chrome tools (`threadlines_computer`,
+   * docs/design/native-computer-use-and-chrome.md). Set when either `enableComputerUse`
+   * or `enableChromeControl` is on. Never for a locked-down side runtime.
+   */
+  computerTools: Schema.optional(Schema.Boolean),
   /**
    * Whether provider-native prompt suggestions may run in this session.
    * Defaults to true when omitted; set to false for automated or
@@ -362,6 +375,18 @@ export const ProviderTurnClient = Schema.Struct({
 });
 export type ProviderTurnClient = typeof ProviderTurnClient.Type;
 
+export const ProviderTurnHandoffCheckpointFailKind = Schema.Literals([
+  "timeout",
+  "lock",
+  "permission",
+  "spawn",
+  "publish",
+  "exit",
+  "other",
+]);
+export type ProviderTurnHandoffCheckpointFailKind =
+  typeof ProviderTurnHandoffCheckpointFailKind.Type;
+
 /**
  * How long the steps before the agent gets a message took, for usage analytics
  * only. `queueMs`: waiting behind the thread's earlier work. `prepareMs`: getting
@@ -374,6 +399,7 @@ export const ProviderTurnHandoffSteps = Schema.Struct({
   prepareMs: NonNegativeInt,
   checkpointMs: NonNegativeInt,
   checkpointFailed: Schema.optional(Schema.Boolean),
+  checkpointFailKind: Schema.optional(ProviderTurnHandoffCheckpointFailKind),
 });
 export type ProviderTurnHandoffSteps = typeof ProviderTurnHandoffSteps.Type;
 
@@ -494,6 +520,13 @@ export const ProviderStartReviewInput = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   runtimeMode: Schema.optional(RuntimeMode),
   bootstrap: Schema.optional(ThreadBootstrapCreateThread),
+  /**
+   * Explicit opt-in from capable clients: when the selected provider does not
+   * support native `review/start`, run a read-only review turn instead and
+   * return `turnId: null` with `mode: "prompt"`. Omitted by older clients so
+   * they never receive a null `turnId`.
+   */
+  allowPromptFallback: Schema.optional(Schema.Boolean),
 });
 export type ProviderStartReviewInput = typeof ProviderStartReviewInput.Type;
 
@@ -528,12 +561,16 @@ export const ProviderTurnStartResult = Schema.Struct({
 });
 export type ProviderTurnStartResult = typeof ProviderTurnStartResult.Type;
 
+export const ProviderReviewExecutionMode = Schema.Literals(["native", "prompt"]);
+export type ProviderReviewExecutionMode = typeof ProviderReviewExecutionMode.Type;
+
 export const ProviderStartReviewResult = Schema.Struct({
   threadId: ThreadId,
-  turnId: TurnId,
+  turnId: Schema.NullOr(TurnId),
   resumeCursor: Schema.optional(Schema.Unknown),
   reviewThreadId: TrimmedNonEmptyString,
   delivery: ProviderReviewDelivery,
+  mode: Schema.optional(ProviderReviewExecutionMode),
 });
 export type ProviderStartReviewResult = typeof ProviderStartReviewResult.Type;
 

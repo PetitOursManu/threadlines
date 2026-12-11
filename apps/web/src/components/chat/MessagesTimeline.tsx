@@ -18,6 +18,7 @@ import {
   type ThreadParticipantId,
   type TurnId,
 } from "@threadlines/contracts";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
 import { TickingText } from "../ui/TickingText";
 import {
@@ -146,7 +147,7 @@ import {
   threadlinesRoomToolOf,
   type ActivityStep,
 } from "./activitySteps";
-import { useLiveCommandOutputLine } from "./backgroundRunOutput";
+import { useLiveCommandsStatus } from "./backgroundRunOutput";
 import {
   describeThreadStartCall,
   parseThreadStartResult,
@@ -285,6 +286,13 @@ import { foldedAnsweringSideTurnIds, type SideAnswerView } from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
+import {
+  useAllowedAzureDevOpsHosts,
+  useAllowedBitbucketHosts,
+  useAllowedGiteaHosts,
+  useAllowedGitHubHosts,
+  useAllowedGitLabHosts,
+} from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
 import { providerInstanceShowsBadge } from "../../providerInstances";
@@ -337,6 +345,8 @@ interface TimelineRowSharedState {
   onContinueInNewThread?: (messageId: MessageId) => void;
   /** Stops a side answer; absent where side answers cannot be asked. */
   onStopSideAnswer?: ((sideTurnId: SideTurnId) => void) | undefined;
+  /** Interrupts the active turn; used by the foreground shell stall nudge. */
+  onInterrupt?: (() => void) | undefined;
   /** Cancels an agent's check-backs (ChatView.cancelCheckBack). */
   onCancelCheckBack?: ((checkBack: OrchestrationCheckBack) => void) | undefined;
   /** Keeps or discards a suggested note; rejects with what went wrong. */
@@ -899,6 +909,8 @@ interface MessagesTimelineProps {
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
   onStopSideAnswer?: (sideTurnId: SideTurnId) => void;
+  /** Interrupts the active turn (wired to the foreground shell stall nudge). */
+  onInterrupt?: () => void;
   turnDiffSummaryByAssistantMessageId: Map<MessageId, TurnDiffSummary>;
   routeThreadKey: string;
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
@@ -1022,6 +1034,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
   onStopSideAnswer: onStopSideAnswerProp,
+  onInterrupt: onInterruptProp,
   turnDiffSummaryByAssistantMessageId: turnDiffSummaryByAssistantMessageIdProp,
   routeThreadKey,
   onOpenTurnDiff: onOpenTurnDiffProp,
@@ -1071,6 +1084,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onResolveNoteSuggestion,
     onPutMcpAppMessage,
     onStopSideAnswer,
+    onInterrupt,
     onOpenTurnDiff,
     onRevertUserMessage,
     onContinueInNewThread,
@@ -1087,6 +1101,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onResolveNoteSuggestion: onResolveNoteSuggestionProp,
     onPutMcpAppMessage: onPutMcpAppMessageProp,
     onStopSideAnswer: onStopSideAnswerProp,
+    onInterrupt: onInterruptProp,
     onOpenTurnDiff: onOpenTurnDiffProp,
     onRevertUserMessage: onRevertUserMessageProp,
     onContinueInNewThread: onContinueInNewThreadProp,
@@ -1585,14 +1600,34 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onIsAtEndChange(false);
   }, [clearUserScrollLockTimer, onIsAtEndChange, setAutoStickToBottomState]);
 
+  const allowedGitHubHosts = useAllowedGitHubHosts();
+  const allowedGitLabHosts = useAllowedGitLabHosts();
+  const allowedBitbucketHosts = useAllowedBitbucketHosts();
+  const allowedAzureDevOpsHosts = useAllowedAzureDevOpsHosts();
+  const allowedGiteaHosts = useAllowedGiteaHosts();
   const findRowContext = useMemo<ChatFindRowContext>(
     () => ({
       cwd: markdownCwd,
       skills,
       visualizations: activeThreadId !== null,
       sideAnswerRequests,
+      ...(allowedGitHubHosts ? { allowedPullRequestHosts: allowedGitHubHosts } : {}),
+      ...(allowedGitLabHosts ? { allowedGitLabHosts } : {}),
+      ...(allowedBitbucketHosts ? { allowedBitbucketHosts } : {}),
+      ...(allowedAzureDevOpsHosts ? { allowedAzureDevOpsHosts } : {}),
+      ...(allowedGiteaHosts ? { allowedGiteaHosts } : {}),
     }),
-    [activeThreadId, markdownCwd, sideAnswerRequests, skills],
+    [
+      activeThreadId,
+      allowedAzureDevOpsHosts,
+      allowedBitbucketHosts,
+      allowedGiteaHosts,
+      allowedGitHubHosts,
+      allowedGitLabHosts,
+      markdownCwd,
+      sideAnswerRequests,
+      skills,
+    ],
   );
 
   const enableAutoStickIfAtEnd = useCallback(() => {
@@ -2359,6 +2394,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onRevertUserMessage,
       ...(onContinueInNewThread ? { onContinueInNewThread } : {}),
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
+      ...(onInterrupt ? { onInterrupt } : {}),
       onToggleSideAnswer,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
@@ -2406,6 +2442,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onRevertUserMessage,
       onContinueInNewThread,
       onStopSideAnswer,
+      onInterrupt,
       onToggleSideAnswer,
       onRevealMessage,
       onRevealPickedElement,
@@ -2461,8 +2498,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return (
         // In the new-thread hero the chat column scrolls as one, so this stops
         // filling and scrolling on its own and takes the height of its content.
-        <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain draft-hero:h-auto draft-hero:overflow-visible">
-          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] draft-hero:min-h-0 draft-hero:pb-5">
+        <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain">
+          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:pt-4 has-[[data-draft-stacked]]:pb-3 has-[[data-draft-stacked]]:[--side-gutter:--spacing(3)] sm:has-[[data-draft-stacked]]:[--side-gutter:--spacing(5)]">
             {emptyState}
           </div>
         </div>
@@ -2827,7 +2864,13 @@ function ForkContextTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "fo
                 Source {sourceRole} message
               </p>
               <p className="line-clamp-3 text-xs text-muted-foreground/85">
-                {payload.sourceMessageText || "No text in the source message."}
+                {(payload.sourceMessageRole === "user"
+                  ? deriveDisplayedUserMessageState(payload.sourceMessageText, {
+                      hasAttachments:
+                        payload.includedAttachmentCount > 0 ||
+                        isAttachmentOnlyBootstrapPrompt(payload.sourceMessageText),
+                    }).visibleText
+                  : payload.sourceMessageText) || "No text in the source message."}
               </p>
             </div>
             {attachmentNames || payload.omittedAttachmentCount > 0 ? (
@@ -3021,7 +3064,8 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
  */
 function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
-  return (
+  const canRetryFailedTurn = ctx.failedTurnRetry?.messageId === row.message.id;
+  const answer = (
     <SecretAnswerRow
       messageId={row.message.id}
       messageText={row.message.text}
@@ -3029,6 +3073,15 @@ function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       threadId={ctx.activeThreadId}
       timestampFormat={ctx.timestampFormat}
     />
+  );
+  if (!canRetryFailedTurn) {
+    return answer;
+  }
+  return (
+    <div className="flex items-center justify-end gap-2">
+      <RetryUserMessageButton />
+      {answer}
+    </div>
   );
 }
 
@@ -3039,6 +3092,7 @@ function SecretAnswerTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
 function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const canRevertAgentWork = typeof row.revertTurnCount === "number";
+  const canRetryFailedTurn = ctx.failedTurnRetry?.messageId === row.message.id;
   return (
     <div className="flex flex-col items-end">
       <div className="flex w-full justify-end">
@@ -3063,6 +3117,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
                   />
                   {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}
                 </div>
+                {canRetryFailedTurn && <RetryUserMessageButton />}
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
                 </p>
@@ -3190,7 +3245,9 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
     foldRef: runFoldRef,
     messageRef: runMessageRef,
   } = useRunMessageFold(row.id, runMessage !== null);
-  const displayedUserMessage = deriveDisplayedUserMessageState(row.message.text);
+  const displayedUserMessage = deriveDisplayedUserMessageState(row.message.text, {
+    hasAttachments: messageAttachments.length > 0,
+  });
   const terminalContexts = displayedUserMessage.contexts;
   const transcriptHighlights = displayedUserMessage.transcriptHighlights;
   const pickedElements = displayedUserMessage.pickedElements.map((context, index) => ({
@@ -3284,7 +3341,6 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
             footer={
               <>
                 <div className="flex items-center gap-1.5">
-                  {canRetryFailedTurn && <RetryUserMessageButton />}
                   <div className={USER_MESSAGE_ACTIONS_CLASS}>
                     {displayedUserMessage.copyText && (
                       <MessageCopyButton
@@ -3292,11 +3348,12 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                         className="text-muted-foreground hover:text-foreground"
                       />
                     )}
-                    {displayedUserMessage.copyText && (
+                    {(displayedUserMessage.copyText || messageAttachments.length > 0) && (
                       <ContinueInNewThreadButton messageId={row.message.id} />
                     )}
                     {canRevertAgentWork && <RevertUserMessageButton messageId={row.message.id} />}
                   </div>
+                  {canRetryFailedTurn && <RetryUserMessageButton />}
                 </div>
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   <MessageTriggerLabel
@@ -4008,8 +4065,8 @@ function RetryUserMessageButton() {
     <Button
       type="button"
       size="xs"
-      // Shown at rest under a failed message, so it is solid; the hover-only
-      // actions beside it are plain.
+      // Shown at rest under a failed or stopped message, so it is solid; the
+      // hover-only actions beside it are plain.
       variant="outline"
       disabled={retry.isRetrying || activity.isWorking}
       onClick={retry.onRetry}
@@ -4616,13 +4673,9 @@ function McpAppTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mcp-app
  *  the state the turn is in ("Thinking", "Waiting for approval"). While the
  *  agent thinks out loud, its newest thought sits under the word. */
 function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
-  const { onOpenAgentsPanel, activeThreadEnvironmentId, activeThreadId } = use(TimelineRowCtx);
+  const { onOpenAgentsPanel, activeThreadEnvironmentId, activeThreadId, onInterrupt } =
+    use(TimelineRowCtx);
   const turnAgents = use(TimelineTurnAgentsCtx);
-  const commandOutputLine = useLiveCommandOutputLine(
-    activeThreadEnvironmentId,
-    activeThreadId,
-    row.command,
-  );
   const { isWorking } = use(TimelineRowActivityCtx);
   const liveSubagents = turnAgents?.subagents ?? [];
   const takenAgents = useTurnAgents(row.trackerTurnIds, row.trackerAgentSpawnIds);
@@ -4642,6 +4695,19 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   const liveAgentCount = liveSubagents.filter((item) => isActiveSubagentStatus(item.status)).length;
   const dotsState = workingDotsStateForLabel(row.label, liveAgentCount);
   const waitingOnUser = isWaitingOnUserState(dotsState);
+  const { outputLine: commandOutputLine, stalled: stalledCommand } = useLiveCommandsStatus(
+    activeThreadEnvironmentId,
+    activeThreadId,
+    row.commands,
+    { active: isWorking && !waitingOnUser },
+  );
+  const stalledHadOutput =
+    stalledCommand !== null &&
+    (Boolean(stalledCommand.command.streamedOutput?.trim()) ||
+      stalledCommand.silentSinceMs > Date.parse(stalledCommand.command.startedAt));
+  const stalledNamed =
+    stalledCommand !== null &&
+    (stalledCommand.hasSiblings || row.label !== stalledCommand.command.label);
 
   return (
     // The three dots are the anchor's whole "alive" signal. They sit in the
@@ -4717,6 +4783,43 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
             data-turn-working-output="true"
           >
             {commandOutputLine}
+          </p>
+        ) : null}
+        {stalledCommand ? (
+          <p
+            ref={detailEntranceRef}
+            className="flex min-w-0 items-center gap-1.5 pl-[19px] text-[11px] leading-4 text-warning-foreground"
+            data-turn-working-stall="true"
+          >
+            {stalledNamed ? (
+              <>
+                <span className="min-w-0 truncate" title={stalledCommand.command.label}>
+                  {stalledCommand.command.label}
+                </span>
+                <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+              </>
+            ) : null}
+            <span className="shrink-0">
+              {stalledNamed ? "no" : "No"}
+              {stalledHadOutput ? " new" : ""} output for{" "}
+              <span className="tabular-nums">{stalledCommand.silentMinutes}m</span>
+            </span>
+            <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+            <span className="min-w-0 truncate">may be waiting for input</span>
+            {onInterrupt ? (
+              <>
+                <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
+                <TooltipWrapper tooltip="Stops the agent's whole turn, not just this command.">
+                  <button
+                    type="button"
+                    className="-mx-1 shrink-0 rounded px-1 text-muted-foreground transition-colors duration-150 select-none hover:bg-muted hover:text-foreground focus-ring"
+                    onClick={() => onInterrupt()}
+                  >
+                    Cancel turn
+                  </button>
+                </TooltipWrapper>
+              </>
+            ) : null}
           </p>
         ) : null}
         {/* Each live agent keeps its own row, so concurrent updates change the
@@ -6028,7 +6131,7 @@ const UserMessagePickedElementChip = memo(function UserMessagePickedElementChip(
   const threadId = ctx.activeThreadId;
   const { id, createdAt, context } = props.entry;
   const onReveal =
-    revealPickedElement === undefined || threadId === null
+    revealPickedElement === undefined || threadId === null || context.url.startsWith("device://")
       ? undefined
       : () => revealPickedElement({ ...context, id, threadId, createdAt });
   return <PickedElementContextChip context={context} chipId={id} onReveal={onReveal} />;
@@ -6047,11 +6150,13 @@ const UserMessagePickedElementGroupChip = memo(function UserMessagePickedElement
     return null;
   }
   const onRevealMember =
-    revealPickedElement === undefined || threadId === null
+    revealPickedElement === undefined ||
+    threadId === null ||
+    props.entries.every((entry) => entry.context.url.startsWith("device://"))
       ? undefined
       : (index: number) => {
           const entry = props.entries[index];
-          if (entry === undefined) {
+          if (entry === undefined || entry.context.url.startsWith("device://")) {
             return;
           }
           revealPickedElement({

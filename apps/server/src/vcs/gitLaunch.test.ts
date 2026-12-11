@@ -1,6 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { isPlainGitRead, planGitLaunch, probeGitInstall } from "./gitLaunch.ts";
+import {
+  isPlainGitRead,
+  planGitLaunch,
+  probeGitInstall,
+  resolveGitLaunch,
+  spawnGitWithFallback,
+} from "./gitLaunch.ts";
 import type { GitInstallProbeShape } from "./gitLaunch.ts";
 
 const GIT_FOR_WINDOWS = "C:\\Program Files\\Git";
@@ -49,6 +56,74 @@ describe("isPlainGitRead", () => {
       ["version"],
       ["var", "GIT_ATTR_GLOBAL"],
       ["var", "GIT_ATTR_SYSTEM"],
+      ["worktree", "list", "--porcelain"],
+      ["ls-files", "-s", "-z"],
+      ["ls-files", "-v", "-z"],
+      [
+        "--no-lazy-fetch",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+      ],
+      [
+        "--no-lazy-fetch",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--cached",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+      ],
+      ["check-ignore", "--stdin", "-z"],
+      ["--no-lazy-fetch", "rev-parse", "HEAD^{tree}"],
+      ["--no-lazy-fetch", "ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+      ["--no-lazy-fetch", "cat-file", "-t", "HEAD"],
+      ["--no-lazy-fetch", "cat-file", "-e", "0123456789abcdef0123456789abcdef01234567^{commit}"],
+      ["--no-lazy-fetch", "cat-file", "commit", "refs/threadlines/checkpoints/t/1^{commit}"],
+      ["--no-lazy-fetch", "cat-file", "blob", "0123456789abcdef0123456789abcdef01234567"],
+      ["--no-lazy-fetch", "cat-file", "--batch"],
+      ["--no-lazy-fetch", "cat-file", "--batch-check"],
+      ["--no-lazy-fetch", "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(refname)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--count=1", "--format=%(refname)", "refs/heads/main"],
+      [
+        "--git-dir",
+        "/repo/.git",
+        "--no-lazy-fetch",
+        "for-each-ref",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)",
+        "refs/heads",
+        "refs/remotes",
+      ],
+      [
+        "--no-lazy-fetch",
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:iso-strict)%00%(contents)%1e",
+        "refs/threadlines/worktree-snapshots",
+      ],
+      [
+        "--no-lazy-fetch",
+        "for-each-ref",
+        "--format=%(refname) %(objecttype) %(*objecttype) %(objectname)",
+        "refs/threadlines/checkpoints/t/1",
+      ],
+      ["--no-lazy-fetch", "merge-base", "HEAD", "main"],
+      [
+        "--no-lazy-fetch",
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "HEAD",
+      ],
     ]) {
       expect(isPlainGitRead(args), args.join(" ")).toBe(true);
     }
@@ -69,6 +144,29 @@ describe("isPlainGitRead", () => {
       ["remote", "add", "fork", "https://example.com/fork.git"],
       // Formats can verify signatures, run describe or follow the locale.
       ["for-each-ref", "--format=%(refname)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(describe)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(committerdate:relative)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(signature)", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(refname", "refs/heads"],
+      ["--no-lazy-fetch", "for-each-ref", "--format=%(refname)"],
+      ["--no-lazy-fetch", "for-each-ref", "--merged", "refs/heads"],
+      ["cat-file", "commit", "HEAD"],
+      ["--no-lazy-fetch", "cat-file", "-p", "HEAD"],
+      ["--no-lazy-fetch", "cat-file", "--textconv", "HEAD:README.md"],
+      ["--no-lazy-fetch", "cat-file", "--filters", "HEAD:README.md"],
+      ["--no-lazy-fetch", "cat-file", "--batch-check=%(describe)"],
+      ["--no-lazy-fetch", "cat-file", "--batch-all-objects", "--batch-check"],
+      ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+      ["--no-lazy-fetch", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+      [
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+      ],
       ["merge-base", "HEAD", "main"],
       ["rev-list", "--count", "--grep=^fix", "HEAD..main"],
       // Paths, trees and the index can fetch in a partial clone or run fsmonitor.
@@ -176,4 +274,44 @@ describe("probeGitInstall", () => {
       await probeGitInstall({}, { ...windowsProbe({ onPath: LAUNCHER }), platform: "darwin" }),
     ).toEqual(none);
   });
+});
+
+describe("custom gitBinaryPath launch", () => {
+  it.effect("uses explicit custom gitBinaryPath directly without falling back to PATH git", () =>
+    Effect.gen(function* () {
+      const customGitPath =
+        process.platform === "win32" ? "C:\\Custom\\Git\\cmd\\git.exe" : "/opt/custom/bin/git";
+      const launch = yield* resolveGitLaunch(["rev-parse", "HEAD"], {}, customGitPath);
+      expect(launch).toEqual({
+        command: customGitPath,
+        explicit: true,
+        env: {},
+      });
+
+      const attempted: string[] = [];
+      const error = yield* spawnGitWithFallback(launch, {}, (candidate) => {
+        attempted.push(candidate.command);
+        return Effect.fail("spawn-failed");
+      }).pipe(Effect.flip);
+
+      expect(error).toBe("spawn-failed");
+      expect(attempted).toEqual([customGitPath]);
+    }),
+  );
+
+  it.effect("rejects relative custom gitBinaryPath values before spawning anything", () =>
+    Effect.gen(function* () {
+      const launch = yield* resolveGitLaunch(["status"], {}, "./tools/git");
+      expect(launch.invalidReason).toMatch(/absolute (?:Windows )?path/iu);
+
+      const attempted: string[] = [];
+      const error = yield* spawnGitWithFallback(launch, {}, (candidate) => {
+        attempted.push(candidate.command);
+        return Effect.succeed("should-not-run");
+      }).pipe(Effect.flip);
+
+      expect(error).toMatchObject({ _tag: "InvalidGitBinaryPathError" });
+      expect(attempted).toEqual([]);
+    }),
+  );
 });

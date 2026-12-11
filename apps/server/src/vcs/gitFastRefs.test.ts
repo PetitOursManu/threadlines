@@ -6,6 +6,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import { describe, expect } from "vite-plus/test";
 
 import { CHECKPOINT_REFS_PREFIX, LEGACY_CHECKPOINT_REFS_PREFIX } from "./checkpointRefs.ts";
@@ -239,6 +241,129 @@ describe("makeGitFastRefs", () => {
             false,
           );
         }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "normalizes Windows path separators and drive casing for caches and rejects non-NotFound commondir errors",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "git-fast-refs-win-" });
+        const repo = path.join(root, "repo");
+        const worktree = path.join(root, "wt");
+        yield* fileSystem.makeDirectory(repo, { recursive: true });
+
+        const run = (cwd: string, args: ReadonlyArray<string>) =>
+          execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+        run(repo, ["init", "-q"]);
+        run(repo, ["config", "user.email", "test@test.com"]);
+        run(repo, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v1\n");
+        run(repo, ["add", "."]);
+        run(repo, ["commit", "-qm", "initial"]);
+        const headCommit = run(repo, ["rev-parse", "HEAD^{commit}"]);
+        const headTree = run(repo, ["rev-parse", "HEAD^{tree}"]);
+        run(repo, ["worktree", "add", "-q", "-b", "wt-branch", worktree, "HEAD"]);
+
+        const fastRefs = yield* makeGitFastRefs;
+
+        // Forward slashes (from `git rev-parse --path-format=absolute` on Windows)
+        // must match backslashes and differing drive-letter case from `fs.realPath`.
+        fastRefs.rememberCommitTree("C:/Users/Will/repo/.git", headCommit, headTree);
+        expect(fastRefs.getKnownCommitTree("c:\\Users\\Will\\repo\\.git\\", headCommit)).toBe(
+          headTree,
+        );
+
+        // Ensure the linked worktree admin dir has its own `refs/` directory (as per-worktree
+        // refs like `refs/bisect` create), then inject a non-NotFound read error on `commondir`.
+        const wtDirs = yield* fastRefs.resolveGitDirsFast(worktree);
+        expect(wtDirs).not.toBeNull();
+        yield* fileSystem.makeDirectory(path.join(wtDirs!.gitDir, "refs"), { recursive: true });
+
+        const flakyFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...fileSystem,
+          readFileString: (targetPath, encoding) =>
+            targetPath === path.join(wtDirs!.gitDir, "commondir")
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "readFileString",
+                    pathOrDescriptor: targetPath,
+                    description: "Simulated Windows sharing violation reading commondir.",
+                  }),
+                )
+              : fileSystem.readFileString(targetPath, encoding),
+        });
+
+        const fastRefsWithFlakyFs = yield* makeGitFastRefs.pipe(Effect.provide(flakyFsLayer));
+        expect(yield* fastRefsWithFlakyFs.resolveGitDirsFast(worktree)).toBeNull();
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "resolves HEAD, worktree HEAD, checkpoint refs, missing refs, and packed refs via resolveRefOidsFast",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "git-fast-ref-oids-" });
+        const repo = path.join(root, "repo");
+        const worktree = path.join(root, "wt");
+        const unborn = path.join(root, "unborn");
+        yield* fileSystem.makeDirectory(repo, { recursive: true });
+        yield* fileSystem.makeDirectory(unborn, { recursive: true });
+
+        const run = (cwd: string, args: ReadonlyArray<string>) =>
+          execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+        run(unborn, ["init", "-q"]);
+        run(repo, ["init", "-q"]);
+        run(repo, ["config", "user.email", "test@test.com"]);
+        run(repo, ["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v1\n");
+        run(repo, ["add", "."]);
+        run(repo, ["commit", "-qm", "c1"]);
+        const c1 = run(repo, ["rev-parse", "HEAD"]);
+
+        run(repo, ["worktree", "add", "-q", "-b", "wt-branch", worktree, "HEAD"]);
+        yield* fileSystem.writeFileString(path.join(worktree, "file.txt"), "v2\n");
+        run(worktree, ["add", "."]);
+        run(worktree, ["commit", "-qm", "c2"]);
+        const c2 = run(worktree, ["rev-parse", "HEAD"]);
+
+        const cp1 = `${CHECKPOINT_REFS_PREFIX}/thread-1/turn/1`;
+        const cpMissing = `${CHECKPOINT_REFS_PREFIX}/thread-1/turn/99`;
+        run(repo, ["update-ref", cp1, c1]);
+
+        const fastRefs = yield* makeGitFastRefs;
+        const mainDirs = yield* fastRefs.resolveGitDirsFast(repo);
+        const wtDirs = yield* fastRefs.resolveGitDirsFast(worktree);
+        const unbornDirs = yield* fastRefs.resolveGitDirsFast(unborn);
+        expect(mainDirs).not.toBeNull();
+        expect(wtDirs).not.toBeNull();
+        expect(unbornDirs).not.toBeNull();
+
+        // Main HEAD vs worktree HEAD differ and each resolves from its own gitDir/HEAD.
+        expect(yield* fastRefs.resolveRefOidFast(mainDirs!, "HEAD")).toBe(c1);
+        expect(yield* fastRefs.resolveRefOidFast(wtDirs!, "HEAD")).toBe(c2);
+        // Unborn repo HEAD resolves to null (absent).
+        expect(yield* fastRefs.resolveRefOidFast(unbornDirs!, "HEAD")).toBeNull();
+
+        // Batch resolution: loose ref, missing ref, explicit hex OID, and unsupported revspec.
+        expect(
+          yield* fastRefs.resolveRefOidsFast(mainDirs!, ["HEAD", cp1, cpMissing, c2, "HEAD~1"]),
+        ).toEqual([c1, c1, null, c2, undefined]);
+
+        // After pack-refs --all, both HEAD and checkpoint refs still resolve via packed-refs.
+        run(repo, ["pack-refs", "--all"]);
+        expect(yield* fastRefs.resolveRefOidsFast(mainDirs!, ["HEAD", cp1, cpMissing])).toEqual([
+          c1,
+          c1,
+          null,
+        ]);
+        expect(yield* fastRefs.resolveRefOidFast(wtDirs!, "HEAD")).toBe(c2);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

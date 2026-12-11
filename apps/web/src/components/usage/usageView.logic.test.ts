@@ -1,8 +1,9 @@
 import {
+  ProviderDriverKind,
   ProviderInstanceId,
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
-  type UsageBreakdownWindow,
+  type ServerProvider,
   type UsageBucket,
   type UsageDay,
   type UsageHourBucket,
@@ -16,7 +17,7 @@ import {
   buildDayWindowView,
   buildHourWindowView,
   buildUsageBarChart,
-  buildUsageLimitHabitLines,
+  buildUsagePlanLimitRows,
   buildUsageStats,
   visibleUsageModels,
 } from "./usageView.logic";
@@ -230,50 +231,90 @@ describe("buildUsageStats", () => {
   });
 });
 
-describe("buildUsageLimitHabitLines", () => {
-  const window = (overrides: Partial<UsageBreakdownWindow>): UsageBreakdownWindow => ({
-    requestCount: 100,
-    sessionCount: 4,
-    behaviors: [],
-    ...overrides,
-  });
-  const claude = ProviderInstanceId.make("claudeAgent");
-  const work = ProviderInstanceId.make("claude-work");
-  const result = {
-    breakdowns: [
-      {
-        instanceId: claude,
-        status: "ready" as const,
-        readAt: "2026-10-18T12:00:00.000Z",
-        day: window({ requestCount: 0, sessionCount: 0 }),
-        week: window({
-          behaviors: [
-            { key: "high_parallel", pct: 52, count: 900 },
-            { key: "long_context", pct: 92, count: 1300 },
-            // One Threadlines has no words for yet.
-            { key: "newer_habit", pct: 70, count: 10 },
-            { key: "cron", pct: 48, count: 5 },
-            { key: "subagent_heavy", pct: 84, count: 18 },
-            { key: "max_effort", pct: 30, count: 40 },
+describe("buildUsagePlanLimitRows", () => {
+  it("maps cursor driver to grok usage color and includes fx credit balances without progress bars", () => {
+    const nowMs = Date.parse("2026-12-09T12:00:00.000Z");
+    const makeProvider = (
+      driver: ServerProvider["driver"],
+      accountUsage: ServerProvider["accountUsage"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: new Date(nowMs).toISOString(),
+      models: [],
+      slashCommands: [],
+      skills: [],
+      slashSkills: false,
+      ...(accountUsage ? { accountUsage } : {}),
+    });
+
+    const rows = buildUsagePlanLimitRows(
+      [
+        makeProvider(ProviderDriverKind.make("cursor"), {
+          source: "grok-billing",
+          checkedAt: new Date(nowMs).toISOString(),
+          limits: [
+            {
+              limitId: "cursor",
+              primary: { usedPercent: 10, remainingPercent: 90, windowDurationMins: 300 },
+            },
           ],
         }),
-      },
-      { instanceId: work, status: "unavailable" as const },
-    ],
-  };
+        makeProvider(ProviderDriverKind.make("fx"), {
+          source: "grok-billing",
+          checkedAt: new Date(nowMs).toISOString(),
+          primaryLimitId: "fx-gateway",
+          limits: [
+            {
+              limitId: "fx-gateway",
+              limitName: "AI Gateway",
+              credits: {
+                hasCredits: true,
+                unlimited: false,
+                balance: "$4.99",
+                used: "$0.34",
+                checkedAt: new Date(nowMs).toISOString(),
+              },
+              individualLimit: {
+                limit: "unlimited",
+                used: "$0.01",
+                remainingPercent: 100,
+                unlimited: true,
+                checkedAt: new Date(nowMs).toISOString(),
+              },
+            },
+          ],
+        }),
+      ],
+      nowMs,
+    );
 
-  it("names the four biggest habits for the week, and gives nothing for a quiet day", () => {
-    const week = buildUsageLimitHabitLines(result, 7);
-    expect(week.get(claude)?.habits.map((habit) => [habit.phrase, habit.pct])).toEqual([
-      ["long chats", 92],
-      ["heavy subagent use", 84],
-      ["many chats at once", 52],
-      ["all-day chats", 48],
+    expect(rows[0]?.provider).toBe("grok");
+    expect(rows[1]?.provider).toBe("fx");
+    expect(rows[1]?.meters).toEqual([
+      {
+        key: "credits",
+        label: "Credits",
+        detail: "$4.99 left · $0.34 used",
+        usedPercent: 0,
+        warning: false,
+        reachedLimit: false,
+        unlimited: true,
+      },
+      {
+        key: "spend-control",
+        label: "Monthly",
+        detail: "$0.01 used - no cap",
+        usedPercent: 0,
+        warning: false,
+        reachedLimit: false,
+        unlimited: true,
+      },
     ]);
-    // No report, no line.
-    expect(week.has(work)).toBe(false);
-    // A month view shows the week too: Claude reports nothing longer.
-    expect(buildUsageLimitHabitLines(result, 30).get(claude)?.window).toBe("week");
-    expect(buildUsageLimitHabitLines(result, "24h").has(claude)).toBe(false);
   });
 });
