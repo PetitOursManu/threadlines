@@ -32,6 +32,7 @@ import {
   type ProviderSession,
   type ProviderSessionForkFrom,
   type ProviderInstanceId,
+  type ProviderTurnHandoffCheckpointFailKind,
   type OrchestrationWarmUpTurnInput,
   type OutsideAgentConnectionId,
   type OutsideAgentRef,
@@ -56,9 +57,14 @@ import {
 } from "@threadlines/contracts";
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { type GoalWaitMark, goalWaitOf, turnAboutToStart } from "@threadlines/shared/goalWaitPause";
 import { LEAD_WITHOUT_TOOLS_TEXT, leadRoleText } from "@threadlines/shared/projectLead";
-import { agentInvitesMode, agentThreadsMode } from "@threadlines/shared/serverSettings";
+import {
+  agentInvitesMode,
+  agentThreadsMode,
+  resolveEffectiveSourceControlSettings,
+} from "@threadlines/shared/serverSettings";
 import {
   isAttachedChild,
   isOwedReport,
@@ -82,6 +88,7 @@ import { ComputerLinkRepository, isUsableLink } from "../../links/ComputerLinkRe
 import { OutsideAgentConnectionRepository } from "../../outsideAgents/OutsideAgentConnectionRepository.ts";
 import { OutsideAgentConnections } from "../../outsideAgents/OutsideAgentConnections.ts";
 import { ProjectContext } from "../../projectContext/ProjectContext.ts";
+import { ComputerControlService } from "../../computerUse/ComputerControlService.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
   hasAgentRecords,
@@ -131,11 +138,18 @@ import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts
 import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { ensureGeneralChatThreadScratchCwd } from "../generalChats.ts";
 import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunches.ts";
-import { buildIndependentReviewPrompt } from "../roomReviewPrompt.ts";
+import { buildIndependentReviewPrompt, type ReviewCallerWait } from "../roomReviewPrompt.ts";
+import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import { type McpListedRoomScope, mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
-import { shouldSuggestNextMessage, turnMessageOrigin } from "../turnOrigin.ts";
+import {
+  formatAgentGitRulesInstruction,
+  resolveActiveAgentGitScopes,
+} from "@threadlines/shared/agentGitGuardrails";
+import type { ProviderTurnOrigin } from "@threadlines/contracts";
+import { shouldSuggestNextMessage, continuesPersonTurn, turnMessageOrigin } from "../turnOrigin.ts";
+import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
@@ -186,7 +200,11 @@ import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { StandbyWorktreePool } from "../../vcs/StandbyWorktreePool.ts";
-import { checkpointHandover, HandoverCaptureWait } from "../checkpointHandover.ts";
+import {
+  checkpointHandover,
+  classifyCheckpointFailureCause,
+  HandoverCaptureWait,
+} from "../checkpointHandover.ts";
 import { inviteAnswerRefusal } from "../agentInvites.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
 import { childReportMessageId, isCancelledReport } from "../childThreadDecisions.ts";
@@ -667,6 +685,7 @@ const make = Effect.gen(function* () {
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
+  const computerControl = yield* Effect.serviceOption(ComputerControlService);
   const analytics = yield* Effect.serviceOption(AnalyticsService);
   // Absent on a CLI-only server, which has no agents to bring in.
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -762,6 +781,13 @@ const make = Effect.gen(function* () {
    * session starts again with the thread as it is then.
    */
   const sessionsStartedFenced = new Set<ThreadId>();
+  /**
+   * Whether `computerTools` (`threadlines_computer`) was enabled when a live
+   * runtime started. Turning on Mac app or real Chrome control in Settings
+   * while a conversation is already running restarts the runtime on its next
+   * idle turn so the model receives the MCP server and instructions.
+   */
+  const sessionsStartedWithComputerTools = new Map<ThreadId, boolean>();
 
   /**
    * Which optional groups on `threadlines_room` were listed when a live
@@ -1143,12 +1169,14 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
+    readonly keepCurrentSession?: true;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
         input.session.lastError === null || input.session.lastError === undefined
@@ -1338,29 +1366,36 @@ const make = Effect.gen(function* () {
     // ("Restart and turn binding", rule B).
     const turnStartedBy = { messageId: input.messageId, turnId: input.turnId };
 
-    // The turn already ended, or the session moved on: nothing is marked
-    // running, and the turn stays as it was recorded (a known limit: a turn
-    // that ends before its send is acknowledged keeps the provider's).
-    if (
+    // The turn already ended, or the session moved on: leave the live session
+    // untouched (`keepCurrentSession`), while still binding `turnStartedBy` so
+    // `projection_turns` links `messageId -> turnId` and clears the pending row.
+    const existingTurn = yield* projectionTurnRepository
+      .getByTurnId({ threadId: input.threadId, turnId: input.turnId })
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    const alreadyMovedOn =
+      (Option.isSome(existingTurn) && existingTurn.value.state !== "running") ||
       session.status === "stopped" ||
       session.status === "error" ||
       session.status === "interrupted" ||
+      (session.status === "ready" &&
+        session.activeTurnId === null &&
+        thread.latestTurn?.turnId === input.turnId) ||
       (session.activeTurnId !== null && session.activeTurnId !== input.turnId) ||
-      (thread.latestTurn?.turnId === input.turnId && thread.latestTurn.state !== "running")
-    ) {
-      return;
-    }
+      (thread.latestTurn?.turnId === input.turnId && thread.latestTurn.state !== "running");
 
     const updatedAt = yield* nowIso;
     yield* setThreadSession({
       threadId: input.threadId,
-      session: {
-        ...withoutLaunchMark(session),
-        status: "running",
-        activeTurnId: input.turnId,
-        lastError: null,
-        updatedAt,
-      },
+      session: alreadyMovedOn
+        ? session
+        : {
+            ...withoutLaunchMark(session),
+            status: "running",
+            activeTurnId: input.turnId,
+            lastError: null,
+            updatedAt,
+          },
+      ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
       createdAt: updatedAt,
       turnStartedBy,
     });
@@ -1718,9 +1753,13 @@ const make = Effect.gen(function* () {
       (thread.remoteOrigin ?? null) !== null ||
       (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
+    const computerToolsWanted =
+      !fencedOff &&
+      (toolSettings?.enableComputerUse === true || toolSettings?.enableChromeControl === true);
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
       else sessionsStartedFenced.delete(sessionKey);
+      sessionsStartedWithComputerTools.set(sessionKey, computerToolsWanted);
       if (roomToolsWanted || guideTools) {
         sessionsStartedRoomScope.set(sessionKey, {
           inRoom: threadInRoom,
@@ -1949,6 +1988,7 @@ const make = Effect.gen(function* () {
       ...(toolSettings?.enableAgentPages !== false && toolSettings?.enableClaudeArtifacts === true
         ? { artifacts: true }
         : {}),
+      ...(toolSettings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
       ...(toolSettings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
       // "Use devices" and "Agents can use devices", both off by default
       // (docs/design/devices.md). Drivers leave them off a side runtime, and
@@ -1959,6 +1999,7 @@ const make = Effect.gen(function* () {
       toolSettings.agentDeviceAccess === true
         ? { deviceTools: true }
         : {}),
+      ...(computerToolsWanted ? { computerTools: true } : {}),
       ...(suppressPromptSuggestions ? { promptSuggestions: false } : {}),
       runtimeMode: desiredRuntimeMode,
       interactionMode: desiredInteractionMode,
@@ -2396,9 +2437,14 @@ const make = Effect.gen(function* () {
             activeSession !== undefined &&
             activeSession.roomTools !== false &&
             appToolsExpanded));
+      const computerToolsMissing =
+        computerToolsWanted &&
+        activeSession !== undefined &&
+        sessionsStartedWithComputerTools.get(sessionKey) === false;
       const roomToolsMissing =
         (roomToolsWanted && activeSession?.roomTools === undefined) ||
         roomScopeExpanded ||
+        computerToolsMissing ||
         (!fencedOff && activeSession !== undefined && sessionsStartedFenced.has(sessionKey));
       // An agent outside text reached sheds it by starting fresh for a turn
       // that isn't from outside: the old runtime, and whatever it left
@@ -2702,6 +2748,72 @@ const make = Effect.gen(function* () {
       : leadRoleText(project.title);
   });
 
+  const agentGitRulesContext = Effect.fnUntraced(function* (
+    thread: OrchestrationThread,
+    input: {
+      readonly participantId: ThreadParticipantId | null;
+      readonly messageId?: MessageId | undefined;
+      readonly origin?: ProviderTurnOrigin | undefined;
+      readonly fromThread?: ThreadMessageOrigin | undefined;
+      readonly scheduledTaskId?: string | undefined;
+      readonly forceGoalScope?: boolean | undefined;
+    },
+  ) {
+    const settings = yield* serverSettingsService.getSettings.pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Failed to read server settings for Agent Git rules context", {
+          threadId: thread.id,
+          error,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+    if (settings === undefined) {
+      return undefined;
+    }
+    const effective = resolveEffectiveSourceControlSettings(settings, thread.projectId);
+    const goalOwnerParticipantId =
+      thread.goal === null
+        ? null
+        : thread.goal.participantId !== undefined
+          ? thread.goal.participantId
+          : sessionSlotParticipantId(thread.session);
+    const goalActive =
+      input.forceGoalScope === true ||
+      (thread.goal !== null &&
+        thread.goal.status === "active" &&
+        goalOwnerParticipantId === input.participantId);
+    const isPersonTurn =
+      input.origin === "person" ||
+      ((thread.scheduledRun ?? null) !== null &&
+        continuesPersonTurn({
+          messages: thread.messages,
+          queuedMessageIds: new Set((thread.queuedFollowUps ?? []).map((entry) => entry.messageId)),
+          currentMessageId: input.messageId,
+          participantId: input.participantId,
+        }));
+    const activeScopes = resolveActiveAgentGitScopes({
+      goalActive,
+      isAttachedChild: isAttachedChild(thread),
+      hasRemoteOrigin: (thread.remoteOrigin ?? null) !== null,
+      stopsWithParent: thread.stopsWithParent === true,
+      hasScheduledRun: (thread.scheduledRun ?? null) !== null,
+      turnOrigin: input.origin,
+      fromThreadKind: input.fromThread?.kind,
+      scheduledTaskId: input.scheduledTaskId,
+      isPersonTurn,
+    });
+    return formatAgentGitRulesInstruction({
+      activeScopes,
+      rules: {
+        blockCommitsIn: effective.agentGitBlockCommitsIn,
+        blockPushIn: effective.agentGitBlockPushIn,
+        blockPullRequestsIn: effective.agentGitBlockPullRequestsIn,
+        blockForcePushIn: effective.agentGitBlockForcePushIn,
+        blockAiTrailers: effective.agentGitBlockAiTrailers,
+      },
+    });
+  });
+
   /**
    * Outside agents (docs/design/outside-agents.md): a message one wrote is
    * named as its, so the agent here never takes it for the user's own words.
@@ -2849,6 +2961,8 @@ const make = Effect.gen(function* () {
     readonly fromThread?: ThreadMessageOrigin | undefined;
     /** An outside agent's turn: runs only within its ceiling. */
     readonly fromOutside?: OutsideTurnOrigin | undefined;
+    readonly turnOrigin?: ProviderTurnOrigin | undefined;
+    readonly scheduledTaskId?: string | undefined;
     /** A parent request's (or its continue's) access limit. */
     readonly requestCeiling?: LeadPassCeiling | undefined;
     /**
@@ -3204,6 +3318,13 @@ const make = Effect.gen(function* () {
     // did since its last turn without waking it (notes are its alone).
     const childContext = yield* childThreadContext(thread, input.participantId, input.fromThread);
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools);
+    const gitRulesContext = yield* agentGitRulesContext(thread, {
+      participantId: input.participantId,
+      messageId: input.messageId,
+      origin: input.turnOrigin,
+      fromThread: input.fromThread,
+      scheduledTaskId: input.scheduledTaskId,
+    });
     const scheduleContext = yield* scheduledTaskContext(thread, input.participantId);
     const settingsContext = settingsChangeContext(thread, input.participantId);
     const secretContext = secretRequestContext(thread, input.participantId);
@@ -3260,7 +3381,7 @@ const make = Effect.gen(function* () {
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
         : undefined;
-    const providerContext = [
+    const oneTimeProviderContextParts = [
       resumeContextText,
       trimmedCarriedAttachmentsNote,
       forkContextText,
@@ -3271,13 +3392,32 @@ const make = Effect.gen(function* () {
       scheduleContext.text,
       settingsContext.text,
       secretContext.text,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
+    const providerContext = [
+      resumeContextText,
+      trimmedCarriedAttachmentsNote,
+      forkContextText,
+      roomCatchUp?.note,
+      leadContext,
+      childContext.text,
+      gitRulesContext,
+      outsideAgentContext(thread, input.messageId),
+      scheduleContext.text,
+      settingsContext.text,
+      secretContext.text,
     ]
       .filter((part): part is string => part !== undefined && part.length > 0)
       .join("\n\n");
+    const effectiveMessageText =
+      input.messageText.trim().length > 0
+        ? input.messageText
+        : normalizedAttachments.length > 0
+          ? ATTACHMENT_ONLY_PROVIDER_PROMPT
+          : input.messageText;
     const messageText =
       providerContext.length > 0
-        ? withContextSeedPreamble(providerContext, input.messageText)
-        : input.messageText;
+        ? withContextSeedPreamble(providerContext, effectiveMessageText)
+        : effectiveMessageText;
     const normalizedInput = toNonEmptyProviderInput(messageText);
     // The user's own words, apart from the context put in front of them, so
     // a driver can tell its provider which words a person typed. Only for a
@@ -3364,7 +3504,7 @@ const make = Effect.gen(function* () {
     return {
       /** It goes with more than its words: one-time context a resend wouldn't carry. */
       carriesMore:
-        providerContext.length > 0 ||
+        oneTimeProviderContextParts.length > 0 ||
         (!nativeForkApplied && input.providerAttachments !== undefined) ||
         contextAttachments.length > 0,
       request: {
@@ -3763,10 +3903,16 @@ const make = Effect.gen(function* () {
                 commitOid: staged.commitOid,
                 checkpointRef,
                 alsoCheckpointRefs,
+                ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
               });
               recordedHeadCommit = staged.headCommit;
             } else {
-              yield* checkpointStore.captureCheckpoint({ cwd, checkpointRef, alsoCheckpointRefs });
+              yield* checkpointStore.captureCheckpoint({
+                cwd,
+                checkpointRef,
+                alsoCheckpointRefs,
+                ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
+              });
               if (checkpointStore.resolveHeadCommit !== undefined && liveHeadCommit !== undefined) {
                 const headAfter = yield* checkpointStore.resolveHeadCommit(cwd);
                 if (headAfter === liveHeadCommit) {
@@ -3798,11 +3944,18 @@ const make = Effect.gen(function* () {
 
   const applyRenamedWorktreeBranch = Effect.fn("applyRenamedWorktreeBranch")(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly oldBranch: string;
     readonly generatedBranch: string;
   }) {
-    const targetBranch = buildWorkBranchName(input.generatedBranch);
+    const branchPrefix = yield* serverSettingsService.readStored.pipe(
+      Effect.map(
+        (settings) => resolveEffectiveSourceControlSettings(settings, input.projectId).branchPrefix,
+      ),
+      Effect.catch(() => Effect.succeed("")),
+    );
+    const targetBranch = buildWorkBranchName(input.generatedBranch, branchPrefix);
     if (targetBranch === input.oldBranch) return;
 
     const renamed = yield* gitWorkflow.renameBranch({
@@ -3824,6 +3977,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateAndRenameWorktreeBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly messageText: string;
@@ -3841,9 +3995,14 @@ const make = Effect.gen(function* () {
     const attachments = input.attachments ?? [];
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
+      if (
+        !resolveEffectiveSourceControlSettings(settings, input.projectId).autoNameWorktreeBranches
+      ) {
+        return;
+      }
       // Branch names are source control text, so they follow the dedicated
       // writer model when one is set.
-      const modelSelection = resolveSourceControlWriterModelSelection(settings);
+      const modelSelection = resolveSourceControlWriterModelSelection(settings, input.projectId);
       const backupModelSelection = settings.textGenerationBackupModelSelection;
 
       const generated = yield* textGeneration.generateBranchName({
@@ -3857,6 +4016,7 @@ const make = Effect.gen(function* () {
 
       yield* applyRenamedWorktreeBranch({
         threadId: input.threadId,
+        projectId: input.projectId,
         cwd,
         oldBranch,
         generatedBranch: generated.branch,
@@ -3931,6 +4091,7 @@ const make = Effect.gen(function* () {
     "maybeGenerateThreadTitleAndBranchForFirstTurn",
   )(function* (input: {
     readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
     readonly cwd: string;
     readonly branch: string;
     readonly worktreePath: string;
@@ -3942,12 +4103,16 @@ const make = Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const settings = yield* serverSettingsService.getSettings;
       const titleModelSelection = settings.textGenerationModelSelection;
-      const branchModelSelection = resolveSourceControlWriterModelSelection(settings);
+      const branchModelSelection = resolveSourceControlWriterModelSelection(
+        settings,
+        input.projectId,
+      );
       if (!sameModelSelection(titleModelSelection, branchModelSelection)) {
         yield* Effect.all(
           [
             maybeGenerateAndRenameWorktreeBranchForFirstTurn({
               threadId: input.threadId,
+              projectId: input.projectId,
               branch: input.branch,
               worktreePath: input.worktreePath,
               messageText: input.messageText,
@@ -3999,6 +4164,7 @@ const make = Effect.gen(function* () {
       if (generated.branch) {
         yield* applyRenamedWorktreeBranch({
           threadId: input.threadId,
+          projectId: input.projectId,
           cwd: input.worktreePath,
           oldBranch: input.branch,
           generatedBranch: generated.branch,
@@ -4017,6 +4183,7 @@ const make = Effect.gen(function* () {
         // rename working instead of silently leaving the temporary branch name.
         yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
           threadId: input.threadId,
+          projectId: input.projectId,
           branch: input.branch,
           worktreePath: input.worktreePath,
           messageText: input.messageText,
@@ -4106,7 +4273,16 @@ const make = Effect.gen(function* () {
 
       // A worktree another thread lent is that thread's to name
       // (ThreadWorktreeOrigin): a guest's first message never renames it.
+      const autoNameWorktreeBranches = yield* serverSettingsService.readStored.pipe(
+        Effect.map(
+          (settings) =>
+            resolveEffectiveSourceControlSettings(settings, thread.projectId)
+              .autoNameWorktreeBranches,
+        ),
+        Effect.catch(() => Effect.succeed(true)),
+      );
       const shouldRenameBranch =
+        autoNameWorktreeBranches &&
         (thread.worktreeOrigin ?? null) === null &&
         thread.branch !== null &&
         thread.worktreePath !== null &&
@@ -4116,6 +4292,7 @@ const make = Effect.gen(function* () {
       if (shouldRenameBranch && shouldGenerateTitle && thread.branch && thread.worktreePath) {
         yield* maybeGenerateThreadTitleAndBranchForFirstTurn({
           threadId: event.payload.threadId,
+          projectId: thread.projectId,
           cwd: generationCwd,
           branch: thread.branch,
           worktreePath: thread.worktreePath,
@@ -4125,6 +4302,7 @@ const make = Effect.gen(function* () {
         if (shouldRenameBranch) {
           yield* maybeGenerateAndRenameWorktreeBranchForFirstTurn({
             threadId: event.payload.threadId,
+            projectId: thread.projectId,
             branch: thread.branch,
             worktreePath: thread.worktreePath,
             ...generationInput,
@@ -4576,6 +4754,10 @@ const make = Effect.gen(function* () {
               ...(event.payload.fromOutside !== undefined
                 ? { fromOutside: event.payload.fromOutside }
                 : {}),
+              turnOrigin: origin,
+              ...(event.payload.scheduledTaskId !== undefined
+                ? { scheduledTaskId: event.payload.scheduledTaskId }
+                : {}),
               ...(event.payload.requestCeiling !== undefined
                 ? { requestCeiling: event.payload.requestCeiling }
                 : {}),
@@ -4605,7 +4787,7 @@ const make = Effect.gen(function* () {
 
             const stageCheckpointEffect: Effect.Effect<
               | { readonly ok: true; readonly value: StagedPreTurnCheckpoint }
-              | { readonly ok: false }
+              | { readonly ok: false; readonly failKind: ProviderTurnHandoffCheckpointFailKind }
             > = canStagePreTurn
               ? stagePreTurnCheckpointForTurnStart({
                   thread: freshThread,
@@ -4618,16 +4800,18 @@ const make = Effect.gen(function* () {
                     if (Cause.hasInterruptsOnly(cause)) {
                       return Effect.interrupt;
                     }
+                    const failKind = classifyCheckpointFailureCause(cause, "stage");
                     if (preTurnClaim.claimed) {
-                      preTurnClaim.markFailed();
+                      preTurnClaim.markFailed(failKind);
                     }
                     return Effect.logWarning(
                       "provider command reactor failed to stage pre-turn checkpoint",
                       {
                         threadId: event.payload.threadId,
+                        failKind,
                         cause: Cause.pretty(cause),
                       },
-                    ).pipe(Effect.as({ ok: false as const }));
+                    ).pipe(Effect.as({ ok: false as const, failKind }));
                   }),
                 )
               : Effect.succeed({ ok: true as const, value: { kind: "skip" as const } });
@@ -4655,7 +4839,31 @@ const make = Effect.gen(function* () {
             }
 
             const checkpointStartedAtMs = yield* Clock.currentTimeMillis;
+            const runFallbackCapture = () =>
+              capturePreTurnCheckpointForTurnStart({
+                threadId: event.payload.threadId,
+                commandId: event.commandId,
+                messageId: event.payload.messageId,
+                createdAt: event.payload.createdAt,
+              }).pipe(
+                Effect.as<ProviderTurnHandoffCheckpointFailKind | undefined>(undefined),
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterruptsOnly(cause)) {
+                    return Effect.interrupt;
+                  }
+                  const failKind = classifyCheckpointFailureCause(cause, "capture");
+                  return Effect.logWarning(
+                    "provider command reactor failed to capture pre-turn checkpoint",
+                    {
+                      threadId: event.payload.threadId,
+                      failKind,
+                      cause: Cause.pretty(cause),
+                    },
+                  ).pipe(Effect.as(failKind));
+                }),
+              );
             let checkpointFailed = false;
+            let checkpointFailKind: ProviderTurnHandoffCheckpointFailKind | undefined;
             if (!preTurnClaim.claimed) {
               // CheckpointReactor already claimed this request; wait outside the
               // pre-turn lock for it to settle. If that attempt already failed
@@ -4664,37 +4872,21 @@ const make = Effect.gen(function* () {
               // branch switches still recapture.
               const claimOutcome = yield* preTurnClaim.waitForInFlight;
               if (claimOutcome === "failed") {
+                checkpointFailKind = preTurnClaim.getFailureKind() ?? "other";
                 yield* Effect.logWarning(
                   "provider command reactor skipped pre-turn checkpoint retry after prior attempt failed",
                   {
                     threadId: event.payload.threadId,
                     requestKey: preTurnRequestKey,
+                    failKind: checkpointFailKind,
                   },
                 );
                 checkpointFailed = true;
               } else {
-                checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                  threadId: event.payload.threadId,
-                  commandId: event.commandId,
-                  messageId: event.payload.messageId,
-                  createdAt: event.payload.createdAt,
-                }).pipe(
-                  Effect.as(false),
-                  Effect.catchCause((cause) => {
-                    if (Cause.hasInterruptsOnly(cause)) {
-                      return Effect.interrupt;
-                    }
-                    return Effect.logWarning(
-                      "provider command reactor failed to capture pre-turn checkpoint",
-                      {
-                        threadId: event.payload.threadId,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(true));
-                  }),
-                );
+                checkpointFailKind = yield* runFallbackCapture();
+                checkpointFailed = checkpointFailKind !== undefined;
                 if (checkpointFailed) {
-                  preTurnClaim.markFailed();
+                  preTurnClaim.markFailed(checkpointFailKind);
                 }
               }
             } else if (
@@ -4798,6 +4990,7 @@ const make = Effect.gen(function* () {
                       commitOid: staged.commitOid,
                       checkpointRef,
                       alsoCheckpointRefs,
+                      ...(!baselineExists ? { createOnlyRefs: [baselineCheckpointRef] } : {}),
                     });
                     if (shouldCapturePreTurn) {
                       preTurn.setLatest({
@@ -4814,48 +5007,43 @@ const make = Effect.gen(function* () {
                   }),
                 )
                 .pipe(
-                  Effect.map((result) => ({ failed: false as const, fallback: result.fallback })),
+                  Effect.map((result) => ({
+                    failed: false as const,
+                    fallback: result.fallback,
+                    failKind: undefined as ProviderTurnHandoffCheckpointFailKind | undefined,
+                  })),
                   Effect.catchCause((cause) => {
                     if (Cause.hasInterruptsOnly(cause)) {
                       return Effect.interrupt;
                     }
+                    const failKind = classifyCheckpointFailureCause(cause, "publish");
                     return Effect.logWarning(
                       "provider command reactor failed to publish pre-turn checkpoint",
                       {
                         threadId: event.payload.threadId,
+                        failKind,
                         cause: Cause.pretty(cause),
                       },
-                    ).pipe(Effect.as({ failed: true as const, fallback: false as const }));
+                    ).pipe(
+                      Effect.as({
+                        failed: true as const,
+                        fallback: false as const,
+                        failKind,
+                      }),
+                    );
                   }),
                 );
               if (publishOutcome.fallback) {
-                checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                  threadId: event.payload.threadId,
-                  commandId: event.commandId,
-                  messageId: event.payload.messageId,
-                  createdAt: event.payload.createdAt,
-                }).pipe(
-                  Effect.as(false),
-                  Effect.catchCause((cause) => {
-                    if (Cause.hasInterruptsOnly(cause)) {
-                      return Effect.interrupt;
-                    }
-                    return Effect.logWarning(
-                      "provider command reactor failed to capture pre-turn checkpoint",
-                      {
-                        threadId: event.payload.threadId,
-                        cause: Cause.pretty(cause),
-                      },
-                    ).pipe(Effect.as(true));
-                  }),
-                );
+                checkpointFailKind = yield* runFallbackCapture();
+                checkpointFailed = checkpointFailKind !== undefined;
                 if (checkpointFailed) {
-                  preTurnClaim.markFailed();
+                  preTurnClaim.markFailed(checkpointFailKind);
                 }
               } else if (publishOutcome.failed) {
                 // Staging already ran; do not run a second full capture when ref
                 // publishing fails.
-                preTurnClaim.markFailed();
+                checkpointFailKind = publishOutcome.failKind;
+                preTurnClaim.markFailed(checkpointFailKind);
                 checkpointFailed = true;
               } else {
                 checkpointFailed = false;
@@ -4863,33 +5051,16 @@ const make = Effect.gen(function* () {
             } else if (!stagedCheckpoint.ok) {
               // Staging already failed (for example, a git timeout); do not
               // re-run the full capture on the same turn start.
-              preTurnClaim.markFailed();
+              checkpointFailKind = stagedCheckpoint.failKind;
+              preTurnClaim.markFailed(checkpointFailKind);
               checkpointFailed = true;
             } else if (canStagePreTurn && stagedCheckpoint.value.kind === "skip") {
               checkpointFailed = false;
             } else {
-              checkpointFailed = yield* capturePreTurnCheckpointForTurnStart({
-                threadId: event.payload.threadId,
-                commandId: event.commandId,
-                messageId: event.payload.messageId,
-                createdAt: event.payload.createdAt,
-              }).pipe(
-                Effect.as(false),
-                Effect.catchCause((cause) => {
-                  if (Cause.hasInterruptsOnly(cause)) {
-                    return Effect.interrupt;
-                  }
-                  return Effect.logWarning(
-                    "provider command reactor failed to capture pre-turn checkpoint",
-                    {
-                      threadId: event.payload.threadId,
-                      cause: Cause.pretty(cause),
-                    },
-                  ).pipe(Effect.as(true));
-                }),
-              );
+              checkpointFailKind = yield* runFallbackCapture();
+              checkpointFailed = checkpointFailKind !== undefined;
               if (checkpointFailed) {
-                preTurnClaim.markFailed();
+                preTurnClaim.markFailed(checkpointFailKind);
               }
             }
             if (checkpointFailed) {
@@ -4903,6 +5074,7 @@ const make = Effect.gen(function* () {
               checkpointStartedAtMs,
               checkpointEndedAtMs,
               checkpointFailed,
+              checkpointFailKind,
             };
           }),
       );
@@ -4911,7 +5083,8 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const { checkpointStartedAtMs, checkpointEndedAtMs, checkpointFailed } = preparedTurn;
+      const { checkpointStartedAtMs, checkpointEndedAtMs, checkpointFailed, checkpointFailKind } =
+        preparedTurn;
       const {
         carriesMore,
         request: turnRequest,
@@ -4963,6 +5136,25 @@ const make = Effect.gen(function* () {
       const suggestionThread =
         origin === "person" ? thread : ((yield* resolveThread(event.payload.threadId)) ?? thread);
       const clientDevice = providerTurnClientFromSentFrom(message.sentFrom);
+      const activeGitTurnToken = event.payload.messageId;
+      const activeGitContinuesPerson =
+        origin === "person" ||
+        ((suggestionThread.scheduledRun ?? null) !== null &&
+          continuesPersonTurn({
+            messages: suggestionThread.messages,
+            queuedMessageIds: new Set(
+              (suggestionThread.queuedFollowUps ?? []).map((entry) => entry.messageId),
+            ),
+            currentMessageId: message.id,
+            participantId: event.payload.participantId ?? null,
+          }));
+      agentGitGuardLookup.setActiveTurn(turnRequest.threadId, {
+        token: activeGitTurnToken,
+        origin,
+        fromThreadKind: event.payload.fromThread?.kind ?? message.fromThread?.kind,
+        scheduledTaskId: event.payload.scheduledTaskId,
+        continuesPerson: activeGitContinuesPerson,
+      });
       yield* checkpointHandover.markPreTurnSent(event.payload.threadId, preTurnRequestKey);
       yield* providerService
         .sendTurn({
@@ -4987,13 +5179,19 @@ const make = Effect.gen(function* () {
             prepareMs: checkpointStartedAtMs - prepareStartedAtMs,
             checkpointMs: checkpointEndedAtMs - checkpointStartedAtMs,
             checkpointFailed,
+            ...(checkpointFailKind !== undefined ? { checkpointFailKind } : {}),
           },
         })
         .pipe(
           // The provider has the history now, whatever the bookkeeping below does.
-          Effect.tap(() =>
+          Effect.tap((turn) =>
             Effect.sync(() => {
               providerTookTurn = true;
+              agentGitGuardLookup.bindActiveTurnId(
+                turnRequest.threadId,
+                activeGitTurnToken,
+                turn.turnId,
+              );
             }),
           ),
           // The history and a fork's summary count as delivered only once
@@ -5010,19 +5208,27 @@ const make = Effect.gen(function* () {
                 : Effect.andThen(historyDebtPaid, contextDelivered);
             }),
           ),
-          Effect.onError(() => historyDebtReturned),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              agentGitGuardLookup.clearActiveTurn(turnRequest.threadId, activeGitTurnToken);
+            }).pipe(Effect.andThen(historyDebtReturned)),
+          ),
           // Recovery opened a conversation without the history: this message
           // stays sent, and the next one carries the history.
           Effect.tap((turn) => (turn.historyOwed === true ? historyOwedAfterSend : Effect.void)),
           Effect.tap((turn) =>
-            Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
+            turn.undelivered === true && message.fromOutside !== undefined
+              ? Effect.void
+              : Effect.sync(() => providerTakenTurns.set(event.payload.threadId, turn.turnId)),
           ),
           Effect.flatMap((turn) =>
-            markProviderTurnAccepted({
-              threadId: event.payload.threadId,
-              turnId: turn.turnId,
-              messageId: event.payload.messageId,
-            }),
+            turn.undelivered === true && message.fromOutside !== undefined
+              ? markNotRun("failed")
+              : markProviderTurnAccepted({
+                  threadId: event.payload.threadId,
+                  turnId: turn.turnId,
+                  messageId: event.payload.messageId,
+                }),
           ),
           Effect.tap(() =>
             roomContext !== undefined && !contextDeferred
@@ -5121,8 +5327,10 @@ const make = Effect.gen(function* () {
     if (!steeringSupported) {
       return yield* requeue;
     }
-    const normalizedInput = toNonEmptyProviderInput(event.payload.text);
+    const rawTypedInput = toNonEmptyProviderInput(event.payload.text);
     const attachments = event.payload.attachments ?? [];
+    const normalizedInput =
+      rawTypedInput ?? (attachments.length > 0 ? ATTACHMENT_ONLY_PROVIDER_PROMPT : undefined);
     if (!normalizedInput && attachments.length === 0) {
       return yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
@@ -5241,8 +5449,8 @@ const make = Effect.gen(function* () {
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
         // The user's steer, typed in their composer: nothing is put in front.
-        ...(event.payload.composer === "typed" && normalizedInput
-          ? { typed: { text: normalizedInput } }
+        ...(event.payload.composer === "typed" && rawTypedInput
+          ? { typed: { text: rawTypedInput } }
           : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
@@ -5731,6 +5939,10 @@ const make = Effect.gen(function* () {
     const leadContext = yield* leadChatContext(thread, activeSession?.roomTools).pipe(
       Effect.orElseSucceed(() => undefined),
     );
+    const gitRulesContext = yield* agentGitRulesContext(thread, {
+      participantId: goalHolderId,
+      forceGoalScope: true,
+    }).pipe(Effect.orElseSucceed(() => undefined));
     const syntheticMessageId = MessageId.make(crypto.randomUUID());
     const owed = owedHistorySeeds.get(goalHolderSessionKey);
     const owedCandidate = owed !== undefined && !owed.claimed ? owed : undefined;
@@ -5770,9 +5982,12 @@ const make = Effect.gen(function* () {
           lane: "main",
         })
       : undefined;
-    const contextParts = [resumeContextText, roomCatchUp?.note, leadContext].filter(
-      (part): part is string => part !== undefined && part.length > 0,
-    );
+    const contextParts = [
+      resumeContextText,
+      roomCatchUp?.note,
+      leadContext,
+      gitRulesContext,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
     const context = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
 
     const dispatchCreatedAt = yield* nowIso;
@@ -5898,6 +6113,9 @@ const make = Effect.gen(function* () {
       threadModelSelections.get(goalHolderSessionKey) ??
       thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection ??
       thread.modelSelection;
+    agentGitGuardLookup.clearPendingGoal(
+      participantSessionKey(event.payload.threadId, goalHolderId),
+    );
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
       ...(ownModelSelection !== undefined ? { modelSelection: ownModelSelection } : {}),
@@ -5936,20 +6154,34 @@ const make = Effect.gen(function* () {
         ),
         // A goal that starts work in the lead carries the lead's role, as a
         // turn there would: the provider runs that work without a turn start
-        // of ours (docs/design/lead-chat.md, "Role text").
+        // of ours (docs/design/lead-chat.md, "Role text"). Include active
+        // Agent Git rules for `/goal` runs as well.
         Effect.flatMap(({ restored, isManaged }) =>
           (event.payload.objective !== undefined || event.payload.status === "active"
-            ? providerService
-                .listSessions()
-                .pipe(
-                  Effect.flatMap((sessions) =>
-                    leadChatContext(
-                      thread,
-                      sessions.find((session) => session.threadId === goalHolderSessionKey)
-                        ?.roomTools,
+            ? Effect.all({
+                leadContext: providerService
+                  .listSessions()
+                  .pipe(
+                    Effect.flatMap((sessions) =>
+                      leadChatContext(
+                        thread,
+                        sessions.find((session) => session.threadId === goalHolderSessionKey)
+                          ?.roomTools,
+                      ),
                     ),
                   ),
-                )
+                gitRulesContext: agentGitRulesContext(thread, {
+                  participantId: goalHolderId,
+                  forceGoalScope: true,
+                }),
+              }).pipe(
+                Effect.map(({ leadContext, gitRulesContext }) => {
+                  const parts = [leadContext, gitRulesContext].filter(
+                    (part): part is string => part !== undefined && part.length > 0,
+                  );
+                  return parts.length > 0 ? parts.join("\n\n") : undefined;
+                }),
+              )
             : Effect.succeed(undefined)
           ).pipe(Effect.map((context) => ({ restored, isManaged, context }))),
         ),
@@ -5973,30 +6205,56 @@ const make = Effect.gen(function* () {
                 : isResumingCold && restored.tokenBudget !== null
                   ? Math.max(1, restored.tokenBudget - restored.tokensUsed)
                   : undefined;
-          return providerService.setThreadGoal({
-            threadId: goalHolderSessionKey,
-            modelSelection: goalModelSelection,
-            ...(context !== undefined ? { context } : {}),
-            // A pause or resume for a wait (thread.goal.wait.sync) is ours, not the user's.
-            ...(event.payload.origin !== undefined ? { origin: event.payload.origin } : {}),
-            ...(event.payload.objective !== undefined
-              ? { objective: event.payload.objective }
-              : isResumingCold || hydrateManaged
-                ? { objective: restored.objective }
+          const activatesGoal =
+            statusToSend === "active" ||
+            (statusToSend === undefined && event.payload.objective !== undefined);
+          const pendingGoalToken = activatesGoal ? crypto.randomUUID() : undefined;
+          if (pendingGoalToken !== undefined) {
+            agentGitGuardLookup.setPendingGoal(goalHolderSessionKey, pendingGoalToken);
+          } else if (statusToSend !== undefined && statusToSend !== "active") {
+            agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey);
+          }
+          return providerService
+            .setThreadGoal({
+              threadId: goalHolderSessionKey,
+              modelSelection: goalModelSelection,
+              ...(context !== undefined ? { context } : {}),
+              // A pause or resume for a wait (thread.goal.wait.sync) is ours, not the user's.
+              ...(event.payload.origin !== undefined ? { origin: event.payload.origin } : {}),
+              ...(event.payload.objective !== undefined
+                ? { objective: event.payload.objective }
+                : isResumingCold || hydrateManaged
+                  ? { objective: restored.objective }
+                  : {}),
+              ...(statusToSend !== undefined ? { status: statusToSend } : {}),
+              ...(tokenBudgetToSend !== undefined ? { tokenBudget: tokenBudgetToSend } : {}),
+              ...(hydrateManaged
+                ? {
+                    restore: {
+                      tokensUsed: restored.tokensUsed,
+                      timeUsedSeconds: restored.timeUsedSeconds,
+                      ...(restored.checks !== undefined ? { checks: restored.checks } : {}),
+                      createdAt: restored.createdAt,
+                    },
+                  }
                 : {}),
-            ...(statusToSend !== undefined ? { status: statusToSend } : {}),
-            ...(tokenBudgetToSend !== undefined ? { tokenBudget: tokenBudgetToSend } : {}),
-            ...(hydrateManaged
-              ? {
-                  restore: {
-                    tokensUsed: restored.tokensUsed,
-                    timeUsedSeconds: restored.timeUsedSeconds,
-                    ...(restored.checks !== undefined ? { checks: restored.checks } : {}),
-                    createdAt: restored.createdAt,
-                  },
-                }
-              : {}),
-          });
+            })
+            .pipe(
+              Effect.tap((goal) =>
+                Effect.sync(() => {
+                  if (goal.status !== "active") {
+                    agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey, pendingGoalToken);
+                  }
+                }),
+              ),
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  if (pendingGoalToken !== undefined) {
+                    agentGitGuardLookup.clearPendingGoal(goalHolderSessionKey, pendingGoalToken);
+                  }
+                }),
+              ),
+            );
         }),
         Effect.tap((goal) => {
           if (goal.status !== "active") {
@@ -6079,6 +6337,9 @@ const make = Effect.gen(function* () {
     // A ghost goal left behind on a removed or non-goal provider can still be
     // cleared out of the thread read model instead of stranding the bar.
     if (holderUnsupported) {
+      agentGitGuardLookup.clearPendingGoal(
+        participantSessionKey(event.payload.threadId, goalHolderId),
+      );
       if (thread.goal !== null) {
         yield* orchestrationEngine
           .dispatch({
@@ -6092,6 +6353,9 @@ const make = Effect.gen(function* () {
       }
       return;
     }
+    agentGitGuardLookup.clearPendingGoal(
+      participantSessionKey(event.payload.threadId, goalHolderId),
+    );
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
     })
@@ -6817,14 +7081,20 @@ const make = Effect.gen(function* () {
             sessionKeyThreadId(session.threadId) === event.payload.threadId,
         ),
         (session) =>
-          providerService.stopSession({ threadId: session.threadId }).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider command reactor could not stop an archived thread's session",
-                {
-                  threadId: event.payload.threadId,
-                  cause: Cause.pretty(cause),
-                },
+          Effect.sync(() => {
+            agentGitGuardLookup.clearSessionState(session.threadId);
+          }).pipe(
+            Effect.andThen(
+              providerService.stopSession({ threadId: session.threadId }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "provider command reactor could not stop an archived thread's session",
+                    {
+                      threadId: event.payload.threadId,
+                      cause: Cause.pretty(cause),
+                    },
+                  ),
+                ),
               ),
             ),
           ),
@@ -6864,8 +7134,10 @@ const make = Effect.gen(function* () {
           ),
         );
       }
+      const stoppedKey = participantSessionKey(thread.id, sessionSlotParticipantId(thread.session));
+      agentGitGuardLookup.clearSessionState(stoppedKey);
       yield* providerService.stopSession({
-        threadId: participantSessionKey(thread.id, sessionSlotParticipantId(thread.session)),
+        threadId: stoppedKey,
       });
     }
     // In a room, the other agents' runtimes stop with the thread too.
@@ -7943,14 +8215,17 @@ const make = Effect.gen(function* () {
     }
     const turnFinished =
       previousStatus === "running" && session.status === "ready" && !session.activeTurnId;
-    // A turn that ended any other way sends nothing on its own: an outside
-    // agent's message waiting for it is taken back, as Stop takes it back.
-    if (
+    const turnEndedAbnormally =
       (previousStatus === "running" || previousStatus === "starting") &&
       (session.status === "error" ||
         session.status === "interrupted" ||
-        session.status === "stopped")
-    ) {
+        session.status === "stopped");
+    if ((turnFinished || turnEndedAbnormally) && Option.isSome(computerControl)) {
+      yield* computerControl.value.notifyThreadTurnEnded(threadId).pipe(Effect.ignore);
+    }
+    // A turn that ended any other way sends nothing on its own: an outside
+    // agent's message waiting for it is taken back, as Stop takes it back.
+    if (turnEndedAbnormally) {
       yield* takeBackOutsideQueued(threadId, event.occurredAt);
     }
     // In a room, a message queued for another agent can not take the slot
@@ -8437,32 +8712,10 @@ const make = Effect.gen(function* () {
         ),
       );
     const storedCursor = thread.roomContext?.[roomAgentKey(sideTurn.participantId)] ?? null;
-    const catchUp = isReview
-      ? undefined
-      : buildRoomCatchUp({
-          thread,
-          participantId: sideTurn.participantId,
-          messageId: sideTurn.messageId,
-          // The fork continues the agent's conversation, so it has been told what
-          // that conversation was told. A fresh start knows nothing.
-          cursor:
-            forked &&
-            storedCursor !== null &&
-            storedCursor.conversationId === forkFrom?.providerThreadId
-              ? storedCursor
-              : null,
-          fresh: !forked,
-          lane: "side",
-          workingParticipantId: sessionSlotParticipantId(thread.session),
-          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
-        });
     const changes =
       cwd !== undefined && !isReview
         ? yield* describeCheckoutChanges(cwd, { hasDiffTool: sideSession.roomTools === true })
         : undefined;
-    const note = [catchUp?.note, changes]
-      .filter((part): part is string => part !== undefined && part.length > 0)
-      .join("\n\n");
     // Its runtime may carry on the agent's conversation (a fork): the main
     // lane is what it last heard from.
     const deviceNote = isReview
@@ -8476,7 +8729,7 @@ const make = Effect.gen(function* () {
     // Stopped while it was starting: the question is never sent.
     const latest = yield* resolveThread(threadId);
     const latestTurn = latest === undefined ? undefined : liveSideTurn(latest, sideTurnId);
-    if (latestTurn === undefined || latestTurn.status === "cancelling") {
+    if (latest === undefined || latestTurn === undefined || latestTurn.status === "cancelling") {
       yield* stopSideRuntime(threadId, sideTurn);
       yield* settleSideTurn({
         threadId,
@@ -8486,8 +8739,52 @@ const make = Effect.gen(function* () {
       });
       return;
     }
+    const openRequest =
+      sideTurn.requestId === undefined
+        ? undefined
+        : latest.agentRequests.open.find((entry) => entry.requestId === sideTurn.requestId);
+    let callerWait: ReviewCallerWait | undefined;
+    if (sideTurn.askedBy !== undefined && openRequest !== undefined) {
+      if (openRequest.kind === "invite" || openRequest.replyAsMessage === true) {
+        callerWait = { kind: "async" };
+      } else {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const deadlineMs =
+          openRequest.waitDeadlineAt !== undefined
+            ? Date.parse(openRequest.waitDeadlineAt)
+            : Date.parse(openRequest.createdAt) + Duration.toMillis(ROOM_REQUEST_DEADLINE);
+        const remainingSeconds = Number.isFinite(deadlineMs)
+          ? Math.floor((deadlineMs - nowMs) / 1_000)
+          : 0;
+        callerWait =
+          remainingSeconds > 0 ? { kind: "waiting", remainingSeconds } : { kind: "async" };
+      }
+    }
+    const catchUp = isReview
+      ? undefined
+      : buildRoomCatchUp({
+          thread: latest,
+          participantId: sideTurn.participantId,
+          messageId: sideTurn.messageId,
+          // The fork continues the agent's conversation, so it has been told what
+          // that conversation was told. A fresh start knows nothing.
+          cursor:
+            forked &&
+            storedCursor !== null &&
+            storedCursor.conversationId === forkFrom?.providerThreadId
+              ? storedCursor
+              : null,
+          fresh: !forked,
+          lane: "side",
+          workingParticipantId: sessionSlotParticipantId(latest.session),
+          ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy.participantId } : {}),
+          ...(callerWait !== undefined ? { callerWait } : {}),
+        });
+    const note = [catchUp?.note, changes]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join("\n\n");
     const text = isReview
-      ? buildIndependentReviewPrompt(question.text, question.reviewInput)
+      ? buildIndependentReviewPrompt(question.text, question.reviewInput, { callerWait })
       : note.length > 0
         ? withContextSeedPreamble(note, question.text)
         : question.text;
@@ -9151,6 +9448,9 @@ const make = Effect.gen(function* () {
         }
         const session = thread.session;
         if (!session) {
+          yield* projectionTurnRepository
+            .deletePendingTurnStartByThreadId({ threadId: thread.id })
+            .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
         // Background tasks lived in the previous process's runtimes, so none
@@ -9182,6 +9482,12 @@ const make = Effect.gen(function* () {
               createdAt: yield* nowIso,
             });
           }
+          // No in-flight sendTurn survives a restart: drop any orphaned pending
+          // start row left behind by a fast turn or an earlier server build so
+          // message-following waits and session warmers do not hang on it.
+          yield* projectionTurnRepository
+            .deletePendingTurnStartByThreadId({ threadId: thread.id })
+            .pipe(Effect.ignoreCause({ log: true }));
           continue;
         }
         const createdAt = yield* nowIso;
@@ -9287,12 +9593,15 @@ const make = Effect.gen(function* () {
               );
         // Not named yet when the process stopped (the send's acknowledgement
         // never came): the start still pending is the message it was for.
+        // Read unconditionally so an orphaned pending start cut off before it
+        // got a turn id is also cleared once recovery finishes.
+        const priorPendingStart = yield* projectionTurnRepository
+          .getPendingTurnStartByThreadId({ threadId })
+          .pipe(Effect.orElseSucceed(() => Option.none()));
         const pendingStart =
           turnRow === undefined || turnRow.pendingMessageId !== null
             ? Option.none()
-            : yield* projectionTurnRepository
-                .getPendingTurnStartByThreadId({ threadId })
-                .pipe(Effect.orElseSucceed(() => Option.none()));
+            : priorPendingStart;
         const turnMessageId =
           turnRow?.pendingMessageId ??
           (Option.isSome(pendingStart) ? pendingStart.value.messageId : null);
@@ -9321,6 +9630,19 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
+        if (Option.isSome(priorPendingStart)) {
+          const remaining = yield* projectionTurnRepository
+            .getPendingTurnStartByThreadId({ threadId })
+            .pipe(Effect.orElseSucceed(() => Option.none()));
+          if (
+            Option.isSome(remaining) &&
+            remaining.value.messageId === priorPendingStart.value.messageId
+          ) {
+            yield* projectionTurnRepository
+              .deletePendingTurnStartByThreadId({ threadId })
+              .pipe(Effect.ignoreCause({ log: true }));
+          }
+        }
       }
     });
 
@@ -9637,11 +9959,15 @@ const make = Effect.gen(function* () {
         ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
           ? { artifacts: true }
           : {}),
+        ...(settings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
         ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
         ...(project.kind !== "general-chat" &&
         settings?.enableDevices === true &&
         settings.agentDeviceAccess === true
           ? { deviceTools: true }
+          : {}),
+        ...(settings?.enableComputerUse === true || settings?.enableChromeControl === true
+          ? { computerTools: true }
           : {}),
       });
 
@@ -9861,12 +10187,17 @@ const make = Effect.gen(function* () {
           ...(settings?.enableAgentPages !== false && settings?.enableClaudeArtifacts === true
             ? { artifacts: true }
             : {}),
+          ...(settings?.enableClaudeCodeMode === true ? { codeMode: true } : {}),
           ...(settings?.enableCommandRequests !== false ? { commandRequests: true } : {}),
           ...(!fencedOff &&
           project?.kind !== "general-chat" &&
           settings?.enableDevices === true &&
           settings.agentDeviceAccess === true
             ? { deviceTools: true }
+            : {}),
+          ...(!fencedOff &&
+          (settings?.enableComputerUse === true || settings?.enableChromeControl === true)
+            ? { computerTools: true }
             : {}),
         })
         .pipe(Effect.forkIn(reactorScope), Effect.asVoid);

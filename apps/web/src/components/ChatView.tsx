@@ -24,6 +24,7 @@ import {
   type UserInputChatReply,
   type UserInputUnanswered,
   USER_INPUT_CHAT_REPLY_MAX_CHARS,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderInstanceId,
   type ServerProvider,
   type ResolvedKeybindingsConfig,
@@ -45,6 +46,7 @@ import { liveSideTurns } from "@threadlines/shared/sideTurns";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
 import { CONTINUE_AT_RESET_MESSAGE, readProviderUsageBlock } from "@threadlines/shared/usageLimits";
+import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
@@ -303,9 +305,10 @@ import {
 } from "../composerDraftStore";
 import { hasPendingStashRestore, waitForPendingStashRestore } from "../promptStashStore";
 import {
-  appendTerminalContextsToPrompt,
+  appendTerminalContextBlockToPrompt,
   deriveDisplayedUserMessageState,
   formatTerminalContextLabel,
+  materializeInlineTerminalContextPrompt,
   type TerminalContextDraft,
   type TerminalContextSelection,
 } from "../lib/terminalContext";
@@ -355,14 +358,10 @@ import {
   type TimelineProposedPlanState,
   type TimelineTurnAgentsState,
 } from "./chat/MessagesTimeline";
-import {
-  DraftEmptyState,
-  DraftRecentThreads,
-  type DraftWorktreePickup,
-} from "./chat/DraftEmptyState";
+import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
+import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
 import { ExistingWorktreeThreadEmptyState } from "./chat/WorktreePickup";
-import { useDraftHeroCapable, useDraftHeroComposerSlide } from "./chat/useDraftHero";
 import { ProviderModelPicker } from "./chat/ProviderModelPicker";
 import {
   ChatHeader,
@@ -411,7 +410,7 @@ const LazyBrowserSplitHandle = lazy(() =>
     default: module.BrowserSplitHandle,
   })),
 );
-import { NoActiveThreadState } from "./NoActiveThreadState";
+import { NoActiveThreadBody } from "./NoActiveThreadState";
 import { resolveEffectiveEnvMode, resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
 import {
   shouldShowProviderStatusNotice,
@@ -567,8 +566,6 @@ import {
 /** The terminal actions the command palette runs for the thread on screen. */
 type TerminalCommandKind = "toggle" | "new" | "split" | "find" | "clear" | "restart" | "kill";
 
-const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT =
-  "[User attached one or more files without additional text. Respond using the conversation context and the attached file(s).]";
 const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
 const EMPTY_AGENT_PAGES: ReadonlyArray<OrchestrationAgentPage> = [];
 const EMPTY_COMMAND_REQUESTS: ReadonlyArray<OrchestrationCommandRequest> = [];
@@ -828,6 +825,7 @@ type SteeringMessageHandoff = {
   readonly id: MessageId;
   readonly threadKey: string;
   readonly text: string;
+  readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
   readonly createdAt: string;
   readonly status: "queued" | "read";
 };
@@ -858,7 +856,13 @@ type ForkThreadDialogState = {
 };
 
 function buildForkSourceExcerpt(message: ChatMessage): string {
-  return formatForkSourceExcerpt(message.text, FORK_SOURCE_EXCERPT_CHARS);
+  const sourceText =
+    message.role === "user"
+      ? deriveDisplayedUserMessageState(message.text, {
+          hasAttachments: (message.attachments?.length ?? 0) > 0,
+        }).visibleText
+      : message.text;
+  return formatForkSourceExcerpt(sourceText, FORK_SOURCE_EXCERPT_CHARS);
 }
 
 /** A message an agent wrote (another room agent, another thread) is an agent's words, not the user's. */
@@ -900,6 +904,11 @@ function ForkThreadDialog(props: {
   const sourceRoleLabel = roleLabelForForkSource(state.sourceMessageRole);
   const editsUserPrompt = state.sourceMessageRole === "user" && !state.targetProject;
   const instruction = state.instruction.trim();
+  const canConfirm =
+    instruction.length > 0 ||
+    (editsUserPrompt &&
+      (state.replacementAttachments.length > 0 ||
+        state.preservedInstructionSuffix.trim().length > 0));
   const sourceText =
     state.sourceMessageText.length > 0 ? state.sourceMessageText : "No text in the source message.";
 
@@ -984,7 +993,7 @@ function ForkThreadDialog(props: {
           <AlertDialogClose render={<Button variant="outline" disabled={props.disabled} />}>
             Cancel
           </AlertDialogClose>
-          <Button disabled={props.disabled || instruction.length === 0} onClick={props.onConfirm}>
+          <Button disabled={props.disabled || !canConfirm} onClick={props.onConfirm}>
             {state.targetProject ? "Continue in project" : "Start branch"}
           </Button>
         </AlertDialogFooter>
@@ -1220,6 +1229,8 @@ export default function ChatView(props: ChatViewProps) {
   );
   const setStoreThreadError = useStore((store) => store.setError);
   const queryClient = useQueryClient();
+  // Set when this chat view is Home's composer (HomeDraftView).
+  const homeSurface = useHomeDraftSurface();
   const activeThreadSeenAt = useUiStateStore((store) =>
     routeKind === "server"
       ? selectThreadSeenAt(store, routeThreadKey, serverThread?.lastSeenAt)
@@ -1702,20 +1713,6 @@ export default function ChatView(props: ChatViewProps) {
     [composerRef],
   );
 
-  // The new-thread hero: the composer in the middle of the column, sliding to
-  // the bottom on the first send. Held as elements rather than refs so the
-  // hooks start measuring when the column mounts, not only when props change.
-  const [chatColumnElement, setChatColumnElement] = useState<HTMLDivElement | null>(null);
-  const [inputBarElement, setInputBarElement] = useState<HTMLDivElement | null>(null);
-  const draftHeroCapable = useDraftHeroCapable(chatColumnElement, isLocalDraftThread);
-  useDraftHeroComposerSlide({
-    column: chatColumnElement,
-    inputBar: inputBarElement,
-    threadKey: `${environmentId}:${threadId}`,
-    isLocalDraft: isLocalDraftThread,
-    heroCapable: draftHeroCapable,
-  });
-
   // The project's worktrees made outside Threadlines, offered under the
   // composer (docs/design/worktree-pickup.md): a row points this draft at
   // one, and the list makes threads with the composer's model and access.
@@ -1790,13 +1787,11 @@ export default function ChatView(props: ChatViewProps) {
           currentProjectRef={scopeProjectRef(draftThread.environmentId, draftThread.projectId)}
           currentProjectName={activeProject?.name ?? null}
           isGeneralChat={isGeneralChatThread}
-          layout={draftHeroCapable ? "hero" : "stacked"}
           worktreePickup={worktreePickup}
         />
       ) : undefined,
     [
       activeProject?.name,
-      draftHeroCapable,
       draftThread?.environmentId,
       draftThread?.projectId,
       isGeneralChatThread,
@@ -3705,6 +3700,8 @@ export default function ChatView(props: ChatViewProps) {
    * route reads back on the next render.
    */
   const hasActiveThread = activeThread !== undefined;
+  // On Home a panel opens on the draft's own route, as a step Back undoes.
+  const replaceOnPanelNavigation = homeSurface === null;
   const navigateToRightPanelTab = useCallback(
     (tab: RightPanelTab | null, diffTarget?: RightPanelDiffTarget | null) => {
       if (!hasActiveThread) {
@@ -3716,7 +3713,7 @@ export default function ChatView(props: ChatViewProps) {
         void navigate({
           to: "/draft/$draftId",
           params: buildDraftThreadRouteParams(draftId),
-          replace: true,
+          replace: replaceOnPanelNavigation,
           search: nextSearch,
         });
         return;
@@ -3731,7 +3728,15 @@ export default function ChatView(props: ChatViewProps) {
         search: nextSearch,
       });
     },
-    [draftId, environmentId, hasActiveThread, navigate, routeKind, threadId],
+    [
+      draftId,
+      environmentId,
+      hasActiveThread,
+      navigate,
+      replaceOnPanelNavigation,
+      routeKind,
+      threadId,
+    ],
   );
 
   const openRightPanelTab = useCallback(
@@ -6011,7 +6016,9 @@ export default function ChatView(props: ChatViewProps) {
     const needsPreSendHydration =
       hasPendingStashRestore(sendTargetKey) ||
       (preSendDraft?.hydratingAttachmentIds.length ?? 0) > 0 ||
-      (preSendDraft?.failedHydrationAttachmentIds.length ?? 0) > 0;
+      (preSendDraft?.failedHydrationAttachmentIds.length ?? 0) > 0 ||
+      (preSendDraft?.hydratingDrawingContextIds.length ?? 0) > 0 ||
+      (preSendDraft?.failedHydrationDrawingContextIds.length ?? 0) > 0;
     if (needsPreSendHydration) {
       // Hold the send guard across the wait so a rapid second Enter press
       // cannot start a duplicate send while IndexedDB blobs finish loading.
@@ -6028,7 +6035,11 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     const hydratedDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-    if (hydratedDraft && hydratedDraft.failedHydrationAttachmentIds.length > 0) {
+    if (
+      hydratedDraft &&
+      (hydratedDraft.failedHydrationAttachmentIds.length > 0 ||
+        hydratedDraft.failedHydrationDrawingContextIds.length > 0)
+    ) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -6059,18 +6070,33 @@ export default function ChatView(props: ChatViewProps) {
     const composerPickedElementContexts = needsPreSendHydration
       ? (hydratedDraft?.pickedElementContexts ?? sendCtx.pickedElementContexts)
       : sendCtx.pickedElementContexts;
-    const composerDrawingContexts = sendCtx.drawingContexts;
+    const composerDrawingContexts = needsPreSendHydration
+      ? (hydratedDraft?.drawingContexts ?? sendCtx.drawingContexts)
+      : sendCtx.drawingContexts;
     const ctxSelectedModel = sendCtx.selectedModel;
     const ctxSelectedModelSelection = sendCtx.selectedModelSelection;
     const composerSkillReferences = sendCtx.skillReferences;
     if (
-      composerAttachments.some((attachment) => attachment.type === "image") &&
+      (composerAttachments.some((attachment) => attachment.type === "image") ||
+        composerDrawingContexts.length > 0) &&
       !sendCtx.selectedModelSupportsImages
     ) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
           title: "Selected model doesn't accept images",
+        }),
+      );
+      return;
+    }
+    if (
+      composerAttachments.length + composerDrawingContexts.length >
+      PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
         }),
       );
       return;
@@ -6506,6 +6532,7 @@ export default function ChatView(props: ChatViewProps) {
             queryClient,
             environmentId,
             cwd: activeProject.cwd,
+            projectId: activeProject.id,
           })
         : null;
     // Awaited where the send needs it; until then a send that stops early
@@ -6570,20 +6597,27 @@ export default function ChatView(props: ChatViewProps) {
     const composerFileSelectionContextsSnapshot = [...composerFileSelectionContexts];
     const composerPickedElementContextsSnapshot = [...composerPickedElementContexts];
     const composerDrawingContextsSnapshot = [...composerDrawingContexts];
-    const messageTextWithTerminalContexts = appendTerminalContextsToPrompt(
+    // Materialize inline terminal placeholders on typed text first, then
+    // append visible file selections, then append the structured XML blocks
+    // that deriveDisplayedUserMessageState peels from the end in reverse order.
+    const materializedPromptForSend = materializeInlineTerminalContextPrompt(
       promptForSend,
+      composerTerminalContextsSnapshot,
+    );
+    const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
+      materializedPromptForSend,
+      composerFileSelectionContextsSnapshot,
+    );
+    const messageTextWithTerminalContexts = appendTerminalContextBlockToPrompt(
+      messageTextWithFileSelections,
       composerTerminalContextsSnapshot,
     );
     const messageTextWithHighlights = appendTranscriptHighlightContextsToPrompt(
       messageTextWithTerminalContexts,
       composerTranscriptHighlightContextsSnapshot,
     );
-    const messageTextWithFileSelections = appendFileSelectionContextsToPrompt(
-      messageTextWithHighlights,
-      composerFileSelectionContextsSnapshot,
-    );
     const messageTextWithPickedElements = appendPickedElementContextsToPrompt(
-      messageTextWithFileSelections,
+      messageTextWithHighlights,
       composerPickedElementContextsSnapshot,
     );
     const messageTextForSend = appendDrawingContextsToPrompt(
@@ -6591,9 +6625,7 @@ export default function ChatView(props: ChatViewProps) {
       composerDrawingContextsSnapshot,
     );
     const messageCreatedAt = new Date().toISOString();
-    const outgoingMessageText = formatOutgoingPrompt(
-      messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
-    );
+    const outgoingMessageText = formatOutgoingPrompt(messageTextForSend);
     // The user wrote these words; Claude may act on "ultracode" in them.
     const composer = composerForTypedMessage({
       typedText: promptForSend,
@@ -6605,13 +6637,20 @@ export default function ChatView(props: ChatViewProps) {
     // it lives behind the chip -- but it still has to reach the model as an
     // image, because the marks are the half of the message a sentence cannot
     // carry.
-    const drawingAttachments = composerDrawingContextsSnapshot.map((context, index) => ({
-      type: "image" as const,
-      name: `drawing-${index + 1}.png`,
-      mimeType: "image/png",
-      sizeBytes: Math.round((context.imageDataUrl.length * 3) / 4),
-      dataUrl: context.imageDataUrl,
-    }));
+    const drawingAttachments = composerDrawingContextsSnapshot.map((context, index) => {
+      const comma = context.imageDataUrl.indexOf(",");
+      const header = comma >= 0 ? context.imageDataUrl.slice(0, comma) : "";
+      const payload = comma >= 0 ? context.imageDataUrl.slice(comma + 1) : context.imageDataUrl;
+      const mimeType = /^data:(image\/jpeg);base64$/i.test(header) ? "image/jpeg" : "image/png";
+      const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+      return {
+        type: "image" as const,
+        name: `drawing-${index + 1}.${mimeType === "image/jpeg" ? "jpg" : "png"}`,
+        mimeType,
+        sizeBytes: Math.max(0, Math.floor((payload.length * 3) / 4) - padding),
+        dataUrl: context.imageDataUrl,
+      };
+    });
     const turnAttachmentsPromise = Promise.all(
       composerAttachmentsSnapshot.map(async (attachment) => ({
         type: attachment.type,
@@ -6674,6 +6713,7 @@ export default function ChatView(props: ChatViewProps) {
               id: message.id,
               threadKey: steeringThreadKey,
               text: message.text,
+              attachments: message.attachments ?? [],
               createdAt: message.createdAt,
               status: "queued",
             },
@@ -7273,8 +7313,11 @@ export default function ChatView(props: ChatViewProps) {
     const nextPrompt = appendRestoredFollowUpText(
       useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "",
       taken
-        .map((followUp) => followUp.text)
-        .filter((text) => text !== ATTACHMENT_ONLY_BOOTSTRAP_PROMPT),
+        .filter(
+          (followUp) =>
+            !(followUp.attachments.length > 0 && isAttachmentOnlyBootstrapPrompt(followUp.text)),
+        )
+        .map((followUp) => followUp.text),
     );
     setComposerDraftPrompt(target, nextPrompt);
     if (activeThreadKeyRef.current === threadKeyAtStart) {
@@ -7609,6 +7652,7 @@ export default function ChatView(props: ChatViewProps) {
               queryClient,
               environmentId,
               cwd: activeProject.cwd,
+              projectId: activeProject.id,
             })))
           : null;
         if (goalNeedsWorktree && goalWorktreeBase === null) {
@@ -7867,7 +7911,7 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeThread, contextCompactDisabledReason, environmentId]);
 
   const onRetryFailedTurn = useCallback(async () => {
-    if (!activeThread) {
+    if (!activeThread || isRetiredGrokThreadLocked) {
       return;
     }
     const api = readEnvironmentApi(environmentId);
@@ -7895,38 +7939,64 @@ export default function ChatView(props: ChatViewProps) {
     } finally {
       setTurnRetryDispatchingThreadId((current) => (current === threadId ? null : current));
     }
-  }, [activeThread, environmentId]);
+  }, [activeThread, environmentId, isRetiredGrokThreadLocked]);
 
+  const retryThreadId = activeThread?.id ?? null;
+  const retryMessages = activeThread?.messages;
+  const retryQueuedFollowUps = activeThread?.queuedFollowUps;
+  const retryParticipants = activeThread?.participants;
+  const retryHasSession = activeThread?.session != null;
+  const retrySessionLastError = activeThread?.session?.lastError;
+  const retrySessionOrchestrationStatus = activeThread?.session?.orchestrationStatus;
+  const retrySessionParticipantId = activeThread?.session?.participantId;
+  const retryLatestTurnState = activeThread ? (activeThread.latestTurn?.state ?? null) : undefined;
+  const retryLatestTurnProviderInitiated = activeThread?.latestTurn?.providerInitiated;
   const failedTurnRetryAction = useMemo(() => {
+    if (retryThreadId === null || retryMessages === undefined || isRetiredGrokThreadLocked) {
+      return null;
+    }
     const failedMessageId = deriveFailedTurnRetryMessageId({
-      messages: activeThread?.messages ?? [],
-      sessionLastError: activeThread?.session?.lastError,
+      messages: retryMessages,
+      queuedMessageIds: retryQueuedFollowUps?.map((queued) => queued.messageId),
+      sessionLastError: retrySessionLastError,
+      latestTurnState: retryLatestTurnState,
+      latestTurnProviderInitiated: retryLatestTurnProviderInitiated,
+      orchestrationStatus: retrySessionOrchestrationStatus,
+      hasSession: retryHasSession,
+      sessionParticipantId: retrySessionParticipantId,
+      participants: retryParticipants,
     });
     if (
-      !activeThread ||
       failedMessageId === null ||
       !shouldOfferFailedTurnRetry({
         isServerThread,
         failedMessageId,
-        orchestrationStatus: activeThread.session?.orchestrationStatus,
+        orchestrationStatus: retrySessionOrchestrationStatus,
       })
     ) {
       return null;
     }
     return {
       messageId: failedMessageId,
-      isRetrying: turnRetryDispatchingThreadId === activeThread.id,
+      isRetrying: turnRetryDispatchingThreadId === retryThreadId,
       onRetry: () => {
         void onRetryFailedTurn();
       },
     };
   }, [
-    activeThread?.id,
-    activeThread?.messages,
-    activeThread?.session?.lastError,
-    activeThread?.session?.orchestrationStatus,
+    isRetiredGrokThreadLocked,
     isServerThread,
     onRetryFailedTurn,
+    retryHasSession,
+    retryLatestTurnProviderInitiated,
+    retryLatestTurnState,
+    retryMessages,
+    retryParticipants,
+    retryQueuedFollowUps,
+    retrySessionLastError,
+    retrySessionOrchestrationStatus,
+    retrySessionParticipantId,
+    retryThreadId,
     turnRetryDispatchingThreadId,
   ]);
 
@@ -7969,6 +8039,7 @@ export default function ChatView(props: ChatViewProps) {
   // owns the detection and both ways out; this surface only renders them.
   const checkoutRecoveryView = useCheckoutRecovery({
     environmentId,
+    projectId: activeProject?.id ?? null,
     threadId: activeThread?.id ?? null,
     cwd: gitCwd,
     projectCwd: activeProject?.cwd ?? null,
@@ -7985,6 +8056,7 @@ export default function ChatView(props: ChatViewProps) {
               isBusy: checkoutRecoveryView.isBusy,
               onSwitchToProjectRoot: checkoutRecoveryView.onSwitchToProjectRoot,
               onRecreateWorktree: checkoutRecoveryView.onRecreateWorktree,
+              onRestoreSnapshot: checkoutRecoveryView.onRestoreSnapshot,
             },
           })
         : null,
@@ -8923,10 +8995,16 @@ export default function ChatView(props: ChatViewProps) {
 
       const editsUserPrompt = selectedMessage.role === "user";
       const displayedUserMessage = editsUserPrompt
-        ? deriveDisplayedUserMessageState(selectedMessage.text)
+        ? deriveDisplayedUserMessageState(selectedMessage.text, {
+            hasAttachments: (selectedMessage.attachments?.length ?? 0) > 0,
+          })
         : null;
       const editableInstruction =
         displayedUserMessage?.visibleText ?? DEFAULT_FORK_THREAD_INSTRUCTION;
+      const preservedInstructionSuffix =
+        editsUserPrompt && displayedUserMessage && displayedUserMessage.copyText.length > 0
+          ? displayedUserMessage.copyText.slice(editableInstruction.length)
+          : "";
 
       setForkDialogState({
         threadRef: sourceThreadRef,
@@ -8935,9 +9013,7 @@ export default function ChatView(props: ChatViewProps) {
         sourceMessageText: buildForkSourceExcerpt(selectedMessage),
         sourceAttachmentCount: selectedMessage.attachments?.length ?? 0,
         instruction: editableInstruction,
-        preservedInstructionSuffix: editsUserPrompt
-          ? selectedMessage.text.slice(editableInstruction.length)
-          : "",
+        preservedInstructionSuffix,
         replacementAttachments: editsUserPrompt ? (selectedMessage.attachments ?? []) : [],
         replacementSkills: editsUserPrompt ? (selectedMessage.skills ?? []) : [],
         modelSelection: resolveInitialForkModelSelection(),
@@ -9228,8 +9304,18 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const visibleInstruction = formatOutgoingPrompt(state.instruction);
-    const instruction = `${visibleInstruction}${state.preservedInstructionSuffix}`;
-    if (visibleInstruction.length === 0) {
+    const preservedSuffix = state.preservedInstructionSuffix.trimStart();
+    const instruction =
+      preservedSuffix.length > 0
+        ? visibleInstruction.length > 0
+          ? `${visibleInstruction}\n\n${preservedSuffix}`
+          : preservedSuffix
+        : visibleInstruction;
+    const editsUserPrompt = state.sourceMessageRole === "user" && !state.targetProject;
+    const hasSendableForkMessage =
+      visibleInstruction.length > 0 ||
+      (editsUserPrompt && (preservedSuffix.length > 0 || state.replacementAttachments.length > 0));
+    if (!hasSendableForkMessage) {
       return;
     }
     if (!activeThread.messages.some((message) => message.id === state.sourceMessageId)) {
@@ -9718,10 +9804,20 @@ export default function ChatView(props: ChatViewProps) {
     if (typeof targetTurnCount !== "number") {
       return;
     }
-    const revertedMessageText = activeThreadMessagesRef.current?.find(
+    const revertedMessage = activeThreadMessagesRef.current?.find(
       (message) => message.id === messageId,
-    )?.text;
-    void onRevertToTurnCountRef.current(targetTurnCount, revertedMessageText);
+    );
+    const revertedMessageText = revertedMessage
+      ? deriveDisplayedUserMessageState(revertedMessage.text, {
+          hasAttachments: (revertedMessage.attachments?.length ?? 0) > 0,
+        }).visibleText
+      : undefined;
+    void onRevertToTurnCountRef.current(
+      targetTurnCount,
+      revertedMessageText && revertedMessageText.trim().length > 0
+        ? revertedMessageText
+        : undefined,
+    );
   }, []);
   const onOpenForkSourceThread = useCallback<OpenThread>(
     (sourceThreadId, environmentId, how) => {
@@ -9891,11 +9987,22 @@ export default function ChatView(props: ChatViewProps) {
     <ChatHeader
       activeThreadEnvironmentId={activeThread.environmentId}
       activeThreadTitle={
-        isGeneralChatThread && isLocalDraftThread ? "New chat" : activeThread.title
+        homeSurface !== null
+          ? "Home"
+          : isGeneralChatThread && isLocalDraftThread
+            ? "New chat"
+            : activeThread.title
       }
       // "General Chats" is the backing project, not a place the user chose
-      // to be. Chats present as their own mode, so the crumb says so.
-      activeProjectName={isGeneralChatThread ? "General chats" : activeProject?.name}
+      // to be. Chats present as their own mode, so the crumb says so. Home
+      // spans every project, so it names none.
+      activeProjectName={
+        homeSurface !== null
+          ? undefined
+          : isGeneralChatThread
+            ? "General chats"
+            : activeProject?.name
+      }
       isGitRepo={isGitRepo}
       openInCwd={isGeneralChatThread ? null : gitCwd}
       projectCwd={isGeneralChatThread ? null : (activeProject?.cwd ?? null)}
@@ -9991,7 +10098,6 @@ export default function ChatView(props: ChatViewProps) {
         steering={queuedSteeringMessages}
         queued={queuedFollowUps}
         paused={!isWorking && !waitingOnBackgroundTasks}
-        attachmentOnlyPrompt={ATTACHMENT_ONLY_BOOTSTRAP_PROMPT}
         roomAgents={roomAgentLabels}
         environmentId={environmentId}
         onEdit={composerHandlers.onEditQueuedFollowUp}
@@ -10059,9 +10165,10 @@ export default function ChatView(props: ChatViewProps) {
     setPendingElementReveal(null);
   }, []);
 
-  // Empty state: no active thread
+  // Empty state: no active thread. The body alone: this view already sits in
+  // its route's SidebarInset.
   if (!activeThread) {
-    return <NoActiveThreadState />;
+    return <NoActiveThreadBody />;
   }
 
   return (
@@ -10132,23 +10239,21 @@ export default function ChatView(props: ChatViewProps) {
       {/* Main content area. The browser splits the centre beside the chat; the
           bottom edge belongs to the terminal. Expanding hides the chat. */}
       <div className="flex min-h-0 min-w-0 flex-1">
-        {/* Chat column. On a pristine draft with room for it (the `draft-hero`
-            variant, see useDraftHero) the timeline shrinks to the question, the
-            composer rises to the middle and the column scrolls as one. */}
+        {/* Chat column. Relative so a draft's live line (DraftLiveLine) can
+            draw across the timeline and down to the composer. */}
         {/* The expanded browser covers the chat; what it shows stops polling. */}
         <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
           <div
-            ref={setChatColumnElement}
             data-chat-column=""
             data-find-region="chat"
             className={cn(
-              "flex min-h-0 min-w-0 flex-col draft-hero:overflow-y-auto draft-hero:overscroll-y-contain",
+              "relative flex min-h-0 min-w-0 flex-col",
               browserOpen && browserFullWidth && "hidden",
             )}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
           >
             {/* Messages Wrapper */}
-            <div className="relative flex min-h-0 flex-1 flex-col draft-hero:mt-auto draft-hero:flex-none">
+            <div className="relative flex min-h-0 flex-1 flex-col">
               <HeaderEdgeFade at="top" />
               {/* Messages — LegendList handles virtualization and scrolling internally */}
               <CommandRunActionsContext value={commandRunActions}>
@@ -10178,6 +10283,7 @@ export default function ChatView(props: ChatViewProps) {
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
                   onStopSideAnswer={stopSideAnswer}
+                  onInterrupt={onInterrupt}
                   turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
                   activeThreadEnvironmentId={activeThread.environmentId}
                   activeThreadId={activeThread.id}
@@ -10255,7 +10361,6 @@ export default function ChatView(props: ChatViewProps) {
 
             {/* Input bar */}
             <div
-              ref={setInputBarElement}
               className={cn(
                 "page-gutters [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]",
                 isGitRepo
@@ -10263,7 +10368,7 @@ export default function ChatView(props: ChatViewProps) {
                   : "pb-[calc(var(--safe-area-bottom)+0.75rem)] sm:pb-[calc(var(--safe-area-bottom)+1rem)]",
               )}
             >
-              <div className="relative isolate mx-auto w-full draft-hero:max-w-[45rem]">
+              <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
                   <ChatComposer
                     composerRef={composerRef}
@@ -10464,27 +10569,13 @@ export default function ChatView(props: ChatViewProps) {
               )}
             </div>
 
-            {/* Under the hero's composer: where the user left off. Mounted for
-                any roomy draft and shown by the marker, so it appears and leaves
-                in the same frame as the hero itself. */}
-            {isLocalDraftThread && draftHeroCapable ? (
-              <div className="hidden w-full flex-col items-center px-4 pb-8 draft-hero:mb-auto draft-hero:flex">
-                <div className="flex w-full max-w-[45rem] flex-col items-center">
-                  <DraftRecentThreads
-                    foldKey={threadId}
-                    isGeneralChat={isGeneralChatThread}
-                    worktreePickup={worktreePickup}
-                  />
-                </div>
-              </div>
-            ) : null}
-
             {pullRequestDialogState ? (
               <Suspense fallback={<SuspenseEscapeTrap onClose={closePullRequestDialog} />}>
                 <LazyPullRequestThreadDialog
                   key={pullRequestDialogState.key}
                   open
                   environmentId={activeThread.environmentId}
+                  projectId={activeProject?.id ?? null}
                   threadId={pullRequestDialogState.threadId}
                   cwd={activeProject?.cwd ?? null}
                   initialReference={pullRequestDialogState.initialReference}

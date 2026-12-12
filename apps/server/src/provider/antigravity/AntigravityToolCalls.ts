@@ -31,6 +31,7 @@ import {
   DEFERRED_TOOL_CALL_NAME,
   DEFERRED_TOOL_HELP_NAME,
 } from "../../mcp/deferredToolDispatch.ts";
+import { COMPUTER_MCP_SERVER_NAME, COMPUTER_TOOLS } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME, DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { PAGES_MCP_SERVER_NAME } from "../../mcp/pageTools.ts";
@@ -55,6 +56,7 @@ const PAYLOAD_NODE_BUDGET = 512;
 const MAX_DEPTH = 12;
 
 const OUTPUT_CUT = "[Earlier output truncated]\n\n";
+const OUTPUT_HEAD_CUT = "\n\n[Output truncated]";
 const COMMAND_CUT = "\n\n[Command truncated]";
 
 /** Fields that hold a command line: the start says what runs. The core reads the same ones. */
@@ -79,6 +81,20 @@ export function boundAntigravityText(text: string, limit = ANTIGRAVITY_TOOL_TEXT
   const room = Math.max(0, limit - OUTPUT_CUT.length);
   const tail = room === 0 ? "" : text.slice(-room).replace(/^[\uDC00-\uDFFF]/u, "");
   return copyText(`${OUTPUT_CUT}${tail}`);
+}
+
+/** Keeps the start of long report or prose text, within `limit` with its marker; never half a character. */
+export function boundAntigravityTextHead(
+  text: string,
+  limit = ANTIGRAVITY_TOOL_TEXT_LIMIT,
+): string {
+  if (text.length <= limit) return copyText(text);
+  const room = Math.max(0, limit - OUTPUT_HEAD_CUT.length);
+  const head = text
+    .slice(0, room)
+    .replace(/[\uD800-\uDBFF]$/u, "")
+    .trimEnd();
+  return copyText(head.length > 0 ? `${head}${OUTPUT_HEAD_CUT}` : OUTPUT_HEAD_CUT.trimStart());
 }
 
 /** Keeps the start of a long command line, within `limit` with its marker; never half a character. */
@@ -278,6 +294,67 @@ export function normalizeAntigravitySessionUpdate(
   } as EffectAcpSchema.SessionNotification;
 }
 
+// ── Auto-review escalation metadata (`_meta.antigravity.autoReview`) ──
+
+export type AntigravityAutoReviewDecision = "approved" | "escalated";
+
+export interface AntigravityAutoReviewTrigger {
+  readonly type: string;
+  readonly detail?: string;
+}
+
+export interface AntigravityAutoReview {
+  readonly decision: AntigravityAutoReviewDecision;
+  readonly mode: string;
+  readonly trigger?: AntigravityAutoReviewTrigger;
+}
+
+const AUTO_REVIEW_FIELD_LIMIT = 64;
+const AUTO_REVIEW_DETAIL_LIMIT = 500;
+
+function trimAutoReviewField(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const collapsed = value.replace(/\s+/gu, " ").trim();
+  if (collapsed.length === 0) return undefined;
+  if (collapsed.length <= limit) return copyText(collapsed);
+  const sliced = collapsed
+    .slice(0, limit)
+    .replace(/[\uD800-\uDBFF]$/u, "")
+    .trimEnd();
+  return sliced.length > 0 ? copyText(sliced) : undefined;
+}
+
+/** Validates an already-extracted `autoReview` record (e.g. from `toolCall.data`). */
+export function readAntigravityAutoReview(value: unknown): AntigravityAutoReview | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.decision !== "approved" && value.decision !== "escalated") return undefined;
+  const mode = trimAutoReviewField(value.mode, AUTO_REVIEW_FIELD_LIMIT);
+  if (mode === undefined) return undefined;
+  let trigger: AntigravityAutoReviewTrigger | undefined;
+  if (isRecord(value.trigger)) {
+    const type = trimAutoReviewField(value.trigger.type, AUTO_REVIEW_FIELD_LIMIT);
+    if (type !== undefined) {
+      const detail = trimAutoReviewField(value.trigger.detail, AUTO_REVIEW_DETAIL_LIMIT);
+      trigger = detail !== undefined ? { type, detail } : { type };
+    }
+  }
+  return trigger !== undefined
+    ? { decision: value.decision, mode, trigger }
+    : { decision: value.decision, mode };
+}
+
+/**
+ * Extracts Antigravity's `_meta.antigravity.autoReview` decision and trigger
+ * metadata from a `tool_call`, `tool_call_update`, or `session/request_permission`
+ * `_meta` object.
+ */
+export function extractAntigravityAutoReview(meta: unknown): AntigravityAutoReview | undefined {
+  if (!isRecord(meta)) return undefined;
+  const antigravity = meta.antigravity;
+  if (!isRecord(antigravity)) return undefined;
+  return readAntigravityAutoReview(antigravity.autoReview);
+}
+
 // ── MCP tools reached through `call_mcp_tool` ────────────────────────
 
 /** An MCP tool call through `call_mcp_tool`, as its input names it. */
@@ -336,6 +413,10 @@ const DIRECT_THREADLINES_MCP_TITLES: ReadonlyMap<
     DEVICE_MCP_SERVER_NAME,
     DEVICE_TOOLS.map((tool) => tool.name),
   );
+  register(
+    COMPUTER_MCP_SERVER_NAME,
+    COMPUTER_TOOLS.map((tool) => tool.name),
+  );
   register(BROWSER_MCP_SERVER_NAME, [
     ...Object.keys(BrowserStandardToolkit.tools),
     ...Object.keys(BrowserScreenshotToolkit.tools),
@@ -371,6 +452,29 @@ function hasUnexpectedCommandField(rawInput: unknown, allowsLowercaseCommand: bo
   return Object.keys(rawInput).some(
     (key) => COMMAND_LINE_FIELDS.has(key) && !(allowsLowercaseCommand && key === "command"),
   );
+}
+
+/**
+ * Whether merged `toolCall` state carries a shell command retained from an
+ * earlier update (even when a newer update replaces `rawInput`). For
+ * `ask_user_to_run`, a command that matches the current update's lowercase
+ * `rawInput.command` is legitimate.
+ */
+function hasRetainedCommandEvidence(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+  allowsLowercaseCommand: boolean,
+): boolean {
+  const mergedCommand =
+    toolCall.command ??
+    (typeof toolCall.data.command === "string" ? toolCall.data.command : undefined);
+  if (mergedCommand === undefined) return false;
+  if (!allowsLowercaseCommand) return true;
+  const currentCommand =
+    isRecord(update.rawInput) && typeof update.rawInput.command === "string"
+      ? update.rawInput.command.trim()
+      : undefined;
+  return currentCommand === undefined || currentCommand !== mergedCommand;
 }
 
 /** A sign that the call runs a command or changes a file: never an MCP wrapper then. */
@@ -573,15 +677,7 @@ function isWrapperInput(value: unknown, shown: { server: string; tool: string })
   );
 }
 
-/**
- * A tool call as the timeline should show it, given the update that just
- * arrived, as the agent sent it. A call the update positively shows to be
- * `call_mcp_tool` or a direct Threadlines MCP tool (`Run mcp_<server>_<tool>`)
- * is that MCP tool, with its server and tool, not a command; a later update
- * with no command or edit about it keeps it so, with the newest arguments.
- * Anything else stays, or goes back to, what the agent described.
- */
-export function normalizeAntigravityToolCall(
+function normalizeAntigravityToolCallShape(
   toolCall: AcpToolCallState,
   update: AntigravityToolCallUpdate,
 ): AcpToolCallState {
@@ -597,6 +693,7 @@ export function normalizeAntigravityToolCall(
       const conflictingDirect =
         mergedEditOrTerminalEvidence(toolCall) ||
         editOrTerminalEvidence(update) ||
+        hasRetainedCommandEvidence(toolCall, update, allowsLowercaseCommand) ||
         (update.kind !== undefined && update.kind !== null && update.kind !== "other") ||
         (update.title !== undefined &&
           update.title !== null &&
@@ -612,11 +709,13 @@ export function normalizeAntigravityToolCall(
     const conflictingWrapper =
       mergedEditOrTerminalEvidence(toolCall) ||
       commandOrEditEvidence(update) ||
+      hasRetainedCommandEvidence(toolCall, update, false) ||
       hasUnexpectedCommandField(toolCall.data.rawInput, false) ||
       (update.kind !== undefined && update.kind !== null && update.kind !== "execute") ||
       (update.title !== undefined &&
         update.title !== null &&
         update.title !== `MCP Tool ${shown.tool}`) ||
+      (update.rawInput !== undefined && update.rawInput !== null && !isRecord(update.rawInput)) ||
       (restated !== undefined && !isWrapperInput(restated, shown));
     return conflictingWrapper
       ? withoutMcpTool(toolCall, update)
@@ -635,7 +734,8 @@ export function normalizeAntigravityToolCall(
 
   const named = antigravityProxiedMcpTool(update);
   if (named !== undefined) {
-    return hasUnexpectedCommandField(toolCall.data.rawInput, false)
+    return hasRetainedCommandEvidence(toolCall, update, false) ||
+      hasUnexpectedCommandField(toolCall.data.rawInput, false)
       ? toolCall
       : asMcpToolCall(toolCall, named, "wrapper");
   }
@@ -643,11 +743,40 @@ export function normalizeAntigravityToolCall(
   if (direct !== undefined) {
     const allowsLowercaseCommand =
       direct.server === COMMANDS_MCP_SERVER_NAME && direct.tool === ASK_USER_TO_RUN_TOOL_NAME;
-    return hasUnexpectedCommandField(toolCall.data.rawInput, allowsLowercaseCommand)
+    return toolCall.data.item !== undefined ||
+      hasRetainedCommandEvidence(toolCall, update, allowsLowercaseCommand) ||
+      hasUnexpectedCommandField(toolCall.data.rawInput, allowsLowercaseCommand)
       ? toolCall
       : asMcpToolCall(toolCall, direct, "direct");
   }
   return normalizeAntigravitySwarmToolCall(toolCall, update);
+}
+
+/**
+ * A tool call as the timeline should show it, given the update that just
+ * arrived, as the agent sent it. A call the update positively shows to be
+ * `call_mcp_tool` or a direct Threadlines MCP tool (`Run mcp_<server>_<tool>`)
+ * is that MCP tool, with its server and tool, not a command; a later update
+ * with no command or edit about it keeps it so, with the newest arguments.
+ * Anything else stays, or goes back to, what the agent described. Validated
+ * `_meta.antigravity.autoReview` metadata is preserved across every rebuild.
+ */
+export function normalizeAntigravityToolCall(
+  toolCall: AcpToolCallState,
+  update: AntigravityToolCallUpdate,
+): AcpToolCallState {
+  const autoReview =
+    extractAntigravityAutoReview(update._meta) ??
+    readAntigravityAutoReview(toolCall.data.autoReview);
+  const normalized = normalizeAntigravityToolCallShape(toolCall, update);
+  if (autoReview === undefined) return normalized;
+  return {
+    ...normalized,
+    data: {
+      ...normalized.data,
+      autoReview,
+    },
+  };
 }
 
 // ── Native swarm tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) ──

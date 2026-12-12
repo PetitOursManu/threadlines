@@ -7,6 +7,7 @@ export const SourceControlProviderKind = Schema.Literals([
   "gitlab",
   "azure-devops",
   "bitbucket",
+  "gitea",
   "unknown",
 ]);
 export type SourceControlProviderKind = typeof SourceControlProviderKind.Type;
@@ -63,12 +64,16 @@ export type SourceControlRepositoryInfo = typeof SourceControlRepositoryInfo.Typ
 export const SourceControlRepositoryLookupInput = Schema.Struct({
   provider: SourceControlProviderKind,
   repository: TrimmedNonEmptyString,
+  /** Optional canonical host (e.g. `gitlab.acme.internal`) so self-hosted lookups never hit the default instance. */
+  host: Schema.optional(TrimmedNonEmptyString),
   cwd: Schema.optional(TrimmedNonEmptyString),
 });
 export type SourceControlRepositoryLookupInput = typeof SourceControlRepositoryLookupInput.Type;
 
 export const SourceControlListRepositoriesInput = Schema.Struct({
   provider: SourceControlProviderKind,
+  /** Optional canonical host (e.g. `gitlab.acme.internal`) for multi-host providers. */
+  host: Schema.optional(TrimmedNonEmptyString),
   cwd: Schema.optional(TrimmedNonEmptyString),
   limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(100))),
 });
@@ -82,6 +87,8 @@ export type SourceControlListRepositoriesResult = typeof SourceControlListReposi
 export const SourceControlCloneRepositoryInput = Schema.Struct({
   provider: Schema.optional(SourceControlProviderKind),
   repository: Schema.optional(TrimmedNonEmptyString),
+  /** Optional canonical host when cloning by `provider + repository`. */
+  host: Schema.optional(TrimmedNonEmptyString),
   remoteUrl: Schema.optional(TrimmedNonEmptyString),
   destinationPath: TrimmedNonEmptyString,
   protocol: Schema.optional(SourceControlCloneProtocol),
@@ -98,6 +105,8 @@ export type SourceControlCloneRepositoryResult = typeof SourceControlCloneReposi
 export const SourceControlPublishRepositoryInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   provider: SourceControlProviderKind,
+  /** Optional target host (e.g. `codeberg.org` or `git.company.internal:8443`) for multi-host providers. */
+  host: Schema.optional(TrimmedNonEmptyString),
   repository: TrimmedNonEmptyString,
   visibility: SourceControlRepositoryVisibility,
   description: Schema.optional(TrimmedNonEmptyString),
@@ -130,12 +139,36 @@ export const SourceControlProviderAuthStatus = Schema.Literals([
 ]);
 export type SourceControlProviderAuthStatus = typeof SourceControlProviderAuthStatus.Type;
 
+export const SourceControlProviderAuthSource = Schema.Literals(["cli", "saved", "env"]);
+export type SourceControlProviderAuthSource = typeof SourceControlProviderAuthSource.Type;
+
+export const BitbucketCredentialAuthType = Schema.Literals(["api-token", "access-token"]);
+export type BitbucketCredentialAuthType = typeof BitbucketCredentialAuthType.Type;
+
+export const AzureDevOpsAuthMode = Schema.Literals(["entra", "pat"]);
+export type AzureDevOpsAuthMode = typeof AzureDevOpsAuthMode.Type;
+
+export const SourceControlProviderAccount = Schema.Struct({
+  host: TrimmedNonEmptyString,
+  account: Schema.Option(TrimmedNonEmptyString),
+  status: SourceControlProviderAuthStatus,
+  active: Schema.optional(Schema.Boolean),
+  preferredProtocol: Schema.optional(SourceControlCloneProtocol),
+  source: Schema.optional(SourceControlProviderAuthSource),
+  authType: Schema.optional(BitbucketCredentialAuthType),
+  organization: Schema.optional(TrimmedNonEmptyString),
+  azureAuthMode: Schema.optional(AzureDevOpsAuthMode),
+  detail: Schema.Option(TrimmedNonEmptyString),
+});
+export type SourceControlProviderAccount = typeof SourceControlProviderAccount.Type;
+
 export const SourceControlProviderAuth = Schema.Struct({
   status: SourceControlProviderAuthStatus,
   account: Schema.Option(TrimmedNonEmptyString),
   host: Schema.Option(TrimmedNonEmptyString),
   detail: Schema.Option(TrimmedNonEmptyString),
   preferredProtocol: Schema.optional(SourceControlCloneProtocol),
+  accounts: Schema.optional(Schema.Array(SourceControlProviderAccount)),
 });
 export type SourceControlProviderAuth = typeof SourceControlProviderAuth.Type;
 
@@ -158,6 +191,7 @@ export const SourceControlToolUpdateTarget = Schema.Literals([
   "git",
   "gitlab-cli",
   "azure-cli",
+  "jj",
 ]);
 export type SourceControlToolUpdateTarget = typeof SourceControlToolUpdateTarget.Type;
 
@@ -177,15 +211,106 @@ export const SOURCE_CONTROL_TOOL_PREFLIGHT_MESSAGE = "Checking availability befo
 
 export const GitHubAuthState = Schema.Struct({
   status: Schema.Literals(["idle", "running", "succeeded", "failed", "cancelled"]),
+  host: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   verificationUrl: Schema.NullOr(Schema.String),
   userCode: Schema.NullOr(Schema.String),
   message: Schema.NullOr(Schema.String),
 });
 export type GitHubAuthState = typeof GitHubAuthState.Type;
 
+export const StartGitHubAuthInput = Schema.Struct({
+  host: Schema.optional(TrimmedNonEmptyString),
+});
+export type StartGitHubAuthInput = typeof StartGitHubAuthInput.Type;
+
+export const CancelGitHubAuthInput = Schema.Struct({
+  host: Schema.optional(TrimmedNonEmptyString),
+});
+export type CancelGitHubAuthInput = typeof CancelGitHubAuthInput.Type;
+
+export const GitHubAccountSwitchInput = Schema.Struct({
+  host: TrimmedNonEmptyString,
+  account: TrimmedNonEmptyString,
+});
+export type GitHubAccountSwitchInput = typeof GitHubAccountSwitchInput.Type;
+
+export const AzureDevOpsAuthState = Schema.Struct({
+  status: Schema.Literals(["idle", "running", "succeeded", "failed", "cancelled"]),
+  verificationUrl: Schema.NullOr(Schema.String),
+  userCode: Schema.NullOr(Schema.String),
+  message: Schema.NullOr(Schema.String),
+});
+export type AzureDevOpsAuthState = typeof AzureDevOpsAuthState.Type;
+
+export const AzureDevOpsPatSignInInput = Schema.Struct({
+  organization: TrimmedNonEmptyString,
+  token: TrimmedNonEmptyString,
+});
+export type AzureDevOpsPatSignInInput = typeof AzureDevOpsPatSignInInput.Type;
+
+export const AzureDevOpsSignOutInput = Schema.Union([
+  Schema.Struct({
+    mode: Schema.Literal("entra"),
+    account: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    mode: Schema.Literal("pat"),
+    organization: TrimmedNonEmptyString,
+  }),
+]);
+export type AzureDevOpsSignOutInput = typeof AzureDevOpsSignOutInput.Type;
+
+export const SourceControlTokenAuthProvider = Schema.Literals(["github", "gitlab", "gitea"]);
+export type SourceControlTokenAuthProvider = typeof SourceControlTokenAuthProvider.Type;
+
+export const SourceControlHostAuthProvider = Schema.Literals([
+  "github",
+  "gitlab",
+  "gitea",
+  "azure-devops",
+]);
+export type SourceControlHostAuthProvider = typeof SourceControlHostAuthProvider.Type;
+
+export const SourceControlTokenSignInInput = Schema.Struct({
+  provider: SourceControlTokenAuthProvider,
+  host: Schema.optional(TrimmedNonEmptyString),
+  token: TrimmedNonEmptyString,
+});
+export type SourceControlTokenSignInInput = typeof SourceControlTokenSignInInput.Type;
+
+export const SourceControlHostSignOutInput = Schema.Struct({
+  provider: SourceControlTokenAuthProvider,
+  host: TrimmedNonEmptyString,
+  account: Schema.optional(TrimmedNonEmptyString),
+});
+export type SourceControlHostSignOutInput = typeof SourceControlHostSignOutInput.Type;
+
+export const SourceControlHostAuthResult = Schema.Struct({
+  provider: SourceControlHostAuthProvider,
+  host: TrimmedNonEmptyString,
+  account: Schema.NullOr(TrimmedNonEmptyString),
+  message: TrimmedNonEmptyString,
+});
+export type SourceControlHostAuthResult = typeof SourceControlHostAuthResult.Type;
+
+export const BitbucketCredentialsSaveInput = Schema.Union([
+  Schema.Struct({
+    authType: Schema.Literal("api-token"),
+    email: TrimmedNonEmptyString,
+    apiToken: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    authType: Schema.Literal("access-token"),
+    accessToken: TrimmedNonEmptyString,
+    repository: Schema.optional(TrimmedNonEmptyString),
+  }),
+]);
+export type BitbucketCredentialsSaveInput = typeof BitbucketCredentialsSaveInput.Type;
+
 export const SourceControlSetupState = Schema.Struct({
   tools: Schema.Array(SourceControlToolMaintenanceState),
   githubAuth: GitHubAuthState,
+  azureAuth: Schema.optionalKey(AzureDevOpsAuthState),
 });
 export type SourceControlSetupState = typeof SourceControlSetupState.Type;
 
@@ -228,10 +353,21 @@ const SourceControlDiscoverySharedFields = {
   versionAdvisory: Schema.optionalKey(SourceControlToolVersionAdvisory),
 } as const;
 
+export const GitDiscoveryDetails = Schema.Struct({
+  userName: Schema.NullOr(TrimmedNonEmptyString),
+  userEmail: Schema.NullOr(TrimmedNonEmptyString),
+  commitSigning: Schema.Boolean,
+  signingFormat: Schema.NullOr(TrimmedNonEmptyString),
+  signingKeyConfigured: Schema.Boolean,
+  resolvedBinaryPath: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type GitDiscoveryDetails = typeof GitDiscoveryDetails.Type;
+
 export const VcsDiscoveryItem = Schema.Struct({
   kind: VcsDriverKind,
   implemented: Schema.Boolean,
   ...SourceControlDiscoverySharedFields,
+  gitDetails: Schema.optionalKey(GitDiscoveryDetails),
 });
 export type VcsDiscoveryItem = typeof VcsDiscoveryItem.Type;
 

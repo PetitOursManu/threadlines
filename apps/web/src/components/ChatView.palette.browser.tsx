@@ -250,6 +250,7 @@ describe("ChatView (full app): command palette and search", () => {
       await vi.waitFor(() => expect(getOfferedCommands().has("thread.rename")).toBe(true));
       expect([...getOfferedCommands().keys()].toSorted()).toEqual([
         "app.reportProblem",
+        "app.starOnGitHub",
         "app.whatsNew",
         "chat.find",
         "chat.new",
@@ -303,15 +304,22 @@ describe("ChatView (full app): command palette and search", () => {
       await page.getByTestId("command-palette").getByText("Go to Home", { exact: true }).click();
       await waitForURL(mounted.router, (path) => path === "/", "Go to Home should open Home.");
       await openCommandPaletteFromTrigger();
-      // Nothing of the thread's is offered once it is off screen.
-      await vi.waitFor(() => expect(getOfferedCommands().has("terminal.toggle")).toBe(false));
+      // Home hosts a draft composer for the default project, so it offers the
+      // draft's commands, but nothing that belongs to the thread just left.
+      await vi.waitFor(() => expect(getOfferedCommands().has("thread.delete")).toBe(false));
       expect([...getOfferedCommands().keys()].toSorted()).toEqual([
         "app.reportProblem",
+        "app.starOnGitHub",
         "app.whatsNew",
         "chat.newGeneral",
         "chat.newIn",
         "chat.newLocal",
+        "composer.planMode",
+        "composer.stash",
         "computer.connect",
+        "diff.toggle",
+        "files.browse",
+        "modelPicker.toggle",
         "navigate.back",
         "navigate.communityAgents",
         "navigate.fleet",
@@ -323,10 +331,19 @@ describe("ChatView (full app): command palette and search", () => {
         "navigate.usage",
         "project.add",
         "project.new",
+        "room.addAgent",
         "sidebar.toggle",
+        "terminal.clear",
+        "terminal.close",
+        "terminal.find",
+        "terminal.new",
+        "terminal.restart",
+        "terminal.split",
+        "terminal.toggle",
         "theme.change",
         "theme.editColors",
         "theme.useDefault",
+        "thread.goal.edit",
         "thread.next",
         "thread.previous",
       ]);

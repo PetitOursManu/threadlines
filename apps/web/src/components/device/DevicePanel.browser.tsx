@@ -1,9 +1,12 @@
 import "../../index.css";
 
+import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   type DeviceChannelEvent,
   type DeviceChannelOpen,
   type DeviceDetail,
+  type DeviceLogsInput,
+  type DeviceLogsResult,
   type DeviceServiceState,
   type DeviceSession,
   type EnvironmentApi,
@@ -19,7 +22,12 @@ import {
   __setEnvironmentApiOverrideForTests,
 } from "../../environmentApi";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../../composerDraftStore";
+import { clearAttachmentBlobsForTest } from "../../lib/attachmentBlobStore";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
+import { publishComposerImageSupport } from "../chat/composerImageSupport";
+import { useKeptDeviceRecordings } from "./deviceRecordingHandoff";
+import { useDeviceVisualDiffStore } from "./deviceVisualDiffStore";
 import { DeviceFloatingWindow } from "./DeviceFloatingWindow";
 import { DevicePanel } from "./DevicePanel";
 import {
@@ -35,6 +43,7 @@ import { readThreadDeviceViews } from "./deviceViewStore";
 const ENVIRONMENT_ID = EnvironmentId.make("environment-devices");
 const THREAD_ID = ThreadId.make("thread-devices");
 const THREAD_KEY = `${ENVIRONMENT_ID}:${THREAD_ID}`;
+const THREAD_REF = scopeThreadRef(ENVIRONMENT_ID, THREAD_ID);
 
 const IPHONE = {
   id: "SIM-1",
@@ -106,6 +115,17 @@ const DETAIL: DeviceDetail = {
   readAt: "2026-11-20T00:00:00.000Z",
 };
 
+const LOG_LINES: DeviceLogsResult["entries"] = [
+  { timestamp: "2026-12-09 10:00:00.100", level: "info", process: "Shop", message: "Loaded cart" },
+  {
+    timestamp: "2026-12-09 10:00:01.200",
+    level: "error",
+    process: "Shop",
+    tag: "Checkout",
+    message: "Payment sheet failed to present",
+  },
+];
+
 interface FakeChannel {
   readonly input: DeviceChannelOpen;
   readonly emit: (event: DeviceChannelEvent) => void;
@@ -127,6 +147,15 @@ function fakeComputer(initial: DeviceServiceState) {
     shutdown: vi.fn(async () => undefined),
     detail: vi.fn(async () => DETAIL),
     action: vi.fn(async () => DETAIL),
+    logs: vi.fn(async (input: DeviceLogsInput): Promise<DeviceLogsResult> => ({
+      deviceId: input.deviceId,
+      platform: "ios",
+      foregroundApp: { id: "com.example.shop", name: "Shop" },
+      entries: LOG_LINES.filter((entry) => input.level !== "error" || entry.level === "error"),
+      truncated: false,
+      source: "simctl",
+      readAt: "2026-12-09T10:00:02.000Z",
+    })),
     subscribeState: (next: (value: DeviceServiceState) => void) => {
       listener = next;
       next(state);
@@ -213,6 +242,103 @@ const helperSends = (send: ReturnType<typeof vi.fn>) =>
     ];
   });
 
+/** What the Device tab sent on an Android serve-emu socket, decoded as JSON objects. */
+const androidSends = (send: ReturnType<typeof vi.fn>, from = 0) =>
+  send.mock.calls.slice(from).flatMap(([input]) => {
+    const { binary, data } = input as { binary?: boolean; data: string };
+    if (binary) return [];
+    return [JSON.parse(data) as Record<string, unknown>];
+  });
+
+const answered = new WeakSet<FakeChannel>();
+
+/** Answers the next unanswered request to a hub path with a body, as the hub would. */
+async function answerHttp(
+  computer: ReturnType<typeof fakeComputer>,
+  path: string,
+  contentType: string,
+  body: Uint8Array,
+) {
+  let channel: FakeChannel | undefined;
+  await vi.waitFor(() => {
+    channel = computer.channels.find(
+      (entry) => entry.input.path === path && !entry.stopped && !answered.has(entry),
+    );
+    expect(channel).toBeDefined();
+  });
+  answered.add(channel!);
+  channel!.emit({ _tag: "opened", status: 200, contentType });
+  channel!.emit({ _tag: "data", data: base64(body) });
+  channel!.emit({ _tag: "end" });
+}
+
+async function pngBytes(width = 100, height = 200): Promise<Uint8Array> {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d")!;
+  context.fillStyle = "#22c55e";
+  context.fillRect(0, 0, width, height);
+  const blob = await new Promise<Blob>((resolve) =>
+    canvas.toBlob((value) => resolve(value!), "image/png"),
+  );
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+const answerScreenshot = async (computer: ReturnType<typeof fakeComputer>) =>
+  answerHttp(computer, "/vendor/serve-sim/api/screenshot", "image/png", await pngBytes());
+
+/** serve-sim's accessibility tree: one labeled button on a 100×200 screen. */
+const IOS_AX_TREE = [
+  {
+    frame: { x: 0, y: 0, width: 100, height: 200 },
+    type: "Application",
+    children: [
+      {
+        frame: { x: 10, y: 40, width: 80, height: 40 },
+        type: "Button",
+        AXLabel: "Checkout",
+        AXUniqueId: "checkout-button",
+      },
+    ],
+  },
+];
+const answerAxTree = (computer: ReturnType<typeof fakeComputer>, deviceId = IPHONE.id) =>
+  answerHttp(
+    computer,
+    `/vendor/serve-sim/helper/${deviceId}/ax`,
+    "application/json",
+    new TextEncoder().encode(JSON.stringify(IOS_AX_TREE)),
+  );
+
+const primed = new WeakSet<FakeChannel>();
+
+/** Brings a fresh iPhone stream to its first frame, so the capture controls turn on. */
+async function streamIphone(computer: ReturnType<typeof fakeComputer>, deviceId = IPHONE.id) {
+  const fresh = (path: string) =>
+    computer.channels.find(
+      (channel) => channel.input.path === path && !channel.stopped && !primed.has(channel),
+    );
+  let prime: FakeChannel | undefined;
+  await vi.waitFor(() => {
+    prime = fresh(`/vendor/serve-sim/helper/${deviceId}/stream.mjpeg`);
+    expect(prime).toBeDefined();
+  });
+  primed.add(prime!);
+  prime!.emit({ _tag: "opened", status: 200, contentType: "multipart/x-mixed-replace" });
+  prime!.emit({ _tag: "data", data: base64(new Uint8Array([45, 45])) });
+  let video: FakeChannel | undefined;
+  await vi.waitFor(() => {
+    video = fresh(`/vendor/serve-sim/helper/${deviceId}/stream.avcc`);
+    expect(video).toBeDefined();
+  });
+  primed.add(video!);
+  video!.emit({ _tag: "opened", status: 200, contentType: "application/octet-stream" });
+  video!.emit({ _tag: "data", data: base64(await seedEnvelope()) });
+}
+
+const composerDraft = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+
 function Host(props: { visible: boolean; onOpenInPanel?: (deviceId: string) => void }) {
   return (
     <div style={{ display: "flex", gap: 0 }}>
@@ -266,6 +392,12 @@ describe("DevicePanel", () => {
     __resetEnvironmentApiOverridesForTests();
     resetDeviceStateForTests();
     writePrimaryEnvironmentDescriptor(null);
+    useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+    useKeptDeviceRecordings.setState({}, true);
+    useDeviceVisualDiffStore.setState({ pinnedByKey: {} });
+    publishComposerImageSupport(THREAD_KEY, true);
+    localStorage.removeItem(COMPOSER_DRAFT_STORAGE_KEY);
+    await clearAttachmentBlobsForTest();
     await resetTestPage();
   });
 
@@ -920,6 +1052,516 @@ describe("DevicePanel", () => {
     expect(consumePendingAgentDeviceReveal(awayKey)).toMatchObject({
       deviceId: IPHONE.id,
       kind: "session",
+    });
+  });
+
+  it("shows interactive cursors, focuses on click, translates wheel scroll to touch, and forwards Cmd+A on Android", async () => {
+    const isConfigSupported = vi
+      .spyOn(VideoDecoder, "isConfigSupported")
+      .mockResolvedValue({ supported: false });
+    try {
+      selectThreadDevice(THREAD_KEY, PIXEL.id);
+      const computer = fakeComputer(
+        deviceState({
+          devices: [PIXEL],
+          sessions: [session(PIXEL.id, "android", "user")],
+        }),
+      );
+      await render(<Host visible />);
+
+      // Trigger stills fallback with a minimal SPS packet so the Android stream enters "streaming".
+      await vi.waitFor(() => expect(computer.channel("/vendor/serve-emu/ws")).toBeDefined());
+      const firstWs = computer.channel("/vendor/serve-emu/ws")!;
+      firstWs.emit({ _tag: "opened" });
+      const spsPacket = new Uint8Array(24);
+      const view = new DataView(spsPacket.buffer);
+      view.setUint32(0, 0x53454d55);
+      view.setUint8(4, 1);
+      view.setUint8(5, 1);
+      view.setBigUint64(8, 100n);
+      spsPacket.set([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f], 16);
+      firstWs.emit({ _tag: "message", binary: true, final: true, data: base64(spsPacket) });
+
+      // Answer the stills screenshot with a real PNG and open the input-only socket.
+      await vi.waitFor(() =>
+        expect(computer.channel("/vendor/serve-emu/api/screenshot")).toBeDefined(),
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = 100;
+      canvas.height = 200;
+      const pngBlob = await new Promise<Blob>((resolve) =>
+        canvas.toBlob((value) => resolve(value!), "image/png"),
+      );
+      const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+      const shot = computer.channel("/vendor/serve-emu/api/screenshot")!;
+      shot.emit({ _tag: "opened", status: 200, contentType: "image/png" });
+      shot.emit({ _tag: "data", data: base64(pngBytes) });
+      shot.emit({ _tag: "end" });
+
+      await vi.waitFor(() => {
+        const ws = computer.channel("/vendor/serve-emu/ws");
+        expect(ws).toBeDefined();
+        expect(ws).not.toBe(firstWs);
+      });
+      const inputWs = computer.channel("/vendor/serve-emu/ws")!;
+      inputWs.emit({ _tag: "opened" });
+      await expect.element(page.getByText("Connecting to the screen…")).not.toBeInTheDocument();
+
+      const screen = page.getByTestId("device-screen");
+      const layer = page.getByTestId("device-touch-layer");
+      await expect.element(layer).toHaveClass(/cursor-pointer/);
+
+      // Clicking focuses the device screen and sends a touch begin/end pair.
+      await layer.click({ position: { x: 40, y: 80 } });
+      await expect.element(screen).toHaveAttribute("data-focused", "");
+
+      // Continuous wheel ticks keep one drag alive past 120ms until 120ms after the last tick.
+      const sentBeforeWheel = computer.device.channel.send.mock.calls.length;
+      const layerEl = layer.element();
+      const rect = layerEl.getBoundingClientRect();
+      const sendWheelTick = (deltaY: number) =>
+        layerEl.dispatchEvent(
+          new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            deltaY,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          }),
+        );
+      sendWheelTick(40);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      sendWheelTick(40);
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      // 150ms after the first tick (70ms after the second): no premature `up` has been sent.
+      const midScroll = androidSends(computer.device.channel.send, sentBeforeWheel);
+      expect(midScroll.filter((msg) => msg.action === "up")).toEqual([]);
+      expect(midScroll[0]).toMatchObject({ type: "touch", action: "down" });
+      expect(midScroll.filter((msg) => msg.action === "move")).toHaveLength(2);
+      await vi.waitFor(() => {
+        const wheelSends = androidSends(computer.device.channel.send, sentBeforeWheel);
+        expect(wheelSends.at(-1)).toMatchObject({ type: "touch", action: "up" });
+        expect(wheelSends.filter((msg) => msg.action === "up")).toHaveLength(1);
+        expect(wheelSends[1]!.y as number).toBeLessThan(wheelSends[0]!.y as number);
+      });
+
+      // Cmd+A forwards Android Ctrl+A (select all) to the focused device instead of selecting app text.
+      const sentBeforeChord = computer.device.channel.send.mock.calls.length;
+      const cmdA = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "a",
+        code: "KeyA",
+        metaKey: true,
+      });
+      screen.element().dispatchEvent(cmdA);
+      expect(cmdA.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(androidSends(computer.device.channel.send, sentBeforeChord)).toEqual([
+          { type: "key", keycode: 29, metaState: 0x1000 },
+        ]);
+      });
+
+      // Unrelated Ctrl shortcuts (e.g. Ctrl+1) are not swallowed by the Android screen.
+      const sentBeforeCtrl1 = computer.device.channel.send.mock.calls.length;
+      const ctrl1 = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "1",
+        code: "Digit1",
+        ctrlKey: true,
+      });
+      screen.element().dispatchEvent(ctrl1);
+      expect(ctrl1.defaultPrevented).toBe(false);
+      expect(androidSends(computer.device.channel.send, sentBeforeCtrl1)).toEqual([]);
+
+      // With accessibility frames on, hovering an EditText switches the cursor to text.
+      await page.getByRole("button", { name: "Show accessibility frames" }).click();
+      await vi.waitFor(() =>
+        expect(computer.channel("/vendor/serve-emu/api/accessibility")).toBeDefined(),
+      );
+      const ax = computer.channel("/vendor/serve-emu/api/accessibility")!;
+      const axPayload = JSON.stringify({
+        nodes: [
+          { id: 0, bounds: { left: 0, top: 0, right: 100, bottom: 200 } },
+          {
+            id: 1,
+            text: "Email",
+            className: "android.widget.EditText",
+            clickable: true,
+            bounds: { left: 10, top: 40, right: 90, bottom: 80 },
+          },
+        ],
+      });
+      ax.emit({ _tag: "opened", status: 200, contentType: "application/json" });
+      ax.emit({ _tag: "data", data: base64(new TextEncoder().encode(axPayload)) });
+      ax.emit({ _tag: "end" });
+
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-testid=device-ax-overlay] > div")).toHaveLength(1),
+      );
+      layerEl.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 1,
+          clientX: rect.left + rect.width * 0.5,
+          clientY: rect.top + rect.height * 0.3,
+        }),
+      );
+      await expect.element(layer).toHaveClass(/cursor-text/);
+    } finally {
+      isConfigSupported.mockRestore();
+    }
+  });
+
+  describe("sending the device to the chat", () => {
+    beforeEach(() => {
+      writePrimaryEnvironmentDescriptor({
+        environmentId: ENVIRONMENT_ID,
+        label: "This computer",
+        capabilities: { devices: true, deviceLogs: true },
+      } as never);
+    });
+
+    it("attaches a screenshot from the camera and keeps Save screenshot in the menu", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+      await streamIphone(computer);
+
+      const camera = page.getByRole("button", { name: "Attach screenshot to chat" });
+      await expect.element(camera).toBeEnabled();
+      await camera.click();
+      await answerScreenshot(computer);
+      await vi.waitFor(() => {
+        const attachments = composerDraft()?.attachments ?? [];
+        expect(attachments).toHaveLength(1);
+        expect(attachments[0]).toMatchObject({ type: "image", mimeType: "image/png" });
+        expect(attachments[0]!.name).toMatch(/^iphone-17-pro-\d{6}\.png$/);
+      });
+      await expect.element(page.getByTestId("device-screenshot-confirmed")).toBeVisible();
+
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await expect.element(page.getByRole("menuitem", { name: "Save screenshot" })).toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Attach screen hierarchy" }))
+        .toBeVisible();
+    });
+
+    it("marks up a frozen frame, keeps it open when the chat declines, and attaches it with the note", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+      await streamIphone(computer);
+
+      await page.getByRole("button", { name: "Mark up screenshot" }).click();
+      await answerScreenshot(computer);
+      await answerAxTree(computer);
+      const markup = page.getByTestId("device-markup");
+      await expect.element(markup).toBeVisible();
+
+      const drawingArea = page.getByTestId("device-markup-canvas");
+      await expect.element(drawingArea).toBeVisible();
+      await userEvent.dragAndDrop(drawingArea, drawingArea, {
+        sourcePosition: { x: 10, y: 10 },
+        targetPosition: { x: 40, y: 30 },
+      });
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-testid=device-markup-canvas] path")).toHaveLength(
+          1,
+        ),
+      );
+      await page.getByRole("textbox", { name: "Note for the agent" }).fill("Button is clipped");
+
+      // A model without images declines; the strokes and note stay for another try.
+      publishComposerImageSupport(THREAD_KEY, false);
+      await markup.getByRole("button", { name: "Attach to chat" }).click();
+      await expect.element(markup.getByRole("button", { name: "Attach to chat" })).toBeEnabled();
+      expect(composerDraft()?.drawingContexts ?? []).toEqual([]);
+      await expect.element(markup).toBeVisible();
+      await expect
+        .element(page.getByRole("textbox", { name: "Note for the agent" }))
+        .toHaveValue("Button is clipped");
+
+      publishComposerImageSupport(THREAD_KEY, true);
+      await markup.getByRole("button", { name: "Attach to chat" }).click();
+      await expect.element(page.getByTestId("device-markup")).not.toBeInTheDocument();
+      await vi.waitFor(() => {
+        const drawings = composerDraft()?.drawingContexts ?? [];
+        expect(drawings).toHaveLength(1);
+        expect(drawings[0]).toMatchObject({
+          note: "Button is clipped",
+          url: "device://ios/SIM-1",
+        });
+        expect(drawings[0]!.imageDataUrl).toMatch(/^data:image\/png;base64,/);
+      });
+    });
+
+    it("locks an inspected element in a card and attaches it with a note", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+      await streamIphone(computer);
+
+      await page.getByRole("button", { name: "Show accessibility frames" }).click();
+      await answerAxTree(computer);
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-testid=device-ax-overlay] > div")).toHaveLength(1),
+      );
+      await page.getByRole("button", { name: "Inspect: taps show labels" }).click();
+      const layer = page.getByTestId("device-touch-layer");
+      const box = layer.element().getBoundingClientRect();
+      await layer.click({ position: { x: box.width * 0.5, y: box.height * 0.3 } });
+
+      const card = page.getByRole("dialog", { name: "Inspected element" });
+      await expect.element(card.getByText("Checkout", { exact: true })).toBeVisible();
+      await expect.element(card.getByText("checkout-button")).toBeVisible();
+      await card.getByRole("textbox", { name: "Note about this element" }).fill("Wrong color");
+      await card.getByRole("button", { name: "Attach to chat" }).click();
+      await expect.element(card.getByRole("button", { name: "Attached" })).toBeVisible();
+      expect(composerDraft()?.pickedElementContexts).toEqual([
+        expect.objectContaining({
+          name: "Checkout",
+          role: "Button",
+          note: "Wrong color",
+          url: "device://ios/SIM-1",
+          testId: "checkout-button",
+        }),
+      ]);
+
+      // Escape lets go of the element.
+      await card.getByRole("textbox", { name: "Note about this element" }).click();
+      await userEvent.keyboard("{Escape}");
+      await expect.element(page.getByTestId("device-ax-inspect")).not.toBeInTheDocument();
+    });
+
+    it("attaches the screen hierarchy from the menu as a text file", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+      await streamIphone(computer);
+
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Attach screen hierarchy" }).click();
+      await answerAxTree(computer);
+      await vi.waitFor(() => {
+        const attachments = composerDraft()?.attachments ?? [];
+        expect(attachments).toHaveLength(1);
+        expect(attachments[0]).toMatchObject({ type: "file", mimeType: "text/plain" });
+        expect(attachments[0]!.name).toMatch(/^iphone-17-pro-ui-tree-\d{6}\.txt$/);
+      });
+      const text = await (composerDraft()!.attachments[0] as { file: File }).file.text();
+      expect(text).toContain("Checkout");
+      await expect.element(page.getByTestId("device-menu-confirmed")).toBeVisible();
+    });
+
+    it("opens the logs drawer, filters it, and attaches the lines", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+
+      await page.getByRole("button", { name: "Device logs" }).click();
+      const logs = page.getByTestId("device-logs");
+      await expect.element(logs.getByText("Payment sheet failed to present")).toBeVisible();
+      expect(computer.device.logs).toHaveBeenLastCalledWith({
+        deviceId: IPHONE.id,
+        foregroundOnly: true,
+      });
+
+      await logs.getByRole("button", { name: "Errors" }).click();
+      await vi.waitFor(() =>
+        expect(computer.device.logs).toHaveBeenLastCalledWith({
+          deviceId: IPHONE.id,
+          level: "error",
+          foregroundOnly: true,
+        }),
+      );
+      await expect.element(logs.getByText("Loaded cart")).not.toBeInTheDocument();
+
+      await logs.getByRole("button", { name: "Attach all" }).click();
+      await vi.waitFor(() => {
+        const attachments = composerDraft()?.attachments ?? [];
+        expect(attachments).toHaveLength(1);
+        expect(attachments[0]!.name).toMatch(/^iphone-17-pro-logs-\d{6}\.txt$/);
+      });
+      const text = await (composerDraft()!.attachments[0] as { file: File }).file.text();
+      expect(text).toContain("Payment sheet failed to present");
+      expect(text).not.toContain("Loaded cart");
+
+      // Logs and Tools share the side of the screen.
+      await page.getByRole("button", { name: "Tools" }).click();
+      await expect.element(page.getByTestId("device-logs")).not.toBeInTheDocument();
+      await expect.element(page.getByTestId("device-tools")).toBeVisible();
+    });
+
+    it("says quietly when the computer cannot read logs", async () => {
+      writePrimaryEnvironmentDescriptor({
+        environmentId: ENVIRONMENT_ID,
+        label: "This computer",
+        capabilities: { devices: true },
+      } as never);
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+
+      await page.getByRole("button", { name: "Device logs" }).click();
+      await expect
+        .element(page.getByText("Reading device logs needs a newer Threadlines on this computer."))
+        .toBeVisible();
+      expect(computer.device.logs).not.toHaveBeenCalled();
+    });
+
+    it("pins a before capture, compares it with the screen now, and attaches the pair", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+      await streamIphone(computer);
+
+      await page.getByRole("button", { name: "More", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Pin before capture" }).click();
+      await answerScreenshot(computer);
+      await expect.element(page.getByTestId("browser-visual-diff-bar")).toBeVisible();
+
+      await page.getByTestId("browser-visual-diff-compare").click();
+      await answerScreenshot(computer);
+      await expect.element(page.getByTestId("browser-visual-diff-overlay")).toBeVisible();
+      await page.getByTestId("browser-visual-diff-overlay-attach").click();
+      await vi.waitFor(() => {
+        const attachments = composerDraft()?.attachments ?? [];
+        expect(attachments.map((entry) => entry.name)).toEqual([
+          expect.stringMatching(/^before-iphone-17-pro-\d{6}\.png$/),
+          expect.stringMatching(/^after-iphone-17-pro-\d{6}\.png$/),
+        ]);
+      });
+      await expect.element(page.getByTestId("browser-visual-diff-overlay")).not.toBeInTheDocument();
+      // The Before stays pinned for the next change.
+      await expect.element(page.getByTestId("browser-visual-diff-bar")).toBeVisible();
+    });
+
+    it("sends the screen, an inspected element, the hierarchy, and logs from the floating window", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible onOpenInPanel={() => {}} />);
+      await page.getByRole("button", { name: "Float over the chat" }).click();
+      const float = page.getByTestId("device-float");
+      await expect.element(float).toBeVisible();
+      await streamIphone(computer);
+
+      await float.getByRole("button", { name: "Attach screenshot to chat" }).click();
+      await answerScreenshot(computer);
+      await vi.waitFor(() => expect(composerDraft()?.attachments ?? []).toHaveLength(1));
+      await expect
+        .element(float.getByRole("button", { name: "Screenshot attached" }))
+        .toBeVisible();
+
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await page.getByRole("menuitem", { name: "Attach screen hierarchy" }).click();
+      await answerAxTree(computer);
+      await vi.waitFor(() =>
+        expect((composerDraft()?.attachments ?? []).map((entry) => entry.name)).toContainEqual(
+          expect.stringMatching(/-ui-tree-\d{6}\.txt$/),
+        ),
+      );
+
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await page.getByRole("menuitem", { name: "Attach recent logs" }).click();
+      await vi.waitFor(() =>
+        expect((composerDraft()?.attachments ?? []).map((entry) => entry.name)).toContainEqual(
+          expect.stringMatching(/-logs-\d{6}\.txt$/),
+        ),
+      );
+      expect(computer.device.logs).toHaveBeenCalledWith({
+        deviceId: IPHONE.id,
+        foregroundOnly: true,
+      });
+
+      // Inspect turns the frames on in the float; a tap opens the card there.
+      await float.getByRole("button", { name: "Inspect elements" }).click();
+      await answerAxTree(computer);
+      await vi.waitFor(() =>
+        expect(
+          document.querySelectorAll(
+            "[data-testid=device-float] [data-testid=device-ax-overlay] > div",
+          ),
+        ).toHaveLength(1),
+      );
+      const layer = float.getByTestId("device-touch-layer");
+      const box = layer.element().getBoundingClientRect();
+      await layer.click({ position: { x: box.width * 0.5, y: box.height * 0.3 } });
+      await float
+        .getByRole("dialog", { name: "Inspected element" })
+        .getByRole("button", { name: "Attach to chat" })
+        .click();
+      expect(composerDraft()?.pickedElementContexts).toHaveLength(1);
+      await float.getByRole("button", { name: "Stop inspecting" }).click();
+
+      // Markup opens inside the float itself.
+      await float.getByRole("button", { name: "Mark up screenshot" }).click();
+      await answerScreenshot(computer);
+      await answerAxTree(computer);
+      await expect.element(float.getByTestId("device-markup")).toBeVisible();
+      await float.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(float.getByTestId("device-markup")).not.toBeInTheDocument();
+
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await expect.element(page.getByRole("menuitem", { name: "Save screenshot" })).toBeVisible();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Pin before capture" }))
+        .toBeVisible();
+      await page.getByRole("menuitem", { name: "View logs" }).click();
+      await expect.element(float.getByTestId("device-logs")).toBeVisible();
+      await float.getByRole("button", { name: "Close logs" }).click();
+      await expect.element(float.getByTestId("device-logs")).not.toBeInTheDocument();
+    });
+
+    it("clears stale log lines and disables Attach all when a filter change fails", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible />);
+
+      await page.getByRole("button", { name: "Device logs" }).click();
+      const logs = page.getByTestId("device-logs");
+      await expect.element(logs.getByText("Payment sheet failed to present")).toBeVisible();
+      await expect.element(logs.getByRole("button", { name: "Attach all" })).toBeEnabled();
+
+      // Next filter read fails: stale entries must disappear and Attach all must disable.
+      computer.device.logs.mockRejectedValueOnce(new Error("logcat disconnected"));
+      await logs.getByRole("button", { name: "Errors" }).click();
+      await expect.element(logs.getByRole("alert")).toHaveTextContent("logcat disconnected");
+      await expect
+        .element(logs.getByText("Payment sheet failed to present"))
+        .not.toBeInTheDocument();
+      await expect.element(logs.getByRole("button", { name: "Attach all" })).toBeDisabled();
+    });
+
+    it("attaches the exact reviewed After capture from the floating window without re-capturing", async () => {
+      const computer = twoOpenDevices();
+      await render(<Host visible onOpenInPanel={() => {}} />);
+      await page.getByRole("button", { name: "Float over the chat" }).click();
+      const float = page.getByTestId("device-float");
+      await expect.element(float).toBeVisible();
+      await streamIphone(computer);
+
+      // Pin Before capture (shot #1)
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await page.getByRole("menuitem", { name: "Pin before capture" }).click();
+      await answerScreenshot(computer);
+      const screenshotCalls = () =>
+        computer.channels.filter((ch) => ch.input.path.includes("/screenshot"));
+      await vi.waitFor(() => {
+        expect(screenshotCalls()).toHaveLength(1);
+      });
+
+      // Compare before/after (shot #2, saved in comparison state)
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await page.getByRole("menuitem", { name: "Compare before/after" }).click();
+      await answerScreenshot(computer);
+      await vi.waitFor(() => {
+        expect(screenshotCalls()).toHaveLength(2);
+      });
+
+      // Attach before/after pair must reuse shot #2 rather than opening a 3rd screenshot capture.
+      await float.getByRole("button", { name: "More device actions" }).click();
+      await page.getByRole("menuitem", { name: "Attach before/after pair" }).click();
+      await vi.waitFor(() => {
+        const attachments = composerDraft()?.attachments ?? [];
+        expect(attachments.map((entry) => entry.name)).toEqual([
+          expect.stringMatching(/^before-iphone-17-pro-\d{6}\.png$/),
+          expect.stringMatching(/^after-iphone-17-pro-\d{6}\.png$/),
+        ]);
+      });
+      expect(screenshotCalls()).toHaveLength(2);
     });
   });
 });

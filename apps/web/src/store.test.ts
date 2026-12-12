@@ -3941,4 +3941,370 @@ describe("selectRunningSidebarThreadsAcrossEnvironments", () => {
     expect(ownedShell).not.toBe(waitPausedShell);
     expect(ownedShell?.goal?.participantId).toBe("participant-a");
   });
+
+  it("keeps starting session provider null instead of falling back to codex before a runtime binds", () => {
+    const thread = makeThread({
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      },
+      session: null,
+    });
+    const baseState = makeState(thread);
+    const startingAt = "2026-02-27T00:00:01.000Z";
+    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+
+    const fromDomainEvent = applyOrchestrationEvent(
+      baseState,
+      makeEvent("thread.session-set", {
+        threadId: thread.id,
+        session: {
+          threadId: thread.id,
+          status: "starting",
+          providerName: null,
+          providerInstanceId: claudeInstanceId,
+          providerSessionId: null,
+          providerThreadId: null,
+          runtimeMode: thread.runtimeMode,
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: startingAt,
+        },
+      }),
+      localEnvironmentId,
+    );
+
+    expect(threadsOf(fromDomainEvent)[0]?.session?.provider).toBeNull();
+    expect(threadsOf(fromDomainEvent)[0]?.session?.providerInstanceId).toBe(claudeInstanceId);
+
+    const fromShellEvent = applyShellEvent(
+      baseState,
+      {
+        kind: "thread-upserted",
+        sequence: 2,
+        thread: {
+          id: thread.id,
+          projectId: thread.projectId,
+          title: thread.title,
+          modelSelection: thread.modelSelection,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+          branch: thread.branch,
+          worktreePath: thread.worktreePath,
+          effectiveCwd: thread.effectiveCwd,
+          goal: null,
+          latestTurn: null,
+          createdAt: thread.createdAt,
+          updatedAt: startingAt,
+          archivedAt: thread.archivedAt,
+          pinnedAt: thread.pinnedAt,
+          pullRequestAutoFix: false,
+          pullRequestAutoMerge: null,
+          linkedPullRequests: [],
+          participants: [],
+          doneOverride: null,
+          lastSeenAt: null,
+          session: {
+            threadId: thread.id,
+            status: "starting",
+            providerName: null,
+            providerInstanceId: claudeInstanceId,
+            providerSessionId: null,
+            providerThreadId: null,
+            runtimeMode: thread.runtimeMode,
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: startingAt,
+          },
+          latestUserMessageAt: startingAt,
+          hasPendingApprovals: false,
+          hasPendingUserInput: false,
+          hasActionableProposedPlan: false,
+          cumulativeDiffStat: null,
+          diffStatBaselineTurnCount: 0,
+          ...NO_CHILD_THREAD_SHELL_FIELDS,
+        },
+      },
+      localEnvironmentId,
+    );
+
+    const sidebarSummary =
+      localEnvironmentStateOf(fromShellEvent).sidebarThreadSummaryById[thread.id];
+    expect(sidebarSummary?.session?.provider).toBeNull();
+    expect(sidebarSummary?.session?.providerInstanceId).toBe(claudeInstanceId);
+
+    const switchedInstanceId = ProviderInstanceId.make("antigravity");
+    const switchedShell = applyShellEvent(
+      fromShellEvent,
+      {
+        kind: "thread-upserted",
+        sequence: 3,
+        thread: {
+          id: thread.id,
+          projectId: thread.projectId,
+          title: thread.title,
+          modelSelection: { instanceId: switchedInstanceId, model: "gemini-4-neon" },
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+          branch: thread.branch,
+          worktreePath: thread.worktreePath,
+          effectiveCwd: thread.effectiveCwd,
+          goal: null,
+          latestTurn: null,
+          createdAt: thread.createdAt,
+          updatedAt: startingAt,
+          archivedAt: thread.archivedAt,
+          pinnedAt: thread.pinnedAt,
+          pullRequestAutoFix: false,
+          pullRequestAutoMerge: null,
+          linkedPullRequests: [],
+          participants: [],
+          doneOverride: null,
+          lastSeenAt: null,
+          session: {
+            threadId: thread.id,
+            status: "starting",
+            providerName: null,
+            providerInstanceId: switchedInstanceId,
+            providerSessionId: null,
+            providerThreadId: null,
+            runtimeMode: thread.runtimeMode,
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: startingAt,
+          },
+          latestUserMessageAt: startingAt,
+          hasPendingApprovals: false,
+          hasPendingUserInput: false,
+          hasActionableProposedPlan: false,
+          cumulativeDiffStat: null,
+          diffStatBaselineTurnCount: 0,
+          ...NO_CHILD_THREAD_SHELL_FIELDS,
+        },
+      },
+      localEnvironmentId,
+    );
+
+    expect(
+      localEnvironmentStateOf(switchedShell).sidebarThreadSummaryById[thread.id]?.session
+        ?.providerInstanceId,
+    ).toBe(switchedInstanceId);
+  });
+
+  it("does not fabricate or leak a driver on thread.turn-start-requested for new or switched custom instances", () => {
+    const workClaudeId = ProviderInstanceId.make("claudeAgent_work");
+    const codexId = ProviderInstanceId.make("codex");
+    const newThread = makeThread({
+      modelSelection: { instanceId: workClaudeId, model: "claude-opus-5-5" },
+      session: null,
+    });
+
+    const startedNew = applyOrchestrationEvent(
+      makeState(newThread),
+      makeEvent("thread.turn-start-requested", {
+        threadId: newThread.id,
+        messageId: MessageId.make("message-1"),
+        modelSelection: { instanceId: workClaudeId, model: "claude-opus-5-5" },
+        runtimeMode: newThread.runtimeMode,
+        interactionMode: newThread.interactionMode,
+        createdAt: "2026-02-27T00:00:01.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(startedNew)[0]?.session?.provider).toBeNull();
+    expect(threadsOf(startedNew)[0]?.session?.providerInstanceId).toBe(workClaudeId);
+
+    const boundCodexThread = makeThread({
+      modelSelection: { instanceId: codexId, model: DEFAULT_MODEL },
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexId,
+        status: "ready",
+        orchestrationStatus: "ready",
+        createdAt: "2026-02-27T00:00:00.000Z",
+        updatedAt: "2026-02-27T00:00:00.000Z",
+      },
+    });
+    const handedOff = applyOrchestrationEvent(
+      makeState(boundCodexThread),
+      makeEvent("thread.turn-start-requested", {
+        threadId: boundCodexThread.id,
+        messageId: MessageId.make("message-2"),
+        modelSelection: { instanceId: workClaudeId, model: "claude-opus-5-5" },
+        runtimeMode: boundCodexThread.runtimeMode,
+        interactionMode: boundCodexThread.interactionMode,
+        createdAt: "2026-02-27T00:00:02.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(handedOff)[0]?.session?.provider).toBeNull();
+    expect(threadsOf(handedOff)[0]?.session?.providerInstanceId).toBe(workClaudeId);
+
+    const boundWorkClaudeThread = makeThread({
+      modelSelection: { instanceId: workClaudeId, model: "claude-opus-5-5" },
+      session: {
+        provider: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: workClaudeId,
+        status: "ready",
+        orchestrationStatus: "ready",
+        createdAt: "2026-02-27T00:00:00.000Z",
+        updatedAt: "2026-02-27T00:00:00.000Z",
+      },
+    });
+    const sameInstanceFollowUp = applyOrchestrationEvent(
+      makeState(boundWorkClaudeThread),
+      makeEvent("thread.turn-start-requested", {
+        threadId: boundWorkClaudeThread.id,
+        messageId: MessageId.make("message-3"),
+        modelSelection: { instanceId: workClaudeId, model: "claude-opus-5-5" },
+        runtimeMode: boundWorkClaudeThread.runtimeMode,
+        interactionMode: boundWorkClaudeThread.interactionMode,
+        createdAt: "2026-02-27T00:00:03.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(sameInstanceFollowUp)[0]?.session?.provider).toBe(
+      ProviderDriverKind.make("claudeAgent"),
+    );
+    expect(threadsOf(sameInstanceFollowUp)[0]?.session?.providerInstanceId).toBe(workClaudeId);
+  });
+
+  it("marks only running turns interrupted on turn-interrupt-requested and stopped session updates", () => {
+    const turnId = TurnId.make("turn-1");
+    const runningThread = makeThread({
+      latestTurn: {
+        turnId,
+        state: "running",
+        requestedAt: "2026-02-27T00:00:00.000Z",
+        startedAt: "2026-02-27T00:00:01.000Z",
+        completedAt: null,
+        assistantMessageId: null,
+      },
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        status: "running",
+        orchestrationStatus: "running",
+        activeTurnId: turnId,
+        createdAt: "2026-02-27T00:00:00.000Z",
+        updatedAt: "2026-02-27T00:00:01.000Z",
+      },
+    });
+
+    const interruptedByRequest = applyOrchestrationEvent(
+      makeState(runningThread),
+      makeEvent("thread.turn-interrupt-requested", {
+        threadId: runningThread.id,
+        turnId,
+        createdAt: "2026-02-27T00:00:02.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(interruptedByRequest)[0]?.latestTurn?.state).toBe("interrupted");
+
+    // A late interrupt request must not rewrite an already-completed turn.
+    const completedThread = makeThread({
+      latestTurn: {
+        turnId,
+        state: "completed",
+        requestedAt: "2026-02-27T00:00:00.000Z",
+        startedAt: "2026-02-27T00:00:01.000Z",
+        completedAt: "2026-02-27T00:00:02.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const lateInterrupt = applyOrchestrationEvent(
+      makeState(completedThread),
+      makeEvent("thread.turn-interrupt-requested", {
+        threadId: completedThread.id,
+        turnId,
+        createdAt: "2026-02-27T00:00:03.000Z",
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(lateInterrupt)[0]?.latestTurn?.state).toBe("completed");
+
+    // Stopping a running session settles latestTurn as interrupted, matching the server projector.
+    const stoppedSession = applyOrchestrationEvent(
+      makeState(runningThread),
+      makeEvent("thread.session-set", {
+        threadId: runningThread.id,
+        session: {
+          threadId: runningThread.id,
+          status: "stopped",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:00:03.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(stoppedSession)[0]?.latestTurn?.state).toBe("interrupted");
+
+    // A provider-initiated turn keeps providerInitiated through Stop until a message binds to it.
+    const checkBackTurnId = TurnId.make("turn-checkback");
+    const checkBackStarted = applyOrchestrationEvent(
+      makeState(completedThread),
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        turnStartedBy: { provider: true },
+        session: {
+          threadId: completedThread.id,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: checkBackTurnId,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:00.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(checkBackStarted)[0]?.latestTurn).toMatchObject({
+      turnId: checkBackTurnId,
+      state: "running",
+      providerInitiated: true,
+    });
+    const checkBackStopped = applyOrchestrationEvent(
+      checkBackStarted,
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        session: {
+          threadId: completedThread.id,
+          status: "interrupted",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:05.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(checkBackStopped)[0]?.latestTurn).toMatchObject({
+      turnId: checkBackTurnId,
+      state: "interrupted",
+      providerInitiated: true,
+    });
+    // Late message binding (bindStartedTurn after Stop) clears providerInitiated.
+    const lateBound = applyOrchestrationEvent(
+      checkBackStopped,
+      makeEvent("thread.session-set", {
+        threadId: completedThread.id,
+        turnStartedBy: { messageId: MessageId.make("msg-1"), turnId: checkBackTurnId },
+        session: {
+          threadId: completedThread.id,
+          status: "interrupted",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:01:06.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    expect(threadsOf(lateBound)[0]?.latestTurn?.providerInitiated).toBeUndefined();
+  });
 });

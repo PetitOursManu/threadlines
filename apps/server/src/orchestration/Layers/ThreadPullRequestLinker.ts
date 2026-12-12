@@ -7,7 +7,9 @@ import {
 import { makeDrainableWorker, type DrainableWorker } from "@threadlines/shared/DrainableWorker";
 import {
   changeRequestRepositoryName,
-  findPullRequestUrls,
+  defaultSourceControlHost,
+  findChangeRequestUrls,
+  repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -28,8 +30,21 @@ import {
 
 type MessageSentEvent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
-/** Only GitHub addresses are read out of messages; see `findPullRequestUrls`. */
-const SUPPORTED_PROVIDER = "github";
+/** GitHub, GitLab, Bitbucket Cloud, Azure DevOps, and Gitea/Forgejo change requests are read out of messages. */
+function toSupportedProvider(
+  provider: string | undefined,
+): "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea" | null {
+  return provider === "github" ||
+    provider === "gitlab" ||
+    provider === "bitbucket" ||
+    provider === "azure-devops" ||
+    provider === "gitea"
+    ? provider
+    : null;
+}
+
+const CHANGE_REQUEST_LINK_HINT_PATTERN =
+  /https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+\/(?:pull|pulls|pull-requests|pullrequest|(?:-\/)?merge_requests)\/\d+/i;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -106,8 +121,8 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
     const processMessage = Effect.fn("ThreadPullRequestLinker.processMessage")(function* (
       event: MessageSentEvent,
     ) {
-      const links = findPullRequestUrls(yield* readMessageText(event));
-      if (links.length === 0) {
+      const text = yield* readMessageText(event);
+      if (!CHANGE_REQUEST_LINK_HINT_PATTERN.test(text)) {
         return false;
       }
       const threadId = event.payload.threadId;
@@ -118,19 +133,33 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
       const project = Option.getOrNull(
         yield* projectionSnapshotQuery.getProjectShellById(thread.projectId),
       );
-      if (project?.repositoryIdentity?.provider !== SUPPORTED_PROVIDER) {
+      const provider = toSupportedProvider(project?.repositoryIdentity?.provider);
+      if (project === null || provider === null) {
         return false;
       }
       const repository = changeRequestRepositoryName(project.repositoryIdentity);
       if (repository === null) {
         return false;
       }
+      const projectHost =
+        repositoryHostOf(project.repositoryIdentity) ?? defaultSourceControlHost(provider);
+      if (projectHost === null) {
+        return false;
+      }
+      const links = findChangeRequestUrls(text, {
+        provider,
+        allowedHosts: new Set([projectHost]),
+      });
+      if (links.length === 0) {
+        return false;
+      }
 
       let unanswered = false;
 
       for (const link of links) {
-        const key = `${threadId}#${link.number}`;
+        const key = `${threadId}|${projectHost}/${repository.toLowerCase()}#${link.number}`;
         if (
+          link.host !== projectHost ||
           link.repository.toLowerCase() !== repository.toLowerCase() ||
           thread.linkedPullRequests.some((linked) => linked.number === link.number) ||
           declined.has(key)
@@ -139,7 +168,7 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
         }
         // A read that fails is no answer either way, so it is asked again later.
         const detail = yield* pullRequestService
-          .detail({ projectId: project.id, repository, number: link.number })
+          .detail({ projectId: project.id, host: projectHost, repository, number: link.number })
           .pipe(
             Effect.map(Option.some),
             Effect.catchCause((cause) =>
@@ -151,6 +180,16 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
             ),
           );
         if (Option.isNone(detail)) {
+          unanswered = true;
+          continue;
+        }
+        // When viewer lookup failed transiently, both `viewerIsAuthor` and
+        // `viewer.canReview` are false; retry instead of permanently declining.
+        if (
+          detail.value.viewer !== undefined &&
+          !detail.value.viewerIsAuthor &&
+          !detail.value.viewer.canReview
+        ) {
           unanswered = true;
           continue;
         }

@@ -39,6 +39,13 @@
  *   a screenshot in a tool's content.
  * - `mcp-permission`: asks to run a real `call_mcp_tool` call, then a
  *   command whose input also names an MCP tool.
+ * - `mcp-permission-with-git-rules`: asks for lazy `call_mcp_tool` browser and
+ *   room calls, a spoofed `git push` naming an MCP tool, and an uninspectable
+ *   shell `execute` call with no command text.
+ * - `mcp-permission-git-guard-edge-cases`: exercises multi-update transitions
+ *   (command restated as wrapper, normalized wrapper restated as partial
+ *   command without `kind`, established wrapper given string `rawInput`, and
+ *   pending `reask` updates in both directions).
  * - `mcp-lossy`: an MCP-looking call with big arguments and a field no
  *   wrapper has, after them.
  * - `mcp-then-location`: an MCP call whose later update names a file.
@@ -217,15 +224,18 @@ const program = Effect.gen(function* () {
     rawInput: { CommandLine: "node build.mjs" },
   };
 
+  const agentVersion = process.env.AGYMOCK_VERSION?.trim() || "1.5.27";
   yield* agent.handleInitialize(() =>
     Effect.succeed({
       protocolVersion: 1,
-      agentInfo: { name: "agy", title: "Antigravity", version: "1.5.23" },
+      agentInfo: { name: "agy", title: "Antigravity", version: agentVersion },
       agentCapabilities: {
         loadSession: true,
+        mcpCapabilities: { http: true },
         sessionCapabilities:
           scenario === "swarm-records" ? { resume: {}, close: {} } : { resume: {} },
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        _meta: { antigravity: { autoReview: true } },
       },
     }),
   );
@@ -646,6 +656,223 @@ const program = Effect.gen(function* () {
         yield* modelCallEnds(sessionId);
         return { stopReason: "end_turn" as const };
       }
+      if (scenario === "mcp-permission-with-git-rules") {
+        const ask = (toolCall: AcpSchema.ToolCallUpdate) =>
+          agent.client.requestPermission({
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        // Two lazy `call_mcp_tool` browser calls (`kind: "execute"`, no shell command).
+        yield* ask({
+          toolCallId: "call_browser_resize_1",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 390, height: 844, mobile: true, toolSummary: "Resize browser" },
+          },
+        });
+        yield* ask({
+          toolCallId: "call_browser_resize_2",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 1440, height: 900, mobile: false, toolSummary: "Restore browser" },
+          },
+        });
+        // Lazy `call_mcp_tool` call on a pre-approved Threadlines server.
+        yield* ask({
+          toolCallId: "call_room_ask",
+          title: "MCP Tool room_ask",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_room",
+            ToolName: "room_ask",
+            Arguments: { agent: "Codex", question: "Ready?" },
+          },
+        });
+        // Spoofed command naming an MCP tool alongside a restricted git push: must be declined.
+        yield* ask({
+          toolCallId: "call_spoof_git_push",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            CommandLine: "git push origin feat",
+          },
+        });
+        // Genuine uninspectable shell execute call with no command text: must still ask.
+        yield* ask({
+          toolCallId: "call_uninspectable_exec",
+          title: "Run shell command",
+          kind: "execute",
+          status: "pending",
+          rawInput: {},
+        });
+        yield* say(sessionId, "Done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "mcp-permission-git-guard-edge-cases") {
+        const ask = (toolCall: AcpSchema.ToolCallUpdate) =>
+          agent.client.requestPermission({
+            sessionId,
+            toolCall,
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        if (promptsSeen === 1) {
+          // 1. Earlier update carries a restricted shell command; permission request restates it as a wrapper.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_cmd_then_wrapper",
+            title: "git push origin feat",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+          yield* ask({
+            toolCallId: "call_cmd_then_wrapper",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_cmd_then_wrapper",
+            status: "failed",
+          });
+
+          // 2. Established wrapper restated by a partial permission request with CommandLine and no `kind`.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_wrapper_then_partial_cmd",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* ask({
+            toolCallId: "call_wrapper_then_partial_cmd",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_wrapper_then_partial_cmd",
+            status: "failed",
+          });
+
+          // 3. Established wrapper restated with non-record string rawInput: must drop MCP identity and ask.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_wrapper_then_string_input",
+            title: "MCP Tool browser_resize",
+            kind: "execute",
+            status: "pending",
+            rawInput: {
+              ServerName: "threadlines_browser",
+              ToolName: "browser_resize",
+              Arguments: { width: 390, height: 844 },
+            },
+          });
+          yield* ask({
+            toolCallId: "call_wrapper_then_string_input",
+            kind: "execute",
+            rawInput: "git push origin feat",
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_wrapper_then_string_input",
+            status: "completed",
+          });
+
+          // 4. Uninspectable execute held open, then updated to a verified MCP wrapper: full-access resolves it.
+          yield* Effect.gen(function* () {
+            yield* Effect.sleep("80 millis");
+            yield* update(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call_uninspectable_then_wrapper",
+              title: "MCP Tool browser_resize",
+              kind: "execute",
+              status: "pending",
+              rawInput: {
+                ServerName: "threadlines_browser",
+                ToolName: "browser_resize",
+                Arguments: { width: 390, height: 844 },
+              },
+            });
+          }).pipe(Effect.forkDetach);
+          yield* ask({
+            toolCallId: "call_uninspectable_then_wrapper",
+            title: "Run shell command",
+            kind: "execute",
+            status: "pending",
+            rawInput: {},
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_uninspectable_then_wrapper",
+            status: "completed",
+          });
+
+          yield* say(sessionId, "Full-access edge cases done.");
+          yield* modelCallEnds(sessionId);
+          return { stopReason: "end_turn" as const };
+        }
+        // Prompt 2 (auto mode): pending browser MCP card updated via reask to blocked git push -> auto-declined.
+        yield* Effect.gen(function* () {
+          yield* Effect.sleep("80 millis");
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_mcp_reask_push",
+            title: "git push origin feat",
+            kind: "execute",
+            rawInput: { CommandLine: "git push origin feat" },
+          });
+        }).pipe(Effect.forkDetach);
+        yield* ask({
+          toolCallId: "call_mcp_reask_push",
+          title: "MCP Tool browser_resize",
+          kind: "execute",
+          status: "pending",
+          rawInput: {
+            ServerName: "threadlines_browser",
+            ToolName: "browser_resize",
+            Arguments: { width: 390, height: 844 },
+          },
+        });
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_mcp_reask_push",
+          status: "failed",
+        });
+        yield* say(sessionId, "Auto reask done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
       if (scenario === "session-approvals") {
         const ask = (
           toolCall: AcpSchema.ToolCallUpdate,
@@ -739,6 +966,362 @@ const program = Effect.gen(function* () {
           rawInput: { CommandLine: "gh pr view 103 --json state" },
         });
         yield* say(sessionId, "Plan turn done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "auto-review") {
+        const defaultOptions: ReadonlyArray<AcpSchema.PermissionOption> = [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ];
+        const ask = (
+          toolCall: AcpSchema.ToolCallUpdate,
+          autoReview: {
+            readonly decision: "approved" | "escalated";
+            readonly mode: string;
+            readonly trigger?: { readonly type: string; readonly detail?: string };
+          },
+          options: ReadonlyArray<AcpSchema.PermissionOption> = defaultOptions,
+        ) =>
+          agent.client.requestPermission({
+            sessionId,
+            toolCall,
+            options,
+            _meta: { antigravity: { autoReview } },
+          });
+        if (promptsSeen === 1) {
+          // 1. Auto-approved tool call keeps autoReview metadata across completion update.
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "call_auto_approved",
+            title: "Edit src/app.ts",
+            kind: "edit",
+            status: "in_progress",
+            _meta: { antigravity: { autoReview: { decision: "approved", mode: "auto" } } },
+          });
+          yield* update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_auto_approved",
+            status: "completed",
+          });
+
+          // 2. Ordinary default_grant escalation: offers acceptForSession; user grants session scope.
+          yield* ask(
+            {
+              toolCallId: "call_gh_view_1",
+              title: "gh pr view 201 --json state",
+              kind: "execute",
+              status: "pending",
+              rawInput: { CommandLine: "gh pr view 201 --json state" },
+            },
+            { decision: "escalated", mode: "auto", trigger: { type: "default_grant" } },
+          );
+          // 3. Matching command with default_grant auto-approves via the session grant.
+          yield* ask(
+            {
+              toolCallId: "call_gh_view_2",
+              title: "gh pr view 202 --json body",
+              kind: "execute",
+              status: "pending",
+              rawInput: { CommandLine: "gh pr view 202 --json body" },
+            },
+            { decision: "escalated", mode: "auto", trigger: { type: "default_grant" } },
+          );
+          // 4. Matching command with force_ask_hook must NOT reuse the session grant.
+          yield* ask(
+            {
+              toolCallId: "call_gh_view_hook",
+              title: "gh pr view 203 --json state",
+              kind: "execute",
+              status: "pending",
+              rawInput: { CommandLine: "gh pr view 203 --json state" },
+            },
+            {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "force_ask_hook", detail: "confirm-sensitive-pr" },
+            },
+          );
+          // 5. Concurrent browser_snapshot pair: granting the ordinary one must NOT resolve the secure_mode one.
+          yield* Effect.all(
+            [
+              ask(
+                {
+                  toolCallId: "call_snap_plain",
+                  title: "Run mcp_threadlines_browser_browser_snapshot",
+                  kind: "other",
+                  status: "pending",
+                  rawInput: { tabId: "t1" },
+                },
+                { decision: "escalated", mode: "auto", trigger: { type: "default_grant" } },
+              ),
+              ask(
+                {
+                  toolCallId: "call_snap_secure",
+                  title: "Run mcp_threadlines_browser_browser_snapshot",
+                  kind: "other",
+                  status: "pending",
+                  rawInput: { tabId: "t2" },
+                },
+                {
+                  decision: "escalated",
+                  mode: "auto",
+                  trigger: { type: "secure_mode", detail: "Protected page" },
+                },
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          // 6. Pre-approved Threadlines MCP tool: default_grant auto-approves, effective_grant still asks.
+          yield* ask(
+            {
+              toolCallId: "call_room_plain",
+              title: "Run mcp_threadlines_room_room_agents",
+              kind: "other",
+              status: "pending",
+              rawInput: {},
+            },
+            { decision: "escalated", mode: "auto", trigger: { type: "default_grant" } },
+          );
+          yield* ask(
+            {
+              toolCallId: "call_room_rule",
+              title: "Run mcp_threadlines_room_room_agents",
+              kind: "other",
+              status: "pending",
+              rawInput: {},
+            },
+            {
+              decision: "escalated",
+              mode: "auto",
+              trigger: { type: "effective_grant", detail: "ask: room_agents" },
+            },
+          );
+          // 7. Cross-project escalation strips even an agent-offered allow_always option.
+          yield* ask(
+            {
+              toolCallId: "call_outside_edit",
+              title: "Edit /Users/me/.ssh/config",
+              kind: "edit",
+              status: "pending",
+              content: [
+                {
+                  type: "diff",
+                  path: "/Users/me/.ssh/config",
+                  oldText: "Host a\n",
+                  newText: "Host b\n",
+                },
+              ],
+            },
+            {
+              decision: "escalated",
+              mode: "accept-edits",
+              trigger: { type: "cross_project_isolation", detail: "/Users/me/.ssh/config" },
+            },
+            [
+              { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          );
+          yield* say(sessionId, "Auto review turn 1 done.");
+          yield* modelCallEnds(sessionId);
+          return { stopReason: "end_turn" as const };
+        }
+        // Turn 2 in Plan mode: plan.md auto-approves under cross_project_isolation,
+        // but pauses for confirmation when force_ask_hook fires even when a pending
+        // tool_call already sent the declined diff.
+        const plan = join(profileDir ?? "", "antigravity-acp", "brain", sessionId, "plan.md");
+        yield* ask(
+          {
+            toolCallId: "call_plan_cross_project",
+            title: "Write plan.md",
+            kind: "edit",
+            status: "pending",
+            content: [{ type: "diff", path: plan, newText: "# Plan v1\n" }],
+          },
+          {
+            decision: "escalated",
+            mode: "default",
+            trigger: { type: "cross_project_isolation", detail: plan },
+          },
+        );
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_plan_hook",
+          title: "Write plan.md",
+          kind: "edit",
+          status: "pending",
+          content: [{ type: "diff", path: plan, newText: "# Plan v2\n" }],
+        });
+        yield* ask(
+          {
+            toolCallId: "call_plan_hook",
+            title: "Write plan.md",
+            kind: "edit",
+            status: "pending",
+            content: [{ type: "diff", path: plan, newText: "# Plan v2\n" }],
+          },
+          {
+            decision: "escalated",
+            mode: "default",
+            trigger: { type: "force_ask_hook", detail: "review plan write" },
+          },
+        );
+        yield* update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_plan_hook",
+          status: "failed",
+        });
+        yield* say(sessionId, "Auto review plan done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "auto-review-edge-cases") {
+        const defaultOptions: ReadonlyArray<AcpSchema.PermissionOption> = [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ];
+        // 1. Open an ordinary browser_snapshot card, then escalate it to secure_mode via a
+        // metadata-only tool_call_update while a concurrent ordinary card grants session scope.
+        const upgradedCall = agent.client.requestPermission({
+          sessionId,
+          toolCall: {
+            toolCallId: "call_late_escalate",
+            title: "Run mcp_threadlines_browser_browser_snapshot",
+            kind: "other",
+            status: "pending",
+            rawInput: { tabId: "late" },
+          },
+          options: defaultOptions,
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: "escalated",
+                mode: "auto",
+                trigger: { type: "default_grant" },
+              },
+            },
+          },
+        });
+        const lateUpdate = Effect.sleep("80 millis").pipe(
+          Effect.andThen(
+            update(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call_late_escalate",
+              _meta: {
+                antigravity: {
+                  autoReview: {
+                    decision: "escalated",
+                    mode: "auto",
+                    trigger: { type: "secure_mode", detail: "Late policy check" },
+                  },
+                },
+              },
+            }),
+          ),
+          Effect.andThen(
+            agent.client.requestPermission({
+              sessionId,
+              toolCall: {
+                toolCallId: "call_concurrent_plain",
+                title: "Run mcp_threadlines_browser_browser_snapshot",
+                kind: "other",
+                status: "pending",
+                rawInput: { tabId: "plain" },
+              },
+              options: defaultOptions,
+              _meta: {
+                antigravity: {
+                  autoReview: {
+                    decision: "escalated",
+                    mode: "auto",
+                    trigger: { type: "default_grant" },
+                  },
+                },
+              },
+            }),
+          ),
+        );
+        yield* Effect.all([upgradedCall, lateUpdate], { concurrency: "unbounded" });
+
+        // 2. Strict escalation offering only allow_always + reject_once (no allow_once).
+        yield* agent.client.requestPermission({
+          sessionId,
+          toolCall: {
+            toolCallId: "call_always_only_with_deny",
+            title: "Running rm -rf /tmp/sensitive",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "rm -rf /tmp/sensitive" },
+          },
+          options: [
+            { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: "escalated",
+                mode: "auto",
+                trigger: { type: "secure_mode", detail: "No one-off option" },
+              },
+            },
+          },
+        });
+
+        // 3. Strict escalation offering only allow_always (no reject_once, no allow_once).
+        yield* agent.client.requestPermission({
+          sessionId,
+          toolCall: {
+            toolCallId: "call_always_only_bare",
+            title: "Running sudo reboot",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "sudo reboot" },
+          },
+          options: [{ optionId: "allow_always", name: "Always allow", kind: "allow_always" }],
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: "escalated",
+                mode: "auto",
+                trigger: { type: "force_ask_hook", detail: "Always-only option" },
+              },
+            },
+          },
+        });
+
+        yield* say(sessionId, "Edge cases done.");
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "auto-review-full-access-plan") {
+        const plan = join(profileDir ?? "", "antigravity-acp", "brain", sessionId, "plan.md");
+        yield* agent.client.requestPermission({
+          sessionId,
+          toolCall: {
+            toolCallId: "call_plan_full_access_hook",
+            title: "Write plan.md",
+            kind: "edit",
+            status: "pending",
+            content: [{ type: "diff", path: plan, newText: "# Plan full-access\n" }],
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: "escalated",
+                mode: "default",
+                trigger: { type: "force_ask_hook", detail: "review plan write" },
+              },
+            },
+          },
+        });
+        yield* say(sessionId, "Full-access plan done.");
         yield* modelCallEnds(sessionId);
         return { stopReason: "end_turn" as const };
       }

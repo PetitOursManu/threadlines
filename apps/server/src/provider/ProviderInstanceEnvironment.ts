@@ -11,7 +11,12 @@ export function refreshProviderInstanceEnvironment(
   target: NodeJS.ProcessEnv,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): void {
-  Object.assign(target, mergeProviderInstanceEnvironment(environment, baseEnv));
+  const merged = mergeProviderInstanceEnvironment(environment, baseEnv);
+  for (const [key, value] of Object.entries(merged)) {
+    if (value !== undefined) {
+      setEnvVar(target, key, value);
+    }
+  }
 }
 
 export function mergeProviderInstanceEnvironment(
@@ -25,6 +30,31 @@ export function mergeProviderInstanceEnvironment(
   const next: NodeJS.ProcessEnv = { ...baseEnv };
   for (const variable of environment) {
     setEnvVar(next, variable.name, variable.value);
+  }
+  return next;
+}
+
+/**
+ * Non-interactive git defaults applied to agent provider process environments
+ * before per-instance custom variables are merged. Overrides inherited shell
+ * editor/prompt settings (such as `GIT_EDITOR=vim` or `code --wait`) so agent
+ * git commands never block waiting for interactive input, while letting an
+ * explicit per-instance override win and leaving user terminals untouched.
+ * Git's `editor.c` treats `:` as a built-in no-op on macOS, Linux, and Windows.
+ */
+export const NON_INTERACTIVE_AGENT_GIT_ENV: Readonly<Record<string, string>> = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_EDITOR: ":",
+  GIT_SEQUENCE_EDITOR: ":",
+};
+
+export function withNonInteractiveAgentGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const [name, value] of Object.entries(NON_INTERACTIVE_AGENT_GIT_ENV)) {
+    setEnvVar(next, name, value, platform);
   }
   return next;
 }

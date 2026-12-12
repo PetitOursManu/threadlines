@@ -20,6 +20,7 @@ import type {
 } from "@threadlines/contracts";
 
 import { bytesEqual, fromBase64Url, hmacSha256, utf8 } from "./relaySecure.ts";
+import { canonicalSourceControlHost } from "./sourceControl.ts";
 import { trimMatchingCharactersEnd } from "./String.ts";
 
 // ---------------------------------------------------------------------------
@@ -805,7 +806,7 @@ export function renderWebhookRunMessage(input: WebhookRunMessageInput): WebhookR
       ? `GitHub sent ${/^[aeiou]/u.test(input.eventName) ? "an" : "a"} ${input.eventName} event.`
       : null,
     input.withFinishTool
-      ? "If there is nothing to report, call scheduled_run_finish with nothing_to_report: true."
+      ? "If there is nothing to report, call scheduled_run_finish with nothing_to_report: true. If broken credentials, missing environment setup, an unclear task, or a failing tool got in the way, call scheduled_run_finish with problems."
       : null,
   ]
     .filter((part) => part !== null)
@@ -878,6 +879,15 @@ export function webhookCadenceProblem(
     if (!github) return "Pick what happens on GitHub.";
     if (cadence.signature) return "GitHub's signature check can't be changed.";
     if (!REPOSITORY.test(github.repository)) return "Pick a GitHub repository (owner/name).";
+    if (github.host !== undefined) {
+      const trimmedHost = github.host.trim();
+      if (
+        !/^[A-Za-z0-9.-]+(?::\d+)?$/u.test(trimmedHost) ||
+        canonicalSourceControlHost(trimmedHost) === null
+      ) {
+        return "Pick a valid GitHub host.";
+      }
+    }
     if ((github.when === "issue_labeled" || github.when === "pr_labeled") && !github.label) {
       return "Name the label to wait for.";
     }
@@ -935,24 +945,26 @@ export function sampleGitHubEvent(
   trigger: GitHubEventTrigger,
   login: string,
 ): { readonly headers: Record<string, string>; readonly body: Record<string, unknown> } {
+  const host = canonicalSourceControlHost(trigger.host) ?? "github.com";
+  const baseUrl = `https://${host}`;
   const [owner, name] = trigger.repository.split("/");
   const repository = {
     full_name: trigger.repository,
     name,
     owner: { login: owner },
-    html_url: `https://github.com/${trigger.repository}`,
+    html_url: `${baseUrl}/${trigger.repository}`,
   };
   const sender = { login, type: "User" };
   const issue = {
     number: 1,
     title: "Test event from Threadlines",
     body: "This is a sample issue that Threadlines made up to test the task.",
-    html_url: `https://github.com/${trigger.repository}/issues/1`,
+    html_url: `${baseUrl}/${trigger.repository}/issues/1`,
     labels: trigger.label ? [{ name: trigger.label }] : [],
   };
   const pull = {
     ...issue,
-    html_url: `https://github.com/${trigger.repository}/pull/1`,
+    html_url: `${baseUrl}/${trigger.repository}/pull/1`,
     head: { ref: "test-branch" },
   };
   const headers = (event: string) => ({

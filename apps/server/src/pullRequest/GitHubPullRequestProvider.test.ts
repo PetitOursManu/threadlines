@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitHubCli from "../sourceControl/GitHubCli.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
@@ -197,21 +198,24 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
   it.effect("reuses the comparison with the base while the head and the clock allow", () =>
     Effect.gen(function* () {
       let head = "aaa111";
+      let base = "base111";
       let armed = false;
       mockExecute.mockImplementation((input) =>
         Effect.succeed(
           processOutput(
             input.args[0] === "api"
-              ? JSON.stringify({
-                  data: {
-                    repository: {
-                      pullRequest: {
-                        baseRef: { compare: { behindBy: 2 } },
-                        isMergeQueueEnabled: false,
+              ? String(input.stdin ?? "").includes("branchProtectionRule")
+                ? JSON.stringify({ data: { repository: { ref: null } } })
+                : JSON.stringify({
+                    data: {
+                      repository: {
+                        pullRequest: {
+                          baseRef: { compare: { behindBy: 2 } },
+                          isMergeQueueEnabled: false,
+                        },
                       },
                     },
-                  },
-                })
+                  })
               : JSON.stringify({
                   number: 12,
                   title: "Add the pull request detail panel",
@@ -220,6 +224,7 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
                   headRefName: "feature/pull-request-detail",
                   headRefOid: head,
                   baseRefName: "main",
+                  baseRefOid: base,
                   state: "OPEN",
                   mergedAt: null,
                   closedAt: null,
@@ -242,7 +247,10 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
         ),
       );
       const provider = yield* GitHubPullRequestProvider.make();
-      const comparisons = () => calls().filter((call) => call.args[0] === "api").length;
+      const comparisons = () =>
+        calls().filter(
+          (call) => call.args[0] === "api" && String(call.stdin ?? "").includes("compare("),
+        ).length;
       const read = (fresh?: boolean) =>
         provider.getChangeRequest({
           ...repository,
@@ -256,18 +264,21 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
       // The Refresh control reads every part again.
       yield* read(true);
       assert.strictEqual(comparisons(), 2);
-      // So does a new head commit, and the hold running out.
+      // So does a new head commit, a new base commit, and the hold running out.
       head = "bbb222";
       yield* read();
       assert.strictEqual(comparisons(), 3);
-      yield* TestClock.adjust("121 seconds");
+      base = "base222";
       yield* read();
       assert.strictEqual(comparisons(), 4);
+      yield* TestClock.adjust("121 seconds");
+      yield* read();
+      assert.strictEqual(comparisons(), 5);
       // A pull request armed to merge may join a queue at any moment.
       armed = true;
       yield* read();
       yield* read();
-      assert.strictEqual(comparisons(), 6);
+      assert.strictEqual(comparisons(), 7);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -755,5 +766,1077 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
       });
       assert.equal(body.query.includes("search(query: $q, type: ISSUE, first: $first)"), true);
     }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("GitHubPullRequestProvider viewed files", () => {
+  it.effect("paginates viewed file states and reuses the cached PR node id on setFileViewed", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/first.ts", viewerViewedState: "VIEWED" }],
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-page-1" },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: "PR_node_99",
+                      files: {
+                        nodes: [{ path: "src/second.ts", viewerViewedState: "DISMISSED" }],
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { markFileAsViewed: { pullRequest: { id: "PR_node_99" } } } }),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { unmarkFileAsViewed: { pullRequest: { id: "PR_node_99" } } },
+              }),
+            ),
+          ),
+        );
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      const viewed = yield* provider.getViewedFiles!({ ...repository, number: 99 });
+      assert.equal(viewed.complete, true);
+      assert.deepStrictEqual(
+        [...viewed.files.entries()],
+        [
+          ["src/first.ts", "viewed"],
+          ["src/second.ts", "dismissed"],
+        ],
+      );
+
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/second.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        ...repository,
+        number: 99,
+        path: "src/first.ts",
+        viewed: false,
+      });
+
+      // 2 paginated reads + 2 mutations (no extra node-id lookup query).
+      expect(calls()).toHaveLength(4);
+      const secondPageBody = JSON.parse(calls()[1]?.stdin ?? "{}") as {
+        variables: Record<string, unknown>;
+      };
+      assert.equal(secondPageBody.variables.after, "cursor-page-1");
+      const markBody = JSON.parse(calls()[2]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(markBody.query.includes("markFileAsViewed"), true);
+      assert.deepStrictEqual(markBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/second.ts",
+      });
+      const unmarkBody = JSON.parse(calls()[3]?.stdin ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      assert.equal(unmarkBody.query.includes("unmarkFileAsViewed"), true);
+      assert.deepStrictEqual(unmarkBody.variables, {
+        pullRequestId: "PR_node_99",
+        path: "src/first.ts",
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("GitHubPullRequestProvider removeAgentCreditsOnMerge", () => {
+  const stripCreditsLayer = Layer.mergeAll(
+    layer,
+    ServerSettingsService.layerTest({ removeAgentCreditsOnMerge: true }),
+  );
+
+  const mergeCreditsResponse = (
+    commits: ReadonlyArray<{ messageHeadline: string; messageBody: string }>,
+    overrides?: {
+      readonly squashMergeCommitMessage?: string;
+      readonly hasNextPage?: boolean;
+      readonly endCursor?: string | null;
+      readonly headRefOid?: string;
+    },
+  ) =>
+    JSON.stringify({
+      data: {
+        repository: {
+          squashMergeCommitTitle: "PR_TITLE",
+          squashMergeCommitMessage: overrides?.squashMergeCommitMessage ?? "COMMIT_MESSAGES",
+          mergeCommitTitle: "MERGE_MESSAGE",
+          mergeCommitMessage: "PR_TITLE",
+          pullRequest: {
+            number: 12,
+            title: "Ship feature",
+            body: "Summary\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            headRefName: "feat/ship",
+            headRefOid: overrides?.headRefOid ?? "1111111111111111111111111111111111111111",
+            commits: {
+              nodes: commits.map((commit) => ({ commit })),
+              pageInfo: {
+                hasNextPage: overrides?.hasNextPage ?? false,
+                endCursor: overrides?.endCursor ?? null,
+              },
+            },
+          },
+        },
+      },
+    });
+
+  it.effect(
+    "strips AI co-author trailers on multi-commit squash, lifts human co-authors to the bottom, and pins headRefOid",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Add endpoint",
+                    messageBody: "Details here\n\nCo-Authored-By: Alice <alice@example.com>",
+                  },
+                  {
+                    messageHeadline: "Polish tests",
+                    messageBody: "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        const mergeCall = calls()[1];
+        assert.deepStrictEqual(mergeCall?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--squash",
+          "--match-head-commit",
+          "1111111111111111111111111111111111111111",
+          "--subject",
+          "Ship feature (#12)",
+          "--body-file",
+          "-",
+        ]);
+        // Alice's co-author trailer must sit at the end of the squash message, after the second commit.
+        assert.strictEqual(
+          mergeCall?.stdin,
+          "* Add endpoint\n\nDetails here\n\n* Polish tests\n\nCo-Authored-By: Alice <alice@example.com>",
+        );
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "strips PR_BODY AI trailers on large PRs without paginating past the first commit page",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([{ messageHeadline: "Commit 1", messageBody: "" }], {
+                  squashMergeCommitMessage: "PR_BODY",
+                  hasNextPage: true,
+                  endCursor: "cursor-page-2",
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "squash",
+        });
+
+        assert.equal(calls().length, 2);
+        assert.strictEqual(calls()[1]?.stdin, "Summary");
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect("uses plain gh pr merge when commits contain no AI co-author trailers", () =>
+    Effect.gen(function* () {
+      mockExecute
+        .mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              mergeCreditsResponse([
+                {
+                  messageHeadline: "Add endpoint",
+                  messageBody: "Co-Authored-By: Alice <alice@example.com>",
+                },
+              ]),
+            ),
+          ),
+        )
+        .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+      const provider = yield* GitHubPullRequestProvider.make();
+      yield* provider.runAction({
+        ...repository,
+        number: 12,
+        action: "merge",
+        mergeMethod: "squash",
+      });
+
+      assert.deepStrictEqual(calls()[1]?.args, [
+        "pr",
+        "merge",
+        "12",
+        "--repo",
+        "octocat/example-app",
+        "--squash",
+      ]);
+      assert.equal(calls()[1]?.stdin, undefined);
+    }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+
+  it.effect(
+    "prepares stripped message before the auto-merge readiness check and skips rebase merges",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                mergeCreditsResponse([
+                  {
+                    messageHeadline: "Fix",
+                    messageBody: "Co-Authored-By: Codex <codex@openai.com>",
+                  },
+                ]),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: { mergeStateStatus: "CLEAN", isMergeQueueEnabled: false },
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const error = yield* provider
+          .runAction({
+            ...repository,
+            number: 12,
+            action: "enable-auto-merge",
+            mergeMethod: "squash",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(error._tag, "PullRequestProviderError");
+        // Both GraphQL queries ran (credits first, readiness second), and gh pr merge was never invoked.
+        assert.equal(calls().length, 2);
+        assert.include(calls()[0]?.stdin ?? "", "squashMergeCommitTitle");
+        assert.include(calls()[1]?.stdin ?? "", "mergeStateStatus");
+
+        mockExecute.mockReset();
+        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
+        yield* provider.runAction({
+          ...repository,
+          number: 12,
+          action: "merge",
+          mergeMethod: "rebase",
+        });
+        // Rebase skips GraphQL message rewriting completely.
+        assert.equal(calls().length, 1);
+        assert.deepStrictEqual(calls()[0]?.args, [
+          "pr",
+          "merge",
+          "12",
+          "--repo",
+          "octocat/example-app",
+          "--rebase",
+        ]);
+      }).pipe(Effect.provide(stripCreditsLayer)),
+  );
+});
+
+describe("GitHubPullRequestProvider host scoping", () => {
+  it.effect("pins GHES host on --repo, --hostname, viewer lookup, and internal caches", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        if (input.args[0] === "auth") {
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                hosts: {
+                  "github.com": [
+                    { state: "success", active: true, host: "github.com", login: "oss-user" },
+                  ],
+                  "github.acme.internal": [
+                    {
+                      state: "success",
+                      active: true,
+                      host: "github.acme.internal",
+                      login: "corp-user",
+                    },
+                  ],
+                },
+              }),
+            ),
+          );
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("markFileAsViewed")) {
+          return Effect.succeed(processOutput(JSON.stringify({ data: {} })));
+        }
+        if (input.args[0] === "api" && String(input.stdin).includes("repository(owner:")) {
+          const isEnterprise = input.host === "github.acme.internal";
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: isEnterprise ? "PR_GHES_42" : "PR_COM_42",
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(processOutput(""));
+      });
+
+      const provider = yield* GitHubPullRequestProvider.make();
+
+      const comViewer = yield* provider.getViewer({ cwd: "/repo", host: "github.com" });
+      const ghesViewer = yield* provider.getViewer({
+        cwd: "/repo",
+        host: "github.acme.internal",
+      });
+      assert.equal(comViewer, "oss-user");
+      assert.equal(ghesViewer, "corp-user");
+
+      yield* provider.runAction({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        action: "close",
+      });
+      const closeCall = calls().find((call) => call.args[0] === "pr" && call.args[1] === "close");
+      assert.equal(closeCall?.host, "github.acme.internal");
+      assert.deepStrictEqual(closeCall?.args, [
+        "pr",
+        "close",
+        "42",
+        "--repo",
+        "github.acme.internal/acme/app",
+      ]);
+
+      assert.isDefined(provider.setFileViewed);
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.com",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+      yield* provider.setFileViewed!({
+        cwd: "/repo",
+        host: "github.acme.internal",
+        repository: "acme/app",
+        number: 42,
+        path: "src/index.ts",
+        viewed: true,
+      });
+
+      const markCalls = calls().filter((call) => String(call.stdin).includes("markFileAsViewed"));
+      assert.equal(markCalls.length, 2);
+      assert.include(String(markCalls[0]?.stdin), '"pullRequestId":"PR_COM_42"');
+      assert.deepStrictEqual(markCalls[0]?.args, ["api", "graphql", "--input", "-"]);
+      assert.include(String(markCalls[1]?.stdin), '"pullRequestId":"PR_GHES_42"');
+      assert.deepStrictEqual(markCalls[1]?.args, [
+        "api",
+        "graphql",
+        "--hostname",
+        "github.acme.internal",
+        "--input",
+        "-",
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "rejects host-prefixed or flag-shaped GitHub repository inputs before invoking gh",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* GitHubPullRequestProvider.make();
+        const hostPrefixed = yield* provider
+          .runAction({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "github.acme.internal/acme/app",
+            number: 42,
+            action: "close",
+          })
+          .pipe(Effect.flip);
+        const flagLike = yield* provider
+          .getRepositoryAccess({
+            cwd: "/repo",
+            host: "github.com",
+            repository: "-evil/app",
+          })
+          .pipe(Effect.flip);
+
+        assert.match(hostPrefixed.detail, /Invalid GitHub repository/);
+        assert.match(flagLike.detail, /Invalid GitHub repository/);
+        assert.deepStrictEqual(calls(), []);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "passes --match-head-commit when expectedHeadSha is supplied on ordinary and cleaned-message merges",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValueOnce(Effect.succeed(processOutput("")));
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 42,
+          action: "merge",
+          mergeMethod: "squash",
+          expectedHeadSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        });
+
+        assert.deepStrictEqual(calls()[0]?.args, [
+          "pr",
+          "merge",
+          "42",
+          "--repo",
+          "octocat/example-app",
+          "--squash",
+          "--match-head-commit",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "prefers caller expectedHeadSha over a later GraphQL headRefOid when stripping AI trailers",
+    () =>
+      Effect.gen(function* () {
+        const stripCreditsLayer = Layer.mergeAll(
+          layer,
+          ServerSettingsService.layerTest({ removeAgentCreditsOnMerge: true }),
+        );
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      squashMergeCommitTitle: "PR_TITLE",
+                      squashMergeCommitMessage: "COMMIT_MESSAGES",
+                      mergeCommitTitle: "MERGE_MESSAGE",
+                      mergeCommitMessage: "PR_TITLE",
+                      pullRequest: {
+                        number: 12,
+                        title: "Ship feature",
+                        body: "Summary",
+                        headRefName: "feat/ship",
+                        headRefOid: "2222222222222222222222222222222222222222",
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                messageHeadline: "Polish",
+                                messageBody:
+                                  "Co-Authored-By: Claude Opus 4 <noreply@anthropic.com>",
+                              },
+                            },
+                          ],
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        yield* Effect.gen(function* () {
+          const provider = yield* GitHubPullRequestProvider.make();
+          yield* provider.runAction({
+            ...repository,
+            number: 12,
+            action: "merge",
+            mergeMethod: "squash",
+            expectedHeadSha: "1111111111111111111111111111111111111111",
+          });
+        }).pipe(Effect.provide(stripCreditsLayer));
+
+        const mergeCall = calls()[1];
+        assert.include(mergeCall?.args ?? [], "--match-head-commit");
+        const shaIndex = (mergeCall?.args ?? []).indexOf("--match-head-commit");
+        assert.equal(mergeCall?.args[shaIndex + 1], "1111111111111111111111111111111111111111");
+      }),
+  );
+
+  it.effect(
+    "falls back without compare on GraphQL error, paginates unresolved threads, and keeps detail alive when branch rules fail",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "view") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  number: 12,
+                  title: "Fork update",
+                  url: "https://github.com/octocat/example-app/pull/12",
+                  author: { login: "octocat", is_bot: false },
+                  headRefName: "fork-branch",
+                  headRefOid: "aaa111",
+                  baseRefName: "main",
+                  baseRefOid: "bbb222",
+                  state: "OPEN",
+                  mergedAt: null,
+                  closedAt: null,
+                  isDraft: false,
+                  additions: 10,
+                  deletions: 2,
+                  changedFiles: 1,
+                  createdAt: "2026-08-30T10:00:00Z",
+                  updatedAt: "2026-08-31T10:00:00Z",
+                  body: "",
+                  mergeable: "MERGEABLE",
+                  mergeStateStatus: "BEHIND",
+                  reviewDecision: "",
+                  reviewRequests: [],
+                  reviews: [],
+                  labels: [],
+                  statusCheckRollup: [],
+                  autoMergeRequest: null,
+                }),
+              ),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("compare(")) {
+            return Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "GraphQL: Could not resolve to a Comparison",
+            });
+          }
+          if (stdin.includes("branchProtectionRule")) {
+            return Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "FORBIDDEN",
+            });
+          }
+          if (stdin.includes("$after: String")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        reviewThreads: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [{ isResolved: false }, { isResolved: true }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      viewerCanUpdateBranch: true,
+                      isMergeQueueEnabled: true,
+                      isInMergeQueue: false,
+                      mergeQueueEntry: null,
+                      reviewThreads: {
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-2" },
+                        nodes: [{ isResolved: false }, { isResolved: false }],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const detail = yield* provider.getChangeRequest({ ...repository, number: 12 });
+
+        assert.strictEqual(detail.behindBy, null);
+        assert.strictEqual(detail.viewerCanUpdateBranch, true);
+        assert.deepStrictEqual(detail.mergeQueue, { position: null });
+        assert.strictEqual(detail.unresolvedThreadCount, 3);
+        assert.strictEqual(detail.unresolvedThreadCountIncomplete, undefined);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "re-runs unique failing GitHub Actions workflow runs and fails cleanly when none failed",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                statusCheckRollup: {
+                                  contexts: {
+                                    pageInfo: { hasNextPage: false, endCursor: null },
+                                    nodes: [
+                                      {
+                                        __typename: "CheckRun",
+                                        name: "lint",
+                                        status: "COMPLETED",
+                                        conclusion: "FAILURE",
+                                        completedAt: "2026-08-31T10:00:00Z",
+                                        checkSuite: {
+                                          workflowRun: {
+                                            databaseId: 501,
+                                            workflow: { name: "CI" },
+                                          },
+                                        },
+                                      },
+                                      {
+                                        __typename: "CheckRun",
+                                        name: "test",
+                                        status: "COMPLETED",
+                                        conclusion: "FAILURE",
+                                        completedAt: "2026-08-31T10:00:00Z",
+                                        checkSuite: {
+                                          workflowRun: {
+                                            databaseId: 501,
+                                            workflow: { name: "CI" },
+                                          },
+                                        },
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed(processOutput("")));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        yield* provider.runAction({
+          ...repository,
+          number: 42,
+          action: "rerun-failed-checks",
+        });
+
+        assert.deepStrictEqual(calls()[1]?.args, [
+          "run",
+          "rerun",
+          "501",
+          "--failed",
+          "--repo",
+          "octocat/example-app",
+        ]);
+
+        mockExecute.mockReturnValueOnce(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              statusCheckRollup: {
+                                contexts: {
+                                  pageInfo: { hasNextPage: false, endCursor: null },
+                                  nodes: [],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        );
+        const err = yield* provider
+          .runAction({ ...repository, number: 42, action: "rerun-failed-checks" })
+          .pipe(Effect.flip);
+        assert.match(err.detail, /no failed GitHub Actions checks/i);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "paginates conversation review threads and marks truncated when comments overflow",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "view") {
+            return Effect.succeed(
+              processOutput(JSON.stringify({ comments: [], reviews: [], commits: [] })),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("$after: String")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        reviewThreads: {
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                          nodes: [
+                            {
+                              id: "RT_2",
+                              isResolved: false,
+                              isOutdated: false,
+                              path: "src/b.ts",
+                              line: 8,
+                              diffSide: "RIGHT",
+                              comments: {
+                                pageInfo: { hasNextPage: false },
+                                nodes: [
+                                  {
+                                    id: "PRRC_2",
+                                    body: "Second page thread",
+                                    createdAt: "2026-08-31T11:00:00Z",
+                                    url: "https://github.com/octocat/example-app/pull/12#discussion_r2",
+                                    author: { login: "hubot" },
+                                    reactionGroups: [],
+                                  },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      reactionGroups: [],
+                      comments: { pageInfo: { hasNextPage: true }, nodes: [] },
+                      reviews: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      reviewThreads: {
+                        pageInfo: { hasNextPage: true, endCursor: "cursor-t2" },
+                        nodes: [
+                          {
+                            id: "RT_1",
+                            isResolved: false,
+                            isOutdated: false,
+                            path: "src/a.ts",
+                            line: 3,
+                            diffSide: "RIGHT",
+                            comments: {
+                              pageInfo: { hasNextPage: false },
+                              nodes: [
+                                {
+                                  id: "PRRC_1",
+                                  body: "First page thread",
+                                  createdAt: "2026-08-31T10:00:00Z",
+                                  url: "https://github.com/octocat/example-app/pull/12#discussion_r1",
+                                  author: { login: "hubot" },
+                                  reactionGroups: [],
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const activity = yield* provider.getChangeRequestActivity({ ...repository, number: 12 });
+        assert.deepStrictEqual(
+          activity.reviewThreads.map((thread) => thread.id),
+          ["RT_1", "RT_2"],
+        );
+        assert.strictEqual(activity.truncated, true);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "merges org teams into reviewer candidates and ignores org-team permission errors",
+    () =>
+      Effect.gen(function* () {
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      assignableUsers: { nodes: [{ login: "hubot", name: "Hubot" }] },
+                      pullRequest: {
+                        author: { login: "octocat" },
+                        reviewRequests: {
+                          nodes: [{ requestedReviewer: { slug: "core", name: "Core" } }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      owner: {
+                        teams: {
+                          nodes: [
+                            { slug: "core", name: "Core", avatarUrl: null },
+                            { slug: "infra", name: "Infra", avatarUrl: null },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          );
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const result = yield* provider.listReviewerCandidates({ ...repository, number: 12 });
+        assert.deepStrictEqual(
+          result.candidates.map((candidate) => [candidate.id, candidate.kind, candidate.requested]),
+          [
+            ["core", "team", true],
+            ["hubot", "user", false],
+            ["infra", "team", false],
+          ],
+        );
+
+        // Personal repos or restricted tokens fail the org teams query without breaking reviewer listing.
+        mockExecute
+          .mockReturnValueOnce(
+            Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      assignableUsers: { nodes: [{ login: "hubot", name: "Hubot" }] },
+                      pullRequest: {
+                        author: { login: "octocat" },
+                        reviewRequests: { nodes: [] },
+                      },
+                    },
+                  },
+                }),
+              ),
+            ),
+          )
+          .mockReturnValueOnce(
+            Effect.succeed({
+              ...processOutput(""),
+              exitCode: ChildProcessSpawner.ExitCode(1),
+              stderr: "FORBIDDEN",
+            }),
+          );
+        const fallbackResult = yield* provider.listReviewerCandidates({
+          ...repository,
+          number: 12,
+        });
+        assert.deepStrictEqual(
+          fallbackResult.candidates.map((candidate) => candidate.id),
+          ["hubot"],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "marks blocked open PRs on a strict base branch with needsBranchUpdate on a cold list",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "pr" && input.args[1] === "list") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify([
+                  {
+                    number: 1256,
+                    title: "Stuck behind strict main",
+                    url: "https://github.com/octocat/example-app/pull/1256",
+                    author: { login: "octocat", is_bot: false },
+                    headRefName: "fix/stuck",
+                    headRefOid: "aaa111",
+                    baseRefName: "main",
+                    state: "OPEN",
+                    mergedAt: null,
+                    closedAt: null,
+                    isDraft: false,
+                    additions: 10,
+                    deletions: 2,
+                    createdAt: "2026-08-30T10:00:00Z",
+                    updatedAt: "2026-08-31T10:00:00Z",
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: "BLOCKED",
+                    reviewDecision: "APPROVED",
+                    reviewRequests: [],
+                    labels: [],
+                    statusCheckRollup: [],
+                    autoMergeRequest: { enabledAt: "2026-08-31T09:00:00Z" },
+                  },
+                ]),
+              ),
+            );
+          }
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("branchProtectionRule")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      ref: {
+                        branchProtectionRule: {
+                          requiresStrictStatusChecks: true,
+                          requiresConversationResolution: true,
+                          requiredStatusChecks: [],
+                        },
+                        refUpdateRule: null,
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (stdin.includes("compare(headRef:")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      p0: { baseRef: { compare: { behindBy: 4 } } },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [] } })));
+        });
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 20,
+        });
+        assert.strictEqual(rows.length, 1);
+        assert.strictEqual(rows[0]?.mergeGate, "blocked");
+        assert.strictEqual(rows[0]?.needsBranchUpdate, true);
+      }).pipe(Effect.provide(layer)),
   );
 });

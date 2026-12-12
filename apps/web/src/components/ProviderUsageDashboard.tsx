@@ -556,7 +556,9 @@ export function ProviderUsageDashboard(props: {
   const hasLimits =
     showLimits &&
     (props.usage.windows.length > 0 ||
+      (props.usage.balances?.length ?? 0) > 0 ||
       props.usage.spendControl !== undefined ||
+      props.usage.extraUsage !== undefined ||
       props.usage.resetCredits !== undefined ||
       props.usage.notice !== undefined);
   const availableResetCount = props.usage.resetCredits?.availableCount ?? 0;
@@ -624,6 +626,14 @@ export function ProviderUsageDashboard(props: {
             ) : null}
           </div>
           <div className="grid gap-3 empty:hidden sm:grid-cols-2">
+            {(props.usage.balances ?? []).map((balance) => (
+              <div key={balance.key} className="space-y-1.5 sm:col-span-2">
+                <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">
+                  <span className="font-medium text-foreground">{balance.label}</span>
+                  <span className="text-muted-foreground tabular-nums">{balance.detail}</span>
+                </div>
+              </div>
+            ))}
             {props.usage.spendControl ? (
               <div className="space-y-1.5 sm:col-span-2">
                 <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">
@@ -632,36 +642,75 @@ export function ProviderUsageDashboard(props: {
                   </span>
                   <span className="text-muted-foreground">{props.usage.spendControl.detail}</span>
                 </div>
-                <div
-                  role="meter"
-                  aria-label={`${props.usage.label} ${props.usage.spendControl.label} ${props.usage.spendControl.usedPercent}% used`}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={props.usage.spendControl.usedPercent}
-                  className="h-1.5 overflow-hidden rounded-full bg-muted"
-                >
+                {!props.usage.spendControl.unlimited ? (
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width]",
-                      !usageMeterColor(
-                        props.usage.spendControl.usedPercent,
-                        props.usage.spendControl.warning,
-                      ) && "bg-primary",
-                    )}
-                    style={{
-                      width: `${props.usage.spendControl.usedPercent}%`,
-                      backgroundColor: usageMeterColor(
-                        props.usage.spendControl.usedPercent,
-                        props.usage.spendControl.warning,
-                      ),
-                    }}
-                  />
-                </div>
+                    role="meter"
+                    aria-label={`${props.usage.label} ${props.usage.spendControl.label} ${props.usage.spendControl.usedPercent}% used`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={props.usage.spendControl.usedPercent}
+                    className="h-1.5 overflow-hidden rounded-full bg-muted"
+                  >
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-[width]",
+                        !usageMeterColor(
+                          props.usage.spendControl.usedPercent,
+                          props.usage.spendControl.warning,
+                        ) && "bg-primary",
+                      )}
+                      style={{
+                        width: `${props.usage.spendControl.usedPercent}%`,
+                        backgroundColor: usageMeterColor(
+                          props.usage.spendControl.usedPercent,
+                          props.usage.spendControl.warning,
+                        ),
+                      }}
+                    />
+                  </div>
+                ) : null}
               </div>
             ) : null}
             {props.usage.windows.map((window) => (
               <UsageLimitBar key={window.key} usageLabel={props.usage.label} window={window} />
             ))}
+            {props.usage.extraUsage ? (
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">
+                  <span className="font-medium text-foreground">
+                    {props.usage.extraUsage.label}
+                  </span>
+                  <span className="text-muted-foreground">{props.usage.extraUsage.detail}</span>
+                </div>
+                {!props.usage.extraUsage.unlimited ? (
+                  <div
+                    role="meter"
+                    aria-label={`${props.usage.label} ${props.usage.extraUsage.label} ${props.usage.extraUsage.usedPercent}% used`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={props.usage.extraUsage.usedPercent}
+                    className="h-1.5 overflow-hidden rounded-full bg-muted"
+                  >
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-[width]",
+                        !usageMeterColor(
+                          props.usage.extraUsage.usedPercent,
+                          props.usage.extraUsage.warning,
+                        ) && "bg-primary",
+                      )}
+                      style={{
+                        width: `${props.usage.extraUsage.usedPercent}%`,
+                        backgroundColor: usageMeterColor(
+                          props.usage.extraUsage.usedPercent,
+                          props.usage.extraUsage.warning,
+                        ),
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
           {props.usage.notice ? (
             <div

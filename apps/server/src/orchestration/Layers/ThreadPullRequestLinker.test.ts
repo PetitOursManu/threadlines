@@ -184,10 +184,21 @@ describe("ThreadPullRequestLinker", () => {
   });
 
   /** A started linker whose host answers each read with `answer`. */
-  async function startLinker(answer: (number: number) => Effect.Effect<PullRequestDetail>) {
+  async function startLinker(
+    answer: (number: number) => Effect.Effect<PullRequestDetail>,
+    options?: {
+      readonly project?: OrchestrationProjectShell;
+      readonly messageText?: string;
+    },
+  ) {
     const domainEvents = Effect.runSync(Queue.unbounded<OrchestrationEvent>());
     const dispatched: OrchestrationCommand[] = [];
     const detailReads: number[] = [];
+    const detailInputs: Array<{
+      readonly host?: string;
+      readonly repository: string;
+      readonly number: number;
+    }> = [];
 
     const orchestrationEngine: OrchestrationEngineShape = {
       readEvents: () => Stream.empty,
@@ -203,18 +214,30 @@ describe("ThreadPullRequestLinker", () => {
     };
     const snapshotQuery = {
       getThreadShellById: () => Effect.succeed(Option.some(THREAD)),
-      getProjectShellById: () => Effect.succeed(Option.some(PROJECT)),
+      getProjectShellById: () => Effect.succeed(Option.some(options?.project ?? PROJECT)),
     } as unknown as ProjectionSnapshotQueryShape;
     const threadMessages = {
       getByMessageId: () =>
         Effect.succeed(
-          Option.some({ messageId: MESSAGE_ID, text: MESSAGE_TEXT } as ProjectionThreadMessage),
+          Option.some({
+            messageId: MESSAGE_ID,
+            text: options?.messageText ?? MESSAGE_TEXT,
+          } as ProjectionThreadMessage),
         ),
     } as unknown as ProjectionThreadMessageRepositoryShape;
     const pullRequests = {
-      detail: (input: { readonly number: number }) =>
+      detail: (input: {
+        readonly host?: string;
+        readonly repository: string;
+        readonly number: number;
+      }) =>
         Effect.suspend(() => {
           detailReads.push(input.number);
+          detailInputs.push({
+            ...(input.host !== undefined ? { host: input.host } : {}),
+            repository: input.repository,
+            number: input.number,
+          });
           return answer(input.number);
         }),
     } as unknown as PullRequestServiceShape;
@@ -233,6 +256,7 @@ describe("ThreadPullRequestLinker", () => {
     return {
       dispatched,
       detailReads,
+      detailInputs,
       linkCommands: () =>
         dispatched.filter((command) => command.type === "thread.pull-request.link"),
       finishMessage: () => Effect.runSync(Queue.offer(domainEvents, finishedMessage())),
@@ -275,5 +299,291 @@ describe("ThreadPullRequestLinker", () => {
 
     await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
     expect(linkCommands()[0]).toMatchObject({ number: 294 });
+  });
+
+  it("links a custom-domain GHES pull request for a GHES project and ignores github.com URLs", async () => {
+    const ghesProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: "git.corp.internal/Threadlines/threadlines",
+        host: "git.corp.internal",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://git.corp.internal/Threadlines/threadlines.git",
+        },
+        displayName: REPOSITORY,
+        provider: "github",
+        owner: "Threadlines",
+        name: "threadlines",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "docs/ghes-fix" }),
+          url: `https://git.corp.internal/${REPOSITORY}/pull/${number}`,
+          host: "git.corp.internal",
+        } as PullRequestDetail),
+      {
+        project: ghesProject,
+        messageText: [
+          "Upstream discussion is at https://github.com/Threadlines/threadlines/pull/101.",
+          "Opened the enterprise PR at https://git.corp.internal/Threadlines/threadlines/pull/294.",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "git.corp.internal",
+        repository: REPOSITORY,
+        number: 294,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 294,
+      url: "https://git.corp.internal/Threadlines/threadlines/pull/294",
+    });
+  });
+
+  it("links a self-hosted GitLab merge request for a GitLab project and ignores gitlab.com URLs", async () => {
+    const gitlabRepo = "acme/platform/api";
+    const gitlabProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `gitlab.acme.internal/${gitlabRepo}`,
+        host: "gitlab.acme.internal",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://gitlab.acme.internal/${gitlabRepo}.git`,
+        },
+        displayName: gitlabRepo,
+        provider: "gitlab",
+        owner: "acme/platform",
+        name: "api",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/gitlab-mr" }),
+          provider: "gitlab",
+          url: `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/${number}`,
+          host: "gitlab.acme.internal",
+        } as PullRequestDetail),
+      {
+        project: gitlabProject,
+        messageText: [
+          "Reference: https://gitlab.com/acme/platform/api/-/merge_requests/11.",
+          "Opened [!19](https://gitlab.acme.internal/acme/platform/api/-/merge_requests/19/diffs).",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "gitlab.acme.internal",
+        repository: gitlabRepo,
+        number: 19,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 19,
+      url: `https://gitlab.acme.internal/${gitlabRepo}/-/merge_requests/19`,
+    });
+  });
+
+  it("retries instead of permanently declining when viewer identity is temporarily unknown", async () => {
+    let attempts = 0;
+    const { finishMessage, linkCommands } = await startLinker(
+      (number) => {
+        attempts += 1;
+        return Effect.succeed({
+          ...pullRequest(number, {
+            headBranch: "feat/viewer-blip",
+            viewerIsAuthor: attempts > 1,
+          }),
+          viewer: {
+            canWrite: true,
+            writeAccess: "allowed",
+            canReview: false,
+            canManage: true,
+          },
+        } as PullRequestDetail);
+      },
+      {
+        messageText: "Opened https://github.com/Threadlines/threadlines/pull/294.",
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+    expect(attempts).toBe(2);
+    expect(linkCommands()[0]).toMatchObject({ number: 294 });
+  });
+
+  it("links a Bitbucket Cloud pull request authored by the viewer", async () => {
+    const bitbucketRepo = "acme/widgets";
+    const bitbucketProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `bitbucket.org/${bitbucketRepo}`,
+        host: "bitbucket.org",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://bitbucket.org/${bitbucketRepo}.git`,
+        },
+        displayName: bitbucketRepo,
+        provider: "bitbucket",
+        owner: "acme",
+        name: "widgets",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/bitbucket-pr" }),
+          provider: "bitbucket",
+          url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/${number}`,
+          host: "bitbucket.org",
+        } as PullRequestDetail),
+      {
+        project: bitbucketProject,
+        messageText:
+          "Opened [#31](https://bitbucket.org/acme/widgets/pull-requests/31/diff) for review.",
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "bitbucket.org",
+        repository: bitbucketRepo,
+        number: 31,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 31,
+      url: `https://bitbucket.org/${bitbucketRepo}/pull-requests/31`,
+    });
+  });
+
+  it("links an Azure DevOps pull request authored by the viewer across dev.azure.com and visualstudio.com URLs", async () => {
+    const azureRepo = "acme/Platform/tools";
+    const azureProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: "dev.azure.com/acme/platform/_git/tools",
+        host: "dev.azure.com",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: "https://dev.azure.com/acme/Platform/_git/tools",
+        },
+        displayName: "acme/Platform/_git/tools",
+        provider: "azure-devops",
+        owner: "acme/Platform",
+        name: "tools",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/azure-pr" }),
+          provider: "azure-devops",
+          url: `https://dev.azure.com/acme/Platform/_git/tools/pullrequest/${number}`,
+          host: "dev.azure.com",
+        } as PullRequestDetail),
+      {
+        project: azureProject,
+        messageText: [
+          "Opened [#74](https://acme.visualstudio.com/Platform/_git/tools/pullrequest/74?_a=files).",
+          "Also discussed https://dev.azure.com/acme/OtherProject/_git/tools/pullrequest/12.",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "dev.azure.com",
+        repository: azureRepo,
+        number: 74,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 74,
+      url: "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/74",
+    });
+  });
+
+  it("links a custom-port Gitea/Forgejo pull request and ignores other hosts and ports", async () => {
+    const giteaRepo = "team/app";
+    const giteaProject: OrchestrationProjectShell = {
+      ...PROJECT,
+      repositoryIdentity: {
+        canonicalKey: `git.corp.internal:8443/${giteaRepo}`,
+        host: "git.corp.internal:8443",
+        locator: {
+          source: "git-remote",
+          remoteName: "origin",
+          remoteUrl: `https://git.corp.internal:8443/${giteaRepo}.git`,
+        },
+        displayName: giteaRepo,
+        provider: "gitea",
+        owner: "team",
+        name: "app",
+      },
+    };
+    const { detailInputs, finishMessage, linkCommands } = await startLinker(
+      (number) =>
+        Effect.succeed({
+          ...pullRequest(number, { headBranch: "feat/gitea-pr" }),
+          provider: "gitea",
+          url: `https://git.corp.internal:8443/${giteaRepo}/pulls/${number}`,
+          host: "git.corp.internal:8443",
+        } as PullRequestDetail),
+      {
+        project: giteaProject,
+        messageText: [
+          "Other port: https://git.corp.internal:9443/team/app/pulls/88.",
+          "Other host: https://codeberg.org/team/app/pulls/11.",
+          "Opened [#19](https://git.corp.internal:8443/team/app/pulls/19/files).",
+        ].join("\n"),
+      },
+    );
+
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()).toHaveLength(1));
+
+    expect(detailInputs).toEqual([
+      {
+        host: "git.corp.internal:8443",
+        repository: giteaRepo,
+        number: 19,
+      },
+    ]);
+    expect(linkCommands()[0]).toMatchObject({
+      threadId: THREAD_ID,
+      number: 19,
+      url: "https://git.corp.internal:8443/team/app/pulls/19",
+    });
   });
 });

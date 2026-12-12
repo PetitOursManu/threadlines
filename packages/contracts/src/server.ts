@@ -227,14 +227,38 @@ export const ServerProviderUsageCredits = Schema.Struct({
   hasCredits: Schema.Boolean,
   unlimited: Schema.Boolean,
   balance: Schema.optional(TrimmedNonEmptyString),
+  /** Amount already used from the credit balance (for example fx AI Gateway credits). */
+  used: Schema.optional(TrimmedNonEmptyString),
+  /** Separate promotional or recurring token-pass credit balance (for example Vercel Token Pass). */
+  tokenPassBalance: Schema.optional(TrimmedNonEmptyString),
+  /** Unix epoch seconds when the token pass resets. */
+  tokenPassResetsAt: Schema.optional(NonNegativeInt),
+  /** When this credits reading was last observed. */
+  checkedAt: Schema.optional(IsoDateTime),
 });
 export type ServerProviderUsageCredits = typeof ServerProviderUsageCredits.Type;
 
 export const ServerProviderSpendControlLimit = Schema.Struct({
+  /** Display label for this budget/cap (defaults to "Monthly" when omitted). */
+  label: Schema.optional(TrimmedNonEmptyString),
   limit: TrimmedNonEmptyString,
   used: TrimmedNonEmptyString,
   remainingPercent: NonNegativeInt,
   resetsAt: Schema.optional(NonNegativeInt),
+  /**
+   * True when the provider reports an uncapped budget (for example Codex
+   * `limit: "unlimited"` or Claude extra usage with a null monthly limit).
+   * Clients ignore `remainingPercent` for display and warnings.
+   */
+  unlimited: Schema.optional(Schema.Boolean),
+  /**
+   * Explicit backend-reported exhaustion (a rejected overage event or
+   * `spendControlReached`), kept separate from `remainingPercent` so recovery
+   * restores the last measured share instead of staying stuck at zero.
+   */
+  reached: Schema.optional(Schema.Boolean),
+  /** When this spend-control reading was last observed. */
+  checkedAt: Schema.optional(IsoDateTime),
 });
 export type ServerProviderSpendControlLimit = typeof ServerProviderSpendControlLimit.Type;
 
@@ -245,6 +269,24 @@ export const ServerProviderUsageLimit = Schema.Struct({
   rateLimitReachedType: Schema.optional(TrimmedNonEmptyString),
   credits: Schema.optional(ServerProviderUsageCredits),
   individualLimit: Schema.optional(ServerProviderSpendControlLimit),
+  /**
+   * Overflow spend budget that covers sends after plan windows run out
+   * (Claude extra usage). Separate from `individualLimit` so it never blocks
+   * plan windows or overrides the headline window meter.
+   */
+  extraUsage: Schema.optional(ServerProviderSpendControlLimit),
+  /**
+   * Backend-reported spend-control exhaustion on the limit itself (Codex
+   * `spendControlReached`), carried even when no `individualLimit` snapshot is
+   * present.
+   */
+  spendControlReached: Schema.optional(Schema.Boolean),
+  /**
+   * When `spendControlReached` was last explicitly reported (`true` or
+   * `false`), so sparse updates to unrelated windows never overwrite or
+   * refresh it.
+   */
+  spendControlCheckedAt: Schema.optional(IsoDateTime),
   primary: Schema.optional(ServerProviderUsageWindow),
   secondary: Schema.optional(ServerProviderUsageWindow),
   scoped: Schema.optional(Schema.Array(ServerProviderScopedUsageWindow)),
@@ -995,6 +1037,13 @@ export const ServerConfig = Schema.Struct({
   availableEditors: Schema.Array(EditorId),
   observability: ServerObservability,
   settings: ServerSettings,
+  /**
+   * Monotonic counter bumped whenever source control host credentials change on
+   * this server. Delivered through config snapshots so every connected client
+   * drops cached pull request data and re-probes host auth without breaking
+   * older clients.
+   */
+  sourceControlAuthRevision: Schema.optionalKey(NonNegativeInt),
 });
 export type ServerConfig = typeof ServerConfig.Type;
 

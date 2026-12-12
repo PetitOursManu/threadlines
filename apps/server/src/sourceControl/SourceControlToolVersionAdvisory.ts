@@ -85,6 +85,12 @@ export function parseGitVersion(versionLine: string | null): string | null {
   return nonEmpty(value.match(/\bgit\s+version\s+([^\s]+)/iu)?.[1]);
 }
 
+export function parseJjVersion(versionLine: string | null): string | null {
+  const value = nonEmpty(versionLine);
+  if (!value) return null;
+  return nonEmpty(value.match(/\bjj\s+v?(\d+\.\d+\.\d+(?:[-+][^\s]+)?)/iu)?.[1]);
+}
+
 function parseVersionSegments(value: string): ReadonlyArray<number | string> {
   return stripVersionPrefix(value)
     .split(/[\s.+_-]+/u)
@@ -298,7 +304,11 @@ function updateActions(input: {
 function sourceControlToolTargetForItem(
   item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
 ): SourceControlToolUpdateTarget | null {
-  if (!("auth" in item) && item.kind === "git") return "git";
+  if (!("auth" in item)) {
+    if (item.kind === "git") return "git";
+    if (item.kind === "jj") return "jj";
+    return null;
+  }
   if ("auth" in item) {
     switch (item.kind) {
       case "github":
@@ -323,6 +333,33 @@ function createMissingToolAdvisory(input: {
 }): SourceControlToolVersionAdvisory | undefined {
   const target = sourceControlToolTargetForItem(input.item);
   if (target === null) return undefined;
+
+  const installedVersion = Option.getOrNull(input.item.version);
+  if ("auth" in input.item && input.item.kind === "azure-devops" && installedVersion !== null) {
+    return advisory({
+      status: "install_available",
+      severity: "info",
+      currentVersion: installedVersion,
+      latestVersion: null,
+      recommendedVersion: null,
+      checkedAt: input.checkedAt,
+      message:
+        "Azure CLI is installed, but the azure-devops extension is required to use Azure DevOps.",
+      notificationKey: null,
+      actions: [
+        {
+          label: "Copy extension command",
+          kind: "copyCommand",
+          value: "az extension add --name azure-devops",
+        },
+        {
+          label: "Open install guide",
+          kind: "openUrl",
+          value: TOOL_RELEASE_URLS[target],
+        },
+      ],
+    });
+  }
 
   const actions = installActions({
     target,

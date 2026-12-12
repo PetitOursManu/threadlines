@@ -56,6 +56,8 @@ export interface McpInvocationScope {
   readonly commands: boolean;
   /** May use the device tools at `/mcp/device` (McpDeviceServer). */
   readonly device: boolean;
+  /** May use native Mac computer-use and real Chrome tools at `/mcp/computer` (McpComputerServer). */
+  readonly computer: boolean;
   /** Room tools this credential may call at `/mcp/room`. Empty: none. */
   readonly roomTools: ReadonlySet<RoomToolName>;
   /**
@@ -90,6 +92,8 @@ export interface McpCredentialRequest {
   readonly commands?: boolean | undefined;
   /** The device tools. Never granted to a side runtime, whatever is asked. */
   readonly device?: boolean | undefined;
+  /** Native Mac computer-use and real Chrome tools. Never granted to a side runtime, whatever is asked. */
+  readonly computer?: boolean | undefined;
   /**
    * A side runtime's kind. A side key without one is treated as a review,
    * the narrowest.
@@ -134,6 +138,20 @@ export interface McpSessionRegistryShape {
    * working. Another runtime of the same key keeps its own.
    */
   readonly revoke: (sessionKey: ThreadId, generation: number) => Effect.Effect<void>;
+  /** True while at least one live credential belongs to `(sessionKey, generation)`. */
+  readonly isLive: (sessionKey: ThreadId, generation: number) => Effect.Effect<boolean>;
+  /** Subscribe to session revocations so desktop grants can be revoked immediately. */
+  readonly onRevoke: (listener: (sessionKey: ThreadId, generation: number) => void) => () => void;
+  /**
+   * Updates whether `loadedOnDemand` tools on `/mcp/room` and `/mcp/pages`
+   * collapse behind `tool_help` / `tool_call` for one live credential.
+   * Ignored on side runtimes, which never enable compact dispatch.
+   */
+  readonly setCompactDeferredTools: (
+    sessionKey: ThreadId,
+    generation: number,
+    enabled: boolean,
+  ) => Effect.Effect<void>;
   /** Every live credential whose tool servers are registered for `directory`. */
   readonly sharingDirectory: (
     directory: string,
@@ -168,7 +186,8 @@ export interface McpSessionRegistryShape {
  * second instance to want.
  */
 export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
-  const byToken = new Map<string, McpInvocationScope>();
+  const byToken = new Map<string, { scope: McpInvocationScope; readonly lockedDown: boolean }>();
+  const revokeListeners = new Set<(sessionKey: ThreadId, generation: number) => void>();
   const listedRoomScopeBySession = new Map<
     ThreadId,
     { readonly generation: number; readonly scope: McpListedRoomScope }
@@ -190,31 +209,38 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
             : undefined;
         // Locked down if either the key or the caller says so.
         const sideKind = side?.kind ?? request.sideKind;
+        const lockedDown = sideKind !== undefined;
         byToken.set(token, {
-          threadId: target.threadId,
-          sessionKey: request.sessionKey,
-          participantId: target.participantId,
-          generation,
-          ...(side !== undefined ? { side } : {}),
-          agentId: `agent-${randomBytes(12).toString("base64url")}`,
-          browser: request.browser && sideKind === undefined,
-          pages: request.pages === true && sideKind === undefined,
-          commands: request.commands === true && sideKind === undefined,
-          device: request.device === true && sideKind === undefined,
-          roomTools: new Set(
-            request.room
-              ? roomToolsFor(sideKind, {
-                  scheduledRun: request.scheduledRun,
-                  guideOnly: request.guideOnly,
-                })
-              : [],
-          ),
-          ...(request.toolDirectory !== undefined ? { toolDirectory: request.toolDirectory } : {}),
-          ...(request.compactDeferredTools === true && sideKind === undefined
-            ? { compactDeferredTools: true }
-            : {}),
+          lockedDown,
+          scope: {
+            threadId: target.threadId,
+            sessionKey: request.sessionKey,
+            participantId: target.participantId,
+            generation,
+            ...(side !== undefined ? { side } : {}),
+            agentId: `agent-${randomBytes(12).toString("base64url")}`,
+            browser: request.browser && !lockedDown,
+            pages: request.pages === true && !lockedDown,
+            commands: request.commands === true && !lockedDown,
+            device: request.device === true && !lockedDown,
+            computer: request.computer === true && !lockedDown,
+            roomTools: new Set(
+              request.room
+                ? roomToolsFor(sideKind, {
+                    scheduledRun: request.scheduledRun,
+                    guideOnly: request.guideOnly,
+                  })
+                : [],
+            ),
+            ...(request.toolDirectory !== undefined
+              ? { toolDirectory: request.toolDirectory }
+              : {}),
+            ...(request.compactDeferredTools === true && !lockedDown
+              ? { compactDeferredTools: true }
+              : {}),
+          },
         });
-        if (request.room && sideKind === undefined) {
+        if (request.room && !lockedDown) {
           listedRoomScopeBySession.delete(request.sessionKey);
         }
         return { token, generation };
@@ -228,21 +254,21 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
         // up: a map lookup leaks how much of a guess was right through how long
         // it took, and there are only ever a handful of these.
         const candidate = Buffer.from(token);
-        for (const [known, scope] of byToken) {
+        for (const [known, entry] of byToken) {
           const knownBuffer = Buffer.from(known);
           if (knownBuffer.length !== candidate.length) {
             continue;
           }
           if (timingSafeEqual(knownBuffer, candidate)) {
-            return scope;
+            return entry.scope;
           }
         }
         return null;
       }),
     revoke: (sessionKey, generation) =>
       Effect.sync(() => {
-        for (const [token, scope] of byToken) {
-          if (scope.sessionKey === sessionKey && scope.generation === generation) {
+        for (const [token, entry] of byToken) {
+          if (entry.scope.sessionKey === sessionKey && entry.scope.generation === generation) {
             byToken.delete(token);
           }
         }
@@ -250,9 +276,47 @@ export const makeMcpSessionRegistry = (): McpSessionRegistryShape => {
         if (recorded !== undefined && recorded.generation === generation) {
           listedRoomScopeBySession.delete(sessionKey);
         }
+        for (const listener of revokeListeners) {
+          try {
+            listener(sessionKey, generation);
+          } catch {
+            // Never let one revoke listener block credential teardown.
+          }
+        }
+      }),
+    isLive: (sessionKey, generation) =>
+      Effect.sync(() => {
+        for (const entry of byToken.values()) {
+          if (entry.scope.sessionKey === sessionKey && entry.scope.generation === generation) {
+            return true;
+          }
+        }
+        return false;
+      }),
+    onRevoke: (listener) => {
+      revokeListeners.add(listener);
+      return () => {
+        revokeListeners.delete(listener);
+      };
+    },
+    setCompactDeferredTools: (sessionKey, generation, enabled) =>
+      Effect.sync(() => {
+        const nextEnabled = enabled === true;
+        for (const entry of byToken.values()) {
+          if (entry.scope.sessionKey === sessionKey && entry.scope.generation === generation) {
+            if (entry.lockedDown) continue;
+            if ((entry.scope.compactDeferredTools === true) === nextEnabled) continue;
+            const { compactDeferredTools: _prev, ...rest } = entry.scope;
+            entry.scope = nextEnabled ? { ...rest, compactDeferredTools: true } : rest;
+          }
+        }
       }),
     sharingDirectory: (directory) =>
-      Effect.sync(() => [...byToken.values()].filter((scope) => scope.toolDirectory === directory)),
+      Effect.sync(() =>
+        [...byToken.values()]
+          .map((entry) => entry.scope)
+          .filter((scope) => scope.toolDirectory === directory),
+      ),
     recordListedRoomScope: (sessionKey, generation, scope) =>
       Effect.sync(() => {
         const current = listedRoomScopeBySession.get(sessionKey);

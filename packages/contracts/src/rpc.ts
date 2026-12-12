@@ -3,6 +3,31 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import {
+  IssueCandidates,
+  IssueCandidatesInput,
+  IssueCommentInput,
+  IssueCommentResult,
+  IssueCommentsInput,
+  IssueCommentsPage,
+  IssueCreateInput,
+  IssueCreateResult,
+  IssueDetail,
+  IssueDetailInput,
+  IssueListInput,
+  IssueListResult,
+  IssueReactionInput,
+  IssueSeenSnapshot,
+  IssueSeenUpdateInput,
+  IssueServiceError,
+  IssueSetStateInput,
+  IssueSetStateResult,
+  IssueUpdateCommentInput,
+  IssueUpdateInput,
+  JiraAuthStatusResult,
+  JiraCredentialsClearInput,
+  JiraCredentialsSaveInput,
+} from "./issue.ts";
 import { ThreadId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
@@ -203,6 +228,23 @@ import {
   PreviewTunnelWriteSchema,
 } from "./previewTunnel.ts";
 import {
+  ComputerControlError,
+  ComputerControlStatus,
+  ComputerDisconnectChromeInput,
+  ComputerDisconnectChromeResult,
+  ComputerGetStateInput,
+  ComputerPauseGrantInput,
+  ComputerRefreshApprovalTabsInput,
+  ComputerRefreshApprovalTabsResult,
+  ComputerRespondApprovalInput,
+  ComputerRespondApprovalResult,
+  ComputerStopAllInput,
+  ComputerStopAllResult,
+  ComputerStopGrantInput,
+  ComputerUpdateAppListInput,
+  ComputerUpdateAppListResult,
+} from "./computerUse.ts";
+import {
   DeviceActionInput,
   DeviceChannelCredit,
   DeviceChannelError,
@@ -214,6 +256,8 @@ import {
   DeviceDetailInput,
   DeviceError,
   DeviceListInput,
+  DeviceLogsInput,
+  DeviceLogsResult,
   DeviceOpenInput,
   DeviceServiceState,
   DeviceSession,
@@ -232,7 +276,7 @@ import {
   DictationTranscribeInput,
   DictationTranscribeResult,
 } from "./dictation.ts";
-import { UsageBreakdownsResult, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
+import { UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
   McpAppCallToolInput,
   McpAppError,
@@ -282,6 +326,12 @@ import {
   GitApplyAuthRemediationResult,
   GitAuthRemediationPlan,
   GitAuthRemediationPlanInput,
+  GitGeneratePullRequestDraftInput,
+  GitGeneratePullRequestDraftResult,
+  GitInspectForcePushInput,
+  GitInspectForcePushResult,
+  GitPreparePullRequestDraftInput,
+  GitPreparePullRequestDraftResult,
   GitPreparePullRequestThreadInput,
   GitPreparePullRequestThreadResult,
   VcsApplyStashInput,
@@ -296,6 +346,17 @@ import {
   GitPullRequestRefInput,
   VcsPullResult,
   VcsRemoveWorktreeInput,
+  VcsListWorktreeSnapshotsInput,
+  VcsPreviewWorktreeCleanupInput,
+  VcsPreviewWorktreeCleanupResult,
+  VcsRunWorktreeCleanupInput,
+  VcsRunWorktreeCleanupResult,
+  VcsListWorktreeSnapshotsResult,
+  VcsRestoreWorktreeSnapshotInput,
+  VcsRestoreWorktreeSnapshotResult,
+  VcsDeleteWorktreeSnapshotInput,
+  VcsHandoffCheckoutInput,
+  VcsHandoffCheckoutResult,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   VcsRefreshRemoteStatusInput,
@@ -328,6 +389,8 @@ import {
   PullRequestReviewInput,
   PullRequestReviewResult,
   PullRequestServiceError,
+  PullRequestSetFileViewedInput,
+  PullRequestSetFileViewedResult,
   PullRequestThreadReplyInput,
   PullRequestThreadResolutionInput,
   PullRequestUpdateInput,
@@ -352,12 +415,15 @@ import {
   ClientOrchestrationCommand,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
+  OrchestrationEstimateThreadStorageError,
+  OrchestrationEstimateThreadStorageInput,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetTurnFileError,
   OrchestrationGetTurnFileInput,
   OrchestrationListProjectMediaError,
   OrchestrationListProjectMediaInput,
+  OrchestrationMeasureDeletedThreadRecoveryInput,
   OrchestrationReadChatMediaInput,
   OrchestrationGetRevertPlanError,
   OrchestrationGetRevertPlanInput,
@@ -572,6 +638,17 @@ import {
   SourceControlToolUpdateResult,
   SourceControlSetupState,
   GitHubAuthState,
+  StartGitHubAuthInput,
+  CancelGitHubAuthInput,
+  GitHubAccountSwitchInput,
+  AzureDevOpsAuthState,
+  AzureDevOpsPatSignInInput,
+  AzureDevOpsSignOutInput,
+  SourceControlTokenSignInInput,
+  SourceControlHostSignOutInput,
+  SourceControlHostAuthResult,
+  BitbucketCredentialsSaveInput,
+  SourceControlProviderAuth,
   SourceControlProviderError,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
@@ -581,6 +658,12 @@ import {
   ReportProblemInput,
   ReportProblemResult,
 } from "./reportProblem.ts";
+import {
+  GitHubStarTelemetryEvent,
+  RepositoryStarStatus,
+  StarRepositoryInput,
+  StarRepositoryResult,
+} from "./repositoryStar.ts";
 
 export const WS_METHODS = {
   // Project registry methods
@@ -635,6 +718,12 @@ export const WS_METHODS = {
   vcsCreateWorktree: "vcs.createWorktree",
   vcsListWorktrees: "vcs.listWorktrees",
   vcsRemoveWorktree: "vcs.removeWorktree",
+  vcsPreviewWorktreeCleanup: "vcs.previewWorktreeCleanup",
+  vcsRunWorktreeCleanup: "vcs.runWorktreeCleanup",
+  vcsListWorktreeSnapshots: "vcs.listWorktreeSnapshots",
+  vcsRestoreWorktreeSnapshot: "vcs.restoreWorktreeSnapshot",
+  vcsDeleteWorktreeSnapshot: "vcs.deleteWorktreeSnapshot",
+  vcsHandoffCheckout: "vcs.handoffCheckout",
   vcsCreateRef: "vcs.createRef",
   vcsCreateTag: "vcs.createTag",
   vcsDeleteBranch: "vcs.deleteBranch",
@@ -644,7 +733,10 @@ export const WS_METHODS = {
 
   // Git workflow methods
   gitRunStackedAction: "git.runStackedAction",
+  gitInspectForcePush: "git.inspectForcePush",
   gitGenerateCommitMessage: "git.generateCommitMessage",
+  gitPreparePullRequestDraft: "git.preparePullRequestDraft",
+  gitGeneratePullRequestDraft: "git.generatePullRequestDraft",
   gitResolvePullRequest: "git.resolvePullRequest",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
   gitAuthRemediationPlan: "git.authRemediationPlan",
@@ -657,6 +749,7 @@ export const WS_METHODS = {
   pullRequestsDetail: "pullRequests.detail",
   pullRequestsActivity: "pullRequests.activity",
   pullRequestsDiff: "pullRequests.diff",
+  pullRequestsSetFileViewed: "pullRequests.setFileViewed",
   pullRequestsComment: "pullRequests.comment",
   pullRequestsRunAction: "pullRequests.runAction",
   pullRequestsSubmitReview: "pullRequests.submitReview",
@@ -667,6 +760,23 @@ export const WS_METHODS = {
   pullRequestsUpdateComment: "pullRequests.updateComment",
   pullRequestsReviewerCandidates: "pullRequests.reviewerCandidates",
   pullRequestsRequestReviewers: "pullRequests.requestReviewers",
+
+  // Issue methods
+  issuesList: "issues.list",
+  issuesDetail: "issues.detail",
+  issuesComments: "issues.comments",
+  issuesCandidates: "issues.candidates",
+  issuesCreate: "issues.create",
+  issuesComment: "issues.comment",
+  issuesUpdate: "issues.update",
+  issuesUpdateComment: "issues.updateComment",
+  issuesSetState: "issues.setState",
+  issuesSetReaction: "issues.setReaction",
+  issuesSubscribeSeen: "issues.subscribeSeen",
+  issuesUpdateSeen: "issues.updateSeen",
+  issuesJiraStatus: "issues.jiraStatus",
+  issuesJiraSaveCredentials: "issues.jiraSaveCredentials",
+  issuesJiraClearCredentials: "issues.jiraClearCredentials",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -724,8 +834,20 @@ export const WS_METHODS = {
   serverGetSourceControlSetup: "server.getSourceControlSetup",
   serverStartGitHubAuth: "server.startGitHubAuth",
   serverCancelGitHubAuth: "server.cancelGitHubAuth",
+  serverSwitchGitHubAccount: "server.switchGitHubAccount",
+  serverStartAzureDevOpsAuth: "server.startAzureDevOpsAuth",
+  serverCancelAzureDevOpsAuth: "server.cancelAzureDevOpsAuth",
+  serverSignInAzureDevOpsPat: "server.signInAzureDevOpsPat",
+  serverSignOutAzureDevOps: "server.signOutAzureDevOps",
+  serverSignInSourceControlToken: "server.signInSourceControlToken",
+  serverSignOutSourceControlHost: "server.signOutSourceControlHost",
+  serverSaveBitbucketCredentials: "server.saveBitbucketCredentials",
+  serverClearBitbucketCredentials: "server.clearBitbucketCredentials",
   serverGetReportProblemAccount: "server.getReportProblemAccount",
   serverReportProblem: "server.reportProblem",
+  serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
+  serverStarRepository: "server.starRepository",
+  serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -771,7 +893,6 @@ export const WS_METHODS = {
 
   // Usage reporting methods
   usageSummary: "usage.summary",
-  usageBreakdowns: "usage.breakdowns",
 
   // Source control methods
   sourceControlLookupRepository: "sourceControl.lookupRepository",
@@ -799,10 +920,20 @@ export const WS_METHODS = {
   deviceShutdown: "device.shutdown",
   deviceDetail: "device.detail",
   deviceAction: "device.action",
+  deviceLogs: "device.logs",
   subscribeDeviceState: "subscribeDeviceState",
   deviceChannelOpen: "device.channelOpen",
   deviceChannelSend: "device.channelSend",
   deviceChannelCredit: "device.channelCredit",
+  computerGetState: "computer.getState",
+  subscribeComputerState: "subscribeComputerState",
+  computerRespondApproval: "computer.respondApproval",
+  computerRefreshApprovalTabs: "computer.refreshApprovalTabs",
+  computerPauseGrant: "computer.pauseGrant",
+  computerStopGrant: "computer.stopGrant",
+  computerStopAll: "computer.stopAll",
+  computerUpdateAppList: "computer.updateAppList",
+  computerDisconnectChrome: "computer.disconnectChrome",
   subscribeVcsStatus: "subscribeVcsStatus",
   subscribeTerminalEvents: "subscribeTerminalEvents",
   subscribeServerConfig: "subscribeServerConfig",
@@ -1095,14 +1226,70 @@ export const WsServerGetSourceControlSetupRpc = Rpc.make(WS_METHODS.serverGetSou
   success: SourceControlSetupState,
 });
 export const WsServerStartGitHubAuthRpc = Rpc.make(WS_METHODS.serverStartGitHubAuth, {
-  payload: Schema.Struct({}),
+  payload: StartGitHubAuthInput,
   success: GitHubAuthState,
   error: SourceControlProviderError,
 });
 export const WsServerCancelGitHubAuthRpc = Rpc.make(WS_METHODS.serverCancelGitHubAuth, {
+  payload: CancelGitHubAuthInput,
+  success: Schema.Void,
+});
+export const WsServerSwitchGitHubAccountRpc = Rpc.make(WS_METHODS.serverSwitchGitHubAccount, {
+  payload: GitHubAccountSwitchInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerStartAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverStartAzureDevOpsAuth, {
+  payload: Schema.Struct({}),
+  success: AzureDevOpsAuthState,
+  error: SourceControlProviderError,
+});
+export const WsServerCancelAzureDevOpsAuthRpc = Rpc.make(WS_METHODS.serverCancelAzureDevOpsAuth, {
   payload: Schema.Struct({}),
   success: Schema.Void,
 });
+export const WsServerSignInAzureDevOpsPatRpc = Rpc.make(WS_METHODS.serverSignInAzureDevOpsPat, {
+  payload: AzureDevOpsPatSignInInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerSignOutAzureDevOpsRpc = Rpc.make(WS_METHODS.serverSignOutAzureDevOps, {
+  payload: AzureDevOpsSignOutInput,
+  success: SourceControlHostAuthResult,
+  error: SourceControlProviderError,
+});
+export const WsServerSignInSourceControlTokenRpc = Rpc.make(
+  WS_METHODS.serverSignInSourceControlToken,
+  {
+    payload: SourceControlTokenSignInInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSignOutSourceControlHostRpc = Rpc.make(
+  WS_METHODS.serverSignOutSourceControlHost,
+  {
+    payload: SourceControlHostSignOutInput,
+    success: SourceControlHostAuthResult,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerSaveBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverSaveBitbucketCredentials,
+  {
+    payload: BitbucketCredentialsSaveInput,
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
+export const WsServerClearBitbucketCredentialsRpc = Rpc.make(
+  WS_METHODS.serverClearBitbucketCredentials,
+  {
+    payload: Schema.Struct({}),
+    success: SourceControlProviderAuth,
+    error: SourceControlProviderError,
+  },
+);
 
 /** Who "Report a problem" would post as on this computer. */
 export const WsServerGetReportProblemAccountRpc = Rpc.make(
@@ -1117,6 +1304,25 @@ export const WsServerReportProblemRpc = Rpc.make(WS_METHODS.serverReportProblem,
   payload: ReportProblemInput,
   success: ReportProblemResult,
   error: ReportProblemError,
+});
+/** Whether the owner's GitHub account on this computer has starred Threadlines. */
+export const WsServerGetRepositoryStarStatusRpc = Rpc.make(
+  WS_METHODS.serverGetRepositoryStarStatus,
+  {
+    payload: Schema.Struct({}),
+    success: RepositoryStarStatus,
+    error: WsOwnerRequiredError,
+  },
+);
+/** Stars Threadlines on GitHub from the owner's verified GitHub account. */
+export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepository, {
+  payload: StarRepositoryInput,
+  success: StarRepositoryResult,
+  error: WsOwnerRequiredError,
+});
+/** Records an anonymous GitHub star prompt or external support link click. */
+export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
+  payload: GitHubStarTelemetryEvent,
 });
 
 export const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDiagnostics, {
@@ -1461,11 +1667,6 @@ export const WsUsageSummaryRpc = Rpc.make(WS_METHODS.usageSummary, {
   error: UsageReadError,
 });
 
-export const WsUsageBreakdownsRpc = Rpc.make(WS_METHODS.usageBreakdowns, {
-  payload: Schema.Struct({}),
-  success: UsageBreakdownsResult,
-});
-
 export const WsProjectsSearchEntriesRpc = Rpc.make(WS_METHODS.projectsSearchEntries, {
   payload: ProjectSearchEntriesInput,
   success: ProjectSearchEntriesResult,
@@ -1714,9 +1915,28 @@ export const WsGitRunStackedActionRpc = Rpc.make(WS_METHODS.gitRunStackedAction,
   stream: true,
 });
 
+/** Only on servers reporting the `gitPushForceWithLease` capability. */
+export const WsGitInspectForcePushRpc = Rpc.make(WS_METHODS.gitInspectForcePush, {
+  payload: GitInspectForcePushInput,
+  success: GitInspectForcePushResult,
+  error: GitManagerServiceError,
+});
+
 export const WsGitGenerateCommitMessageRpc = Rpc.make(WS_METHODS.gitGenerateCommitMessage, {
   payload: GitGenerateCommitMessageInput,
   success: GitGenerateCommitMessageResult,
+  error: GitManagerServiceError,
+});
+
+export const WsGitPreparePullRequestDraftRpc = Rpc.make(WS_METHODS.gitPreparePullRequestDraft, {
+  payload: GitPreparePullRequestDraftInput,
+  success: GitPreparePullRequestDraftResult,
+  error: GitManagerServiceError,
+});
+
+export const WsGitGeneratePullRequestDraftRpc = Rpc.make(WS_METHODS.gitGeneratePullRequestDraft, {
+  payload: GitGeneratePullRequestDraftInput,
+  success: GitGeneratePullRequestDraftResult,
   error: GitManagerServiceError,
 });
 
@@ -1788,6 +2008,12 @@ export const WsPullRequestsDiffRpc = Rpc.make(WS_METHODS.pullRequestsDiff, {
   error: PullRequestServiceError,
 });
 
+export const WsPullRequestsSetFileViewedRpc = Rpc.make(WS_METHODS.pullRequestsSetFileViewed, {
+  payload: PullRequestSetFileViewedInput,
+  success: PullRequestSetFileViewedResult,
+  error: PullRequestServiceError,
+});
+
 export const WsPullRequestsCommentRpc = Rpc.make(WS_METHODS.pullRequestsComment, {
   payload: PullRequestCommentInput,
   success: PullRequestCommentResult,
@@ -1854,6 +2080,97 @@ export const WsPullRequestsRequestReviewersRpc = Rpc.make(WS_METHODS.pullRequest
   error: PullRequestServiceError,
 });
 
+export const WsIssuesListRpc = Rpc.make(WS_METHODS.issuesList, {
+  payload: IssueListInput,
+  success: IssueListResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesDetailRpc = Rpc.make(WS_METHODS.issuesDetail, {
+  payload: IssueDetailInput,
+  success: IssueDetail,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCommentsRpc = Rpc.make(WS_METHODS.issuesComments, {
+  payload: IssueCommentsInput,
+  success: IssueCommentsPage,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCandidatesRpc = Rpc.make(WS_METHODS.issuesCandidates, {
+  payload: IssueCandidatesInput,
+  success: IssueCandidates,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCreateRpc = Rpc.make(WS_METHODS.issuesCreate, {
+  payload: IssueCreateInput,
+  success: IssueCreateResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesCommentRpc = Rpc.make(WS_METHODS.issuesComment, {
+  payload: IssueCommentInput,
+  success: IssueCommentResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesUpdateRpc = Rpc.make(WS_METHODS.issuesUpdate, {
+  payload: IssueUpdateInput,
+  success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesUpdateCommentRpc = Rpc.make(WS_METHODS.issuesUpdateComment, {
+  payload: IssueUpdateCommentInput,
+  success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSetStateRpc = Rpc.make(WS_METHODS.issuesSetState, {
+  payload: IssueSetStateInput,
+  success: IssueSetStateResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSetReactionRpc = Rpc.make(WS_METHODS.issuesSetReaction, {
+  payload: IssueReactionInput,
+  success: Schema.Void,
+  error: IssueServiceError,
+});
+
+export const WsIssuesSubscribeSeenRpc = Rpc.make(WS_METHODS.issuesSubscribeSeen, {
+  payload: Schema.Struct({}),
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+  stream: true,
+});
+
+export const WsIssuesUpdateSeenRpc = Rpc.make(WS_METHODS.issuesUpdateSeen, {
+  payload: IssueSeenUpdateInput,
+  success: IssueSeenSnapshot,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraStatusRpc = Rpc.make(WS_METHODS.issuesJiraStatus, {
+  payload: Schema.Struct({}),
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraSaveCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraSaveCredentials, {
+  payload: JiraCredentialsSaveInput,
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
+export const WsIssuesJiraClearCredentialsRpc = Rpc.make(WS_METHODS.issuesJiraClearCredentials, {
+  payload: JiraCredentialsClearInput,
+  success: JiraAuthStatusResult,
+  error: IssueServiceError,
+});
+
 export const WsVcsListRefsRpc = Rpc.make(WS_METHODS.vcsListRefs, {
   payload: VcsListRefsInput,
   success: VcsListRefsResult,
@@ -1918,6 +2235,41 @@ export const WsVcsRemoveWorktreeRpc = Rpc.make(WS_METHODS.vcsRemoveWorktree, {
   payload: VcsRemoveWorktreeInput,
   // Removal is refused outright while a thread still works in the folder, so
   // callers get a distinct error naming them rather than a git failure.
+  error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
+});
+
+export const WsVcsPreviewWorktreeCleanupRpc = Rpc.make(WS_METHODS.vcsPreviewWorktreeCleanup, {
+  payload: VcsPreviewWorktreeCleanupInput,
+  success: VcsPreviewWorktreeCleanupResult,
+  error: GitCommandError,
+});
+
+export const WsVcsRunWorktreeCleanupRpc = Rpc.make(WS_METHODS.vcsRunWorktreeCleanup, {
+  payload: VcsRunWorktreeCleanupInput,
+  success: VcsRunWorktreeCleanupResult,
+  error: GitCommandError,
+});
+
+export const WsVcsListWorktreeSnapshotsRpc = Rpc.make(WS_METHODS.vcsListWorktreeSnapshots, {
+  payload: VcsListWorktreeSnapshotsInput,
+  success: VcsListWorktreeSnapshotsResult,
+  error: GitCommandError,
+});
+
+export const WsVcsRestoreWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsRestoreWorktreeSnapshot, {
+  payload: VcsRestoreWorktreeSnapshotInput,
+  success: VcsRestoreWorktreeSnapshotResult,
+  error: GitCommandError,
+});
+
+export const WsVcsDeleteWorktreeSnapshotRpc = Rpc.make(WS_METHODS.vcsDeleteWorktreeSnapshot, {
+  payload: VcsDeleteWorktreeSnapshotInput,
+  error: GitCommandError,
+});
+
+export const WsVcsHandoffCheckoutRpc = Rpc.make(WS_METHODS.vcsHandoffCheckout, {
+  payload: VcsHandoffCheckoutInput,
+  success: VcsHandoffCheckoutResult,
   error: Schema.Union([GitCommandError, VcsWorktreeInUseError]),
 });
 
@@ -2086,6 +2438,24 @@ export const WsOrchestrationGetArchivedShellSnapshotRpc = Rpc.make(
     payload: OrchestrationRpcSchemas.getArchivedShellSnapshot.input,
     success: OrchestrationRpcSchemas.getArchivedShellSnapshot.output,
     error: OrchestrationGetSnapshotError,
+  },
+);
+
+export const WsOrchestrationEstimateThreadStorageRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.estimateThreadStorage,
+  {
+    payload: OrchestrationEstimateThreadStorageInput,
+    success: OrchestrationRpcSchemas.estimateThreadStorage.output,
+    error: OrchestrationEstimateThreadStorageError,
+  },
+);
+
+export const WsOrchestrationMeasureDeletedThreadRecoveryRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.measureDeletedThreadRecovery,
+  {
+    payload: OrchestrationMeasureDeletedThreadRecoveryInput,
+    success: OrchestrationRpcSchemas.measureDeletedThreadRecovery.output,
+    error: OrchestrationEstimateThreadStorageError,
   },
 );
 
@@ -3071,8 +3441,20 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetSourceControlSetupRpc,
   WsServerStartGitHubAuthRpc,
   WsServerCancelGitHubAuthRpc,
+  WsServerSwitchGitHubAccountRpc,
+  WsServerStartAzureDevOpsAuthRpc,
+  WsServerCancelAzureDevOpsAuthRpc,
+  WsServerSignInAzureDevOpsPatRpc,
+  WsServerSignOutAzureDevOpsRpc,
+  WsServerSignInSourceControlTokenRpc,
+  WsServerSignOutSourceControlHostRpc,
+  WsServerSaveBitbucketCredentialsRpc,
+  WsServerClearBitbucketCredentialsRpc,
   WsServerGetReportProblemAccountRpc,
   WsServerReportProblemRpc,
+  WsServerGetRepositoryStarStatusRpc,
+  WsServerStarRepositoryRpc,
+  WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetProcessResourceHistoryRpc,
@@ -3090,7 +3472,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerGetProviderInstructionFilesRpc,
   WsServerWriteProviderInstructionFileRpc,
   WsUsageSummaryRpc,
-  WsUsageBreakdownsRpc,
   WsSourceControlLookupRepositoryRpc,
   WsSourceControlListRepositoriesRpc,
   WsSourceControlCloneRepositoryRpc,
@@ -3132,27 +3513,14 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsRefreshRemoteStatusRpc,
   WsVcsRefreshStatusRpc,
   WsGitRunStackedActionRpc,
+  WsGitInspectForcePushRpc,
   WsGitGenerateCommitMessageRpc,
+  WsGitPreparePullRequestDraftRpc,
+  WsGitGeneratePullRequestDraftRpc,
   WsGitResolvePullRequestRpc,
   WsGitPreparePullRequestThreadRpc,
   WsGitAuthRemediationPlanRpc,
   WsGitApplyAuthRemediationRpc,
-  WsPullRequestsListRpc,
-  WsPullRequestsLookupRpc,
-  WsPullRequestsSubscribeObservationsRpc,
-  WsPullRequestsDetailRpc,
-  WsPullRequestsActivityRpc,
-  WsPullRequestsDiffRpc,
-  WsPullRequestsCommentRpc,
-  WsPullRequestsRunActionRpc,
-  WsPullRequestsSubmitReviewRpc,
-  WsPullRequestsReplyToThreadRpc,
-  WsPullRequestsSetThreadResolutionRpc,
-  WsPullRequestsSetReactionRpc,
-  WsPullRequestsUpdateRpc,
-  WsPullRequestsUpdateCommentRpc,
-  WsPullRequestsReviewerCandidatesRpc,
-  WsPullRequestsRequestReviewersRpc,
   WsVcsListRefsRpc,
   WsVcsCommitGraphRpc,
   WsVcsCommitDetailsRpc,
@@ -3164,6 +3532,12 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsVcsCreateWorktreeRpc,
   WsVcsListWorktreesRpc,
   WsVcsRemoveWorktreeRpc,
+  WsVcsPreviewWorktreeCleanupRpc,
+  WsVcsRunWorktreeCleanupRpc,
+  WsVcsListWorktreeSnapshotsRpc,
+  WsVcsRestoreWorktreeSnapshotRpc,
+  WsVcsDeleteWorktreeSnapshotRpc,
+  WsVcsHandoffCheckoutRpc,
   WsVcsCreateRefRpc,
   WsVcsCreateTagRpc,
   WsVcsDeleteBranchRpc,
@@ -3263,6 +3637,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsOrchestrationGetTurnActivitiesRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationGetArchivedShellSnapshotRpc,
+  WsOrchestrationEstimateThreadStorageRpc,
+  WsOrchestrationMeasureDeletedThreadRecoveryRpc,
   WsOrchestrationSubscribeShellRpc,
   WsOrchestrationSubscribeThreadRpc,
 );
@@ -3314,6 +3690,13 @@ export const WsDeviceActionRpc = Rpc.make(WS_METHODS.deviceAction, {
   error: DeviceError,
 });
 
+/** Recent device logs (Android logcat or iOS simulator unified log), filtered and bounded. */
+export const WsDeviceLogsRpc = Rpc.make(WS_METHODS.deviceLogs, {
+  payload: DeviceLogsInput,
+  success: DeviceLogsResult,
+  error: DeviceError,
+});
+
 /** The device state now and after every change. */
 export const WsSubscribeDeviceStateRpc = Rpc.make(WS_METHODS.subscribeDeviceState, {
   payload: Schema.Struct({}),
@@ -3358,10 +3741,78 @@ export const WsDeviceRpcGroup = RpcGroup.make(
   WsDeviceShutdownRpc,
   WsDeviceDetailRpc,
   WsDeviceActionRpc,
+  WsDeviceLogsRpc,
   WsSubscribeDeviceStateRpc,
   WsDeviceChannelOpenRpc,
   WsDeviceChannelSendRpc,
   WsDeviceChannelCreditRpc,
+);
+
+/** Native macOS computer-use and zero-extension real Chrome status, approvals, and stop controls. */
+export const WsComputerGetStateRpc = Rpc.make(WS_METHODS.computerGetState, {
+  payload: ComputerGetStateInput,
+  success: ComputerControlStatus,
+  error: ComputerControlError,
+});
+
+export const WsSubscribeComputerStateRpc = Rpc.make(WS_METHODS.subscribeComputerState, {
+  payload: Schema.Struct({}),
+  success: ComputerControlStatus,
+  stream: true,
+});
+
+export const WsComputerRespondApprovalRpc = Rpc.make(WS_METHODS.computerRespondApproval, {
+  payload: ComputerRespondApprovalInput,
+  success: ComputerRespondApprovalResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerRefreshApprovalTabsRpc = Rpc.make(WS_METHODS.computerRefreshApprovalTabs, {
+  payload: ComputerRefreshApprovalTabsInput,
+  success: ComputerRefreshApprovalTabsResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerPauseGrantRpc = Rpc.make(WS_METHODS.computerPauseGrant, {
+  payload: ComputerPauseGrantInput,
+  success: Schema.Struct({ grantId: Schema.String, paused: Schema.Boolean }),
+  error: ComputerControlError,
+});
+
+export const WsComputerStopGrantRpc = Rpc.make(WS_METHODS.computerStopGrant, {
+  payload: ComputerStopGrantInput,
+  success: Schema.Struct({ revoked: Schema.Boolean }),
+  error: ComputerControlError,
+});
+
+export const WsComputerStopAllRpc = Rpc.make(WS_METHODS.computerStopAll, {
+  payload: ComputerStopAllInput,
+  success: ComputerStopAllResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerUpdateAppListRpc = Rpc.make(WS_METHODS.computerUpdateAppList, {
+  payload: ComputerUpdateAppListInput,
+  success: ComputerUpdateAppListResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerDisconnectChromeRpc = Rpc.make(WS_METHODS.computerDisconnectChrome, {
+  payload: ComputerDisconnectChromeInput,
+  success: ComputerDisconnectChromeResult,
+  error: ComputerControlError,
+});
+
+export const WsComputerRpcGroup = RpcGroup.make(
+  WsComputerGetStateRpc,
+  WsSubscribeComputerStateRpc,
+  WsComputerRespondApprovalRpc,
+  WsComputerRefreshApprovalTabsRpc,
+  WsComputerPauseGrantRpc,
+  WsComputerStopGrantRpc,
+  WsComputerStopAllRpc,
+  WsComputerUpdateAppListRpc,
+  WsComputerDisconnectChromeRpc,
 );
 
 /**
@@ -3416,6 +3867,49 @@ export const WsSwarmRpcGroup = RpcGroup.make(
   WsServerReadSwarmMemberTranscriptRpc,
 );
 
+/**
+ * Pull request reads, observations, and review actions. Split into its own
+ * group merged into WsRpcGroup so WsCoreRpcGroup stays below TypeScript's cap
+ * on type work per statement.
+ */
+export const WsPullRequestsRpcGroup = RpcGroup.make(
+  WsPullRequestsListRpc,
+  WsPullRequestsLookupRpc,
+  WsPullRequestsSubscribeObservationsRpc,
+  WsPullRequestsDetailRpc,
+  WsPullRequestsActivityRpc,
+  WsPullRequestsDiffRpc,
+  WsPullRequestsSetFileViewedRpc,
+  WsPullRequestsCommentRpc,
+  WsPullRequestsRunActionRpc,
+  WsPullRequestsSubmitReviewRpc,
+  WsPullRequestsReplyToThreadRpc,
+  WsPullRequestsSetThreadResolutionRpc,
+  WsPullRequestsSetReactionRpc,
+  WsPullRequestsUpdateRpc,
+  WsPullRequestsUpdateCommentRpc,
+  WsPullRequestsReviewerCandidatesRpc,
+  WsPullRequestsRequestReviewersRpc,
+);
+
+export const WsIssuesRpcGroup = RpcGroup.make(
+  WsIssuesListRpc,
+  WsIssuesDetailRpc,
+  WsIssuesCommentsRpc,
+  WsIssuesCandidatesRpc,
+  WsIssuesCreateRpc,
+  WsIssuesCommentRpc,
+  WsIssuesUpdateRpc,
+  WsIssuesUpdateCommentRpc,
+  WsIssuesSetStateRpc,
+  WsIssuesSetReactionRpc,
+  WsIssuesSubscribeSeenRpc,
+  WsIssuesUpdateSeenRpc,
+  WsIssuesJiraStatusRpc,
+  WsIssuesJiraSaveCredentialsRpc,
+  WsIssuesJiraClearCredentialsRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -3424,6 +3918,9 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsMovesRpcGroup,
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
+  WsComputerRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
+  WsPullRequestsRpcGroup,
+  WsIssuesRpcGroup,
 );

@@ -165,10 +165,25 @@ function createBrowserLocalApi(resolveRpcClient?: () => WsRpcClient | null): Loc
       updateSourceControlTool: (input) =>
         withServer((server) => server.updateSourceControlTool(input)),
       getSourceControlSetup: () => withServer((server) => server.getSourceControlSetup()),
-      startGitHubAuth: () => withServer((server) => server.startGitHubAuth()),
-      cancelGitHubAuth: () => withServer((server) => server.cancelGitHubAuth()),
+      startGitHubAuth: (input) => withServer((server) => server.startGitHubAuth(input)),
+      cancelGitHubAuth: (input) => withServer((server) => server.cancelGitHubAuth(input)),
+      switchGitHubAccount: (input) => withServer((server) => server.switchGitHubAccount(input)),
+      startAzureDevOpsAuth: () => withServer((server) => server.startAzureDevOpsAuth()),
+      cancelAzureDevOpsAuth: () => withServer((server) => server.cancelAzureDevOpsAuth()),
+      signInAzureDevOpsPat: (input) => withServer((server) => server.signInAzureDevOpsPat(input)),
+      signOutAzureDevOps: (input) => withServer((server) => server.signOutAzureDevOps(input)),
+      signInSourceControlToken: (input) =>
+        withServer((server) => server.signInSourceControlToken(input)),
+      signOutSourceControlHost: (input) =>
+        withServer((server) => server.signOutSourceControlHost(input)),
+      saveBitbucketCredentials: (input) =>
+        withServer((server) => server.saveBitbucketCredentials(input)),
+      clearBitbucketCredentials: () => withServer((server) => server.clearBitbucketCredentials()),
       getReportProblemAccount: () => withServer((server) => server.getReportProblemAccount()),
       reportProblem: (input) => withServer((server) => server.reportProblem(input)),
+      getRepositoryStarStatus: () => withServer((server) => server.getRepositoryStarStatus()),
+      starRepository: (input) => withServer((server) => server.starRepository(input)),
+      recordGitHubStarEvent: (input) => withServer((server) => server.recordGitHubStarEvent(input)),
       getTraceDiagnostics: () => withServer((server) => server.getTraceDiagnostics()),
       getProcessDiagnostics: () => withServer((server) => server.getProcessDiagnostics()),
       getProcessResourceHistory: (input) =>

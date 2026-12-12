@@ -21,6 +21,11 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
+import {
+  canonicalHostFromUrl,
+  parseChangeRequestUrl,
+  pullRequestIdentityKey,
+} from "@threadlines/shared/sourceControl";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
@@ -241,12 +246,69 @@ function withEventBase(
 type PlannedOrchestrationEvent = Omit<OrchestrationEvent, "sequence">;
 
 /**
- * The number a pull request address ends in (`…/pull/42`), on any host that
- * spells it the GitHub way, Enterprise included; null for any other address.
+ * The number a change request address names in its pathname (`…/pull/42` on
+ * GitHub, `…/-/merge_requests/42` on GitLab, `…/pull-requests/42` on Bitbucket
+ * Cloud, `…/_git/repo/pullrequest/42` on Azure DevOps, or `…/pulls/42` on
+ * Gitea/Forgejo, self-hosted included); null for any other address.
  */
 function pullRequestUrlNumber(url: string): number | null {
-  const digits = /\/pull\/(\d+)\/?(?:[?#].*)?$/u.exec(url.trim())?.[1];
-  return digits === undefined ? null : Number(digits);
+  const trimmed = url.trim();
+  let pathname: string;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    pathname = parsed.pathname;
+  } catch {
+    return null;
+  }
+  // Check provider-specific multi-segment routes before `/pull/` and `/pulls/`
+  // so nested GitLab groups containing a `pull` segment (for example
+  // `/team/tools/pull/2026/-/merge_requests/42`) still resolve to `42`.
+  const digits =
+    /^\/(?:[^/]+\/)+(?:-\/)?merge_requests\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/(?:[^/]+\/){0,2}_git\/[^/]+\/pullrequest\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pull-requests\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pull\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1] ??
+    /^\/[^/]+\/[^/]+\/pulls\/(\d+)(?:\/.*)?$/iu.exec(pathname)?.[1];
+  if (digits === undefined) {
+    return null;
+  }
+  const number = Number(digits);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function samePullRequestUrl(left: string, right: string): boolean {
+  const normalize = (value: string) => value.trim().replace(/\/+$/u, "").toLowerCase();
+  if (normalize(left) === normalize(right)) {
+    return true;
+  }
+  const parseWithOwnHost = (value: string) => {
+    const host = canonicalHostFromUrl(value);
+    return parseChangeRequestUrl(
+      value,
+      host !== null ? { allowedHosts: new Set([host]) } : undefined,
+    );
+  };
+  const leftParsed = parseWithOwnHost(left);
+  const rightParsed = parseWithOwnHost(right);
+  if (leftParsed === null || rightParsed === null || leftParsed.provider !== rightParsed.provider) {
+    return false;
+  }
+  const leftKey = pullRequestIdentityKey({
+    url: left,
+    host: leftParsed.host,
+    repository: leftParsed.repository,
+    number: leftParsed.number,
+  });
+  const rightKey = pullRequestIdentityKey({
+    url: right,
+    host: rightParsed.host,
+    repository: rightParsed.repository,
+    number: rightParsed.number,
+  });
+  return leftKey !== null && leftKey === rightKey;
 }
 
 /**
@@ -2011,6 +2073,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (
+        command.expectedArchivedAt !== undefined &&
+        thread.archivedAt !== command.expectedArchivedAt
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Thread is no longer archived at the expected timestamp.",
+          refusal: "archive_changed",
+        });
+      }
       const occurredAt = yield* nowIso;
       const deletedEvent: PlannedOrchestrationEvent = {
         ...withEventBase({
@@ -2289,21 +2361,31 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // moves to another branch.
       const pullRequestNumber = command.pullRequestNumber;
       let takenOn: { readonly number: number; readonly url: string } | null = null;
-      if (
-        pullRequestNumber !== undefined &&
-        !thread.linkedPullRequests.some((linked) => linked.number === pullRequestNumber)
-      ) {
-        const url = command.pullRequestUrl;
-        if (url === undefined || pullRequestUrlNumber(url) !== pullRequestNumber) {
+      if (pullRequestNumber !== undefined) {
+        const existingLinked = thread.linkedPullRequests.find(
+          (linked) => linked.number === pullRequestNumber,
+        );
+        if (existingLinked === undefined) {
+          const url = command.pullRequestUrl;
+          if (url === undefined || pullRequestUrlNumber(url) !== pullRequestNumber) {
+            return yield* new OrchestrationCommandInvariantError({
+              commandType: command.type,
+              detail:
+                url === undefined
+                  ? `Pull request #${pullRequestNumber} is not linked to thread '${command.threadId}'.`
+                  : `'${url}' is not pull request #${pullRequestNumber}.`,
+            });
+          }
+          takenOn = { number: pullRequestNumber, url };
+        } else if (
+          command.pullRequestUrl !== undefined &&
+          !samePullRequestUrl(existingLinked.url, command.pullRequestUrl)
+        ) {
           return yield* new OrchestrationCommandInvariantError({
             commandType: command.type,
-            detail:
-              url === undefined
-                ? `Pull request #${pullRequestNumber} is not linked to thread '${command.threadId}'.`
-                : `'${url}' is not pull request #${pullRequestNumber}.`,
+            detail: `'${command.pullRequestUrl}' does not match linked pull request #${pullRequestNumber} (${existingLinked.url}).`,
           });
         }
-        takenOn = { number: pullRequestNumber, url };
       }
       const occurredAt = yield* nowIso;
       const changed: PlannedOrchestrationEvent = {
@@ -4372,18 +4454,28 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // What sits beside a turn (an invite, an invited review, a message
       // steered into it while it ran) is never the turn's own message, so it
       // is never what a retry sends again.
-      // Nor is a message still waiting in the queue: it hasn't run yet, and
-      // runs from there in its turn.
+      // Nor is a message still waiting in the queue, or one taken back when
+      // Stop cancelled it: it hasn't run, so it never started a turn.
       const queuedIds = new Set(
         (targetThread.queuedFollowUps ?? []).map((queued) => queued.messageId),
       );
       const turnMessages = targetThread.messages.filter(
-        (message) => !isTurnAside(message) && !queuedIds.has(message.id),
+        (message) =>
+          !isTurnAside(message) &&
+          message.requestOutcome !== "cancelled" &&
+          !queuedIds.has(message.id),
       );
-      if (!session || (command.type === "thread.turn.retry" && session.lastError === null)) {
+      const stoppedTurn =
+        (targetThread.latestTurn?.state === "interrupted" &&
+          targetThread.latestTurn.providerInitiated !== true) ||
+        (targetThread.latestTurn === null && session?.status === "interrupted");
+      if (
+        !session ||
+        (command.type === "thread.turn.retry" && session.lastError === null && !stoppedTurn)
+      ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
-          detail: `Thread '${command.threadId}' has no failed turn to retry.`,
+          detail: `Thread '${command.threadId}' has no failed or stopped turn to retry.`,
         });
       }
       // A child's report whose start failed was put back on the queue
@@ -4401,7 +4493,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             message.role === "user" &&
             Date.parse(message.createdAt) > Date.parse(putBack.createdAt),
         );
-      if (command.type === "thread.turn.retry" && putBack !== undefined && !triedSincePutBack) {
+      if (
+        command.type === "thread.turn.retry" &&
+        session.lastError !== null &&
+        putBack !== undefined &&
+        !triedSincePutBack
+      ) {
         return yield* decideCommandSequence({
           commands: [
             {
@@ -4456,6 +4553,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               : "This message was never sent. Write it again to send it.",
         });
       }
+      // Stopping a thread ends any agent hand-off or child request chain;
+      // Retry after Stop only re-sends the user's own message.
+      if (
+        command.type === "thread.turn.retry" &&
+        session.lastError === null &&
+        isAgentOrigin(lastUserMessage)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Only your own message can be retried after stopping a turn.",
+        });
+      }
       // A lead chat's pass runs again only within the access it was passed
       // with; above it, the user sends it themselves.
       const retryPassRefusal = passCeilingRefusal(lastUserMessage, targetThread);
@@ -4473,8 +4582,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: retryRequestRefusal,
         });
       }
-      // A failed turn is retried with the agent that failed it: the slot
-      // still holds that agent's session.
+      // A failed or stopped turn is retried with the agent that ran it: the
+      // slot still holds that agent's session.
       const retryParticipantId = sessionSlotParticipantId(session);
       if (
         retryParticipantId !== null &&
@@ -4482,7 +4591,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
-          detail: "The agent that failed this turn is no longer in the thread.",
+          detail: "The agent that ran this turn is no longer in the thread.",
         });
       }
       // Mirrors thread.turn.start, but re-points at the persisted last user
@@ -5694,6 +5803,43 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           commandType: command.type,
           detail: "Thread session has already moved to another provider or participant.",
         });
+      }
+      const turnAlreadyMovedOn =
+        command.turnStartedBy !== undefined &&
+        "messageId" in command.turnStartedBy &&
+        command.turnStartedBy.turnId !== undefined &&
+        thread.session !== null &&
+        (thread.session.status === "stopped" ||
+          thread.session.status === "error" ||
+          thread.session.status === "interrupted" ||
+          (thread.session.status === "ready" &&
+            thread.session.activeTurnId === null &&
+            thread.latestTurn?.turnId === command.turnStartedBy.turnId) ||
+          (thread.session.activeTurnId !== null &&
+            thread.session.activeTurnId !== command.turnStartedBy.turnId) ||
+          (thread.latestTurn?.turnId === command.turnStartedBy.turnId &&
+            thread.latestTurn.state !== "running"));
+      if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
+        if (thread.session === null) {
+          return [];
+        }
+        return {
+          ...withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+            metadata: {},
+          }),
+          type: "thread.session-set",
+          payload: {
+            threadId: command.threadId,
+            ...(command.turnStartedBy !== undefined
+              ? { turnStartedBy: command.turnStartedBy }
+              : {}),
+            session: thread.session,
+          },
+        } as const;
       }
       const project = yield* requireProject({
         readModel,

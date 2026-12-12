@@ -11,7 +11,12 @@ import {
   type SourceControlRepositoryVisibility,
   type VcsError,
 } from "@threadlines/contracts";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 
+import { jjBackingGitEnvSync } from "../vcs/jjLayout.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { THREADLINES_GITHUB_CLI_ENV } from "./GitHubCliEnvironment.ts";
 import * as GitHubPullRequests from "./gitHubPullRequests.ts";
@@ -56,6 +61,10 @@ export interface GitHubCliShape {
   readonly execute: (input: {
     readonly cwd: string;
     readonly args: ReadonlyArray<string>;
+    /** Optional canonical GitHub host (`github.com` or a GHES host) pinned via `GH_HOST`. */
+    readonly host?: string;
+    /** Optional per-account token pinned via `GH_TOKEN` in env (never argv) for multi-account hosts. */
+    readonly token?: string;
     /**
      * Written to the process's stdin and closed. Every GraphQL document, review
      * payload, and reader-written body travels this way: argv shows up in
@@ -63,12 +72,14 @@ export interface GitHubCliShape {
      */
     readonly stdin?: string;
     readonly timeoutMs?: number;
+    readonly allowNonZeroExit?: boolean;
     /** Raises the process runner's default output ceiling; patches need it. */
     readonly maxOutputBytes?: number;
   }) => Effect.Effect<VcsProcess.VcsProcessOutput, GitHubCliError>;
 
   readonly listOpenPullRequests: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository?: string;
     readonly headSelector: string;
     readonly limit?: number;
@@ -76,22 +87,26 @@ export interface GitHubCliShape {
 
   readonly getPullRequest: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository?: string;
     readonly reference: string;
   }) => Effect.Effect<GitHubPullRequestSummary, GitHubCliError>;
 
   readonly getRepositoryCloneUrls: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository: string;
   }) => Effect.Effect<GitHubRepositoryCloneUrls, GitHubCliError>;
 
   readonly listRepositories: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<GitHubRepositoryCloneUrls>, GitHubCliError>;
 
   readonly createRepository: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository: string;
     readonly visibility: SourceControlRepositoryVisibility;
     readonly description?: string;
@@ -100,20 +115,24 @@ export interface GitHubCliShape {
 
   readonly createPullRequest: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository?: string;
     readonly baseBranch: string;
     readonly headSelector: string;
     readonly title: string;
     readonly bodyFile: string;
+    readonly draft?: boolean;
   }) => Effect.Effect<void, GitHubCliError>;
 
   readonly getDefaultBranch: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository?: string;
   }) => Effect.Effect<string | null, GitHubCliError>;
 
   readonly checkoutPullRequest: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository?: string;
     readonly reference: string;
     readonly force?: boolean;
@@ -168,6 +187,15 @@ function errorText(error: VcsError | unknown): string {
   return String(error);
 }
 
+function isVcsProcessSpawnError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "VcsProcessSpawnError"
+  );
+}
+
 function normalizeGitHubCliError(
   operation: "execute" | "stdout",
   error: VcsError | unknown,
@@ -175,7 +203,11 @@ function normalizeGitHubCliError(
   const text = errorText(error);
   const lower = text.toLowerCase();
 
-  if (lower.includes("command not found: gh") || lower.includes("enoent")) {
+  if (
+    isVcsProcessSpawnError(error) ||
+    lower.includes("command not found: gh") ||
+    lower.includes("enoent")
+  ) {
     return new GitHubCliError({
       operation,
       detail: "GitHub CLI (`gh`) is required but not available on PATH.",
@@ -249,6 +281,18 @@ function repositoryViewArgs(repository: string | undefined): ReadonlyArray<strin
   return trimmed.length > 0 ? [trimmed] : [];
 }
 
+function apiHostFlagArgs(host: string | undefined): ReadonlyArray<string> {
+  const canonicalHost = canonicalSourceControlHost(host);
+  return canonicalHost !== null && canonicalHost !== "github.com"
+    ? ["--hostname", canonicalHost]
+    : [];
+}
+
+function hostOption(host: string | undefined): { readonly host?: string } {
+  const canonicalHost = canonicalSourceControlHost(host);
+  return canonicalHost !== null ? { host: canonicalHost } : {};
+}
+
 /**
  * `gh repo create` prints the canonical URL of the new repository on stdout
  * (e.g. `https://github.com/owner/repo`). Reading it back here avoids a
@@ -258,8 +302,9 @@ function repositoryViewArgs(repository: string | undefined): ReadonlyArray<strin
 function deriveRepositoryCloneUrlsFromCreateOutput(
   stdout: string,
   repository: string,
+  host?: string,
 ): GitHubRepositoryCloneUrls {
-  const fallbackHost = "github.com";
+  const fallbackHost = canonicalSourceControlHost(host) ?? "github.com";
   const match = stdout.match(/https?:\/\/[^\s]+/);
   if (match) {
     const cleaned = match[0].replace(/\.git$/, "");
@@ -311,25 +356,36 @@ function decodeGitHubJson<S extends Schema.Top>(
 export const make = Effect.fn("makeGitHubCli")(function* () {
   const process = yield* VcsProcess.VcsProcess;
 
-  const execute: GitHubCliShape["execute"] = (input) =>
-    process
+  const execute: GitHubCliShape["execute"] = (input) => {
+    const normalizedHost = canonicalSourceControlHost(input.host);
+    const token = input.token?.trim();
+    const env: NodeJS.ProcessEnv = {
+      ...THREADLINES_GITHUB_CLI_ENV,
+      ...jjBackingGitEnvSync(input.cwd),
+      ...(normalizedHost !== null ? { GH_HOST: normalizedHost } : {}),
+      ...(token && token.length > 0 ? { GH_TOKEN: token } : {}),
+    };
+    return process
       .run({
         operation: "GitHubCli.execute",
         command: "gh",
         args: input.args,
         cwd: input.cwd,
-        env: THREADLINES_GITHUB_CLI_ENV,
+        env,
         timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        ...(input.allowNonZeroExit === true ? { allowNonZeroExit: true } : {}),
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
         ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
       })
       .pipe(Effect.mapError((error) => normalizeGitHubCliError("execute", error)));
+  };
 
   return GitHubCli.of({
     execute,
     listOpenPullRequests: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: [
           "pr",
           "list",
@@ -372,6 +428,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
     getPullRequest: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: [
           "pr",
           "view",
@@ -409,6 +466,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
     getRepositoryCloneUrls: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: ["repo", "view", input.repository, "--json", "nameWithOwner,url,sshUrl"],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
@@ -433,8 +491,10 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
         for (let page = 1; repositories.length < limit; page += 1) {
           const result = yield* execute({
             cwd: input.cwd,
+            ...hostOption(input.host),
             args: [
               "api",
+              ...apiHostFlagArgs(input.host),
               `user/repos?affiliation=owner,collaborator,organization_member&sort=updated&direction=desc&per_page=${pageSize}&page=${page}`,
               "--jq",
               "map({nameWithOwner: .full_name, url: .html_url, sshUrl: .ssh_url, archived: .archived})",
@@ -462,6 +522,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
     createRepository: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: [
           "repo",
           "create",
@@ -472,12 +533,20 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
         ],
       }).pipe(
         Effect.map((result) =>
-          deriveRepositoryCloneUrlsFromCreateOutput(result.stdout, input.repository),
+          deriveRepositoryCloneUrlsFromCreateOutput(result.stdout, input.repository, input.host),
         ),
-        Effect.flatMap((urls) =>
-          execute({
+        Effect.flatMap((urls) => {
+          const derivedHost = canonicalHostFromUrl(urls.url) ?? input.host;
+          return execute({
             cwd: input.cwd,
-            args: ["api", `repos/${urls.nameWithOwner}`, "--jq", ".default_branch"],
+            ...hostOption(derivedHost),
+            args: [
+              "api",
+              ...apiHostFlagArgs(derivedHost),
+              `repos/${urls.nameWithOwner}`,
+              "--jq",
+              ".default_branch",
+            ],
           }).pipe(
             Effect.map((result) => result.stdout.trim()),
             Effect.map((defaultBranch) => ({
@@ -485,12 +554,13 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
               ...(defaultBranch.length > 0 ? { defaultBranch } : {}),
             })),
             Effect.catch(() => Effect.succeed(urls)),
-          ),
-        ),
+          );
+        }),
       ),
     createPullRequest: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: [
           "pr",
           "create",
@@ -503,13 +573,21 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
           input.title,
           "--body-file",
           input.bodyFile,
+          ...(input.draft ? ["--draft"] : []),
         ],
       }).pipe(Effect.asVoid),
     getDefaultBranch: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: input.repository
-          ? ["api", `repos/${input.repository}`, "--jq", ".default_branch"]
+          ? [
+              "api",
+              ...apiHostFlagArgs(input.host),
+              `repos/${input.repository}`,
+              "--jq",
+              ".default_branch",
+            ]
           : [
               "repo",
               "view",
@@ -528,6 +606,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
     checkoutPullRequest: (input) =>
       execute({
         cwd: input.cwd,
+        ...hostOption(input.host),
         args: [
           "pr",
           "checkout",

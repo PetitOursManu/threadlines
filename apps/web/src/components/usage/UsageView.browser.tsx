@@ -216,13 +216,21 @@ function serverConfigWith(providers: readonly ServerProvider[]): ServerConfig {
 }
 
 function provider(
-  driver: "claudeAgent" | "codex",
+  driver: "claudeAgent" | "codex" | "fx" | "muse",
   accountUsage?: ServerProvider["accountUsage"],
 ): ServerProvider {
+  const displayName =
+    driver === "codex"
+      ? "Codex"
+      : driver === "fx"
+        ? "fx"
+        : driver === "muse"
+          ? "Muse Code"
+          : "Claude";
   return {
     instanceId: ProviderInstanceId.make(driver),
     driver: ProviderDriverKind.make(driver),
-    displayName: driver === "codex" ? "Codex" : "Claude",
+    displayName,
     enabled: true,
     installed: true,
     version: "1.0.0",
@@ -532,6 +540,121 @@ describe("UsageView", () => {
     expect(text).toContain("5h62% used");
     // Past the warning threshold the meter says so in words, not only in amber.
     expect(text).toContain("WeeklyNear limit81% used");
+  });
+
+  it("renders Claude extra usage and unlimited Codex spend caps without bars", async () => {
+    const resetsAt = Math.floor(Date.now() / 1000) + 2 * 60 * 60;
+    setServerConfigSnapshot(
+      serverConfigWith([
+        provider("claudeAgent", {
+          source: "claude-oauth-usage",
+          checkedAt: new Date().toISOString(),
+          primaryLimitId: "claude",
+          limits: [
+            {
+              limitId: "claude",
+              primary: { usedPercent: 62, remainingPercent: 38, resetsAt, windowDurationMins: 300 },
+              extraUsage: {
+                limit: "$50.00",
+                used: "$12.50",
+                remainingPercent: 75,
+              },
+            },
+          ],
+        }),
+        provider("codex", {
+          source: "codex-rate-limits",
+          checkedAt: new Date().toISOString(),
+          primaryLimitId: "codex",
+          limits: [
+            {
+              limitId: "codex",
+              limitName: "Codex",
+              planType: "enterprise",
+              primary: { usedPercent: 20, remainingPercent: 80, resetsAt, windowDurationMins: 300 },
+              individualLimit: {
+                limit: "unlimited",
+                used: "$12.50",
+                remainingPercent: 100,
+                resetsAt,
+                unlimited: true,
+              },
+            },
+          ],
+        }),
+      ]),
+    );
+    registerEnvironments(async (input) => summaryFor(input, () => []));
+
+    renderWithProviders(<UsageView />);
+
+    const planLimits = page.getByTestId("usage-plan-limits");
+    await expect.element(planLimits).toMatchTextContent("$12.50 used of $50.00");
+    await expect.element(planLimits).toMatchTextContent("$12.50 used - no cap");
+    // Only finite meters (Claude 5h, Claude Extra usage, Codex 5h) get a meter bar; unlimited Codex Monthly omits it.
+    expect(planLimits.getByRole("meter").elements()).toHaveLength(3);
+    expect(page.getByTestId("usage-limit-habits").elements()).toHaveLength(0);
+  });
+
+  it("renders fx AI Gateway credits, Token Pass, monthly spend, and Muse no-usage-yet notice without fake meter bars", async () => {
+    const resetsAt = Math.floor(Date.now() / 1000) + 5 * 24 * 60 * 60;
+    const nowIso = new Date().toISOString();
+    setServerConfigSnapshot(
+      serverConfigWith([
+        provider("fx", {
+          source: "grok-billing",
+          checkedAt: nowIso,
+          primaryLimitId: "fx-gateway",
+          limits: [
+            {
+              limitId: "fx-gateway",
+              limitName: "AI Gateway · my-team",
+              credits: {
+                hasCredits: true,
+                unlimited: false,
+                balance: "$4.99",
+                used: "$0.34",
+                tokenPassBalance: "$25.00",
+                tokenPassResetsAt: resetsAt,
+                checkedAt: nowIso,
+              },
+              individualLimit: {
+                limit: "unlimited",
+                used: "$0.01",
+                remainingPercent: 100,
+                unlimited: true,
+                checkedAt: nowIso,
+              },
+            },
+          ],
+        }),
+        {
+          ...provider("muse"),
+          auth: {
+            status: "authenticated",
+            type: "metaAccount",
+            label: "Muse Code Everyday Usage",
+            capabilities: {
+              usage: {
+                status: "unavailable",
+                detail: "No usage recorded yet in this window.",
+              },
+            },
+          },
+        },
+      ]),
+    );
+    registerEnvironments(async (input) => summaryFor(input, () => []));
+
+    renderWithProviders(<UsageView />);
+
+    const planLimits = page.getByTestId("usage-plan-limits");
+    await expect.element(planLimits).toMatchTextContent("$4.99 left · $0.34 used");
+    await expect.element(planLimits).toMatchTextContent("$25.00 left");
+    await expect.element(planLimits).toMatchTextContent("$0.01 used - no cap");
+    await expect.element(planLimits).toMatchTextContent("No usage recorded yet in this window.");
+    // Credits, Token Pass, unlimited spend, and Muse's notice never render fake percentage meter bars.
+    expect(planLimits.getByRole("meter").elements()).toHaveLength(0);
   });
 
   it("says a plan's limits can't be read instead of drawing empty meters", async () => {

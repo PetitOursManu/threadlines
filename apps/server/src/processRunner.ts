@@ -8,7 +8,11 @@ import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import type { ServerSettingsError } from "@threadlines/contracts";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
+import { validateCustomJjBinaryPath } from "@threadlines/shared/git";
+import { planCliSpawn } from "./cliSpawn.ts";
+import { ServerSettingsService } from "./serverSettings.ts";
 import { type GitLaunch, resolveGitLaunch, spawnGitWithFallback } from "./vcs/gitLaunch.ts";
 import {
   collectUint8StreamText,
@@ -229,9 +233,15 @@ function finalizeRunProcess<R>(
   );
 }
 
+export class InvalidJjBinaryPathError extends Data.TaggedError("InvalidJjBinaryPathError")<{
+  readonly message: string;
+}> {}
+
 const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
   input: ProcessRunInput,
+  readGitBinaryPath: Effect.Effect<string, ServerSettingsError>,
+  readJjBinaryPath: Effect.Effect<string, ServerSettingsError>,
 ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
   const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const outputMode = input.outputMode ?? "error";
@@ -242,10 +252,19 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       launch !== null && Object.keys(launch.env).length > 0
         ? { ...input.env, ...launch.env }
         : input.env;
+    const rawCommand = launch?.command ?? input.command;
+    // On Windows, plan non-shell commands through planCliSpawn when not already
+    // launched via gitLaunch's direct binary so batch shims (e.g. Azure CLI
+    // `az.cmd`, npm/pnpm `.cmd` shims) unwrap cleanly to `node.exe` or run with
+    // explicit cmd.exe quoting instead of failing with ENOENT.
+    const planned =
+      process.platform === "win32" && input.shell === undefined && launch === null
+        ? planCliSpawn(rawCommand, input.args, { ...process.env, ...env })
+        : null;
     return spawner.spawn(
       makeCommandWithShell(
-        launch?.command ?? input.command,
-        input.args,
+        planned?.command ?? rawCommand,
+        planned?.args ?? input.args,
         hideWindowsConsole({
           ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
           ...(env !== undefined
@@ -254,20 +273,45 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
                 extendEnv: true,
               }
             : {}),
-          ...(input.shell !== undefined ? { shell: input.shell } : {}),
+          ...(input.shell !== undefined
+            ? { shell: input.shell }
+            : planned?.options.shell
+              ? { shell: true }
+              : {}),
           ...(launch?.detached ? { detached: true, windowsHide: launch.windowsHide } : {}),
         }),
       ),
     );
   };
-  // Git started directly (not through a shell) follows the same Windows
-  // launch rules as the git driver's own commands.
+  // Git and Jujutsu started directly (not through a shell) honor their custom
+  // binary path settings and reject invalid relative/wrong-OS paths before spawn.
   const gitEnv = { ...process.env, ...input.env };
-  const child = yield* (
-    input.command === "git" && !input.shell
-      ? spawnGitWithFallback(yield* resolveGitLaunch(input.args, gitEnv), gitEnv, spawn)
-      : spawn(null)
-  ).pipe(
+  const child = yield* Effect.gen(function* () {
+    if (input.command === "git" && !input.shell) {
+      const gitBinaryPath = yield* readGitBinaryPath;
+      const launch = yield* resolveGitLaunch(input.args, gitEnv, gitBinaryPath);
+      return yield* spawnGitWithFallback(launch, gitEnv, spawn);
+    }
+    if (input.command === "jj" && !input.shell) {
+      const jjBinaryPath = yield* readJjBinaryPath;
+      const explicitJj = jjBinaryPath.trim();
+      if (explicitJj.length > 0 && explicitJj !== "jj") {
+        const invalidReason = validateCustomJjBinaryPath(
+          explicitJj,
+          process.platform === "win32" ? "windows" : "posix",
+        );
+        if (invalidReason !== null) {
+          return yield* Effect.fail(new InvalidJjBinaryPathError({ message: invalidReason }));
+        }
+        return yield* spawn({
+          command: explicitJj,
+          explicit: true,
+          env: {},
+        });
+      }
+    }
+    return yield* spawn(null);
+  }).pipe(
     Effect.mapError(
       (cause) =>
         new ProcessSpawnError({
@@ -348,9 +392,25 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
 
 export const make = Effect.fn("makeProcessRunner")(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+  const readGitBinaryPath: Effect.Effect<string, ServerSettingsError> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(""),
+      onSome: (service) =>
+        service.readStored.pipe(Effect.map((settings) => settings.gitBinaryPath)),
+    },
+  );
+  const readJjBinaryPath: Effect.Effect<string, ServerSettingsError> = Option.match(
+    serverSettings,
+    {
+      onNone: () => Effect.succeed(""),
+      onSome: (service) => service.readStored.pipe(Effect.map((settings) => settings.jjBinaryPath)),
+    },
+  );
 
   const run: ProcessRunnerShape["run"] = (input) =>
-    finalizeRunProcess(runProcessCore(spawner, input), input);
+    finalizeRunProcess(runProcessCore(spawner, input, readGitBinaryPath, readJjBinaryPath), input);
 
   return ProcessRunner.of({
     run,

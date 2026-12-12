@@ -9,9 +9,14 @@
  * - Sidebar rows on screen keep their pull requests current (pullRequestWatch.ts).
  */
 import type { QueryClient } from "@tanstack/react-query";
+import {
+  canonicalHostFromUrl,
+  canonicalSourceControlHost,
+} from "@threadlines/shared/sourceControl";
 
 import { readPullRequestRecord } from "~/environments/pullRequests/pullRequestRecordsStore";
 import { startPullRequestRecordsSync } from "~/environments/pullRequests/pullRequestRecords";
+import { startIssuesSeenSync } from "~/lib/issuesSeenSync";
 import { isPageAttended, onPageAttentionChange } from "~/lib/pageAttention";
 import { pullRequestLookupQueryOptions } from "~/lib/pullRequestLookups";
 import { watchedPullRequestsOnScreen } from "~/lib/pullRequestWatch";
@@ -33,10 +38,13 @@ function readDuePullRequests(queryClient: QueryClient): void {
   const nowMs = Date.now();
   const entries: PullRequestWatchEntry<ReturnType<typeof pullRequestLookupQueryOptions>>[] = [];
   for (const pullRequest of watchedPullRequestsOnScreen()) {
+    const host =
+      canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
     const options = pullRequestLookupQueryOptions({
-      key: `${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
+      key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
       environmentId: pullRequest.environmentId,
       projectId: pullRequest.projectId,
+      ...(host ? { host } : {}),
       repository: pullRequest.repository,
       item: { number: pullRequest.number },
     });
@@ -62,7 +70,7 @@ function readDuePullRequests(queryClient: QueryClient): void {
     const lastReadAt = Math.max(query?.dataUpdatedAt ?? 0, query?.errorUpdatedAt ?? 0);
     entries.push({
       value: options,
-      batchKey: `${pullRequest.environmentId}|${pullRequest.projectId}|${pullRequest.repository.toLowerCase()}`,
+      batchKey: `${pullRequest.environmentId}|${pullRequest.projectId}|${host ?? ""}|${pullRequest.repository.toLowerCase()}`,
       intervalMs,
       ageMs: lastReadAt > 0 ? nowMs - lastReadAt : Number.POSITIVE_INFINITY,
     });
@@ -99,7 +107,9 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
       markPullRequestListSettled(queryClient, { environmentId, state: record.state });
     },
   });
+  const stopIssuesSeen = startIssuesSeenSync(queryClient);
   return () => {
+    stopIssuesSeen();
     stopRecords();
     stopWatch();
     stopAttention();

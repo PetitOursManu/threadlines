@@ -32,6 +32,7 @@ import {
   RuntimeItemId,
   type RuntimeMode,
   RuntimeTaskId,
+  type RuntimeUsageLimit,
   type ThreadId,
   TurnId,
 } from "@threadlines/contracts";
@@ -41,7 +42,12 @@ import {
   withContextSeedPreamble,
 } from "@threadlines/shared/contextSeed";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
+import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import { measurePathBytes } from "../../storage/measurePathBytes.ts";
+import { type UsageLedgerEntry } from "../../usage/usageLedger.ts";
+import { cursorSdkTokenUsageToTotals, totalTokens } from "../../usage/usageTranscripts.ts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -58,6 +64,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpEndpointUrl,
   mcpPagesEndpointUrl,
@@ -67,6 +74,7 @@ import {
   buildCommandRequestInstructions,
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
+import { COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -75,6 +83,7 @@ import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAcces
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import {
   type ProviderAdapterError,
@@ -100,10 +109,12 @@ import {
 import { resolveCursorSdkModelSelection } from "../cursorSdk/CursorSdkModels.ts";
 import { cursorSdkInstancePaths } from "../cursorSdk/CursorSdkPaths.ts";
 import type {
+  CursorSdkAgentUsage,
   CursorSdkImageInput,
   CursorSdkMcpServerConfig,
   CursorSdkModelListItem,
   CursorSdkTokenUsage,
+  CursorSdkUsageCost,
   CursorSdkWireError,
   CursorSdkWorkerEvent,
 } from "../cursorSdk/CursorSdkProtocol.ts";
@@ -126,6 +137,7 @@ const START_TIMEOUT = Duration.seconds(60);
 const SEND_TIMEOUT = Duration.seconds(60);
 const CONTROL_TIMEOUT = Duration.seconds(30);
 const PREWARM_TIMEOUT = Duration.seconds(25);
+const AGENT_USAGE_TIMEOUT = Duration.seconds(4);
 const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export interface CursorSdkAdapterOptions {
@@ -133,6 +145,7 @@ export interface CursorSdkAdapterOptions {
   readonly settings: CursorSettings;
   readonly worker: CursorSdkWorkerClientShape;
   readonly catalog: () => ReadonlyArray<CursorSdkModelListItem>;
+  readonly recordTurnUsage?: ((entry: UsageLedgerEntry) => Effect.Effect<void>) | undefined;
   readonly nativeEventLogger?: EventNdjsonLogger | undefined;
 }
 
@@ -157,6 +170,10 @@ interface ActiveRunState {
   assistantText: string;
   reasoningText: string;
   stopRequested: boolean;
+  endedTurnsUsage: CursorSdkTokenUsage | undefined;
+  readonly openTurnModelCalls: Array<CursorSdkTokenUsage>;
+  sdkMessageUsage: CursorSdkTokenUsage | undefined;
+  usageRecorded: boolean;
   readonly tools: Map<string, ToolTracker>;
 }
 
@@ -164,6 +181,7 @@ interface SessionState {
   readonly threadId: ThreadId;
   readonly scope: Scope.Closeable;
   readonly lifecycle: Semaphore.Semaphore;
+  readonly usageFetchLock: Semaphore.Semaphore;
   readonly directory: string;
   readonly runtimeMode: RuntimeMode;
   readonly autoReview: boolean;
@@ -173,12 +191,16 @@ interface SessionState {
   readonly agentPageAssetsDir: string | undefined;
   readonly commandRequests: boolean;
   readonly deviceTools: boolean;
+  readonly computerTools: boolean;
   readonly instructionsPrefix: string;
   readonly hostMcpBridgeUrls: ReadonlyArray<string>;
   agentId: string;
   planMode: boolean;
   session: ProviderSession;
   turns: Array<CursorSdkTurnRunEntry>;
+  readonly seenUsageRunIds: Set<string>;
+  usageCostBaselineValid: boolean;
+  startedRunCount: number;
   readonly initialContextSeed: string | undefined;
   pendingContextSeed: string | undefined;
   instructionsDelivered: boolean;
@@ -191,6 +213,7 @@ interface SessionState {
     >
   >;
   stopped: boolean;
+  closing: boolean;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -224,6 +247,194 @@ function classifyWireErrorCategory(
   }
   if (error.status !== undefined && error.status >= 500) return "server_error";
   return undefined;
+}
+
+const PLAN_USAGE_LIMIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "free_user_usage_limit",
+  "pro_user_usage_limit",
+  "free_user_rate_limit_exceeded",
+  "pro_user_rate_limit_exceeded",
+  "usage_pricing_required",
+  "usage_pricing_required_changeable",
+  "usage_limit",
+  "usage_limit_exceeded",
+  "plan_limit",
+  "quota_exceeded",
+  "spend_limit_reached",
+]);
+
+const RPM_THROTTLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  "rate_limited",
+  "api_key_rate_limit",
+  "too_many_requests",
+  "rpm_limit_exceeded",
+  "tpm_limit_exceeded",
+]);
+
+const PLAN_USAGE_LIMIT_MESSAGE_PATTERN =
+  /\b(?:usage|monthly|weekly|plan|spend(?:ing)?|included)\s+limit\b|\bout of (?:usage|credits|allowance)\b/iu;
+
+const RPM_THROTTLE_MESSAGE_PATTERN =
+  /\b(?:(?:requests?|tokens?)\s+per\s+(?:second|minute|hour)|per\s+(?:second|minute|hour)|rpm|tpm|too\s+many\s+requests|concurrent\s+requests?|requests?\s+rate)\b/iu;
+
+/**
+ * True only when the error explicitly signals plan/usage allowance exhaustion,
+ * never for a brief RPM/concurrency 429 throttle (`RATE_LIMITED`,
+ * `API_KEY_RATE_LIMIT`, "Too many requests").
+ */
+export function isCursorSdkPlanUsageLimitError(error: CursorSdkWireError | undefined): boolean {
+  if (!error) return false;
+  const code = error.code?.trim().toLowerCase() ?? "";
+  if (code.length > 0) {
+    if (PLAN_USAGE_LIMIT_ERROR_CODES.has(code)) {
+      return true;
+    }
+    if (RPM_THROTTLE_ERROR_CODES.has(code)) {
+      return false;
+    }
+  }
+  if (classifyWireErrorCategory(error) !== "rate_limit") {
+    return false;
+  }
+  if (RPM_THROTTLE_MESSAGE_PATTERN.test(error.message)) {
+    return false;
+  }
+  return PLAN_USAGE_LIMIT_MESSAGE_PATTERN.test(error.message);
+}
+
+/**
+ * Builds `RuntimeUsageLimit` for a failed turn when Cursor explicitly signaled
+ * plan usage limit exhaustion. Uses `X-RateLimit-Reset` (`rateLimit.reset`)
+ * when in the future, falling back to `retryAfterMs`.
+ */
+export function cursorSdkUsageLimitFromError(
+  error: CursorSdkWireError | undefined,
+  nowMs: number,
+): RuntimeUsageLimit | undefined {
+  if (!isCursorSdkPlanUsageLimitError(error)) return undefined;
+  const resetMs = usageResetTimeMs(error?.rateLimit?.reset);
+  const futureResetMs = resetMs !== undefined && resetMs > nowMs ? resetMs : undefined;
+  const retryAfterResetMs =
+    futureResetMs === undefined &&
+    typeof error?.retryAfterMs === "number" &&
+    Number.isFinite(error.retryAfterMs) &&
+    error.retryAfterMs > 0
+      ? nowMs + error.retryAfterMs
+      : undefined;
+  const effectiveResetMs = futureResetMs ?? retryAfterResetMs;
+  return effectiveResetMs !== undefined
+    ? { resetsAt: new Date(effectiveResetMs).toISOString() }
+    : {};
+}
+
+export function sumCursorSdkTokenUsage(
+  entries: ReadonlyArray<CursorSdkTokenUsage | undefined>,
+): CursorSdkTokenUsage | undefined {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let reasoningTokens = 0;
+  let sawAny = false;
+  let sawReasoning = false;
+  for (const entry of entries) {
+    if (!entry) continue;
+    sawAny = true;
+    inputTokens += Math.max(0, entry.inputTokens);
+    outputTokens += Math.max(0, entry.outputTokens);
+    cacheReadTokens += Math.max(0, entry.cacheReadTokens);
+    cacheWriteTokens += Math.max(0, entry.cacheWriteTokens);
+    if (entry.reasoningTokens !== undefined) {
+      sawReasoning = true;
+      reasoningTokens += Math.max(0, entry.reasoningTokens);
+    }
+  }
+  if (!sawAny) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...(sawReasoning ? { reasoningTokens } : {}),
+  };
+}
+
+function usageCostToUsd(cost: CursorSdkUsageCost | undefined): number | null {
+  if (!cost) return null;
+  if (
+    typeof cost.chargedCents === "number" &&
+    Number.isFinite(cost.chargedCents) &&
+    cost.chargedCents > 0
+  ) {
+    return cost.chargedCents / 100;
+  }
+  if (
+    typeof cost.rawCostCents === "number" &&
+    Number.isFinite(cost.rawCostCents) &&
+    cost.rawCostCents > 0
+  ) {
+    return cost.rawCostCents / 100;
+  }
+  if (
+    (typeof cost.chargedCents === "number" &&
+      Number.isFinite(cost.chargedCents) &&
+      cost.chargedCents === 0) ||
+    (typeof cost.rawCostCents === "number" &&
+      Number.isFinite(cost.rawCostCents) &&
+      cost.rawCostCents === 0)
+  ) {
+    return 0;
+  }
+  return null;
+}
+
+/**
+ * Extracts a single turn's USD cost (and server token usage) from
+ * `agent.getUsage()` without ever misattributing multi-turn deltas. Prefers
+ * exact `runUsageRef` matching; falls back to diffing `runs` only when the
+ * session baseline is unbroken and exactly one unseen run appeared.
+ */
+export function extractTurnCostUsdFromAgentUsage(input: {
+  readonly agentUsage: CursorSdkAgentUsage;
+  readonly seenUsageRunIds: ReadonlySet<string>;
+  readonly baselineValid: boolean;
+}): {
+  readonly costUsd: number | null;
+  readonly usage?: CursorSdkTokenUsage | undefined;
+  readonly matched: boolean;
+  readonly nextSeenRunIds: ReadonlyArray<string>;
+} {
+  const runs = input.agentUsage.runs;
+  const nextSeenRunIds = runs.map((entry) => entry.runId).filter((id) => id.length > 0);
+  if (input.agentUsage.runUsageRef) {
+    const exact = runs.find((entry) => entry.runId === input.agentUsage.runUsageRef);
+    if (exact) {
+      return {
+        costUsd: usageCostToUsd(exact.cost),
+        ...(exact.usage ? { usage: exact.usage } : {}),
+        matched: true,
+        nextSeenRunIds,
+      };
+    }
+    return { costUsd: null, matched: false, nextSeenRunIds };
+  }
+  if (!input.baselineValid) {
+    return { costUsd: null, matched: false, nextSeenRunIds };
+  }
+  const unseen = runs.filter(
+    (entry) => entry.runId.length > 0 && !input.seenUsageRunIds.has(entry.runId),
+  );
+  if (unseen.length === 1) {
+    const only = unseen[0]!;
+    return {
+      costUsd: usageCostToUsd(only.cost),
+      ...(only.usage ? { usage: only.usage } : {}),
+      matched: true,
+      nextSeenRunIds,
+    };
+  }
+  return { costUsd: null, matched: false, nextSeenRunIds };
 }
 
 function toAdapterRequestError(method: string) {
@@ -282,6 +493,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     mcpPagesEndpointUrl(serverConfig.port),
     mcpCommandsEndpointUrl(serverConfig.port),
     mcpDeviceEndpointUrl(serverConfig.port),
+    mcpComputerEndpointUrl(serverConfig.port),
   ];
 
   const buildSessionMcpServers = (
@@ -320,6 +532,13 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       servers[DEVICE_MCP_SERVER_NAME] = {
         type: "http",
         url: mcpDeviceEndpointUrl(serverConfig.port),
+        headers: authHeader,
+      };
+    }
+    if (ctx.computerTools) {
+      servers[COMPUTER_MCP_SERVER_NAME] = {
+        type: "http",
+        url: mcpComputerEndpointUrl(serverConfig.port),
         headers: authHeader,
       };
     }
@@ -400,6 +619,130 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         });
       }
     });
+
+  const resolveObservedRunUsage = (
+    run: ActiveRunState,
+    completedUsage?: CursorSdkTokenUsage,
+  ): CursorSdkTokenUsage | undefined =>
+    completedUsage ??
+    sumCursorSdkTokenUsage([run.endedTurnsUsage, ...run.openTurnModelCalls]) ??
+    run.sdkMessageUsage;
+
+  const finalizeRunUsage = (
+    ctx: SessionState,
+    run: ActiveRunState,
+    input: {
+      readonly completedUsage?: CursorSdkTokenUsage | undefined;
+      readonly resolvedModel?: string | undefined;
+      readonly fetchServerCost: boolean;
+    },
+  ): Effect.Effect<void> => {
+    const recordTurnUsage = options.recordTurnUsage;
+    if (run.usageRecorded || !recordTurnUsage) return Effect.void;
+    run.usageRecorded = true;
+
+    const observed = resolveObservedRunUsage(run, input.completedUsage);
+    const localTotals = observed ? cursorSdkTokenUsageToTotals(observed) : undefined;
+    const hasLocalTokens = localTotals !== undefined && totalTokens(localTotals) > 0;
+
+    if (!input.fetchServerCost) {
+      ctx.usageCostBaselineValid = false;
+      if (!hasLocalTokens) return Effect.void;
+      const sessionId = ctx.agentId;
+      const turnId = run.runId;
+      const model = input.resolvedModel?.trim() || run.modelSlug || "default";
+      return Effect.gen(function* () {
+        const atMs = yield* Clock.currentTimeMillis;
+        yield* recordTurnUsage({
+          atMs,
+          sessionId,
+          turnId,
+          model,
+          totals: localTotals,
+          costUsd: null,
+        }).pipe(Effect.ignore);
+      });
+    }
+
+    const sessionId = ctx.agentId;
+    const turnId = run.runId;
+    const model = input.resolvedModel?.trim() || run.modelSlug || "default";
+    const sessionKey = String(ctx.threadId);
+    const startedCountSnapshot = ctx.startedRunCount;
+
+    return Effect.gen(function* () {
+      const atMs = yield* Clock.currentTimeMillis;
+      let ledgerWritten = false;
+      const writeOnce = (
+        totals: ReturnType<typeof cursorSdkTokenUsageToTotals>,
+        costUsd: number | null,
+      ) =>
+        Effect.suspend(() => {
+          if (ledgerWritten) return Effect.void;
+          ledgerWritten = true;
+          return recordTurnUsage({
+            atMs,
+            sessionId,
+            turnId,
+            model,
+            totals,
+            costUsd,
+          }).pipe(Effect.uninterruptible, Effect.ignore);
+        });
+
+      yield* ctx.usageFetchLock
+        .withPermit(
+          Effect.gen(function* () {
+            const usageResult = yield* options.worker
+              .request(
+                "agent.usage",
+                { sessionKey, agentId: sessionId, runId: turnId },
+                { timeout: AGENT_USAGE_TIMEOUT },
+              )
+              .pipe(Effect.result);
+
+            let costUsd: number | null = null;
+            let effectiveTotals = hasLocalTokens ? localTotals : undefined;
+            if (usageResult._tag === "Success") {
+              // If another turn has already started while this lookup was in flight,
+              // never let the single-unseen-run fallback steal the later turn's cost.
+              const canUseBaselineFallback =
+                ctx.usageCostBaselineValid && ctx.startedRunCount === startedCountSnapshot;
+              const extracted = extractTurnCostUsdFromAgentUsage({
+                agentUsage: usageResult.success,
+                seenUsageRunIds: ctx.seenUsageRunIds,
+                baselineValid: canUseBaselineFallback,
+              });
+              for (const runId of extracted.nextSeenRunIds) {
+                ctx.seenUsageRunIds.add(runId);
+              }
+              if (!extracted.matched) {
+                ctx.usageCostBaselineValid = false;
+              }
+              costUsd = extracted.costUsd;
+              if (!effectiveTotals && extracted.matched && extracted.usage) {
+                const serverTotals = cursorSdkTokenUsageToTotals(extracted.usage);
+                if (totalTokens(serverTotals) > 0) {
+                  effectiveTotals = serverTotals;
+                }
+              }
+            } else {
+              ctx.usageCostBaselineValid = false;
+            }
+
+            if (effectiveTotals && totalTokens(effectiveTotals) > 0) {
+              yield* writeOnce(effectiveTotals, costUsd);
+            } else {
+              ctx.usageCostBaselineValid = false;
+            }
+          }),
+        )
+        .pipe(
+          Effect.onInterrupt(() => (hasLocalTokens ? writeOnce(localTotals, null) : Effect.void)),
+          Effect.forkIn(parentScope),
+        );
+    });
+  };
 
   const emitTokenUsage = (ctx: SessionState, turnId: TurnId, usage: CursorSdkTokenUsage) =>
     Effect.gen(function* () {
@@ -687,6 +1030,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         case "model-call-completed": {
           const usage = parseTokenUsageRecord(update.usage);
           if (usage) {
+            run.openTurnModelCalls.push(usage);
             yield* emitTokenUsage(ctx, run.turnId, usage);
           }
           return;
@@ -694,6 +1038,11 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
         case "turn-ended": {
           const usage = parseTokenUsageRecord(update.usage);
+          const turnTotal = usage ?? sumCursorSdkTokenUsage(run.openTurnModelCalls);
+          if (turnTotal) {
+            run.endedTurnsUsage = sumCursorSdkTokenUsage([run.endedTurnsUsage, turnTotal]);
+          }
+          run.openTurnModelCalls.length = 0;
           if (usage) {
             yield* emitTokenUsage(ctx, run.turnId, usage);
           }
@@ -779,6 +1128,12 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         yield* emitTokenUsage(ctx, run.turnId, event.usage);
       }
 
+      yield* finalizeRunUsage(ctx, run, {
+        completedUsage: event.usage,
+        resolvedModel: event.modelId,
+        fetchServerCost: !ctx.closing,
+      });
+
       ctx.session = {
         ...ctx.session,
         status: "ready",
@@ -792,6 +1147,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       };
 
       const failureCategory = failed ? classifyWireErrorCategory(event.error) : undefined;
+      const usageLimit = failed
+        ? cursorSdkUsageLimitFromError(event.error, yield* Clock.currentTimeMillis)
+        : undefined;
       const errorMessage = failed
         ? event.error?.message?.trim() || "Grok Build run failed."
         : undefined;
@@ -804,6 +1162,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           ...(event.usage ? { usage: event.usage } : {}),
           ...(errorMessage ? { errorMessage } : {}),
           ...withFailureCategory(failureCategory),
+          ...(usageLimit ? { usageLimit } : {}),
         },
       });
       yield* Deferred.succeed(run.done, undefined);
@@ -817,10 +1176,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     >,
   ) =>
     Effect.gen(function* () {
-      if (ctx.stopped) return;
+      if (ctx.stopped && !ctx.closing) return;
       const run = ctx.activeRun;
       if (!run) {
-        if (ctx.pendingRunEvents.length < 512) {
+        if (!ctx.closing && ctx.pendingRunEvents.length < 512) {
           ctx.pendingRunEvents.push(event);
         }
         return;
@@ -834,7 +1193,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       if (event.type === "run.sdk_message") {
         if (event.message.type === "usage") {
           const usage = parseTokenUsageRecord(event.message.usage);
-          if (usage) yield* emitTokenUsage(ctx, run.turnId, usage);
+          if (usage) {
+            run.sdkMessageUsage = usage;
+            yield* emitTokenUsage(ctx, run.turnId, usage);
+          }
         }
         return;
       }
@@ -861,6 +1223,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             if (run) {
               ctx.activeRun = undefined;
               const wasInterrupted = run.stopRequested;
+              yield* finalizeRunUsage(ctx, run, { fetchServerCost: false });
               yield* closeAssistantItems(ctx, run, !wasInterrupted);
               yield* emit({
                 type: "turn.completed",
@@ -889,9 +1252,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         if (event.type === "auth.login.url") return;
 
         const ctx = sessions.get(event.sessionKey as ThreadId);
-        if (!ctx || ctx.stopped) return;
+        if (!ctx || (ctx.stopped && !ctx.closing)) return;
 
         if (event.type === "run.connection_state") {
+          if (ctx.closing) return;
           const statusMessage =
             event.state === "reconnecting"
               ? `Connection interrupted · reconnecting (attempt ${event.attempt ?? 1})…`
@@ -933,7 +1297,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     Effect.gen(function* () {
       if (ctx.stopped) return;
       ctx.stopped = true;
-      sessions.delete(ctx.threadId);
+      ctx.closing = true;
 
       const activeRun = ctx.activeRun;
       if (activeRun) {
@@ -941,33 +1305,59 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       }
 
       // Clean up unused speculative early agents from the local JSONL store so
-      // abandoned drafts leave zero session files on disk.
+      // abandoned drafts leave zero session files on disk. Keep `ctx` in
+      // `sessions` while `agent.close` cancels the run so final usage frames
+      // emitted during cancellation still land on `activeRun`. Run finalization
+      // and `Scope.close` in `ensuring` so interrupting `agent.close` can never
+      // leak the session's worker lease or MCP credential.
       const deleteFromStore = !ctx.hasCompletedAnySend && ctx.turns.length === 0;
-      yield* options.worker
-        .request(
-          "agent.close",
-          { sessionKey: String(ctx.threadId), deleteFromStore },
-          { timeout: CONTROL_TIMEOUT },
-        )
-        .pipe(Effect.ignore);
-
-      if (activeRun && ctx.activeRun === activeRun) {
-        ctx.activeRun = undefined;
-        yield* closeAssistantItems(ctx, activeRun, false);
-        yield* emit({
-          type: "turn.completed",
-          ...(yield* eventBase(ctx, activeRun.turnId)),
-          payload: { state: "interrupted" },
-        });
-        yield* Deferred.succeed(activeRun.done, undefined);
-      }
-
-      yield* emit({
-        type: "session.exited",
-        ...(yield* eventBase(ctx, undefined)),
-        payload: reason ? { exitKind: "error", reason } : { exitKind: "graceful" },
+      const closeInWorker = Effect.gen(function* () {
+        if (yield* options.worker.isRunning) {
+          yield* options.worker
+            .request(
+              "agent.close",
+              { sessionKey: String(ctx.threadId), deleteFromStore },
+              { timeout: CONTROL_TIMEOUT },
+            )
+            .pipe(Effect.ignore);
+        } else if (deleteFromStore) {
+          const agentDir = NodePath.join(
+            instancePaths.sessionsDir,
+            encodeURIComponent(ctx.agentId),
+          );
+          yield* Effect.tryPromise(() =>
+            NodeFS.rm(agentDir, { recursive: true, force: true }),
+          ).pipe(Effect.ignore);
+        }
       });
-      yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+
+      yield* closeInWorker.pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            ctx.closing = false;
+            sessions.delete(ctx.threadId);
+
+            if (activeRun && ctx.activeRun === activeRun) {
+              ctx.activeRun = undefined;
+              yield* finalizeRunUsage(ctx, activeRun, { fetchServerCost: false });
+              yield* closeAssistantItems(ctx, activeRun, false);
+              yield* emit({
+                type: "turn.completed",
+                ...(yield* eventBase(ctx, activeRun.turnId)),
+                payload: { state: "interrupted" },
+              });
+              yield* Deferred.succeed(activeRun.done, undefined);
+            }
+
+            yield* emit({
+              type: "session.exited",
+              ...(yield* eventBase(ctx, undefined)),
+              payload: reason ? { exitKind: "error", reason } : { exitKind: "graceful" },
+            });
+            yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
+          }),
+        ),
+      );
     });
 
   yield* Scope.addFinalizer(
@@ -1021,6 +1411,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     readonly agentPageAssetsDir: string | undefined;
     readonly commandRequests: boolean;
     readonly deviceTools: boolean;
+    readonly computerTools: boolean;
     readonly scheduleTools: boolean;
     readonly roomEndpoint: boolean;
     readonly managedWorktree: boolean;
@@ -1035,6 +1426,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         ? [buildCommandRequestInstructions({ toolPrefix: `mcp__${COMMANDS_MCP_SERVER_NAME}__` })]
         : []),
       ...(input.deviceTools ? [buildDeviceInstructions(`mcp__${DEVICE_MCP_SERVER_NAME}__`)] : []),
+      ...(input.computerTools
+        ? [buildComputerInstructions(`mcp__${COMPUTER_MCP_SERVER_NAME}__`)]
+        : []),
       ...(input.scheduleTools
         ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
         : []),
@@ -1173,12 +1567,17 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
       const scope = yield* Scope.make("sequential");
       const lifecycle = yield* Semaphore.make(1);
+      const usageFetchLock = yield* Semaphore.make(1);
 
       return yield* Effect.gen(function* () {
+        // Hold a worker lease for the entire session so the shared worker
+        // never idles out between turns or while a run is streaming.
+        yield* options.worker.lease.pipe(Effect.provideService(Scope.Scope, scope));
         const roomTools = input.roomTools === true;
         const roomGrant = roomEndpointGrant(input, undefined);
         const commandRequests = input.commandRequests === true;
         const deviceTools = input.deviceTools === true;
+        const computerTools = input.computerTools === true;
         const [agentPageAssetsDir, managedWorktree] = yield* Effect.all(
           [
             input.agentPages === true
@@ -1201,6 +1600,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           pages: agentPageAssetsDir !== undefined,
           commands: commandRequests,
           device: deviceTools,
+          computer: computerTools,
           scheduledRun: input.scheduledRunTools === true,
           guideOnly: roomGrant.guideOnly,
         });
@@ -1325,6 +1725,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           agentPageAssetsDir,
           commandRequests,
           deviceTools,
+          computerTools,
           scheduleTools: roomTools && input.scheduleTools === true,
           roomEndpoint: roomGrant.attach,
           managedWorktree,
@@ -1339,6 +1740,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           threadId: input.threadId,
           scope,
           lifecycle,
+          usageFetchLock,
           directory,
           runtimeMode,
           autoReview: flags.autoReview,
@@ -1348,12 +1750,16 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           agentPageAssetsDir,
           commandRequests,
           deviceTools,
+          computerTools,
           instructionsPrefix,
           hostMcpBridgeUrls,
           agentId,
           planMode,
           session,
           turns,
+          seenUsageRunIds: new Set(),
+          usageCostBaselineValid: !resumed,
+          startedRunCount: 0,
           initialContextSeed,
           pendingContextSeed: initialContextSeed,
           instructionsDelivered: resumed,
@@ -1361,6 +1767,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           activeRun: undefined,
           pendingRunEvents: [],
           stopped: false,
+          closing: false,
         };
 
         sessions.set(input.threadId, ctx);
@@ -1376,7 +1783,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         });
 
         return session;
-      }).pipe(Effect.tapError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
+      }).pipe(Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
     });
 
   const sendTurn: ProviderAdapterShape<ProviderAdapterError>["sendTurn"] = (input) =>
@@ -1467,8 +1874,13 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             assistantText: "",
             reasoningText: "",
             stopRequested: false,
+            endedTurnsUsage: undefined,
+            openTurnModelCalls: [],
+            sdkMessageUsage: undefined,
+            usageRecorded: false,
             tools: new Map(),
           };
+          ctx.startedRunCount += 1;
           ctx.activeRun = activeRun;
 
           const resumeCursor = makeCursorSdkResumeCursor({
@@ -1565,6 +1977,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             )
             .pipe(Effect.mapError(toAdapterRequestError("agent.summarize")));
           const compactionItemId = RuntimeItemId.make(yield* randomUUIDv4);
+          ctx.startedRunCount += 1;
           ctx.activeRun = {
             turnId,
             runId: result.runId,
@@ -1577,6 +1990,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             assistantText: "",
             reasoningText: "",
             stopRequested: false,
+            endedTurnsUsage: undefined,
+            openTurnModelCalls: [],
+            sdkMessageUsage: undefined,
+            usageRecorded: false,
             tools: new Map(),
           };
           yield* emit({
@@ -1763,6 +2180,26 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       );
     });
 
+  const measureStoredSession: NonNullable<
+    ProviderAdapterShape<ProviderAdapterError>["measureStoredSession"]
+  > = ({ resumeCursor, protectedCursors }) =>
+    Effect.gen(function* () {
+      const parsed = parseCursorSdkResumeCursor(resumeCursor);
+      if (!parsed || parsed.stateRoot !== instancePaths.sessionsDir) return [];
+      const protectedIds = new Set<string>();
+      for (const cursor of protectedCursors) {
+        const p = parseCursorSdkResumeCursor(cursor);
+        if (p) protectedIds.add(p.agentId);
+      }
+      if (protectedIds.has(parsed.agentId)) return [];
+      for (const ctx of sessions.values()) {
+        if (!ctx.stopped && ctx.agentId === parsed.agentId) return [];
+      }
+      const agentDir = NodePath.join(instancePaths.sessionsDir, encodeURIComponent(parsed.agentId));
+      const measured = yield* Effect.promise(() => measurePathBytes(agentDir));
+      return measured.exists ? [{ path: agentDir, bytes: measured.bytes }] : [];
+    });
+
   const listProcesses: NonNullable<
     ProviderAdapterShape<ProviderAdapterError>["listProcesses"]
   > = () =>
@@ -1785,6 +2222,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     respondToUserInput,
     stopSession,
     deleteStoredSession,
+    measureStoredSession,
     listProcesses,
     listSessions: () => Effect.sync(() => [...sessions.values()].map((ctx) => ctx.session)),
     hasSession: (threadId) =>

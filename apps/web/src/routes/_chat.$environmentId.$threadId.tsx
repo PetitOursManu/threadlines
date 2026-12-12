@@ -1,4 +1,5 @@
 import { usePullRequestRecords } from "../environments/pullRequests/pullRequestRecordsStore";
+import { useDraftScreenNoticeStore } from "../components/chat/draftSurface";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import {
   activeAgentDeviceStatus,
@@ -304,6 +305,7 @@ function ChatThreadRouteView() {
 
     return {
       environmentId: threadRef.environmentId,
+      projectId: activeProject.id,
       projectCwd: activeProject.cwd,
       cwd: resolveThreadWorkingCwd({
         projectCwd: activeProject.cwd,
@@ -543,6 +545,7 @@ function ChatThreadRouteView() {
     }
     return {
       projectId: serverThread.projectId,
+      ...(threadPullRequest.host ? { host: threadPullRequest.host } : {}),
       repository: threadPullRequest.repository,
       number: threadPullRequest.number,
     };
@@ -583,6 +586,7 @@ function ChatThreadRouteView() {
               pullRequest,
               reference: {
                 projectId: threadProjectId,
+                ...(pullRequest.host ? { host: pullRequest.host } : {}),
                 repository: pullRequest.repository,
                 number: pullRequest.number,
               },
@@ -1215,6 +1219,11 @@ function ChatThreadRouteView() {
     }
 
     if (!routeThreadExists && environmentHasAnyThreads) {
+      // Home says why it opened instead of the thread the link named.
+      useDraftScreenNoticeStore.getState().show({
+        text: "That thread is no longer available.",
+        target: { kind: "home" },
+      });
       void navigate({ to: "/", replace: true });
     }
   }, [bootstrapComplete, environmentHasAnyThreads, navigate, routeThreadExists, threadRef]);
@@ -1320,6 +1329,7 @@ function ChatThreadRouteView() {
               threadId={threadRef.threadId}
               threadKey={currentThreadKey}
               visible={deviceOpen}
+              onComposerHandoff={() => setComposerFocusRequest((request) => request + 1)}
             />
           </Suspense>
         </div>
@@ -1423,6 +1433,7 @@ function ChatThreadRouteView() {
           threadId={threadRef.threadId}
           threadKey={currentThreadKey}
           onOpenInPanel={openFloatingDeviceInPanel}
+          onComposerHandoff={() => setComposerFocusRequest((request) => request + 1)}
         />
       </Suspense>
     ) : null;

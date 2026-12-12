@@ -71,8 +71,11 @@ Threadlines sends product and reliability events such as:
 - device simulator sessions when opened or when opening fails: platform (`ios`
   or `android`), whether a person or agent opened it, whether Threadlines
   booted it, whether it is a physical device, error kind on failure, and
-  duration in milliseconds; plus once a day, how many agent device tool calls
-  succeeded or failed, by tool;
+  duration in milliseconds; plus once a day, how many agent device and computer
+  tool calls succeeded, failed, or hit schema validation errors (by tool), and
+  how many times the device shell guard redirected a windowed emulator or
+  Simulator.app launch (by launch kind and provider, never command text or
+  paths);
 - secret requests when settled (outcome and destination kind, never key names,
   paths, or values); plus once a day, how many watched-key redactions the
   secret scrubber performed in agent output (counted per distinct watched key
@@ -146,6 +149,21 @@ Threadlines sends product and reliability events such as:
   theme details as above plus its license and whether the prompt went with
   it, and when someone takes a share back (nothing about the theme). Never
   the theme's name, credit, GitHub account or pull request;
+- GitHub starring and Sponsor links: when the app already checks your GitHub
+  star status on this computer, whether the GitHub CLI is signed in, signed
+  out, missing, or unavailable (and whether this account already starred
+  Threadlines), sent once per server run and again only if that answer changes;
+  for the one-time star prompt, when eligibility is reached, when it is skipped
+  because you already starred, when it is shown (one-click or external link,
+  plus GitHub CLI status), and when it is dismissed; when you click one-click
+  Star on GitHub, which placement it came from (`popup`, `settings`,
+  `empty_state`, or `command_palette`), whether it was a retry, and the
+  categorized outcome (such as `starred`, `permission_denied`,
+  `account_mismatch`, `uncertain`, or `unavailable` with a categorized reason);
+  and when you click an external Star on GitHub or Sponsor link, which
+  placement it came from and whether it was a fallback after one-click starring
+  failed. Never your GitHub account name, whether your account sponsors
+  Threadlines, or raw error text;
 - basic counts and feature flags on startup such as project count, thread
   count, lead chat count, projects with a brief, project notes, extra accounts,
   outbound and inbound linked computers, paired devices by kind (phones,

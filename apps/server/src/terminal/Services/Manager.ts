@@ -90,9 +90,10 @@ export class TerminalCommandRunError extends Schema.TaggedError<TerminalCommandR
 
 /**
  * A suggested command for a terminal tab (docs/terminal-command-runs.md).
- * `run` spawns it as its own tracked process; `insert` types it at the prompt
- * of a fresh shell and leaves Enter to the user. It takes over the first free
- * tab of `reuseTerminalIds`, or opens `terminalId` when none is free.
+ * `run` spawns it as its own tracked process; `insert` types it at an idle
+ * shell's prompt (or starts a fresh shell if none is idle) and leaves Enter to
+ * the user. It reuses the first suitable tab of `reuseTerminalIds`, or opens
+ * `terminalId` when none fits.
  */
 export interface TerminalCommandRunInput {
   readonly threadId: string;
@@ -282,6 +283,21 @@ export interface TerminalManagerShape {
    */
   readonly listShells: Effect.Effect<
     ReadonlyArray<{ readonly threadId: string; readonly pid: number }>
+  >;
+
+  /**
+   * Every starting or running terminal session's checkout metadata and PID,
+   * read from memory so worktree cleanup can refuse deleting active folders.
+   */
+  readonly listActiveSessions?: Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly terminalId: string;
+      readonly cwd: string;
+      readonly worktreePath: string | null;
+      readonly status: TerminalSessionStatus;
+      readonly pid: number | null;
+    }>
   >;
 
   /** Subscribe to run updates. Returns an unsubscribe function. */

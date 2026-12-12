@@ -1,10 +1,14 @@
-import { parseScopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
+import {
+  parseScopedThreadKey,
+  scopedProjectKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@threadlines/client-runtime";
 import { type ScopedThreadRef, ThreadId } from "@threadlines/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useRef } from "react";
 
-import { getFallbackThreadIdAfterDelete } from "../components/Sidebar.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { readEnvironmentApi } from "../environmentApi";
@@ -24,7 +28,7 @@ import {
   useStore,
 } from "../store";
 import { useTerminalStateStore } from "../terminalStateStore";
-import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import { resolveThreadRouteRef } from "../threadRoutes";
 import {
   describeWorktreeRemovalError,
   formatWorktreePathForDisplay,
@@ -32,6 +36,7 @@ import {
 } from "../worktreeCleanup";
 import { failureNotice, toastManager } from "../components/ui/toast";
 import { confirmThreadDeleteWithChildren } from "../components/ThreadDeleteDialog";
+import { useDraftScreenNoticeStore } from "../components/chat/draftSurface";
 import type { Thread } from "../types";
 import { useSettings } from "./useSettings";
 
@@ -255,33 +260,58 @@ export function useThreadActions() {
          * dialog listed (deletableChildThreadIds), instead of separating them.
          */
         alsoDelete?: ReadonlyArray<ThreadId>;
+        /**
+         * How to handle an orphaned worktree. Defaults to `"ask"`; bulk archive
+         * deletion passes `"keep"` because it asks once upfront and removes
+         * verified worktrees after thread deletion succeeds.
+         */
+        orphanedWorktreePolicy?: "ask" | "keep";
+        /**
+         * Archive precondition forwarded to the server so a thread restored on
+         * another device during bulk cleanup is refused with `archive_changed`.
+         */
+        expectedArchivedAt?: string;
+        /**
+         * Skip refreshing the archived thread snapshot immediately after this
+         * command (bulk cleanup refreshes once after the batch finishes).
+         */
+        skipArchiveRefresh?: boolean;
       } = {},
     ) => {
       const api = readEnvironmentApi(target.environmentId);
       if (!api) return;
+      const shouldAskOrphanedWorktree = (opts.orphanedWorktreePolicy ?? "ask") === "ask";
       const resolved = resolveThreadTarget(target);
       if (!resolved) {
         // Thread not in the main store (archived): its worktree link only
         // survives in the archived snapshot, so read it from there and offer
         // the same cleanup the live path offers.
-        const snapshot = await api.orchestration.getArchivedShellSnapshot().catch(() => null);
-        const archivedThreads = snapshot?.threads ?? [];
-        const archivedThread = archivedThreads.find((entry) => entry.id === target.threadId);
-        const liveThreads = selectThreadsForEnvironment(useStore.getState(), target.environmentId);
-        const orphanedWorktreePath = getOrphanedWorktreePathForThread(
-          liveThreads,
-          target.threadId,
-          archivedThreads,
-        );
-        const projectCwd =
-          archivedThread === undefined
-            ? undefined
-            : snapshot?.projects.find((project) => project.id === archivedThread.projectId)
-                ?.workspaceRoot;
-        const shouldDeleteWorktree =
-          orphanedWorktreePath !== null &&
-          projectCwd !== undefined &&
-          (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+        let orphanedWorktreePath: string | null = null;
+        let projectCwd: string | undefined;
+        let shouldDeleteWorktree = false;
+        if (shouldAskOrphanedWorktree) {
+          const snapshot = await api.orchestration.getArchivedShellSnapshot().catch(() => null);
+          const archivedThreads = snapshot?.threads ?? [];
+          const archivedThread = archivedThreads.find((entry) => entry.id === target.threadId);
+          const liveThreads = selectThreadsForEnvironment(
+            useStore.getState(),
+            target.environmentId,
+          );
+          orphanedWorktreePath = getOrphanedWorktreePathForThread(
+            liveThreads,
+            target.threadId,
+            archivedThreads,
+          );
+          projectCwd =
+            archivedThread === undefined
+              ? undefined
+              : snapshot?.projects.find((project) => project.id === archivedThread.projectId)
+                  ?.workspaceRoot;
+          shouldDeleteWorktree =
+            orphanedWorktreePath !== null &&
+            projectCwd !== undefined &&
+            (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+        }
 
         // An archived parent can still have live threads in its family. The
         // server winds down and deletes the ones it takes along; a child open
@@ -291,8 +321,13 @@ export function useThreadActions() {
           commandId: newCommandId(),
           threadId: target.threadId,
           ...familyDeleteFields(opts.alsoDelete),
+          ...(opts.expectedArchivedAt !== undefined
+            ? { expectedArchivedAt: opts.expectedArchivedAt }
+            : {}),
         });
-        refreshArchivedThreadsForEnvironment(target.environmentId);
+        if (!opts.skipArchiveRefresh) {
+          refreshArchivedThreadsForEnvironment(target.environmentId);
+        }
 
         if (shouldDeleteWorktree && orphanedWorktreePath && projectCwd) {
           await removeOrphanedWorktree({
@@ -326,64 +361,61 @@ export function useThreadActions() {
           : threads;
       // Archived threads keep their worktree link, so they have to be weighed
       // before offering to remove the folder one of them still points at.
-      const archivedThreads = thread.worktreePath
-        ? ((await api.orchestration.getArchivedShellSnapshot().catch(() => null))?.threads ?? [])
-        : [];
-      const orphanedWorktreePath = getOrphanedWorktreePathForThread(
-        survivingThreads,
-        threadRef.threadId,
-        archivedThreads,
-      );
-      const shouldDeleteWorktree =
-        orphanedWorktreePath !== null &&
-        threadProject !== undefined &&
-        (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+      let orphanedWorktreePath: string | null = null;
+      let shouldDeleteWorktree = false;
+      if (shouldAskOrphanedWorktree) {
+        const archivedThreads = thread.worktreePath
+          ? ((await api.orchestration.getArchivedShellSnapshot().catch(() => null))?.threads ?? [])
+          : [];
+        orphanedWorktreePath = getOrphanedWorktreePathForThread(
+          survivingThreads,
+          threadRef.threadId,
+          archivedThreads,
+        );
+        shouldDeleteWorktree =
+          orphanedWorktreePath !== null &&
+          threadProject !== undefined &&
+          (await confirmOrphanedWorktreeDeletion(orphanedWorktreePath));
+      }
 
       // Its family goes with it when asked: the threads the dialog listed. The
       // server winds each one down and may keep one that left the family
       // since, so a child open here is left to its removal (the thread route
-      // goes home when it arrives). Only the fallback avoids the listed ones.
+      // goes home when it arrives).
       await windDownThreadBeforeDelete(api, threadRef.environmentId, thread);
 
-      const deletedThreadIds = new Set<ThreadId>([
-        ...(deletedIds ?? []),
-        ...(opts.alsoDelete ?? []),
-      ]);
       const currentRouteThreadRef = getCurrentRouteThreadRef();
-      const shouldNavigateToFallback =
+      const deletesOpenThread =
         currentRouteThreadRef?.environmentId === threadRef.environmentId &&
         currentRouteThreadRef.threadId === threadRef.threadId;
-      const fallbackThreadId = getFallbackThreadIdAfterDelete({
-        threads,
-        deletedThreadId: threadRef.threadId,
-        deletedThreadIds,
-      });
       await api.orchestration.dispatchCommand({
         type: "thread.delete",
         commandId: newCommandId(),
         threadId: threadRef.threadId,
         ...familyDeleteFields(opts.alsoDelete),
+        ...(opts.expectedArchivedAt !== undefined
+          ? { expectedArchivedAt: opts.expectedArchivedAt }
+          : {}),
       });
-      refreshArchivedThreadsForEnvironment(threadRef.environmentId);
+      if (!opts.skipArchiveRefresh) {
+        refreshArchivedThreadsForEnvironment(threadRef.environmentId);
+      }
       forgetDeletedThread(threadRef.environmentId, thread);
 
-      if (shouldNavigateToFallback) {
-        if (fallbackThreadId) {
-          const fallbackThread = selectThreadByRef(
-            useStore.getState(),
-            scopeThreadRef(threadRef.environmentId, fallbackThreadId),
-          );
-          if (fallbackThread) {
-            await router.navigate({
-              to: "/$environmentId/$threadId",
-              params: buildThreadRouteParams(
-                scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
-              ),
-              replace: true,
-            });
-          } else {
-            await router.navigate({ to: "/", replace: true });
-          }
+      if (deletesOpenThread) {
+        // The open thread is gone: land on its project's new-thread map, with
+        // one line saying why the screen changed. Another thread would be a
+        // guess at what the user wanted next.
+        const projectRef = scopeProjectRef(threadRef.environmentId, thread.projectId);
+        if (threadProject) {
+          useDraftScreenNoticeStore.getState().show({
+            text:
+              threadProject.kind === "general-chat"
+                ? `“${thread.title}” was deleted.`
+                : `“${thread.title}” was deleted. You are in ${threadProject.name}, its project.`,
+            target: { kind: "project", projectKey: scopedProjectKey(projectRef) },
+          });
+          await handleNewThreadRef.current(projectRef, { replace: true, focusComposer: false });
         } else {
           await router.navigate({ to: "/", replace: true });
         }

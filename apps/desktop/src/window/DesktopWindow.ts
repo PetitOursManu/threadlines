@@ -29,6 +29,7 @@ import * as Electron from "electron";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -490,8 +491,12 @@ function savePersistedMainWindowState(
 ): Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError> {
   return Effect.gen(function* () {
     const encoded = yield* encodePersistedMainWindowStateJson(state);
-    yield* fileSystem.makeDirectory(path.dirname(filePath), { recursive: true });
-    yield* fileSystem.writeFileString(filePath, `${encoded}\n`);
+    yield* writeFileStringAtomically({
+      fileSystem,
+      path,
+      filePath,
+      contents: `${encoded}\n`,
+    });
   });
 }
 
@@ -901,7 +906,8 @@ const make = Effect.gen(function* () {
       } else if (
         !hideToBackground &&
         !closingForQuit &&
-        Effect.runSync(Ref.get(state.localRunningThreadCount)) > 0
+        (Effect.runSync(Ref.get(state.localRunningThreadCount)) > 0 ||
+          Effect.runSync(Ref.get(state.localBusyTerminalCount)) > 0)
       ) {
         event.preventDefault();
         void runPromise(electronApp.quit);

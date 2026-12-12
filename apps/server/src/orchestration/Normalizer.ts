@@ -28,6 +28,7 @@ import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts
 import { ServerConfig } from "../config.ts";
 import {
   classifyFileAttachmentBytes,
+  isAttachmentOnlyBootstrapPrompt,
   resolveFileAttachmentType,
 } from "@threadlines/shared/fileAttachments";
 import { parseBase64DataUrl } from "../imageMime.ts";
@@ -58,6 +59,38 @@ export const toDispatchCommandError = (cause: unknown, fallbackMessage: string) 
 function buildForkThreadTitle(text: string): string {
   const normalized = text.replace(/\s+/g, " ").trim();
   return normalized.length > 0 ? truncate(`Fork: ${normalized}`, 80) : "Forked thread";
+}
+
+const TRAILING_FORK_CONTEXT_TAG_PATTERNS = [
+  /\n*<drawing>\n(?:(?!<drawing>\n|<\/drawing>)[\s\S])*\n<\/drawing>\s*$/,
+  /\n*<selected_element>\n(?:(?!<selected_element>\n|<\/selected_element>)[\s\S])*\n<\/selected_element>\s*$/,
+  /\n*<selected_elements>\n(?:(?!<selected_elements>\n|<\/selected_elements>)[\s\S])*\n<\/selected_elements>\s*$/,
+  /\n*<highlight_contexts>\n(?:(?!<highlight_contexts>\n|<\/highlight_contexts>)[\s\S])*\n<\/highlight_contexts>\s*$/,
+  /\n*<terminal_context>\n(?:(?!<terminal_context>\n|<\/terminal_context>)[\s\S])*\n<\/terminal_context>\s*$/,
+] as const;
+
+export function visibleForkSourceMessageText(message: {
+  readonly role: string;
+  readonly text: string;
+  readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
+}): string {
+  if (message.role !== "user") {
+    return message.text;
+  }
+  if ((message.attachments?.length ?? 0) > 0 && isAttachmentOnlyBootstrapPrompt(message.text)) {
+    return "";
+  }
+  let remaining = message.text;
+  for (const pattern of TRAILING_FORK_CONTEXT_TAG_PATTERNS) {
+    for (;;) {
+      const match = pattern.exec(remaining);
+      if (match === null) {
+        break;
+      }
+      remaining = remaining.slice(0, match.index);
+    }
+  }
+  return remaining.replace(/\n+$/, "");
 }
 
 export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
@@ -99,17 +132,19 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         command.workspaceRoot,
         command.createWorkspaceRootIfMissing,
       );
-      // Only initialize Git when this request actually created the fresh leaf
-      // folder; best-effort so a missing git binary never blocks project setup.
+      // Only initialize VCS when this request actually created the fresh leaf
+      // folder; best-effort so a missing binary never blocks project setup.
       if (command.initializeGit === true && ensured.created) {
         const vcsProvisioning = yield* Effect.serviceOption(VcsProvisioningService);
         if (Option.isSome(vcsProvisioning)) {
+          const requestedVcsKind = command.vcsKind ?? "git";
           yield* vcsProvisioning.value
-            .initRepository({ cwd: ensured.workspaceRoot, kind: "git" })
+            .initRepository({ cwd: ensured.workspaceRoot, kind: requestedVcsKind })
             .pipe(
               Effect.catch((error) =>
-                Effect.logWarning("project.create git init failed", {
+                Effect.logWarning("project.create vcs init failed", {
                   workspaceRoot: ensured.workspaceRoot,
+                  vcsKind: requestedVcsKind,
                   error,
                 }),
               ),
@@ -315,20 +350,30 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         .slice(0, replacesUserPrompt ? selectedIndex : selectedIndex + 1)
         .filter((message) => reachedAgent(message, sourceThread));
       const entries = [
-        ...sourceMessages.map((message) => ({
-          kind: "message" as const,
-          role: message.role,
-          author: transcriptAuthor(message),
-          text:
-            message.attachments && message.attachments.length > 0
-              ? `${message.text.trim()}\n[${message.attachments.length} attachment${
-                  message.attachments.length === 1 ? "" : "s"
-                } included in the fork context.]`.trim()
-              : message.text,
-          sourceMessageId: message.id,
-          createdAt: message.createdAt,
-          ...(message.eventSequence !== undefined ? { eventSequence: message.eventSequence } : {}),
-        })),
+        ...sourceMessages.map((message) => {
+          const baseText =
+            message.role === "user" &&
+            (message.attachments?.length ?? 0) > 0 &&
+            isAttachmentOnlyBootstrapPrompt(message.text)
+              ? ""
+              : message.text.trim();
+          return {
+            kind: "message" as const,
+            role: message.role,
+            author: transcriptAuthor(message),
+            text:
+              message.attachments && message.attachments.length > 0
+                ? `${baseText}\n[${message.attachments.length} attachment${
+                    message.attachments.length === 1 ? "" : "s"
+                  } included in the fork context.]`.trim()
+                : message.text,
+            sourceMessageId: message.id,
+            createdAt: message.createdAt,
+            ...(message.eventSequence !== undefined
+              ? { eventSequence: message.eventSequence }
+              : {}),
+          };
+        }),
         ...sourceThread.activities
           .filter((activity) => activity.tone === "tool")
           .filter((activity) => compareTranscriptOrder(activity, sourceMessage) <= 0)
@@ -431,13 +476,14 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         0,
         contextualAttachments.length - copiedAttachments.length,
       );
+      const displaySourceMessageText = visibleForkSourceMessageText(sourceMessage);
       const forkContext: ThreadForkContextPayload = {
         sourceThreadId: command.sourceThreadId,
         sourceThreadTitle: sourceThread.title,
         sourceMessageId: command.sourceMessageId,
         sourceMessageRole: sourceMessage.role,
         sourceMessageText: formatForkSourceExcerpt(
-          sourceMessage.text,
+          displaySourceMessageText,
           FORK_CONTEXT_SOURCE_EXCERPT_CHARS,
         ),
         sourceMessageCreatedAt: sourceMessage.createdAt,
@@ -464,7 +510,7 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         projectId: isCrossProjectFork ? targetProjectId : sourceThread.projectId,
         title: isCrossProjectFork
           ? truncate(`Continued: ${sourceThread.title}`, 80)
-          : buildForkThreadTitle(sourceMessage.text || sourceThread.title),
+          : buildForkThreadTitle(displaySourceMessageText || sourceThread.title),
         branch: isCrossProjectFork ? null : sourceThread.branch,
         worktreePath: isCrossProjectFork ? null : sourceThread.worktreePath,
         forkContext,

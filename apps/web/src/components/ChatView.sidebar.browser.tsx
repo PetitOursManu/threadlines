@@ -104,6 +104,83 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
+function withActiveProjects(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+  titles: readonly string[],
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const projectTemplate = snapshot.projects[0]!;
+  const threadTemplate = snapshot.threads[0]!;
+  const extraProjects = titles.map((title, index) => ({
+    ...projectTemplate,
+    id: `project-active-${index + 1}` as typeof projectTemplate.id,
+    title,
+    workspaceRoot: `/repo/active/${title}`,
+  }));
+  const extraThreads = extraProjects.map((project, index) => ({
+    ...threadTemplate,
+    id: `thread-active-${index + 1}` as typeof threadTemplate.id,
+    projectId: project.id,
+    title: `Active thread ${index + 1}`,
+    messages: threadTemplate.messages.map((message, messageIndex) => ({
+      ...message,
+      id: `msg-active-${index + 1}-${messageIndex}` as typeof message.id,
+    })),
+    session: threadTemplate.session
+      ? {
+          ...threadTemplate.session,
+          threadId: `thread-active-${index + 1}` as typeof threadTemplate.id,
+        }
+      : null,
+  }));
+  return {
+    ...snapshot,
+    projects: [...snapshot.projects, ...extraProjects],
+    threads: [...snapshot.threads, ...extraThreads],
+  };
+}
+
+function withQuietProjects(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+  titles: readonly string[],
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const template = snapshot.projects[0]!;
+  return {
+    ...snapshot,
+    projects: [
+      ...snapshot.projects,
+      ...titles.map((title, index) => ({
+        ...template,
+        id: `project-quiet-${index + 1}` as typeof template.id,
+        title,
+        workspaceRoot: `/repo/quiet/${title}`,
+      })),
+    ],
+  };
+}
+
+/** Moves every timestamp on the snapshot's threads a month back. */
+function agedAMonth(
+  snapshot: ReturnType<typeof createSnapshotForTargetUser>,
+): ReturnType<typeof createSnapshotForTargetUser> {
+  const shift = (iso: string) => new Date(Date.parse(iso) - 30 * 24 * 60 * 60 * 1000).toISOString();
+  return {
+    ...snapshot,
+    threads: snapshot.threads.map((thread) => ({
+      ...thread,
+      createdAt: shift(thread.createdAt),
+      updatedAt: shift(thread.updatedAt),
+      messages: thread.messages.map((message) => ({
+        ...message,
+        createdAt: shift(message.createdAt),
+        updatedAt: shift(message.updatedAt),
+      })),
+      session: thread.session
+        ? { ...thread.session, updatedAt: shift(thread.session.updatedAt) }
+        : null,
+    })),
+  };
+}
+
 describe("ChatView (full app): sidebar", () => {
   registerChatViewSuiteHooks();
 
@@ -2718,12 +2795,12 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("puts a new thread's composer in the middle of the pane until its first turn starts", async () => {
+  it("docks a new thread's composer at the bottom, under its map, and keeps it still through the first turn", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-draft-hero-test" as MessageId,
-        targetText: "draft hero test",
+        targetMessageId: "msg-user-draft-map-test" as MessageId,
+        targetText: "draft map test",
       }),
     });
 
@@ -2740,76 +2817,45 @@ describe("ChatView (full app): sidebar", () => {
       const newThreadId = draftThreadIdFor(draftIdFromPath(newThreadPath));
       const editor = await waitForComposerEditor();
 
-      // The question sits above the composer and the recent threads below
-      // it, with the pane's bottom edge well clear of both.
+      // The map and the question sit above the composer, which is docked at
+      // the bottom of the pane where a thread's composer sits.
       const column = await waitForElement(
-        () => document.querySelector<HTMLElement>("[data-chat-column]:has([data-draft-hero])"),
-        "Unable to find the chat column in its hero layout.",
+        () => document.querySelector<HTMLElement>("[data-chat-column]:has([data-draft-stacked])"),
+        "Unable to find the chat column showing the new-thread map.",
       );
+      let dockedBottom = 0;
       await vi.waitFor(
         () => {
-          const question = column.querySelector<HTMLElement>("[data-draft-hero]");
-          const recent = column.querySelector<HTMLElement>(
-            '[data-testid="draft-empty-recent-thread"]',
-          );
+          const map = column.querySelector<HTMLElement>('[data-testid="project-thread-map"]');
+          const question = column.querySelector<HTMLElement>("[data-draft-stacked] h2");
+          expect(map).not.toBeNull();
           expect(question).not.toBeNull();
-          expect(recent).not.toBeNull();
           const composer = editor.getBoundingClientRect();
+          expect(map!.getBoundingClientRect().bottom).toBeLessThanOrEqual(composer.top);
           expect(question!.getBoundingClientRect().bottom).toBeLessThanOrEqual(composer.top);
-          expect(recent!.getBoundingClientRect().top).toBeGreaterThanOrEqual(composer.bottom);
-          expect(column.getBoundingClientRect().bottom - composer.bottom).toBeGreaterThan(250);
+          expect(column.getBoundingClientRect().bottom - composer.bottom).toBeLessThan(200);
+          dockedBottom = composer.bottom;
         },
         { timeout: 8_000, interval: 16 },
       );
 
-      // The recent threads start folded into one line, so a popup opened over
-      // them has nothing to fall through to. Folded rows keep their room, so
-      // unfolding moves nothing. (Measured on the rows, not the composer: the
-      // hero centres the whole column, and anything else still settling in it
-      // nudges the composer by a pixel or two.)
-      const recentRow = column.querySelector<HTMLElement>(
-        '[data-testid="draft-empty-recent-thread"]',
-      )!;
-      const foldLine = column.querySelector<HTMLButtonElement>(
-        '[data-testid="draft-empty-recent-thread-fold"]',
-      )!;
-      const foldedRowsHeight = recentRow.parentElement!.getBoundingClientRect().height;
-      expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(false);
-      expect(foldedRowsHeight).toBeGreaterThan(0);
-      foldLine.click();
-      await vi.waitFor(() => {
-        expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(true);
-      });
-      expect(recentRow.parentElement!.getBoundingClientRect().height).toBe(foldedRowsHeight);
-      foldLine.click();
-      await vi.waitFor(() => {
-        expect(recentRow.checkVisibility({ visibilityProperty: true })).toBe(false);
-      });
-
-      // The first turn starting ends the hero. The composer drops to the
-      // bottom of the pane, and it is the same editor: the layout changed
-      // around it without remounting it, so what was typed and focused stays.
+      // The first turn starting ends the map. The composer stays where it was,
+      // and it is the same editor: nothing around it remounted it, so what was
+      // typed and focused stays.
       await materializePromotedDraftThreadViaDomainEvent(newThreadId);
       await setPromotedServerThreadRunningViaDomainEvent(newThreadId);
       await vi.waitFor(
         () => {
-          expect(document.querySelector("[data-draft-hero]")).toBeNull();
-          expect(
-            document
-              .querySelector<HTMLElement>('[data-testid="draft-empty-recent-thread"]')
-              ?.checkVisibility() ?? false,
-          ).toBe(false);
+          expect(document.querySelector("[data-draft-stacked]")).toBeNull();
           expect(document.querySelector('[contenteditable="true"]')).toBe(editor);
-          expect(
-            column.getBoundingClientRect().bottom - editor.getBoundingClientRect().bottom,
-          ).toBeLessThan(200);
+          expect(Math.abs(editor.getBoundingClientRect().bottom - dockedBottom)).toBeLessThan(2);
         },
         { timeout: 8_000, interval: 16 },
       );
 
       // Real turn activity promotes the draft: the route swaps to the server
       // thread's own chat view. Its composer is a new one, and it has to land
-      // at the bottom of the pane too, with no hero left behind.
+      // at the bottom of the pane too, with no map left behind.
       await addPromotedServerUserMessageViaDomainEvent(newThreadId);
       await startPromotedServerTurnViaDomainEvent(newThreadId);
       await waitForURL(
@@ -2823,7 +2869,7 @@ describe("ChatView (full app): sidebar", () => {
           const promotedEditor = document.querySelector<HTMLElement>('[contenteditable="true"]');
           expect(promotedColumn).not.toBeNull();
           expect(promotedEditor).not.toBeNull();
-          expect(document.querySelector("[data-draft-hero]")).toBeNull();
+          expect(document.querySelector("[data-draft-stacked]")).toBeNull();
           expect(
             promotedColumn!.getBoundingClientRect().bottom -
               promotedEditor!.getBoundingClientRect().bottom,
@@ -2831,6 +2877,227 @@ describe("ChatView (full app): sidebar", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+  it("carries what was typed on Home into the project it zooms into", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-home-zoom-test" as MessageId,
+        targetText: "home zoom test",
+      }),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const row = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-testid="workspace-map-project"][data-target]'),
+        "Home should list the project its composer is aimed at.",
+      );
+      const editor = await waitForComposerEditor();
+      editor.focus();
+      await userEvent.keyboard("half a thought");
+      await vi.waitFor(() => expect(editor.textContent).toContain("half a thought"));
+
+      row.click();
+      const draftPath = await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "Clicking a project on Home should open its draft.",
+      );
+      // The project's own draft opens, the one Home was writing into, so the
+      // text comes along instead of being left behind in a second draft.
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-draft-surface="project"]')).not.toBeNull();
+        const zoomed = document.querySelector<HTMLElement>('[contenteditable="true"]');
+        expect(zoomed?.textContent).toContain("half a thought");
+      });
+      expect(draftPath.startsWith("/draft/")).toBe(true);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+  it("folds Home's quiet projects under one toggle that opens a grid, and a quiet project opens its own map", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withQuietProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-quiet-fold-test" as MessageId,
+          targetText: "quiet fold test",
+        }),
+        ["Ops Tools", "Old Site", "Scratch"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should fold its quiet projects under one toggle.",
+      );
+      // The project with this week's thread keeps its line, and so does the one
+      // the composer is aimed at; every other project is in the fold, closed.
+      const lineCount = document.querySelectorAll('[data-testid="workspace-map-project"]').length;
+      const quietCount = 4 - lineCount;
+      expect(lineCount).toBeGreaterThanOrEqual(1);
+      expect(
+        document.querySelector('[data-testid="workspace-map-project"][data-target]'),
+      ).not.toBeNull();
+      expect(toggle.textContent).toContain(`${quietCount} quiet project`);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(document.querySelector('[data-testid="workspace-map-quiet-grid"]')).toBeNull();
+
+      toggle.click();
+      const quietButtons = await vi.waitFor(() => {
+        const buttons = [
+          ...document.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
+          ),
+        ];
+        expect(buttons).toHaveLength(quietCount);
+        return buttons;
+      });
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      const opened = quietButtons[0]!;
+      const openedName = opened.textContent?.trim() ?? "";
+      opened.click();
+      const draftPath = await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "A quiet project should open its own new-thread map.",
+      );
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-draft-surface="project"]')).not.toBeNull();
+        expect(document.querySelector("[data-draft-stacked] h2")?.textContent).toContain(
+          openedName,
+        );
+      });
+      expect(draftPath.startsWith("/draft/")).toBe(true);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the quiet fold on Home when no project moved this week", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withQuietProjects(
+        agedAMonth(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-user-all-quiet-test" as MessageId,
+            targetText: "all quiet test",
+          }),
+        ),
+        ["Ops Tools", "Old Site"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should still offer its quiet projects.",
+      );
+      // Only the aimed-at project keeps a line; the rest show at once.
+      expect(document.querySelectorAll('[data-testid="workspace-map-project"]')).toHaveLength(1);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        document.querySelectorAll(
+          '[data-testid="workspace-map-quiet-grid"] [data-testid="workspace-map-quiet-project"]',
+        ),
+      ).toHaveLength(2);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps Home's project lines and quiet projects clear of the live line down to the composer", async () => {
+    const snapshot = withQuietProjects(
+      withActiveProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-home-live-line-clearance" as MessageId,
+          targetText: "home live line clearance",
+        }),
+        ["Alpha", "Beta"],
+      ),
+      ["Ops Tools", "Old Site", "Scratch"],
+    );
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const toggle = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>('[data-testid="workspace-map-quiet-toggle"]'),
+        "Home should render quiet projects toggle.",
+      );
+      toggle.click();
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="workspace-map-quiet-grid"]'),
+        "Quiet grid should open.",
+      );
+      await vi.waitFor(() => {
+        const liveSvg = document.querySelector<SVGSVGElement>('[data-draft-live-line="drawn"]');
+        const nowAnchor = document.querySelector<HTMLElement>("[data-draft-map-now]");
+        const rows = [
+          ...document.querySelectorAll<HTMLElement>('[data-testid="workspace-map-project"]'),
+        ];
+        const quietGrid = document.querySelector<HTMLElement>(
+          '[data-testid="workspace-map-quiet-grid"]',
+        );
+        expect(liveSvg).not.toBeNull();
+        expect(nowAnchor).not.toBeNull();
+        expect(rows.length).toBeGreaterThanOrEqual(3);
+        expect(quietGrid).not.toBeNull();
+
+        const svgLeft = liveSvg!.getBoundingClientRect().left;
+        const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
+        expect(liveNode).not.toBeNull();
+        const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
+        const nowX = nowAnchor!.getBoundingClientRect().left;
+
+        // The live line bends rightward from the target project's now dot into
+        // its own right-hand channel, leaving every row and quiet project clear.
+        expect(liveLineX - nowX).toBeGreaterThan(24);
+        for (const row of rows) {
+          expect(row.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
+        }
+        expect(quietGrid!.getBoundingClientRect().right).toBeLessThan(liveLineX - 16);
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("drops the right-hand live-line channel on Home at narrow widths", async () => {
+    const mounted = await mountChatView({
+      viewport: { ...DEFAULT_VIEWPORT, name: "phone", width: 390, height: 844 },
+      snapshot: withActiveProjects(
+        createSnapshotForTargetUser({
+          targetMessageId: "msg-user-home-narrow-padding" as MessageId,
+          targetText: "home narrow padding",
+        }),
+        ["Alpha"],
+      ),
+    });
+
+    try {
+      await mounted.router.navigate({ to: "/" });
+      const map = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>('[data-testid="workspace-map"][data-layout="rows"]'),
+        "Home should switch to rows layout on narrow viewports.",
+      );
+      expect(getComputedStyle(map).paddingRight).toBe("0px");
     } finally {
       await mounted.cleanup();
     }

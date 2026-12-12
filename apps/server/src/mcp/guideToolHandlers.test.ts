@@ -67,13 +67,22 @@ describe("app_guide", () => {
     const result = await Effect.runPromise(guide({ query: "why can't you start threads" }));
     expect(result.outcome).toBe("ok");
     expect(result.answer).toContain(
-      "[Settings › Threads › New threads › Agents can start threads](threadlines-place:threads.agentThreads)",
+      "[Settings › Agent abilities › What agents may do › Agents can start threads](threadlines-place:threads.agentThreads)",
     );
     expect(result.answer).toContain("Now on Denys's MacBook Pro: Ask me first");
     // Only what an answer shows is read: none of this computer's values for the theme.
     reads.length = 0;
     await Effect.runPromise(guide({ query: "dark mode" }));
     expect(reads).toEqual([]);
+  });
+
+  it("doesn't match a setting on a word as common as mode alone", async () => {
+    const { guide } = readers();
+    const theme = await Effect.runPromise(guide({ query: "dark mode" }));
+    expect(theme.answer).toContain("appearance.theme");
+    expect(theme.answer).not.toContain("threads.claudeCodeMode");
+    const codeMode = await Effect.runPromise(guide({ query: "turn on code mode" }));
+    expect(codeMode.answer).toContain("threads.claudeCodeMode");
   });
 
   it("names the models a default can take, once however many rows it shows", async () => {

@@ -83,17 +83,26 @@ import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { mergeTurnAttachments } from "../contextAttachments.ts";
+import {
+  OPENCODE_SUGGESTION_PROMPT,
+  OPENCODE_SUGGESTION_TIMEOUT_MS,
+  openCodeSuggestionFromGenerate,
+} from "./OpenCodePromptSuggestions.ts";
 import { buildFileAttachmentNote, isLargeTextAttachment } from "../fileAttachmentPrompt.ts";
 import { ServerConfig } from "../../config.ts";
 import {
   mcpEndpointUrl,
   mcpCommandsEndpointUrl,
+  mcpComputerEndpointUrl,
   mcpDeviceEndpointUrl,
   mcpPagesEndpointUrl,
   mcpRoomEndpointUrl,
 } from "../../mcp/McpHttpServer.ts";
 import { buildAgentPageInstructions } from "../../mcp/pageTools.ts";
 import { buildCommandRequestInstructions } from "../../mcp/commandTools.ts";
+import { buildComputerInstructions } from "../computerInstructions.ts";
+import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
+import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
 import { roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
@@ -139,6 +148,7 @@ import {
   openCodeBrowserServerName,
   openCodeRoomServerName,
   openCodeCommandsServerName,
+  openCodeComputerServerName,
   openCodeDeviceServerName,
   openCodePagesServerName,
   openCodeSessionGrantRules,
@@ -206,6 +216,15 @@ export interface OpenCodeAdapterOptions {
   readonly onCatalogChanged?: Effect.Effect<void>;
   /** Current plan usage limit when a rate-limit or quota failure does not name a reset time. */
   readonly readUsageLimit?: Effect.Effect<RuntimeUsageLimit | undefined>;
+  /**
+   * Optional next-message prompt suggestion gate (gray composer hint, taken
+   * with Tab). Runs `session.generate` asynchronously after completed
+   * user-facing turns and cancels whenever a new turn, interrupt, rollback, or
+   * session stop begins.
+   */
+  readonly promptSuggestions?: {
+    readonly shouldSuggest: (modelSlug: string | undefined) => Effect.Effect<boolean>;
+  };
 }
 
 type Terminal =
@@ -222,6 +241,8 @@ interface ActiveTurn {
   readonly origin: "user" | "provider";
   /** True when this turn ran on OpenCode's `plan` agent. */
   readonly plan: boolean;
+  /** True when the turn's reply finishes back to the user and qualifies for a next-message suggestion. */
+  readonly suggestNextMessage: boolean;
   /** The prompt that opened a user turn; also its fork and rollback boundary. */
   readonly promptId: string | undefined;
   /** Prompts and steers of ours OpenCode has not delivered yet. */
@@ -337,6 +358,8 @@ interface SessionContext {
   readonly commandRequests: boolean;
   /** The session has the device tools. */
   readonly deviceTools: boolean;
+  /** The session has native Mac computer-use and real Chrome tools. */
+  readonly computerTools: boolean;
   /** The project's brief (ProviderSessionStartInput.projectInstructions), last in the instructions entry. */
   readonly projectInstructions: string | undefined;
   readonly runtimeMode: RuntimeMode;
@@ -403,6 +426,14 @@ interface SessionContext {
   /** Set when `ServerGone` is observed so queued resyncs skip dead-server HTTP calls. */
   serverGone: boolean;
   stopped: boolean;
+  /** Whether prompt suggestions are allowed for this session (not suppressed at startSession). */
+  readonly promptSuggestionsSupported: boolean;
+  /** In-flight prompt suggestion fiber for the last completed turn. */
+  suggestionFiber: Fiber.Fiber<void, never> | undefined;
+  /** Completed turn that owns `suggestionFiber`, if one is running. */
+  suggestionTurnId: TurnId | undefined;
+  /** Incremented on every turn start, interrupt, rollback, or stop so stale suggestions drop. */
+  suggestionGeneration: number;
   /** Resolved when `stopContext` runs so callers awaiting queue settlement never hang. */
   readonly stoppedDeferred: Deferred.Deferred<void>;
 }
@@ -1044,6 +1075,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           agentPages: ctx.localToolServers && ctx.agentPageAssetsDir !== undefined,
           commandRequests: ctx.localToolServers && ctx.commandRequests,
           deviceTools: ctx.localToolServers && ctx.deviceTools,
+          computerTools: ctx.localToolServers && ctx.computerTools,
         });
       });
 
@@ -1458,10 +1490,67 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (callId && isRecord(permission.metadata) && Array.isArray(permission.metadata.files)) {
           ctx.approvalPreviews.set(callId, permission.metadata);
         }
+        let uninspectableRestrictedShell = false;
+        if (permission.action === "shell") {
+          const command = permission.resources.join("\n").trim();
+          if (command.length > 0) {
+            const gitVerdict = yield* agentGitGuardLookup.checkCommand({
+              sessionKey: ctx.threadId,
+              command,
+            });
+            const deviceVerdict =
+              gitVerdict.allowed && ctx.localToolServers && ctx.deviceTools
+                ? yield* agentDeviceGuardLookup.checkCommand({
+                    sessionKey: ctx.threadId,
+                    command,
+                    deviceToolsAttached: true,
+                    deviceOpenToolName: `${openCodeDeviceServerName(ctx.toolKey)}_device_open`,
+                    provider: "opencode",
+                    recordRedirect: false,
+                    toolDirectory: ctx.directory,
+                  })
+                : undefined;
+            const rejectReason = !gitVerdict.allowed
+              ? gitVerdict.reason
+              : deviceVerdict && !deviceVerdict.allowed
+                ? deviceVerdict.reason
+                : undefined;
+            if (rejectReason !== undefined) {
+              ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
+              yield* replyPermission(ctx, permission, "reject", rejectReason).pipe(
+                Effect.retry({ times: 2 }),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (deviceVerdict && !deviceVerdict.allowed) {
+                      agentDeviceGuardLookup.recordRedirect({
+                        kind: deviceVerdict.kind,
+                        provider: "opencode",
+                      });
+                    }
+                  }),
+                ),
+                Effect.catch((error) =>
+                  Effect.logWarning("OpenCode shell guard reject failed", { error }),
+                ),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    ctx.inFlightAutoApprovals.delete(permission.id);
+                  }),
+                ),
+                Effect.forkIn(ctx.scope, { startImmediately: true }),
+              );
+              return;
+            }
+          } else {
+            uninspectableRestrictedShell = yield* agentGitGuardLookup.hasAnyRestriction(
+              ctx.threadId,
+            );
+          }
+        }
         // Full access approves whatever OpenCode would ask; the user's own
         // denies never reach here, so they still hold. Fork the HTTP reply off
         // the session's event loop so streaming deltas don't stall behind it.
-        if (ctx.runtimeMode === "full-access") {
+        if (ctx.runtimeMode === "full-access" && !uninspectableRestrictedShell) {
           ctx.inFlightAutoApprovals.set(permission.id, permission.sessionID);
           yield* replyPermission(ctx, permission, "once").pipe(
             Effect.retry({ times: 1 }),
@@ -1566,6 +1655,109 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       });
 
     // ── Turns ────────────────────────────────────────────────────────────
+
+    /** Cancels any in-flight `session.generate` suggestion because the thread moved on. */
+    const dropSuggestion = (ctx: SessionContext) =>
+      Effect.suspend(() => {
+        ctx.suggestionGeneration += 1;
+        ctx.suggestionTurnId = undefined;
+        const fiber = ctx.suggestionFiber;
+        ctx.suggestionFiber = undefined;
+        return fiber ? Fiber.interrupt(fiber).pipe(Effect.asVoid) : Effect.void;
+      });
+
+    /**
+     * Generates the user's likely next message in the background using
+     * OpenCode's `session.generate` endpoint, which reuses the live session's
+     * cached prompt prefix without mutating conversation history.
+     */
+    const startSuggestion = (
+      ctx: SessionContext,
+      promptSuggestions: NonNullable<OpenCodeAdapterOptions["promptSuggestions"]>,
+      input: {
+        readonly turnId: TurnId;
+        readonly model: string | undefined;
+        readonly completedEventId: EventId;
+      },
+    ) =>
+      Effect.gen(function* () {
+        yield* dropSuggestion(ctx);
+        if (
+          ctx.stopped ||
+          !ctx.promptSuggestionsSupported ||
+          ctx.activeTurn !== undefined ||
+          typeof ctx.client.session?.generate !== "function"
+        ) {
+          return;
+        }
+        const generation = ctx.suggestionGeneration;
+        ctx.suggestionTurnId = input.turnId;
+        const fiber = yield* Effect.gen(function* () {
+          if (!(yield* promptSuggestions.shouldSuggest(input.model))) return;
+          if (
+            ctx.stopped ||
+            ctx.suggestionGeneration !== generation ||
+            ctx.activeTurn !== undefined
+          ) {
+            return;
+          }
+          const generated = yield* runOpenCode(
+            "session.generate",
+            (signal) =>
+              ctx.client.session.generate(
+                { sessionID: ctx.rootSessionId, prompt: OPENCODE_SUGGESTION_PROMPT },
+                { signal },
+              ),
+            { timeoutMs: OPENCODE_SUGGESTION_TIMEOUT_MS },
+          );
+          const suggestion = openCodeSuggestionFromGenerate(generated?.text);
+          if (
+            suggestion === undefined ||
+            ctx.stopped ||
+            ctx.suggestionGeneration !== generation ||
+            ctx.activeTurn !== undefined ||
+            !(yield* promptSuggestions.shouldSuggest(input.model))
+          ) {
+            return;
+          }
+          if (
+            ctx.stopped ||
+            ctx.suggestionGeneration !== generation ||
+            ctx.activeTurn !== undefined
+          ) {
+            return;
+          }
+          yield* emit({
+            type: "turn.prompt-suggestion.updated",
+            eventId: EventId.make(`${input.completedEventId}:prompt-suggestion`),
+            provider: PROVIDER,
+            createdAt: yield* nowIso,
+            threadId: ctx.threadId,
+            turnId: input.turnId,
+            payload: { suggestion },
+          });
+        }).pipe(
+          Effect.withSpan("OpenCodeAdapter.suggestNextMessage"),
+          Effect.catchCause((cause) =>
+            Effect.logDebug("OpenCode made no prompt suggestion", {
+              threadId: ctx.threadId,
+              cause,
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (ctx.suggestionGeneration === generation) {
+                ctx.suggestionTurnId = undefined;
+                ctx.suggestionFiber = undefined;
+              }
+            }),
+          ),
+          Effect.forkIn(ctx.scope),
+        );
+        if (ctx.suggestionGeneration === generation) {
+          ctx.suggestionFiber = fiber;
+        }
+      });
 
     const finishTurn = (ctx: SessionContext, turn: ActiveTurn, terminal: Terminal) =>
       Effect.gen(function* () {
@@ -1688,9 +1880,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             payload: { planMarkdown },
           });
         }
+        const completedBase = yield* eventBase(ctx, ctx.rootSessionId, turn.turnId);
         yield* emit({
           type: "turn.completed",
-          ...(yield* eventBase(ctx, ctx.rootSessionId, turn.turnId)),
+          ...completedBase,
           payload:
             terminal.kind === "succeeded"
               ? { state: "completed" }
@@ -1720,6 +1913,18 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             },
           });
         }
+        if (
+          terminal.kind === "succeeded" &&
+          turn.suggestNextMessage &&
+          ctx.promptSuggestionsSupported &&
+          options.promptSuggestions !== undefined
+        ) {
+          yield* startSuggestion(ctx, options.promptSuggestions, {
+            turnId: turn.turnId,
+            model: ctx.model ? openCodeModelSlug(ctx.model) : undefined,
+            completedEventId: completedBase.eventId,
+          });
+        }
         yield* Deferred.succeed(turn.done, undefined);
       });
 
@@ -1730,14 +1935,17 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         readonly origin: ActiveTurn["origin"];
         readonly promptId?: string;
         readonly plan?: boolean;
+        readonly suggestNextMessage?: boolean;
       },
     ) =>
       Effect.gen(function* () {
+        yield* dropSuggestion(ctx);
         if (input.origin === "user") ctx.quietUntilTurn = false;
         const turn: ActiveTurn = {
           turnId: input.turnId,
           origin: input.origin,
           plan: input.plan ?? false,
+          suggestNextMessage: input.suggestNextMessage === true,
           promptId: input.promptId,
           undelivered: new Set(input.promptId ? [input.promptId] : []),
           startedAt: Date.now(),
@@ -3180,6 +3388,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       Effect.gen(function* () {
         if (ctx.stopped) return;
         ctx.stopped = true;
+        yield* dropSuggestion(ctx);
         yield* Deferred.succeed(ctx.stoppedDeferred, undefined);
         const leftoverResyncs = ctx.pendingResyncCount;
         ctx.pendingResyncCount = 0;
@@ -3256,6 +3465,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 {
                   name: openCodeDeviceServerName(ctx.toolKey),
                   url: mcpDeviceEndpointUrl(serverConfig.port),
+                },
+              ]
+            : []),
+          ...(ctx.computerTools
+            ? [
+                {
+                  name: openCodeComputerServerName(ctx.toolKey),
+                  url: mcpComputerEndpointUrl(serverConfig.port),
                 },
               ]
             : []),
@@ -3354,6 +3571,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : []),
               ...(ctx.deviceTools
                 ? [buildDeviceInstructions(`${openCodeDeviceServerName(ctx.toolKey)}_`)]
+                : []),
+              ...(ctx.computerTools
+                ? [buildComputerInstructions(`${openCodeComputerServerName(ctx.toolKey)}_`)]
                 : []),
               ...(ctx.scheduleTools
                 ? [
@@ -3713,6 +3933,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             agentPageAssetsDir,
             commandRequests: input.commandRequests === true,
             deviceTools: input.deviceTools === true,
+            computerTools: input.computerTools === true,
             projectInstructions: input.projectInstructions,
             runtimeMode: input.runtimeMode,
             agent: initialAgent,
@@ -3752,6 +3973,10 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             pendingResyncCount: 0,
             serverGone: false,
             stopped: false,
+            promptSuggestionsSupported: input.promptSuggestions !== false,
+            suggestionFiber: undefined,
+            suggestionTurnId: undefined,
+            suggestionGeneration: 0,
             stoppedDeferred: yield* Deferred.make<void>(),
           };
 
@@ -3790,6 +4015,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               pages: agentPageAssetsDir !== undefined,
               commands: input.commandRequests === true,
               device: input.deviceTools === true,
+              computer: input.computerTools === true,
               scheduledRun: input.scheduledRunTools === true,
               guideOnly: roomGrant.guideOnly,
               // OpenCode registers tool servers per folder: every session in
@@ -4141,6 +4367,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 threadId: input.threadId,
               });
             }
+            yield* dropSuggestion(ctx);
             const targetAgent =
               input.interactionMode === "plan" ? PLAN_AGENT : yield* resolveDefaultAgent(ctx);
             yield* switchAgent(ctx, targetAgent);
@@ -4217,6 +4444,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 turnId: TurnId.make(`cmd_${(yield* randomUUIDv4).replaceAll("-", "")}`),
                 origin: "user",
                 plan: ctx.agent === PLAN_AGENT,
+                suggestNextMessage: input.suggestNextMessage === true,
               });
               const sent = yield* runOpenCode("session.command", (signal) =>
                 ctx.client.session.command(
@@ -4258,6 +4486,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               origin: "user",
               promptId,
               plan: ctx.agent === PLAN_AGENT,
+              suggestNextMessage: input.suggestNextMessage === true,
             });
             const text = ctx.pendingSeed
               ? withContextSeedPreamble(ctx.pendingSeed, content.text)
@@ -4359,8 +4588,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         const ctx = yield* requireSession(threadId);
         const turn = ctx.activeTurn;
         // A stop that arrives late, for a turn that already ended, must not
-        // stop the next one.
-        if (turnId !== undefined && turn?.turnId !== turnId) return;
+        // stop the next one, though it still cancels any in-flight suggestion
+        // owned by that exact turn.
+        if (turnId !== undefined && turn?.turnId !== turnId) {
+          if (ctx.suggestionTurnId === turnId) {
+            yield* dropSuggestion(ctx);
+          }
+          return;
+        }
+        yield* dropSuggestion(ctx);
         if (turn) turn.stopRequested = true;
         yield* ctx.steerLock.withPermit(
           Effect.forEach(
@@ -4629,6 +4865,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             detail: "OpenCode has no message to roll back to for that turn.",
           });
         }
+        yield* dropSuggestion(ctx);
         yield* runOpenCode("revert.stage", (signal) =>
           ctx.client.session.revert.stage(
             { sessionID: ctx.rootSessionId, messageID: target, files: false },

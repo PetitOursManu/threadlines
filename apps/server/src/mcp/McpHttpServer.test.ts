@@ -32,6 +32,7 @@ import { AgentSecretRequests } from "../secrets/AgentSecretRequests.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import * as McpCommandsServer from "./McpCommandsServer.ts";
 import * as McpDeviceServer from "./McpDeviceServer.ts";
+import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { normalizeMcpHttpResponse } from "./McpHttpServer.ts";
 import * as McpRoomServer from "./McpRoomServer.ts";
@@ -304,11 +305,18 @@ const listTools = async (url: string, token: string) => {
     opened.session,
   );
   const body = (await response.json()) as {
-    result: { tools: Array<{ name: string; inputSchema: { type?: unknown } }> };
+    result: {
+      tools: Array<{
+        name: string;
+        inputSchema: { type?: unknown };
+        _meta?: Record<string, unknown>;
+      }>;
+    };
   };
   return {
     status: 200,
     tools: body.result.tools.map((tool) => tool.name).toSorted(),
+    metaByTool: Object.fromEntries(body.result.tools.map((tool) => [tool.name, tool._meta])),
     // MCP clients reject a whole list over one tool whose input isn't an
     // object; Claude then drops every tool on the endpoint.
     nonObjectInputs: body.result.tools
@@ -791,6 +799,127 @@ describe("MCP endpoints", () => {
     const text = result.content.find((block) => block.type === "text")?.text ?? "";
     expect(text).toContain("2560x1440 CSS pixels");
     expect(text).toContain("50%");
+    expect(text).not.toContain("Browser panel is on");
+  });
+
+  it("reports remote browserHost metadata on tabs, evaluate, screenshots, and execution errors", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    const { tabsResult, evaluateResult, errorResult, shotResult } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const broker = yield* PreviewAutomationBroker.make;
+          const base = yield* serve(
+            McpHttpServer.layer.pipe(
+              Layer.provide(Layer.succeed(PreviewAutomationBroker.PreviewAutomationBroker, broker)),
+              Layer.provide(
+                Layer.succeed(ProjectionSnapshotQuery, {
+                  getThreadShellById: () => Effect.succeed(Option.none()),
+                  getThreadDetailById: () => Effect.succeed(Option.none()),
+                } as never),
+              ),
+            ),
+          );
+          const requests = yield* broker.connectClient(
+            {
+              hostId: "windows-pc",
+              operations: ["tabs", "evaluate", "status", "screenshot"],
+              features: ["cancel"],
+              machineLocal: false,
+            },
+            {
+              readDevice: Effect.succeed({ name: "Windows Desktop", os: "Windows" }),
+            },
+          );
+          yield* Stream.runForEach(requests, (message) =>
+            "_tag" in message
+              ? Effect.void
+              : message.operation === "status"
+                ? broker.respond({
+                    requestId: message.requestId,
+                    error: "No browser tab exists with id missing-tab.",
+                  })
+                : broker.respond({
+                    requestId: message.requestId,
+                    result:
+                      message.operation === "tabs"
+                        ? {
+                            tabs: [
+                              {
+                                id: "tab-1",
+                                title: "Apple Developer",
+                                url: "https://developer.apple.com/",
+                                active: true,
+                                agent: true,
+                              },
+                            ],
+                            panelOpen: true,
+                          }
+                        : message.operation === "evaluate"
+                          ? { result: "https://developer.apple.com/enroll" }
+                          : {
+                              data: png,
+                              width: 1280,
+                              height: 800,
+                              mimeType: "image/png",
+                            },
+                  }),
+          ).pipe(Effect.forkScoped);
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+          });
+          const tabsResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_tabs"),
+          );
+          const evaluateResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_evaluate", {
+              expression: "location.href",
+            }),
+          );
+          const errorResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_status", { tabId: "missing-tab" }),
+          );
+          const shotResult = yield* Effect.promise(() =>
+            callTool(`${base}/mcp`, credential.token, "browser_screenshot"),
+          );
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          return { tabsResult, evaluateResult, errorResult, shotResult };
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(tabsResult.isError).toBe(false);
+    const tabsPayload = JSON.parse(
+      tabsResult.content.find((block) => block.type === "text")?.text ?? "{}",
+    ) as { browserHost?: unknown };
+    expect(tabsPayload.browserHost).toEqual({
+      local: false,
+      name: "Windows Desktop",
+      os: "Windows",
+    });
+
+    expect(evaluateResult.isError).toBe(false);
+    const evalPayload = JSON.parse(
+      evaluateResult.content.find((block) => block.type === "text")?.text ?? "{}",
+    ) as { result?: unknown; browserHost?: unknown };
+    expect(evalPayload.result).toBe("https://developer.apple.com/enroll");
+    expect(evalPayload.browserHost).toEqual({
+      local: false,
+      name: "Windows Desktop",
+      os: "Windows",
+    });
+
+    expect(errorResult.isError).toBe(true);
+    const errorText = errorResult.content.find((block) => block.type === "text")?.text ?? "";
+    expect(errorText).toContain("No browser tab exists with id missing-tab.");
+    expect(errorText).toContain("browser panel on another computer: Windows Desktop, Windows");
+
+    expect(shotResult.isError).toBe(false);
+    const shotText = shotResult.content.find((block) => block.type === "text")?.text ?? "";
+    expect(shotText).toContain(
+      "Browser panel is on another computer (Windows Desktop, Windows), not this workspace's computer.",
+    );
   });
 
   it("pre-allows for Claude every tool the pages endpoint lists, and previews a theme in pictures", async () => {
@@ -1147,6 +1276,165 @@ describe("MCP endpoints", () => {
     );
   });
 
+  it("emits antigravity/alwaysLoad on up-front tools across all five MCP servers and supports toggling compactDeferredTools on live credentials", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            Layer.mergeAll(
+              McpHttpServer.layer.pipe(
+                Layer.provide(Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({})),
+                Layer.provide(
+                  Layer.succeed(ProjectionSnapshotQuery, {
+                    getThreadShellById: () => Effect.succeed(Option.none()),
+                    getThreadDetailById: () => Effect.succeed(Option.none()),
+                  } as never),
+                ),
+              ),
+              McpRoomServer.layer.pipe(Layer.provide(roomServerStubs(undefined, ROOM_THREAD))),
+              McpPagesServer.layer.pipe(
+                Layer.provide(Layer.mock(AgentPages)({ assetsDirOf: () => null })),
+              ),
+              McpCommandsServer.layer.pipe(Layer.provide(Layer.mock(CommandRuns)({}))),
+              McpDeviceServer.layer.pipe(
+                Layer.provide(Layer.mock(DeviceService)({})),
+                Layer.provide(
+                  Layer.succeed(ProjectionSnapshotQuery, {
+                    getThreadShellById: () => Effect.succeed(Option.none()),
+                    getThreadDetailById: () => Effect.succeed(Option.none()),
+                  } as never),
+                ),
+              ),
+            ),
+          );
+
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            pages: true,
+            commands: true,
+            device: true,
+            compactDeferredTools: true,
+          });
+          const side = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            browser: false,
+            room: true,
+            sideKind: "review",
+            compactDeferredTools: true,
+          });
+          // Normal thread key minted with `sideKind` must also refuse compact dispatch updates.
+          const sideByKind = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: true,
+            sideKind: "review",
+            compactDeferredTools: true,
+          });
+
+          // Before flipping off compact mode, room and pages list tool_help / tool_call.
+          const compactPages = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/pages`, credential.token),
+          );
+          expect("tools" in compactPages ? compactPages.tools : []).toContain("tool_help");
+
+          // Toggling compactDeferredTools off on the live credential exposes all tools directly
+          // while keeping side runtimes untouched.
+          yield* mcpSessionRegistry.setCompactDeferredTools(THREAD, credential.generation, false);
+          yield* mcpSessionRegistry.setCompactDeferredTools(
+            sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            side.generation,
+            true,
+          );
+          yield* mcpSessionRegistry.setCompactDeferredTools(THREAD, sideByKind.generation, true);
+          const sideScope = yield* mcpSessionRegistry.resolve(side.token);
+          const sideByKindScope = yield* mcpSessionRegistry.resolve(sideByKind.token);
+          expect(sideScope?.compactDeferredTools).toBeUndefined();
+          expect(sideByKindScope?.compactDeferredTools).toBeUndefined();
+
+          const browserListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp`, credential.token),
+          );
+          const roomListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/room`, credential.token),
+          );
+          const pagesListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/pages`, credential.token),
+          );
+          const commandsListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/commands`, credential.token),
+          );
+          const deviceListed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/device`, credential.token),
+          );
+
+          if (
+            !("metaByTool" in browserListed) ||
+            !("metaByTool" in roomListed) ||
+            !("metaByTool" in pagesListed) ||
+            !("metaByTool" in commandsListed) ||
+            !("metaByTool" in deviceListed)
+          ) {
+            throw new Error("Expected tools/list responses from all five MCP servers");
+          }
+
+          // Browser: 5 up-front tools (including hand-registered browser_screenshot) eager;
+          // on-demand tools carry anthropic/alwaysLoad: false without antigravity/alwaysLoad.
+          for (const name of [
+            "browser_snapshot",
+            "browser_screenshot",
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+          ]) {
+            expect(browserListed.metaByTool[name]).toEqual({ "antigravity/alwaysLoad": true });
+          }
+          expect(browserListed.metaByTool["browser_tabs"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy.
+          expect(roomListed.tools).not.toContain("tool_help");
+          expect(roomListed.tools).not.toContain("tool_call");
+          expect(roomListed.metaByTool["app_guide"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["room_ask"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["schedule_create"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Pages: direct tools (no tool_help/tool_call), show_page/preview_page eager, themes lazy.
+          expect(pagesListed.tools).not.toContain("tool_help");
+          expect(pagesListed.metaByTool["show_page"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(pagesListed.metaByTool["preview_page"]).toEqual({
+            "antigravity/alwaysLoad": true,
+          });
+          expect(pagesListed.metaByTool["preview_theme"]).toEqual({
+            "anthropic/alwaysLoad": false,
+          });
+
+          // Commands & device: hand-registered tools emit antigravity/alwaysLoad: true.
+          expect(commandsListed.metaByTool["ask_user_to_run"]).toEqual({
+            "antigravity/alwaysLoad": true,
+          });
+          for (const name of ["device_list", "device_open", "device_screenshot", "device_close"]) {
+            expect(deviceListed.metaByTool[name]).toEqual({ "antigravity/alwaysLoad": true });
+          }
+          for (const name of ["device_info", "device_elements", "device_logs", "device_action"]) {
+            expect(deviceListed.metaByTool[name]).toEqual({ "anthropic/alwaysLoad": false });
+          }
+
+          yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          yield* mcpSessionRegistry.revoke(THREAD, sideByKind.generation);
+          yield* mcpSessionRegistry.revoke(
+            sideSessionKey(THREAD, SIDE_TURN, AGENT),
+            side.generation,
+          );
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
   it("validates browser_click target has exactly one selector key before forwarding", async () => {
     const forwarded: Array<unknown> = [];
     const { empty, multi, valid } = await Effect.runPromise(
@@ -1430,6 +1718,102 @@ describe("MCP endpoints", () => {
 
     expect(statuses).toEqual({ ok: 202, wrongToken: 401, badBody: 400 });
     expect(reported).toEqual([{ token: "valid-device-token", command: "press", phase: "start" }]);
+  });
+
+  it("prepends windowed-emulator warnings to device_open text and counts schema validation errors separately", async () => {
+    const recorded: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
+    const results = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpDeviceServer.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  RoomServerStubs,
+                  Layer.succeed(AnalyticsService, {
+                    record: (event, properties) =>
+                      Effect.sync(() => {
+                        recorded.push({ event, properties });
+                      }),
+                    flush: Effect.void,
+                    consent: {
+                      isEnabledSync: () => true,
+                      onDisabled: () => () => {},
+                    },
+                  }),
+                  Layer.mock(DeviceService)({
+                    state: Effect.succeed({ enabled: true, agentAccessEnabled: true } as never),
+                    list: () =>
+                      Effect.succeed({
+                        hostStatus: "ready",
+                        devices: [
+                          {
+                            id: "emulator-5554",
+                            platform: "android",
+                            name: "fat-play-pixel10",
+                            version: "Android 17.0",
+                            booted: true,
+                            physical: false,
+                          },
+                        ],
+                      } as never),
+                    agentOpen: () =>
+                      Effect.succeed({
+                        device: {
+                          id: "emulator-5554",
+                          platform: "android",
+                          name: "fat-play-pixel10",
+                          version: "Android 17.0",
+                          booted: true,
+                          physical: false,
+                        },
+                        session: {} as never,
+                        command: "/state/device/bin/agent-device",
+                        agentSession: "tl-session",
+                        windowedEmulator: true,
+                      } as never),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: false,
+            room: false,
+            device: true,
+          });
+          try {
+            const url = `${base}/mcp/device`;
+            const opened = yield* Effect.promise(() =>
+              callTool(url, credential.token, "device_open", { deviceId: "emulator-5554" }),
+            );
+            const invalid = yield* Effect.promise(() =>
+              callTool(url, credential.token, "device_open", { platform: "blackberry" }),
+            );
+            return { opened, invalid };
+          } finally {
+            yield* mcpSessionRegistry.revoke(THREAD, credential.generation);
+          }
+        }),
+      ).pipe(onLoopback),
+    );
+
+    expect(results.opened.isError).toBe(false);
+    expect(results.opened.content[0]?.text).toContain("Warning: fat-play-pixel10 (emulator-5554)");
+    expect(results.opened.content[0]?.text).toContain('wait text "Done" 15000');
+    expect(results.invalid.isError).toBe(true);
+    expect(recorded).toContainEqual({
+      event: "device.tool_calls",
+      properties: { tool: "device_open", outcome: "ok", count: 1 },
+    });
+    expect(recorded).toContainEqual({
+      event: "device.tool_calls",
+      properties: { tool: "device_open", outcome: "validation_error", count: 1 },
+    });
   });
 });
 

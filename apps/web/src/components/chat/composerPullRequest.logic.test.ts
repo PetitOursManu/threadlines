@@ -13,12 +13,15 @@ import {
   composerAutoFixOffered,
   composerAutoMergeControl,
   composerAutoMergePendingLabel,
+  composerCanUpdateBranch,
+  composerNeedsBranchUpdate,
   composerPullRequestCheckBuckets,
   composerPullRequestChecksFootnote,
   composerPullRequestChecksNotice,
   composerPullRequestChip,
   composerPullRequestRow,
   composerPullRequestThreadHold,
+  pullRequestChecksUrl,
   type ComposerPendingAutoMergeAction,
 } from "./composerPullRequest.logic";
 
@@ -533,14 +536,63 @@ describe("composerAutoMergeControl", () => {
     expect(control(detail(overrides))).toEqual({ kind: "unavailable", reason });
   });
 
-  it("still lets an armed draft or conflicting PR cancel auto-merge", () => {
+  it("keeps host-side auto-merge usable when write access is unknown, while blocking server auto-merge", () => {
+    const unknownViewer = {
+      canWrite: false,
+      writeAccess: "unknown" as const,
+      canManage: false,
+      canReview: false,
+    };
+    expect(
+      control(
+        detail({
+          provider: "azure-devops",
+          viewer: unknownViewer,
+          autoMergeEnabled: false,
+        }),
+      ),
+    ).toEqual({ kind: "toggle", checked: false });
+    expect(
+      control(
+        detail({
+          provider: "github",
+          viewer: unknownViewer,
+          autoMergeEnabled: false,
+          capabilities: {
+            ...detail().capabilities,
+            actions: ["merge"],
+          },
+        }),
+      ),
+    ).toEqual({ kind: "unavailable", reason: "Write access could not be confirmed" });
+  });
+
+  it("still lets an armed draft or conflicting PR cancel auto-merge and explains why it is waiting", () => {
     expect(control(detail({ autoMergeEnabled: true, isDraft: true }))).toEqual({
       kind: "toggle",
       checked: true,
+      status: "Mark as ready first",
     });
     expect(control(detail({ autoMergeEnabled: true, mergeability: "conflicting" }))).toEqual({
       kind: "toggle",
       checked: true,
+      status: "Resolve the conflicts first",
+    });
+    expect(
+      control(
+        detail({
+          autoMergeEnabled: true,
+          mergeQueue: { position: null },
+          mergeGate: "blocked",
+          requiresUpToDateBranch: true,
+          baseComparison: "behind",
+          behindBy: 4,
+        }),
+      ),
+    ).toEqual({
+      kind: "toggle",
+      checked: true,
+      status: "Update the branch first",
     });
   });
 
@@ -693,9 +745,251 @@ describe("composerPullRequestThreadHold", () => {
 });
 
 describe("composerAutoFixOffered", () => {
-  it("is offered on GitHub only, and not before the detail says which host it is", () => {
+  it("is offered on GitHub always, on GitLab only when server advertises gitLabPullRequestAutomation, and never before detail loads", () => {
     expect(composerAutoFixOffered(detail())).toBe(true);
     expect(composerAutoFixOffered(detail({ provider: "gitlab" }))).toBe(false);
+    expect(
+      composerAutoFixOffered(detail({ provider: "gitlab" }), {
+        gitLabPullRequestAutomation: true,
+      }),
+    ).toBe(true);
+    expect(
+      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
+        gitLabPullRequestAutomation: true,
+      }),
+    ).toBe(false);
+    expect(
+      composerAutoFixOffered(detail({ provider: "bitbucket" }), {
+        bitbucketPullRequestAutomation: true,
+      }),
+    ).toBe(true);
     expect(composerAutoFixOffered(undefined)).toBe(false);
+  });
+});
+
+describe("GitLab composerAutoMergeControl and pullRequestChecksUrl", () => {
+  it("gates GitLab server-side auto-merge fallback on gitLabPullRequestAutomation", () => {
+    const clearGitLabDetail = detail({
+      provider: "gitlab",
+      headSha: "abc123",
+      mergeGate: "clear",
+      autoMergeEnabled: false,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "enable-auto-merge", "disable-auto-merge"],
+      },
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: clearGitLabDetail,
+        threadAutoMerge: null,
+        autoFix: false,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({
+      kind: "unavailable",
+      reason: "This merge request can merge right now. Use Merge instead.",
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: clearGitLabDetail,
+        threadAutoMerge: null,
+        autoFix: false,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({
+      kind: "server",
+      checked: false,
+      status: "Nothing left to wait for, so it merges right away",
+    });
+  });
+
+  it("links GitLab merge requests to /pipelines, Bitbucket PRs to the PR URL, and GitHub PRs to /checks", () => {
+    expect(pullRequestChecksUrl("https://github.com/acme/app/pull/42", "github")).toBe(
+      "https://github.com/acme/app/pull/42/checks",
+    );
+    expect(
+      pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42", "gitlab"),
+    ).toBe("https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines");
+    expect(pullRequestChecksUrl("https://gitlab.com/acme/sub/app/-/merge_requests/42")).toBe(
+      "https://gitlab.com/acme/sub/app/-/merge_requests/42/pipelines",
+    );
+    expect(
+      pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42/", "bitbucket"),
+    ).toBe("https://bitbucket.org/acme/app/pull-requests/42");
+    expect(pullRequestChecksUrl("https://bitbucket.org/acme/app/pull-requests/42")).toBe(
+      "https://bitbucket.org/acme/app/pull-requests/42",
+    );
+  });
+
+  it("keeps unattended auto-merge hidden on Bitbucket Cloud", () => {
+    const bitbucketDetail = detail({
+      provider: "bitbucket",
+      headSha: "9e0b7a1f3c4d",
+      autoMergeEnabled: null,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "close"],
+      },
+    });
+    expect(
+      composerAutoMergeControl({
+        detail: bitbucketDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
+    expect(
+      composerAutoMergeControl({
+        detail: {
+          ...bitbucketDetail,
+          viewer: { canWrite: false, writeAccess: "denied", canReview: true, canManage: false },
+        },
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
+  });
+
+  it("buckets expected checks separately from running checks and offers inline Update branch when allowed", () => {
+    expect(
+      composerPullRequestCheckBuckets([
+        check("success", "Vercel"),
+        {
+          name: "Browser Test",
+          status: "pending",
+          description: "Waiting for status to be reported",
+          url: null,
+          required: true,
+          expected: true,
+        },
+        check("pending", "Lint"),
+      ]),
+    ).toEqual([
+      { id: "pending", label: "In progress", count: 1 },
+      { id: "expected", label: "Expected", count: 1 },
+      { id: "success", label: "Passed", count: 1 },
+    ]);
+
+    const strictBehind = detail({
+      mergeGate: "blocked",
+      requiresUpToDateBranch: true,
+      baseComparison: "behind",
+      behindBy: 4,
+      viewer: { canWrite: false, canUpdateBranch: true, canReview: false, canManage: true },
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["update-branch"],
+      },
+    });
+    expect(composerNeedsBranchUpdate(strictBehind)).toBe(true);
+    expect(composerCanUpdateBranch(strictBehind)).toBe(true);
+    expect(composerCanUpdateBranch({ ...strictBehind, mergeQueue: { position: 1 } })).toBe(false);
+    expect(
+      composerCanUpdateBranch({
+        ...strictBehind,
+        viewer: { canWrite: false, canUpdateBranch: false, canReview: false, canManage: true },
+      }),
+    ).toBe(false);
+  });
+
+  it("wires Azure DevOps checks URL, capability-gated auto-fix, and native auto-complete without server-side auto-merge", () => {
+    const azureUrl = "https://dev.azure.com/acme/Platform/_git/tools/pullrequest/42";
+    expect(pullRequestChecksUrl(azureUrl, "azure-devops")).toBe(azureUrl);
+    expect(pullRequestChecksUrl(`${azureUrl}/`)).toBe(azureUrl);
+    expect(
+      pullRequestChecksUrl("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42"),
+    ).toBe("https://acme.visualstudio.com/Platform/_git/tools/pullrequest/42");
+
+    const azureDetail = detail({
+      provider: "azure-devops",
+      url: azureUrl,
+      repository: "acme/Platform/tools",
+      host: "dev.azure.com",
+      autoMergeEnabled: false,
+      viewer: { canWrite: false, writeAccess: "unknown", canReview: false, canManage: true },
+      capabilities: {
+        ...detail().capabilities,
+        actions: [
+          "merge",
+          "close",
+          "reopen",
+          "ready",
+          "draft",
+          "enable-auto-merge",
+          "disable-auto-merge",
+        ],
+        mergeMethods: ["merge", "squash"],
+      },
+    });
+    expect(composerAutoFixOffered(azureDetail)).toBe(false);
+    expect(composerAutoFixOffered(azureDetail, { azureDevOpsPullRequestAutomation: true })).toBe(
+      true,
+    );
+    expect(
+      composerAutoMergeControl({
+        detail: azureDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "toggle", checked: false });
+  });
+
+  it("wires Gitea/Forgejo checks URL, capability-gated auto-fix, and hidden unattended auto-merge", () => {
+    const codebergUrl = "https://codeberg.org/alice/widget/pulls/14";
+    const customPortUrl = "https://git.corp.internal:8443/team/app/pulls/9";
+    expect(pullRequestChecksUrl(codebergUrl, "gitea")).toBe(codebergUrl);
+    expect(pullRequestChecksUrl(`${codebergUrl}/`)).toBe(codebergUrl);
+    expect(pullRequestChecksUrl(`${customPortUrl}/`, "gitea")).toBe(customPortUrl);
+    expect(pullRequestChecksUrl(`${customPortUrl}/`)).toBe(customPortUrl);
+
+    const giteaDetail = detail({
+      provider: "gitea",
+      url: customPortUrl,
+      repository: "team/app",
+      host: "git.corp.internal:8443",
+      autoMergeEnabled: null,
+      capabilities: {
+        ...detail().capabilities,
+        actions: ["merge", "close", "reopen", "update-branch"],
+        mergeMethods: ["merge", "squash", "rebase"],
+      },
+    });
+    expect(composerAutoFixOffered(giteaDetail)).toBe(false);
+    expect(composerAutoFixOffered(giteaDetail, { giteaPullRequestAutomation: true })).toBe(true);
+    expect(
+      composerAutoMergeControl({
+        detail: giteaDetail,
+        threadAutoMerge: null,
+        autoFix: true,
+        threadHold: null,
+        unpushedCommits: 0,
+        pushedHead: null,
+        gitLabPullRequestAutomation: true,
+        now: Date.parse("2026-10-26T10:10:00.000Z"),
+      }),
+    ).toEqual({ kind: "hidden" });
   });
 });

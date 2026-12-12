@@ -165,6 +165,12 @@ const LazyThemePickerStrip = lazy(() =>
 import { type ComposerNotice, selectComposerNotices } from "./composerNotices";
 import { useModelRetirementNotice } from "./modelRetirementNotice";
 import { ComposerDock, hasComposerDockContent } from "./ComposerDock";
+import { ComputerApprovalCard } from "../computer/ComputerApprovalCard";
+import {
+  ComputerLiveControlRows,
+  hasComputerLiveControlRows,
+} from "../computer/ComputerLiveControlRows";
+import { useThreadComputerControl } from "../computer/computerState";
 import { NO_COMPOSER_PULL_REQUESTS, type ComposerPullRequest } from "./ComposerPullRequestRow";
 import { ComposerPendingDrawingContexts } from "./ComposerPendingDrawingContexts";
 import { ComposerPendingPickedElementContexts } from "./ComposerPendingPickedElementContexts";
@@ -810,6 +816,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const addComposerDraftAttachment = useComposerDraftStore((store) => store.addAttachment);
   const addComposerDraftAttachments = useComposerDraftStore((store) => store.addAttachments);
   const removeComposerDraftAttachment = useComposerDraftStore((store) => store.removeAttachment);
+  const removeComposerDraftDrawingContext = useComposerDraftStore(
+    (store) => store.removeDrawingContext,
+  );
   const addComposerDraftTerminalContext = useComposerDraftStore(
     (store) => store.addTerminalContext,
   );
@@ -1703,6 +1712,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const failedIds = new Set(composerDraft.failedHydrationAttachmentIds);
     return composerDraft.persistedAttachments.filter((attachment) => failedIds.has(attachment.id));
   }, [composerDraft.failedHydrationAttachmentIds, composerDraft.persistedAttachments]);
+  const failedHydrationDrawings = useMemo(() => {
+    if (composerDraft.failedHydrationDrawingContextIds.length === 0) return [];
+    const failedIds = new Set(composerDraft.failedHydrationDrawingContextIds);
+    return composerDraft.persistedDrawingContexts.filter((drawing) => failedIds.has(drawing.id));
+  }, [composerDraft.failedHydrationDrawingContextIds, composerDraft.persistedDrawingContexts]);
 
   const isComposerApprovalState = activePendingApproval !== null;
   const hasBlockingQuestion = pendingUserInputs.some((input) => input.isBlocking !== false);
@@ -1975,7 +1989,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const recipientDriverKind = addressedRoomAgent
     ? addressedRoomAgentEntry?.driverKind
     : selectedProvider;
-  // Claude, Codex, and Antigravity suggestions each have a switch in
+  // Claude, Codex, Antigravity, and OpenCode suggestions each have a switch in
   // Settings › Providers on the computer the thread runs on.
   const claudeSuggestionsOn = useEnvironmentServerSetting(environmentId, "claudeSuggestions");
   const codexSuggestionsOn = useEnvironmentServerSetting(environmentId, "codexSuggestions");
@@ -1983,10 +1997,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     "antigravitySuggestions",
   );
+  const opencodeSuggestionsOn = useEnvironmentServerSetting(environmentId, "opencodeSuggestions");
   const recipientSuggestionsOff =
     (recipientDriverKind === "claudeAgent" && !claudeSuggestionsOn) ||
     (recipientDriverKind === "codex" && !codexSuggestionsOn) ||
-    (recipientDriverKind === "antigravity" && !antigravitySuggestionsOn);
+    (recipientDriverKind === "antigravity" && !antigravitySuggestionsOn) ||
+    (recipientDriverKind === "opencode" && !opencodeSuggestionsOn);
   const promptSuggestion = useMemo(
     () =>
       selectPromptSuggestion({
@@ -2624,6 +2640,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   }, [composerDraftTarget, composerAttachments, hasPersistedComposerAttachments]);
 
+  const hasPersistedComposerDrawings = composerDraft.persistedDrawingContexts.length > 0;
+  useEffect(() => {
+    if (composerDrawingContexts.length === 0 && !hasPersistedComposerDrawings) {
+      return;
+    }
+    void import("../../composerDraftAttachmentSave").then(({ saveComposerDraftDrawings }) =>
+      saveComposerDraftDrawings(composerDraftTarget, { drawings: composerDrawingContexts }),
+    );
+  }, [composerDraftTarget, composerDrawingContexts, hasPersistedComposerDrawings]);
+
   // ------------------------------------------------------------------
   // Callbacks: prompt change
   // ------------------------------------------------------------------
@@ -2738,6 +2764,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onSwitch: (slug) => onProviderModelSelect(selectedInstanceId, slug),
   });
   const dockedNotices = selectComposerNotices([...notices, dictationNotice, modelRetirementNotice]);
+  // Agents asking for, or holding, control of Mac apps and Chrome tabs on the thread's computer.
+  const computerControl = useThreadComputerControl(
+    routeThreadRef.environmentId,
+    routeThreadRef.threadId,
+  );
+  const pendingComputerApproval = computerControl?.approvals[0] ?? null;
+  const showsComputerLiveControl = hasComputerLiveControlRows(computerControl);
+  const computerApprovalCard =
+    pendingComputerApproval !== null && computerControl !== null ? (
+      <ComputerApprovalCard
+        // A new request gets a fresh card: a pick or focus left on one answer
+        // must not carry over to the next request.
+        key={pendingComputerApproval.requestId}
+        environmentId={routeThreadRef.environmentId}
+        request={pendingComputerApproval}
+        position={1}
+        count={computerControl.approvals.length}
+      />
+    ) : null;
 
   const readComposerSnapshot = useCallback((): {
     value: string;
@@ -3652,6 +3697,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       addDrawingContext: (context: DrawingContext) => {
         if (!activeThread) return;
+        if (!selectedModelSupportsImages) {
+          toastManager.add({
+            type: "error",
+            title: "Selected model doesn't accept images",
+          });
+          return;
+        }
+        const draftNow = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (composerDraftAttachmentCount(draftNow) >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+          toastManager.add({
+            type: "error",
+            title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
+          });
+          return;
+        }
         commitDrawingContexts([
           ...drawingContextsRef.current,
           {
@@ -3838,6 +3898,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         <ComposerDock
           pullRequests={isComposerCollapsedMobile ? NO_COMPOSER_PULL_REQUESTS : pullRequests}
           notices={dockedNotices}
+          liveControl={
+            showsComputerLiveControl ? (
+              <ComputerLiveControlRows
+                environmentId={routeThreadRef.environmentId}
+                control={computerControl}
+              />
+            ) : null
+          }
         />
         <div
           ref={composerSurfaceRef}
@@ -3845,7 +3913,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           className={cn(
             COMPOSER_SURFACE_CLASS_NAME,
             !isComposerCollapsedMobile &&
-              hasComposerDockContent({ pullRequests, notices: dockedNotices }) &&
+              hasComposerDockContent({
+                pullRequests,
+                notices: dockedNotices,
+                liveControl: showsComputerLiveControl,
+              }) &&
               "rounded-t-none",
             isDragOverComposer ? "border-primary/70 bg-accent/30" : "border-border",
             composerUnavailable ? "opacity-75" : null,
@@ -3877,6 +3949,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   approval={activePendingApproval}
                   pendingCount={pendingApprovals.length}
                 />
+              </div>
+            ) : computerApprovalCard !== null ? (
+              <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
+                {computerApprovalCard}
               </div>
             ) : pendingUserInputs.length > 0 ? (
               <div className="rounded-t-[11px] border-b border-border/65 bg-muted/20">
@@ -3991,6 +4067,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             </div>
           ) : null}
 
+          {isComposerCollapsedMobile && !activePendingApproval && computerApprovalCard !== null ? (
+            <div
+              className="rounded-t-[11px] border-b border-border/65 bg-muted/20"
+              data-chat-composer-collapsed-controls="true"
+            >
+              {computerApprovalCard}
+            </div>
+          ) : null}
+
           {showCollapsedMobilePromptRow ? (
             <div className="flex items-center justify-between gap-2 px-3 py-2">
               <button
@@ -4073,7 +4158,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
                 {!isComposerCollapsedMobile &&
                   !hasBlockingQuestion &&
-                  (composerAttachments.length > 0 || failedHydrationAttachments.length > 0) && (
+                  (composerAttachments.length > 0 ||
+                    failedHydrationAttachments.length > 0 ||
+                    failedHydrationDrawings.length > 0) && (
                     <div className="mb-3 flex flex-wrap gap-2">
                       {composerAttachments.map((attachment) => (
                         <div
@@ -4223,6 +4310,53 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           </Button>
                         </div>
                       ))}
+                      {failedHydrationDrawings.map((drawing) => {
+                        const label = drawing.note?.trim() || "Marked-up screenshot";
+                        return (
+                          <div
+                            key={drawing.id}
+                            className="relative h-16 w-16 overflow-hidden rounded-lg border border-border/80 bg-muted/40"
+                            title={label}
+                          >
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-1 text-center">
+                              <FileIcon className="size-5 text-muted-foreground" />
+                              <span className="w-full truncate text-[9px] leading-tight text-muted-foreground/80">
+                                {label}
+                              </span>
+                            </div>
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <span
+                                    role="img"
+                                    aria-label="Draft drawing failed to load"
+                                    className="absolute left-1 top-1 inline-flex items-center justify-center rounded bg-background/85 p-0.5 text-amber-600"
+                                  >
+                                    <CircleAlertIcon className="size-3" />
+                                  </span>
+                                }
+                              />
+                              <TooltipPopup
+                                side="top"
+                                className="max-w-64 whitespace-normal leading-tight"
+                              >
+                                Could not load drawing from browser storage. Reload or remove it.
+                              </TooltipPopup>
+                            </Tooltip>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              className="absolute right-1 top-1 bg-background/80 hover:bg-background/90"
+                              onClick={() =>
+                                removeComposerDraftDrawingContext(composerDraftTarget, drawing.id)
+                              }
+                              aria-label={`Remove ${label}`}
+                            >
+                              <XIcon />
+                            </Button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

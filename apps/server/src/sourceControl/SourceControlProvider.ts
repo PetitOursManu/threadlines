@@ -90,18 +90,22 @@ export interface SourceControlProviderShape {
     readonly headSelector: string;
     readonly title: string;
     readonly bodyFile: string;
+    readonly draft?: boolean;
   }) => Effect.Effect<void, SourceControlProviderError>;
   readonly getRepositoryCloneUrls: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly context?: SourceControlProviderContext;
     readonly repository: string;
   }) => Effect.Effect<SourceControlRepositoryCloneUrls, SourceControlProviderError>;
   readonly listRepositories: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<SourceControlRepositoryInfo>, SourceControlProviderError>;
   readonly createRepository: (input: {
     readonly cwd: string;
+    readonly host?: string;
     readonly repository: string;
     readonly visibility: SourceControlRepositoryVisibility;
     readonly description?: string;

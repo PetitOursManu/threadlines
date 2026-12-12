@@ -41,6 +41,17 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       claim: (claim) => rpcClient.previewAutomation.claim(claim),
       active: (activity) => rpcClient.previewAutomation.active(activity),
     },
+    computer: {
+      getState: (input) => rpcClient.computer.getState(input),
+      subscribeState: (listener) => rpcClient.computer.subscribeState(listener),
+      respondApproval: (input) => rpcClient.computer.respondApproval(input),
+      refreshApprovalTabs: (input) => rpcClient.computer.refreshApprovalTabs(input),
+      pauseGrant: (input) => rpcClient.computer.pauseGrant(input),
+      stopGrant: (input) => rpcClient.computer.stopGrant(input),
+      stopAll: (input) => rpcClient.computer.stopAll(input),
+      updateAppList: (input) => rpcClient.computer.updateAppList(input),
+      disconnectChrome: (input) => rpcClient.computer.disconnectChrome(input),
+    },
     device: {
       list: rpcClient.device.list,
       updateTool: rpcClient.device.updateTool,
@@ -49,6 +60,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       shutdown: rpcClient.device.shutdown,
       detail: rpcClient.device.detail,
       action: rpcClient.device.action,
+      logs: rpcClient.device.logs,
       subscribeState: (listener) => rpcClient.device.subscribeState(listener),
       channel: {
         open: (input, listener, onClosed) =>
@@ -136,7 +148,6 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     usage: {
       summary: rpcClient.usage.summary,
-      breakdowns: rpcClient.usage.breakdowns,
     },
     sourceControl: {
       lookupRepository: rpcClient.sourceControl.lookupRepository,
@@ -165,6 +176,12 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       createWorktree: rpcClient.vcs.createWorktree,
       listWorktrees: rpcClient.vcs.listWorktrees,
       removeWorktree: rpcClient.vcs.removeWorktree,
+      previewWorktreeCleanup: rpcClient.vcs.previewWorktreeCleanup,
+      runWorktreeCleanup: rpcClient.vcs.runWorktreeCleanup,
+      listWorktreeSnapshots: rpcClient.vcs.listWorktreeSnapshots,
+      restoreWorktreeSnapshot: rpcClient.vcs.restoreWorktreeSnapshot,
+      deleteWorktreeSnapshot: rpcClient.vcs.deleteWorktreeSnapshot,
+      handoffCheckout: rpcClient.vcs.handoffCheckout,
       createRef: rpcClient.vcs.createRef,
       createTag: rpcClient.vcs.createTag,
       deleteBranch: rpcClient.vcs.deleteBranch,
@@ -173,7 +190,10 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       init: rpcClient.vcs.init,
     },
     git: {
+      inspectForcePush: rpcClient.git.inspectForcePush,
       generateCommitMessage: rpcClient.git.generateCommitMessage,
+      preparePullRequestDraft: rpcClient.git.preparePullRequestDraft,
+      generatePullRequestDraft: rpcClient.git.generatePullRequestDraft,
       resolvePullRequest: rpcClient.git.resolvePullRequest,
       preparePullRequestThread: rpcClient.git.preparePullRequestThread,
       authRemediationPlan: rpcClient.git.authRemediationPlan,
@@ -185,6 +205,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       detail: rpcClient.pullRequests.detail,
       activity: rpcClient.pullRequests.activity,
       diff: rpcClient.pullRequests.diff,
+      setFileViewed: rpcClient.pullRequests.setFileViewed,
       comment: rpcClient.pullRequests.comment,
       runAction: rpcClient.pullRequests.runAction,
       submitReview: rpcClient.pullRequests.submitReview,
@@ -195,6 +216,22 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       updateComment: rpcClient.pullRequests.updateComment,
       reviewerCandidates: rpcClient.pullRequests.reviewerCandidates,
       requestReviewers: rpcClient.pullRequests.requestReviewers,
+    },
+    issues: {
+      list: rpcClient.issues.list,
+      detail: rpcClient.issues.detail,
+      comments: rpcClient.issues.comments,
+      candidates: rpcClient.issues.candidates,
+      create: rpcClient.issues.create,
+      comment: rpcClient.issues.comment,
+      update: rpcClient.issues.update,
+      updateComment: rpcClient.issues.updateComment,
+      setState: rpcClient.issues.setState,
+      setReaction: rpcClient.issues.setReaction,
+      updateSeen: rpcClient.issues.updateSeen,
+      jiraStatus: rpcClient.issues.jiraStatus,
+      jiraSaveCredentials: rpcClient.issues.jiraSaveCredentials,
+      jiraClearCredentials: rpcClient.issues.jiraClearCredentials,
     },
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
@@ -209,6 +246,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       searchThreads: rpcClient.orchestration.searchThreads,
       getTurnActivities: rpcClient.orchestration.getTurnActivities,
       getArchivedShellSnapshot: rpcClient.orchestration.getArchivedShellSnapshot,
+      estimateThreadStorage: rpcClient.orchestration.estimateThreadStorage,
+      measureDeletedThreadRecovery: rpcClient.orchestration.measureDeletedThreadRecovery,
       subscribeShell: (callback, options) =>
         rpcClient.orchestration.subscribeShell(callback, options),
       subscribeThread: (input, callback, options) =>

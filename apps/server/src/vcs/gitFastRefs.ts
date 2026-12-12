@@ -119,6 +119,15 @@ const parsePackedRefsText = (content: string): ParsedPackedRefs => {
   return { entries, hasLegacyT3Refs, hasReplaceRefs };
 };
 
+const normalizeCacheDirKey = (dir: string): string => {
+  const slashes = dir.replaceAll("\\", "/");
+  const trimmed =
+    slashes.length > 1 && !/^[A-Za-z]:\/$/u.test(slashes) ? slashes.replace(/\/+$/u, "") : slashes;
+  return /^[A-Za-z]:\//u.test(trimmed)
+    ? `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}`
+    : trimmed;
+};
+
 export const makeGitFastRefs = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -127,7 +136,8 @@ export const makeGitFastRefs = Effect.gen(function* () {
   const commitTreeCache = new Map<string, string>();
   const packedRefsCache = new Map<string, CachedPackedRefs>();
 
-  const commitKey = (gitCommonDir: string, oid: string) => `${gitCommonDir}\0${oid}`;
+  const commitKey = (gitCommonDir: string, oid: string) =>
+    `${normalizeCacheDirKey(gitCommonDir)}\0${oid}`;
 
   const rememberKnownCommit = (gitCommonDir: string, oid: string): void => {
     if (!HEX_OID_PATTERN.test(oid)) return;
@@ -217,12 +227,25 @@ export const makeGitFastRefs = Effect.gen(function* () {
       }
 
       let gitCommonDir: string;
-      const commonDirText = yield* fileSystem
-        .readFileString(path.join(gitDir, "commondir"))
-        .pipe(Effect.orElseSucceed(() => null));
-      if (commonDirText !== null && commonDirText.trim().length > 0) {
+      const commonDirResult = yield* fileSystem.readFileString(path.join(gitDir, "commondir")).pipe(
+        Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+        Effect.catch((error) =>
+          Effect.succeed(
+            error.reason._tag === "NotFound"
+              ? ({ kind: "missing" } as const)
+              : ({ kind: "error" } as const),
+          ),
+        ),
+      );
+      if (commonDirResult.kind === "error") {
+        return null;
+      }
+      if (commonDirResult.kind === "present") {
+        if (commonDirResult.text.length === 0) {
+          return null;
+        }
         const resolvedCommon = yield* fileSystem
-          .realPath(path.resolve(gitDir, commonDirText.trim()))
+          .realPath(path.resolve(gitDir, commonDirResult.text))
           .pipe(Effect.orElseSucceed(() => null));
         if (resolvedCommon === null) {
           return null;
@@ -269,6 +292,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
 
   const readPackedRefs = (gitCommonDir: string): Effect.Effect<ParsedPackedRefs | null> =>
     Effect.gen(function* () {
+      const cacheKey = normalizeCacheDirKey(gitCommonDir);
       const packedPath = path.join(gitCommonDir, "packed-refs");
       const info = yield* fileSystem.stat(packedPath).pipe(
         Effect.map((stat) => ({ kind: "present" as const, stat })),
@@ -281,7 +305,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
         ),
       );
       if (info.kind === "missing") {
-        packedRefsCache.delete(gitCommonDir);
+        packedRefsCache.delete(cacheKey);
         return { entries: new Map(), hasLegacyT3Refs: false, hasReplaceRefs: false };
       }
       if (info.kind === "error") {
@@ -292,7 +316,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
       );
       const size = BigInt(info.stat.size);
       const ino = Option.getOrUndefined(info.stat.ino);
-      const cached = packedRefsCache.get(gitCommonDir);
+      const cached = packedRefsCache.get(cacheKey);
       if (
         cached !== undefined &&
         cached.mtimeMs === mtimeMs &&
@@ -309,11 +333,11 @@ export const makeGitFastRefs = Effect.gen(function* () {
         return null;
       }
       const parsed = parsePackedRefsText(text);
-      if (packedRefsCache.size >= MAX_PACKED_REFS_CACHE && !packedRefsCache.has(gitCommonDir)) {
+      if (packedRefsCache.size >= MAX_PACKED_REFS_CACHE && !packedRefsCache.has(cacheKey)) {
         const oldest = packedRefsCache.keys().next().value;
         if (oldest !== undefined) packedRefsCache.delete(oldest);
       }
-      packedRefsCache.set(gitCommonDir, { mtimeMs, size, ino, parsed });
+      packedRefsCache.set(cacheKey, { mtimeMs, size, ino, parsed });
       return parsed;
     });
 
@@ -659,9 +683,138 @@ export const makeGitFastRefs = Effect.gen(function* () {
       return normalizedRefReal === `${normalizedCommon}/refs/heads/${targetBranch}`;
     });
 
+  const resolveRefOidsFast = (
+    dirs: FastGitDirs,
+    revisions: ReadonlyArray<string>,
+  ): Effect.Effect<ReadonlyArray<string | null | undefined>> =>
+    Effect.gen(function* () {
+      if (revisions.length === 0) {
+        return [];
+      }
+      if (dirs.hasLooseReplaceRefs) {
+        return revisions.map(() => undefined);
+      }
+
+      type LooseOutcome =
+        | { readonly kind: "oid"; readonly oid: string }
+        | { readonly kind: "need-packed"; readonly refName: string }
+        | { readonly kind: "unknown" };
+
+      // Read loose refs BEFORE reading `packed-refs` so a concurrent
+      // `git pack-refs` (which writes packed-refs before unlinking loose refs)
+      // cannot cause a false miss.
+      const looseOutcomes = yield* Effect.forEach(
+        revisions,
+        (revision): Effect.Effect<LooseOutcome> =>
+          Effect.gen(function* () {
+            if (HEX_OID_PATTERN.test(revision)) {
+              return { kind: "oid", oid: revision };
+            }
+            if (revision === "HEAD") {
+              const headRaw = yield* fileSystem
+                .readFileString(path.join(dirs.gitDir, "HEAD"))
+                .pipe(Effect.orElseSucceed(() => null));
+              if (headRaw === null) {
+                return { kind: "unknown" };
+              }
+              const trimmed = headRaw.trim();
+              if (HEX_OID_PATTERN.test(trimmed)) {
+                return { kind: "oid", oid: trimmed };
+              }
+              if (!trimmed.startsWith("ref:")) {
+                return { kind: "unknown" };
+              }
+              const refName = trimmed.slice(4).trim();
+              if (
+                !refName.startsWith("refs/heads/") ||
+                refName.includes("..") ||
+                refName.includes("\\") ||
+                refName.endsWith(".invalid")
+              ) {
+                return { kind: "unknown" };
+              }
+              const loose = yield* fileSystem
+                .readFileString(path.join(dirs.gitCommonDir, refName))
+                .pipe(
+                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      error.reason._tag === "NotFound"
+                        ? ({ kind: "missing" } as const)
+                        : ({ kind: "error" } as const),
+                    ),
+                  ),
+                );
+              if (loose.kind === "present") {
+                return HEX_OID_PATTERN.test(loose.text)
+                  ? { kind: "oid", oid: loose.text }
+                  : { kind: "unknown" };
+              }
+              return loose.kind === "missing"
+                ? { kind: "need-packed", refName }
+                : { kind: "unknown" };
+            }
+            if (SAFE_CHECKPOINT_REF_PATTERN.test(revision) && !revision.includes("..")) {
+              const loose = yield* fileSystem
+                .readFileString(path.join(dirs.gitCommonDir, revision))
+                .pipe(
+                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+                  Effect.catch((error) =>
+                    Effect.succeed(
+                      error.reason._tag === "NotFound"
+                        ? ({ kind: "missing" } as const)
+                        : ({ kind: "error" } as const),
+                    ),
+                  ),
+                );
+              if (loose.kind === "present") {
+                return HEX_OID_PATTERN.test(loose.text)
+                  ? { kind: "oid", oid: loose.text }
+                  : { kind: "unknown" };
+              }
+              return loose.kind === "missing"
+                ? { kind: "need-packed", refName: revision }
+                : { kind: "unknown" };
+            }
+            return { kind: "unknown" };
+          }),
+        { concurrency: "unbounded" },
+      );
+
+      const packed = yield* readPackedRefs(dirs.gitCommonDir);
+      if (packed === null || packed.hasReplaceRefs) {
+        return revisions.map(() => undefined);
+      }
+
+      return looseOutcomes.map((outcome): string | null | undefined => {
+        if (outcome.kind === "oid") {
+          return outcome.oid;
+        }
+        if (outcome.kind === "unknown") {
+          return undefined;
+        }
+        const entry = packed.entries.get(outcome.refName);
+        if (entry === undefined) {
+          return null;
+        }
+        if (entry.peeled || !HEX_OID_PATTERN.test(entry.oid)) {
+          return undefined;
+        }
+        return entry.oid;
+      });
+    });
+
+  const resolveRefOidFast = (
+    dirs: FastGitDirs,
+    revision: string,
+  ): Effect.Effect<string | null | undefined> =>
+    resolveRefOidsFast(dirs, [revision]).pipe(Effect.map((results) => results[0]));
+
   return {
     resolveGitDirsFast,
     resolveHeadCommitFast,
+    resolveRefOidFast,
+    resolveRefOidsFast,
     hasCheckpointRefsFast,
     hasNoLegacyT3CheckpointsFast,
     rememberKnownCommit,

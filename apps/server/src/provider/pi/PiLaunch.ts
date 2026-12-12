@@ -16,7 +16,10 @@ import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
-import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
+import {
+  mergeProviderInstanceEnvironment,
+  withNonInteractiveAgentGitEnv,
+} from "../ProviderInstanceEnvironment.ts";
 
 /** How to run Pi: the program and the arguments before Pi's own. */
 export interface PiLauncher {
@@ -334,6 +337,8 @@ export const PI_EXTENSION_ENV = {
    * (see `PiSecrets`), never the secrets themselves.
    */
   secretsFile: "THREADLINES_PI_SECRETS_FILE",
+  /** Loopback URL for live Agent Git rule checks on bash commands. */
+  gitGuardUrl: "THREADLINES_PI_GIT_GUARD_URL",
 } as const;
 
 /** The access levels the extension knows. Pi has no classifier, so no Auto. */
@@ -365,6 +370,7 @@ export function piProcessEnvironment(input: {
     readonly plan: boolean;
     readonly toolServers: ReadonlyArray<PiToolServer>;
     readonly secretsFile: string;
+    readonly gitGuardUrl?: string;
   };
   /** Only for a sign-in: the file holding the sign-in extension's nonce. */
   readonly signInSecretsFile?: string;
@@ -374,7 +380,10 @@ export function piProcessEnvironment(input: {
     if (!name.startsWith(PI_EXTENSION_ENV_PREFIX)) base[name] = value;
   }
   const env: NodeJS.ProcessEnv = {
-    ...mergeProviderInstanceEnvironment(input.instanceEnvironment, base),
+    ...mergeProviderInstanceEnvironment(
+      input.instanceEnvironment,
+      input.extension ? withNonInteractiveAgentGitEnv(base) : base,
+    ),
     // Threadlines offers updates itself; Pi's own check is a network call per start.
     PI_SKIP_VERSION_CHECK: "1",
   };
@@ -383,6 +392,9 @@ export function piProcessEnvironment(input: {
     env[PI_EXTENSION_ENV.plan] = input.extension.plan ? "1" : "0";
     env[PI_EXTENSION_ENV.toolServers] = JSON.stringify(input.extension.toolServers);
     env[PI_EXTENSION_ENV.secretsFile] = input.extension.secretsFile;
+    if (input.extension.gitGuardUrl) {
+      env[PI_EXTENSION_ENV.gitGuardUrl] = input.extension.gitGuardUrl;
+    }
   }
   if (input.signInSecretsFile) env[PI_EXTENSION_ENV.secretsFile] = input.signInSecretsFile;
   return env;
