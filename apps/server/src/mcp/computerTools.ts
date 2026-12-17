@@ -19,6 +19,7 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsActionInputs,
   ComputerAppsToolInput,
   ComputerAppToolInput,
   ComputerClickToolInput,
@@ -32,6 +33,11 @@ import {
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
+import {
+  enabledWindowsTool,
+  providerWindowsTools,
+  type WindowsTools,
+} from "../computerUse/platform.ts";
 import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 export const COMPUTER_MCP_SERVER_NAME = "threadlines_computer";
@@ -83,10 +89,14 @@ export const COMPUTER_TOOL_NAMES = [
   CHROME_RELEASE_TOOL_NAME,
 ] as const;
 
-export const CLAUDE_COMPUTER_TOOL_IDS = COMPUTER_TOOL_NAMES.map(
-  (name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`,
-);
-
+export function claudeComputerToolIds(
+  platform: NodeJS.Platform = process.platform,
+  flags = providerWindowsTools(),
+) {
+  return COMPUTER_TOOL_NAMES.filter(
+    (name) => platform !== "win32" || enabledWindowsTool(name, flags),
+  ).map((name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`);
+}
 const GenericResult = Schema.Record(Schema.String, Schema.Unknown);
 
 export const ComputerAppsTool = loadedUpFront(
@@ -107,7 +117,7 @@ export const ComputerSnapshotTool = loadedUpFront(
   Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
     description:
       "Read an approved macOS window's Accessibility tree with [ref=eN] and snapshotId. Pass ocr=true for canvas or PDF apps using Apple Vision OCR.",
-    parameters: ComputerSnapshotToolInput,
+    parameters: Schema.Struct({ ...ComputerSnapshotToolInput.fields, windowId: Schema.Int }),
     success: GenericResult,
   })
     .annotate(Tool.Title, "Snapshot Mac window")
@@ -121,7 +131,7 @@ export const ComputerScreenshotTool = loadedOnDemand(
   Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
     description:
       "Capture one approved macOS window (or a logical-point crop inside it) via ScreenCaptureKit, excluding overlapping windows and scaled 1:1 to logical screen points.",
-    parameters: ComputerScreenshotToolInput,
+    parameters: Schema.Struct({ ...ComputerScreenshotToolInput.fields, windowId: Schema.Int }),
     success: GenericResult,
   })
     .annotate(Tool.Title, "Screenshot Mac window")
@@ -402,3 +412,135 @@ export const COMPUTER_TOOLS = [
   ChromeSelectTool,
   ChromeReleaseTool,
 ];
+
+const pickerHelp =
+  "Omit windowId and grantId to let the user pick a window. For a thread approval, reuse both IDs only for the same operation.";
+const windowsActionTarget = {
+  bundleId: ComputerClickToolInput.fields.bundleId,
+  pid: Schema.Int,
+  windowId: Schema.Int,
+  ref: Schema.NonEmptyString,
+  snapshotId: Schema.NonEmptyString,
+  grantId: ComputerClickToolInput.fields.grantId,
+};
+const interactionHelp =
+  " Use a fresh snapshot ref. Omit grantId for window interaction approval. Reuse only an interaction grant for the same window. Inspect after acting and never replay an uncertain action.";
+const foregroundDescriptions = {
+  click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
+  type: "Fill an empty field in the background. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
+  scroll:
+    "Scroll by ref in the background. Foreground accepts a point or ref and one signed delta up to 1200.",
+  press:
+    "Press Enter, Tab, Shift+Tab, Space, Escape, Backspace, Delete, Home, End, Left, Right, Up, Down, PageUp or PageDown on the focused ref.",
+  drag: "Drag between two points in one window.",
+  app: "Focus or restore an existing approved window. Cannot launch or quit an app.",
+};
+const windowsForegroundTools = Object.entries(WindowsActionInputs).map(([action, parameters]) =>
+  loadedOnDemand(
+    Tool.make(`computer_${action}`, {
+      description:
+        foregroundDescriptions[action as keyof typeof foregroundDescriptions] +
+        " Foreground requires mode=foreground and Allow once on the Windows PC. Omit grantId. Never auto-escalate or replay." +
+        (["click", "type", "scroll"].includes(action)
+          ? " Background requires a fresh snapshot ref. For background only, reuse an interaction grant for this window or omit grantId for approval."
+          : "") +
+        (["click", "scroll", "drag"].includes(action)
+          ? " For points use snapshotId with window coordinates or frameId with screenshot pixels."
+          : ""),
+      parameters,
+      success: GenericResult,
+    })
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+);
+const windowsBackgroundTools = [
+  loadedOnDemand(
+    Tool.make(COMPUTER_CLICK_TOOL_NAME, {
+      description: "Activate a Windows control once in the background." + interactionHelp,
+      parameters: Schema.Struct(windowsActionTarget),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Activate Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_TYPE_TOOL_NAME, {
+      description:
+        "Fill an empty Windows field in the background. Set clear=true only to replace its contents. Cannot submit." +
+        interactionHelp,
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        text: Schema.String,
+        clear: Schema.optionalKey(Schema.Boolean),
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Fill Windows field")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_SCROLL_TOOL_NAME, {
+      description:
+        "Scroll a Windows control in the background. Use signed deltaX or deltaY. Magnitudes of 100 or more request a large step." +
+        interactionHelp,
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        deltaX: ComputerScrollToolInput.fields.deltaX,
+        deltaY: ComputerScrollToolInput.fields.deltaY,
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Scroll Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Idempotent, false),
+  ),
+];
+const windowsInspectionTools = [
+  loadedUpFront(
+    Tool.make(COMPUTER_APPS_TOOL_NAME, {
+      description:
+        "List running Windows apps with their app identifier, PID, publisher and window count. Titles stay private.",
+      parameters: ComputerAppsToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "List Windows apps")
+      .annotate(Tool.Readonly, true),
+  ),
+  loadedUpFront(
+    Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
+      description: "Read Windows UI Automation controls. " + pickerHelp,
+      parameters: ComputerSnapshotToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Read Windows controls")
+      .annotate(Tool.Readonly, true),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
+      description:
+        "Capture one approved Windows window. Screenshots require separate permission. " +
+        pickerHelp,
+      parameters: ComputerScreenshotToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Capture Windows window")
+      .annotate(Tool.Readonly, true),
+  ),
+];
+export function computerToolsForPlatform(
+  platform: NodeJS.Platform,
+  flags: WindowsTools = providerWindowsTools(),
+) {
+  if (platform !== "win32") return COMPUTER_TOOLS;
+  return [
+    ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools),
+    ...windowsInspectionTools,
+    ...COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")),
+  ].filter((t) => enabledWindowsTool(t.name, flags));
+}

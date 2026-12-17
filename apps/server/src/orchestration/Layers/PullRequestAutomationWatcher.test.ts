@@ -426,6 +426,7 @@ function makeSnapshotQuery(input: {
     getCounts: () => Effect.die("unused"),
     getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
     isProjectPhoneAlertsMuted: () => Effect.succeed(false),
+    listProjectShells: () => Effect.die("unused"),
     getProjectShellById: (projectId) =>
       Effect.sync(() =>
         Option.fromUndefinedOr(input.projects.find((project) => project.id === projectId)),
@@ -2094,7 +2095,13 @@ describe("PullRequestAutomationWatcher", () => {
 
     it("counts a place in the merge queue as handed over, not as a failed merge", async () => {
       // A base with a merge queue answers the merge by queueing the pull request.
-      const waiting = { ...mergeable([PASSING_CHECK]), mergeQueue: { position: null } };
+      const waiting = {
+        ...mergeable([PASSING_CHECK]),
+        mergeGate: "behind" as const,
+        baseComparison: "behind" as const,
+        requiresUpToDateBranch: true,
+        mergeQueue: { position: null },
+      };
       const { actions, commands, sweep } = await createHarness({
         threads: [armed],
         script: {

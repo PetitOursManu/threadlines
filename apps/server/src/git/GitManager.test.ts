@@ -31,6 +31,8 @@ import {
 } from "../sourceControl/GitHubCli.ts";
 import { type TextGenerationShape, TextGeneration } from "../textGeneration/TextGeneration.ts";
 import type { TextGenerationPolicy } from "../textGeneration/TextGenerationPolicy.ts";
+import { GitWorkflowService } from "./GitWorkflowService.ts";
+import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubSourceControlProvider from "../sourceControl/GitHubSourceControlProvider.ts";
@@ -594,7 +596,7 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             "--limit",
             String(input.limit ?? 1),
             "--json",
-            "id,number,title,url,baseRefName,headRefName,state,mergedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
+            "id,number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
           ],
         }).pipe(
           Effect.map((result) => JSON.parse(result.stdout) as unknown[]),
@@ -727,6 +729,7 @@ function recordingSpawnerLayer(started: Array<ReadonlyArray<string>>) {
 }
 
 function makeManager(input?: {
+  githubOrigin?: string;
   ghScenario?: FakeGhScenario;
   textGeneration?: Partial<FakeGitTextGeneration>;
   setupScriptRunner?: ProjectSetupScriptRunnerShape;
@@ -774,7 +777,21 @@ function makeManager(input?: {
           : baseProvider;
         return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
           get: () => Effect.succeed(provider),
-          resolveHandle: () => Effect.succeed({ provider, context: null }),
+          resolveHandle: () =>
+            Effect.succeed({
+              provider,
+              context: input?.githubOrigin
+                ? {
+                    provider: {
+                      kind: "github" as const,
+                      name: "GitHub",
+                      baseUrl: "https://github.com",
+                    },
+                    remoteName: "origin",
+                    remoteUrl: input.githubOrigin,
+                  }
+                : null,
+            }),
           resolve: () => Effect.succeed(provider),
           discover: Effect.succeed([]),
         });
@@ -799,10 +816,11 @@ function makeManager(input?: {
     Layer.provideMerge(NodeServices.layer),
   );
 
-  return makeGitManager().pipe(
+  return Effect.all([makeGitManager(), PullRequestObservations.PullRequestObservations]).pipe(
     Effect.provide(managerLayer),
-    Effect.map((manager) => ({
+    Effect.map(([manager, observations]) => ({
       manager,
+      observations,
       ghCalls,
       createdPrRepositories,
       createdPrInputs,
@@ -1159,6 +1177,91 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(second.pr?.number).toBe(113);
       expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
     }),
+  );
+
+  it.effect("finds a newly opened PR on an unchanged branch without fetching again", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(cwd);
+      const branch = "feature/new-pr";
+      yield* runGit(cwd, ["checkout", "-b", branch]);
+      const remote = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", remote]);
+      yield* runGit(cwd, ["push", "-u", "origin", branch]);
+
+      const startedProcesses: Array<ReadonlyArray<string>> = [];
+      const pr = {
+        number: 1436,
+        title: "New PR",
+        url: "https://github.com/pingdotgg/codething-mvp/pull/1436",
+        baseRefName: "main",
+        headRefName: branch,
+      };
+      const { manager } = yield* makeManager({
+        startedProcesses,
+        ghScenario: {
+          // @effect-diagnostics-next-line preferSchemaOverJson:off
+          prListSequenceByHeadSelector: { [branch]: ["[]", JSON.stringify([pr])] },
+        },
+      });
+      const layer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provide(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(GitWorkflowService)({
+            localStatus: manager.localStatus,
+            remoteStatus: manager.remoteStatus,
+            invalidateRemoteStatus: manager.invalidateRemoteStatus,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        expect((yield* broadcaster.getStatus({ cwd })).pr).toBeNull();
+        startedProcesses.length = 0;
+        yield* broadcaster.refreshRemoteStatus(cwd, {
+          skipUpstreamFetch: true,
+          allowRecentPullRequest: false,
+        });
+        expect((yield* broadcaster.getStatus({ cwd })).pr?.number).toBe(pr.number);
+        expect(startedProcesses.some((args) => args.includes("fetch"))).toBe(false);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "uses an open GitHub list for a matching checkout and bypasses it on a fresh read",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(cwd);
+        const githubOrigin = "https://github.com/owner/repo.git";
+        yield* runGit(cwd, ["remote", "add", "origin", githubOrigin]);
+        yield* runGit(cwd, ["checkout", "-b", "topic"]);
+        yield* runGit(cwd, ["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        yield* runGit(cwd, ["branch", "--set-upstream-to", "origin/topic"]);
+        const headSha = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        const { manager, ghCalls, observations } = yield* makeManager({ githubOrigin });
+        const row = {
+          provider: "github" as const,
+          repository: "owner/repo",
+          number: 42,
+          title: "Topic",
+          url: "https://github.com/owner/repo/pull/42",
+          state: "open" as const,
+          headBranch: "topic",
+          baseBranch: "stack",
+          isCrossRepository: false,
+          headSha,
+        };
+        const { observedAt } = yield* observations.observe(Effect.succeed([row]), (rows) => rows);
+        observations.rememberOpenList("github.com/owner/repo", [row], observedAt);
+        const status = (allowRecentPullRequest: boolean) =>
+          manager.remoteStatus({ cwd }, { skipUpstreamFetch: true, allowRecentPullRequest });
+        expect((yield* status(true))?.pr).toMatchObject({ number: 42, baseRef: "stack" });
+        expect(ghCalls).toHaveLength(0);
+        yield* status(false);
+        expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
+      }),
   );
 
   it.effect("a screen refresh reuses the pull request answer until its inputs change", () =>
@@ -5240,6 +5343,89 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
             Effect.map((r) => r.stdout.trim()),
           ),
         ).toBe(trunkShaBefore);
+      }),
+    25_000,
+  );
+
+  it.effect(
+    "supports skipUpstreamFetch, skipPullRequestLookup with same-branch PR preservation, and open-only default-branch PR lookups",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-batch-b-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "https://github.com/octocat/example-app.git",
+          remoteDir,
+        );
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/batch-b"]);
+        fs.writeFileSync(path.join(repoDir, "feature.txt"), "feature\n");
+        yield* runGit(repoDir, ["add", "feature.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Feature commit"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/batch-b"]);
+
+        const { manager, ghCalls } = yield* makeManager({
+          ghScenario: {
+            prListByHeadSelector: {
+              "feature/batch-b": JSON.stringify([
+                {
+                  number: 77,
+                  title: "Feature PR",
+                  url: "https://github.com/octocat/example-app/pull/77",
+                  baseRefName: "main",
+                  headRefName: "feature/batch-b",
+                  state: "OPEN",
+                },
+              ]),
+            },
+          },
+        });
+
+        // 1) Initial interactive remoteStatus fetches PR #77 for feature/batch-b.
+        const initial = yield* manager.remoteStatus({ cwd: repoDir });
+        expect(initial?.pr?.number).toBe(77);
+        const callsAfterInitial = ghCalls.length;
+        expect(callsAfterInitial).toBeGreaterThan(0);
+
+        // Push a new commit to the bare remote from a separate clone.
+        const peerDir = yield* makeTempDir("threadlines-git-manager-batch-b-peer-");
+        yield* runGit(peerDir, ["clone", remoteDir, "."]);
+        yield* runGit(peerDir, ["config", "user.email", "test@example.com"]);
+        yield* runGit(peerDir, ["config", "user.name", "Test User"]);
+        yield* runGit(peerDir, ["checkout", "feature/batch-b"]);
+        fs.writeFileSync(path.join(peerDir, "peer.txt"), "peer\n");
+        yield* runGit(peerDir, ["add", "peer.txt"]);
+        yield* runGit(peerDir, ["commit", "-m", "Peer commit"]);
+        yield* runGit(peerDir, ["push", "origin", "feature/batch-b"]);
+
+        // 2) skipUpstreamFetch + skipPullRequestLookup skips both git fetch and gh pr list,
+        //    preserving the cached same-branch PR #77.
+        const skipped = yield* manager.remoteStatus(
+          { cwd: repoDir },
+          { skipUpstreamFetch: true, skipPullRequestLookup: true },
+        );
+        expect(skipped?.behindCount).toBe(0);
+        expect(skipped?.pr?.number).toBe(77);
+        expect(ghCalls.length).toBe(callsAfterInitial);
+
+        // 3) Switching to default branch `main` with skipPullRequestLookup clears the old
+        //    feature branch PR without spawning gh.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const skippedOnMain = yield* manager.remoteStatus(
+          { cwd: repoDir },
+          { skipUpstreamFetch: true, skipPullRequestLookup: true },
+        );
+        expect(skippedOnMain?.pr).toBeNull();
+        expect(ghCalls.length).toBe(callsAfterInitial);
+
+        // 4) Interactive remoteStatus on default branch `main` queries `--state open` (not `all`).
+        yield* manager.remoteStatus({ cwd: repoDir }, { skipUpstreamFetch: true });
+        const newCalls = ghCalls.slice(callsAfterInitial);
+        expect(newCalls.length).toBeGreaterThan(0);
+        expect(newCalls.every((call) => call.includes("--state open"))).toBe(true);
       }),
     25_000,
   );

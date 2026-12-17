@@ -1,12 +1,17 @@
 import "../../index.css";
+import type { ChatMessage } from "../../types";
 
 import {
+  CommandId,
+  RoomAgentRequestId,
   ChildRequestId,
   OutsideAgentConnectionId,
   EnvironmentId,
   MessageId,
   ProjectId,
   ProjectNoteSuggestionId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type ProjectNoteSuggestion,
   SideTurnId,
   ThreadId,
@@ -19,6 +24,7 @@ import type { LegendListRef } from "@legendapp/list/react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { useUiStateStore } from "../../uiStateStore";
 import { __resetClientSettingsPersistenceForTests } from "../../hooks/useSettings";
 import { ThreadlinesFigure } from "../ThreadlinesFigure";
@@ -26,6 +32,7 @@ import { deriveTimelineEntries } from "../../session-logic";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 
 const scrollToEndSpy = vi.fn();
+const scrollToRowSpy = vi.fn();
 const getStateSpy = vi.fn(() => ({ isAtEnd: true }));
 
 // Viewport 100 / content 200 at offset 0 — a full viewport away from the end.
@@ -74,6 +81,9 @@ vi.mock("@legendapp/list/react", async () => {
       () =>
         ({
           scrollToEnd: scrollToEndSpy,
+          scrollToIndex: async ({ index }: { index: number }) => {
+            scrollToRowSpy(props.data[index]?.id);
+          },
           getState: getStateSpy,
         }) as unknown as LegendListRef,
     );
@@ -115,6 +125,14 @@ const timelineQueryClient = new QueryClient();
 
 function TimelineQueryProvider({ children }: { children: ReactNode }) {
   return <QueryClientProvider client={timelineQueryClient}>{children}</QueryClientProvider>;
+}
+
+async function waitForProductionStyles() {
+  await vi.waitFor(() => {
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe("");
+  });
 }
 
 function renderTimeline(ui: ReactElement) {
@@ -381,6 +399,7 @@ describe("MessagesTimeline", () => {
 
   afterEach(async () => {
     scrollToEndSpy.mockReset();
+    scrollToRowSpy.mockClear();
     getStateSpy.mockClear();
     timelineScrollMetrics = AWAY_FROM_END_SCROLL_METRICS;
     useUiStateStore.setState({ threadChangedFilesExpandedById: {} });
@@ -705,9 +724,222 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("names the step a side answer is on, on its one line, without moving Stop", async () => {
+  it("shows a shared request, queued delivery and one arrival per review", async () => {
+    await waitForProductionStyles();
+    const now = Date.now();
+    const at = (s: number) => new Date(now + s * 1000).toISOString();
+    const roomAgents = new Map(
+      ["Opus 5.5", "GPT-6.3-Astra", "Gemini 4 Neon", "Fable 5.2"].map((name, i) => [
+        i ? "agent" + i : "primary",
+        {
+          name,
+          modelName: name,
+          role: null,
+          left: false,
+          guest: false,
+          reasoning: "High",
+          entry: undefined,
+        },
+      ]),
+    );
+    const request = "Check the retry logic for lock leaks and missing tests.";
+    const review = (i: number, done: boolean): SideAnswerView => {
+      const participantId = ThreadParticipantId.make("agent" + i);
+      const sideTurnId = SideTurnId.make("side" + i);
+      const fromAgent = { participantId: null };
+      return {
+        sideTurnId,
+        participantId,
+        kind: "review",
+        askedBy: fromAgent,
+        question: {
+          id: MessageId.make("q" + i),
+          role: "user",
+          createdAt: at(-38),
+          streaming: false,
+          text: request,
+          sideTurnId,
+          participantId,
+          requestId: RoomAgentRequestId.make("r" + i),
+          fromAgent,
+          requestKind: "review",
+          reviewInput: {
+            batchId: CommandId.make("batch"),
+            basis: { kind: "uncommitted", files: 2, capturedAt: at(-38), truncated: false },
+            diff: "+try {",
+          },
+          ...(done ? { requestOutcome: "answered" as const } : {}),
+        },
+        answer: done
+          ? {
+              id: MessageId.make("a" + i),
+              role: "assistant",
+              createdAt: at(-18 + i * 4),
+              streaming: false,
+              text: [
+                "",
+                "The lock stays held if the write throws. Move release() into a finally block.",
+                "The retry limit looks right. I found no other issues.",
+                "The test only covers timeouts. Add a case where the write throws.",
+              ][i]!,
+              participantId,
+              sideTurnId,
+            }
+          : null,
+        steps: [
+          {
+            id: "read" + i,
+            createdAt: at(-35),
+            label: "Read file",
+            tone: "tool",
+            itemType: "dynamic_tool_call",
+            toolTitle: "Read file",
+            detail: "src/" + ["", "lock.ts", "retry.ts", "lock.test.ts"][i],
+            executionState: done ? "completed" : "running",
+          },
+        ],
+        state: done ? "answered" : "answering",
+        error: null,
+      };
+    };
+    const stop = vi.fn();
+    const timeline = (
+      count: number,
+      options: { searchFor?: string; queued?: boolean; interrupted?: boolean } = {},
+    ) => {
+      const { searchFor } = options;
+      const sideAnswers = [1, 2, 3].map((i): SideAnswerView => {
+        const view = review(i, i <= count);
+        if (!options.interrupted || i <= count) return view;
+        return {
+          ...view,
+          state: "stopped",
+          question: {
+            ...view.question,
+            requestOutcome: i === 2 ? "timeout" : "cancelled",
+            requestError: i === 2 ? "No answer within 2 minutes." : "The reviewer left the room.",
+          },
+        };
+      });
+      const say = (
+        id: string,
+        s: number,
+        text: string,
+        user = false,
+        more: Partial<ChatMessage> = {},
+      ) => ({
+        id,
+        kind: "message" as const,
+        createdAt: at(s),
+        message: {
+          id: MessageId.make(id),
+          role: user ? ("user" as const) : ("assistant" as const),
+          createdAt: at(s),
+          streaming: false,
+          text,
+          ...more,
+        },
+      });
+      const entries = [
+        say("u", -66, "Get three independent reviews of the retry fix.", true),
+        say("m", -54, "I asked Astra, Neon and Fable to check the same diff."),
+        say("t", -27, "I'm running the retry tests while they review."),
+        ...sideAnswers.flatMap((a, i) =>
+          a.answer
+            ? [
+                say("rep" + i, -17 + (i + 1) * 4, a.answer.text, true, {
+                  fromAgent: { participantId: a.participantId },
+                  requestId: a.question.requestId,
+                  requestKind: "reply",
+                }),
+              ]
+            : [],
+        ),
+        ...(count === 3
+          ? [say("f", -3, "I'll move the release into finally and add a test for failed writes.")]
+          : []),
+      ];
+      return (
+        <div className="w-[320px]">
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={sideAnswers}
+            queuedFollowUpIds={new Set(options.queued ? ["rep0"] : [])}
+            searchTarget={
+              searchFor
+                ? {
+                    messageId: MessageId.make(searchFor),
+                    query: "retry logic",
+                    requestKey: searchFor,
+                  }
+                : null
+            }
+            isWorking={count < 3}
+            activeTurnStartedAt={count === 3 ? null : at(-65)}
+            timelineEntries={entries}
+            onStopSideAnswer={stop}
+          />
+        </div>
+      );
+    };
+    const screen = await renderTimeline(timeline(0));
+    try {
+      await expect.element(page.getByText(request)).toBeVisible();
+      expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(0);
+      await screen.rerender(timeline(1, { queued: true }));
+      await expect.element(page.getByText("queued for Opus 5.5")).toBeVisible();
+      await screen.rerender(timeline(3));
+      expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(3);
+      expect(page.getByText(/queued for|Sent to/u).elements()).toHaveLength(0);
+      expect(
+        document.querySelectorAll('[data-room-agent-message="side-answer-reply"]'),
+      ).toHaveLength(0);
+      await screen.rerender(timeline(3, { searchFor: "q2" }));
+      const result = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side2"] button',
+        )!;
+      expect(
+        document
+          .querySelector("[data-review-group] button[data-chat-find-body]")
+          ?.getAttribute("aria-expanded"),
+      ).toBe("true");
+      expect(result().getAttribute("aria-expanded")).toBe("false");
+      for (const searchFor of ["a2", "rep1"]) {
+        await screen.rerender(timeline(3, { searchFor }));
+        await vi.waitFor(() => expect(result().getAttribute("aria-expanded")).toBe("true"));
+        result().click();
+        await vi.waitFor(() => expect(result().getAttribute("aria-expanded")).toBe("false"));
+      }
+      await screen.rerender(timeline(1, { interrupted: true }));
+      await expect.element(page.getByText("Timed out").first()).toBeVisible();
+      await expect.element(page.getByText("Cancelled").first()).toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps live controls out of the side question status", async () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    await waitForProductionStyles();
     const sideTurnId = SideTurnId.make("side-live");
+    const [entry] = deriveProviderInstanceEntries([
+      {
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: ProviderInstanceId.make("codex-work"),
+        displayName: "Codex · Work",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: MESSAGE_CREATED_AT,
+        version: null,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      },
+    ]);
     const roomAgents = new Map([
       [
         astra as string,
@@ -718,7 +950,7 @@ describe("MessagesTimeline", () => {
           left: false,
           guest: false,
           reasoning: null,
-          entry: undefined,
+          entry,
         },
       ],
     ]);
@@ -768,20 +1000,12 @@ describe("MessagesTimeline", () => {
     const screen = await renderTimeline(timeline(reading("lock.ts")));
 
     try {
-      const line = () =>
-        document.querySelector<HTMLElement>('[data-side-answer-status="answering"] > div')!;
-      const stop = () => page.getByRole("button", { name: "Stop" }).element();
-      await expect.element(page.getByText("GPT-6-Astra · Reading lock.ts")).toBeVisible();
-      const stopAt = stop().getBoundingClientRect();
-
-      // A step too long for the line truncates: Stop stays where it was, on
-      // the same single line, and the timer stays in view.
-      await screen.rerender(timeline(reading(`${"retry".repeat(30)}.ts`)));
-      await expect.element(page.getByText(/GPT-6-Astra · Reading retryretry/u)).toBeVisible();
-      expect(line().getBoundingClientRect().height).toBeLessThanOrEqual(20);
-      expect(stop().getBoundingClientRect().right).toBe(stopAt.right);
-      expect(stop().getBoundingClientRect().top).toBe(stopAt.top);
-      expect(line().textContent).toMatch(/· \d+[smh]/u);
+      await expect.element(page.getByText("GPT-6-Astra is answering")).toBeVisible();
+      expect(document.querySelector("[data-side-answer-status] button")).toBeNull();
+      await screen.rerender(timeline(reading("other.ts")));
+      expect(document.querySelector("[data-side-answer-status]")?.textContent).toBe(
+        "GPT-6-Astra is answering",
+      );
     } finally {
       await screen.unmount();
     }
@@ -933,6 +1157,42 @@ describe("MessagesTimeline", () => {
       await expect
         .element(page.getByRole("button", { name: "Typecheck passed 52s" }))
         .toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("shows web search links in expanded activity", async () => {
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-search",
+            kind: "work",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            entry: {
+              id: "work-search",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              label: "Web search",
+              tone: "tool",
+              itemType: "web_search",
+              detail: "Codex release notes",
+              executionState: "completed",
+              webLinks: [
+                { url: "https://github.com/openai/codex/releases", title: "Codex releases" },
+                { url: "https://developers.openai.com/codex/changelog", title: "Codex changelog" },
+              ],
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /Searched the web/ }).click();
+      await expect
+        .element(page.getByRole("link", { name: "Codex releases" }))
+        .toHaveAttribute("href", "https://github.com/openai/codex/releases");
     } finally {
       await screen.unmount();
     }
@@ -1242,6 +1502,39 @@ describe("MessagesTimeline", () => {
     }
   });
 
+  it("leaves a growing reply to the list without restarting scroll frames for each chunk", async () => {
+    const settleFrames = async () => {
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+    };
+    const props = buildProps();
+    const reply = buildAssistantTimelineEntry("Streaming");
+    const timeline = (text: string) => (
+      <MessagesTimeline
+        {...props}
+        activeTurnInProgress
+        timelineEntries={[{ ...reply, message: { ...reply.message, text, streaming: true } }]}
+      />
+    );
+    const screen = await renderTimeline(timeline("Streaming"));
+    try {
+      await settleFrames();
+      expect(scrollToEndSpy).toHaveBeenCalled();
+      scrollToEndSpy.mockClear();
+      await screen.rerender(timeline("Streaming more text"));
+      await settleFrames();
+      expect(scrollToEndSpy).not.toHaveBeenCalled();
+      expect(
+        document
+          .querySelector('[data-testid="legend-list"]')
+          ?.getAttribute("data-maintain-scroll-at-end"),
+      ).toBe("true");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("ignores transient away-from-end scroll events while bottom sticking is armed", async () => {
     const props = buildProps();
     const screen = await renderTimeline(
@@ -1344,6 +1637,51 @@ describe("MessagesTimeline", () => {
       await page.getByRole("button", { name: "Branch from here" }).click();
 
       expect(onContinueInNewThread).toHaveBeenCalledWith("message-1");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("labels automatic switches separately from manual switches, resets and skipped sends", async () => {
+    const primary = {
+      modelSelection: { instanceId: ProviderInstanceId.make("alternate"), model: "gpt-5" },
+      nameIndex: 1,
+      automaticSwitchFrom: ProviderInstanceId.make("original"),
+    };
+    const row = (id: string, metadata: Partial<ChatMessage>) => {
+      const entry = buildUserTimelineEntry("Continue where you left off.", id);
+      return { ...entry, message: { ...entry.message, ...metadata } };
+    };
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          row("switch", { trigger: "accountSwitch", agentModels: { primary } }),
+          row("restart-switch", { trigger: "serverRestart", agentModels: { primary } }),
+          row("restart", { trigger: "serverRestart" }),
+          row("reset", { trigger: "usageLimitReset" }),
+          row("manual", { trigger: "accountSwitch" }),
+          row("skipped", { trigger: "accountSwitch", agentModels: { primary }, notSent: true }),
+          row("refused", {
+            trigger: "accountSwitch",
+            agentModels: { primary: { ...primary, resetAfterSwitch: "2026-01-02T00:00:00.000Z" } },
+            notSent: true,
+          }),
+        ]}
+      />,
+    );
+    try {
+      const label = (id: string) =>
+        document.querySelector(`[data-message-id="${id}"]`)?.textContent;
+      expect(label("restart-switch")).toContain("Automatic account switch after restart");
+      expect(label("restart")).toContain("Sent after a restart");
+      expect(label("switch")).toContain("Automatic account switch");
+      expect(label("switch")).not.toContain("after restart");
+      expect(label("reset")).toContain("Sent at reset");
+      expect(label("manual")).toContain("Sent on switching accounts");
+      expect(label("skipped")).toContain("Not sent: you wrote first");
+      expect(label("refused")).toContain("Automatic switch skipped");
+      expect(label("refused")).not.toContain("you wrote first");
     } finally {
       await screen.unmount();
     }
@@ -1825,11 +2163,12 @@ describe("MessagesTimeline", () => {
         name: "5 subagents · 2 running · 1 done · 1 stopped · 1 needs you. Open the agents panel.",
       });
       await expect.element(summary).toBeVisible();
-      // While its agents work, the turn's count sits beside "Agents working",
-      // and only there.
+      // While its agents work, the turn's count heads their live lines under
+      // "Agents working", and only there.
       expect(
         document.querySelector("[data-turn-working-anchor='true']")?.contains(summary.element()),
       ).toBe(true);
+      expect(summary.element().closest("[data-turn-agents-line='true']")).not.toBeNull();
       expect(document.querySelectorAll("[data-turn-agents-summary='true']")).toHaveLength(1);
 
       await summary.click();
@@ -2143,10 +2482,12 @@ describe("MessagesTimeline", () => {
 
       const name = statusLines[0]?.querySelector("[data-turn-live-agent-name='true']");
       const action = statusLines[0]?.querySelector("[data-turn-live-agent-action='true']");
-      // Solid secondary text, never faded below readable contrast.
-      expect(name?.className).toContain("text-muted-foreground");
+      // The name reads in the line's 85% foreground, the step in the solid
+      // muted tone, never faded below readable contrast.
+      expect(statusLines[0]?.className).toContain("text-foreground/85");
+      expect(name?.className).toContain("font-medium");
       expect(action?.className).toContain("text-muted-foreground");
-      expect(`${name?.className} ${action?.className}`).not.toMatch(/foreground\/\d/u);
+      expect(action?.className).not.toMatch(/muted-foreground\/\d/u);
 
       (statusLines[0] as HTMLElement).click();
       expect(onOpenAgentsPanel).toHaveBeenCalledWith("agent-router");
@@ -2213,9 +2554,9 @@ describe("MessagesTimeline", () => {
       expect(statusLines.length).toBe(3);
       expect(statusLines[2]?.textContent).toContain("Docs review");
       expect(statusLines[2]?.getAttribute("data-turn-live-agent-state")).toBe("waiting");
-      expect(statusLines[2]?.querySelector("[aria-hidden='true']")?.className).toContain(
-        "bg-amber-500",
-      );
+      expect(
+        statusLines[2]?.querySelector("[data-agent-face]")?.getAttribute("data-agent-face"),
+      ).toBe("waiting");
 
       const overflow = page.getByRole("button", { name: "Open 1 more active subagent" });
       await expect.element(overflow).toBeVisible();

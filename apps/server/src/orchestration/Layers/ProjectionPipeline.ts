@@ -20,6 +20,7 @@ import {
 } from "@threadlines/shared/transcriptRevert";
 import { childRequestStateOn } from "@threadlines/shared/childThreads";
 import { applySettingsChangeEvent } from "@threadlines/shared/settingsChangeState";
+import { applyPeerMessageEvent } from "@threadlines/shared/peerMessageState";
 import { applySecretRequestEvent } from "@threadlines/shared/secretRequestState";
 import {
   ApprovalRequestId,
@@ -103,6 +104,7 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import {
+  threadClipReferences,
   attachmentRelativePath,
   parseAttachmentIdFromRelativePath,
   parseThreadSegmentFromAttachmentId,
@@ -281,7 +283,9 @@ function retainProjectionProposedPlansAfterRevert(
 
 function collectThreadAttachmentRelativePaths(
   threadId: string,
-  messages: ReadonlyArray<Pick<ProjectionThreadMessage, "attachments">>,
+  messages: ReadonlyArray<
+    Pick<ProjectionThreadMessage, "attachments"> & { readonly text?: string }
+  >,
 ): Set<string> {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) {
@@ -289,6 +293,8 @@ function collectThreadAttachmentRelativePaths(
   }
   const relativePaths = new Set<string>();
   for (const message of messages) {
+    for (const clip of threadClipReferences(threadId, message.text ?? ""))
+      relativePaths.add(clip.name);
     for (const attachment of message.attachments ?? []) {
       const attachmentThreadSegment = parseThreadSegmentFromAttachmentId(attachment.id);
       if (!attachmentThreadSegment || attachmentThreadSegment !== threadSegment) {
@@ -936,6 +942,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             return;
           }
           const state = existingRow.value.childRequests ?? EMPTY_CHILD_REQUEST_STATE;
+          if (event.type === "thread.lead-pass-recorded" && event.payload.peerFeedback) {
+            const peerMessages = applyPeerMessageEvent(existingRow.value.peerMessages, event);
+            yield* projectionThreadRepository.upsert({ ...existingRow.value, peerMessages });
+            return;
+          }
           const childRequests =
             event.type === "thread.child-request-submitted"
               ? childRequestStateOn.submitted(state, event.payload.request)
@@ -986,6 +997,22 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const settingsRequests = applySettingsChangeEvent(requests, event);
           if (settingsRequests !== requests) {
             yield* projectionThreadRepository.upsert({ ...existingRow.value, settingsRequests });
+          }
+          return;
+        }
+
+        case "thread.peer-message-proposed":
+        case "thread.peer-message-resolved":
+        case "thread.peer-message-notes-delivered":
+        case "thread.peer-message-received": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row)) {
+            const peerMessages = applyPeerMessageEvent(row.value.peerMessages, event);
+            if (peerMessages !== row.value.peerMessages) {
+              yield* projectionThreadRepository.upsert({ ...row.value, peerMessages });
+            }
           }
           return;
         }
@@ -1754,6 +1781,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             yield* projectionThreadMessageRepository.upsert({
               ...message.value,
               requestOutcome: event.payload.outcome,
+              ...(event.payload.notSent ? { notSent: true as const } : {}),
               ...(event.payload.error !== undefined ? { requestError: event.payload.error } : {}),
             });
           }

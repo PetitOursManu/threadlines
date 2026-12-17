@@ -55,6 +55,7 @@ export interface ServerDerivedPaths {
  * ServerConfigShape - Process/runtime configuration required by the server.
  */
 export interface ServerConfigShape extends ServerDerivedPaths {
+  readonly freshInstall?: boolean;
   readonly appVersion: string;
   readonly logLevel: LogLevel.LogLevel;
   readonly traceMinLevel: LogLevel.LogLevel;
@@ -85,6 +86,9 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   /** Non-secret per-spawn id echoed on the environment route; see contracts. */
   readonly desktopLaunchId: string | undefined;
   /** Loopback URL for the local Electron main-process computer/Chrome control bridge. */
+  readonly windowsAppInspection?: boolean | undefined;
+  readonly windowsAppInteraction?: boolean | undefined;
+  readonly windowsForegroundControl?: boolean | undefined;
   readonly desktopControlUrl?: string | undefined;
   /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
   readonly desktopControlToken?: string | undefined;

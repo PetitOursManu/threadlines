@@ -1,3 +1,6 @@
+import "@fontsource-variable/schibsted-grotesk/index.css";
+import "@fontsource-variable/cascadia-mono/index.css";
+
 import {
   ChildRequestBatchId,
   ChildRequestId,
@@ -5,6 +8,7 @@ import {
   EMPTY_CHILD_REQUEST_STATE,
   EventId,
   ORCHESTRATION_WS_METHODS,
+  PEER_MESSAGE_ALREADY_DECIDED,
   WS_METHODS,
   EnvironmentId,
   type EnvironmentApi,
@@ -17,6 +21,7 @@ import {
   type OrchestrationEvent,
   type OrchestrationSecretRequest,
   type OrchestrationSettingsChangeRequest,
+  type PeerMessageProposal,
   type RoomAgentRequestId,
   SecretRequestId,
   SettingsChangeRequestId,
@@ -54,6 +59,7 @@ import { getClientSettings } from "../hooks/useSettings";
 import {
   __resetEnvironmentApiOverridesForTests,
   __setEnvironmentApiOverrideForTests,
+  readEnvironmentApi,
 } from "../environmentApi";
 
 import {
@@ -68,6 +74,7 @@ import {
   WIDE_FOOTER_VIEWPORT,
   PHONE_VIEWPORT,
   CLAUDE_TEST_PROVIDER,
+  composerDraftFor,
   waitForComposerEditor,
   waitForComposerMenuItem,
   waitForThreadDetailSubscription,
@@ -79,6 +86,7 @@ import {
   addThreadToSnapshot,
   setDraftThreadWithoutWorktree,
   withCodexModels,
+  withPrimaryCapabilities,
   waitForElement,
   findVisibleComposerFooter,
   mountChatView,
@@ -2444,7 +2452,10 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     });
     const mounted = await mountChatView({
       viewport: { ...PHONE_VIEWPORT, width: 440 },
-      configureFixture: withCodexModels,
+      configureFixture: (fixture) => {
+        withCodexModels(fixture);
+        withPrimaryCapabilities(fixture, { roomReviews: true });
+      },
       snapshot: {
         ...base,
         threads: base.threads.map((thread) =>
@@ -2526,9 +2537,16 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         { timeout: 8_000, interval: 16 },
       );
 
-      // Narrower: the idle agent drops before the name gets short; the one at
-      // work stays.
+      // With usage above Send, the third icon still fits at 345px.
       await mounted.setViewport({ ...PHONE_VIEWPORT, width: 345 });
+      await vi.waitFor(() => {
+        expectRowFits();
+        expect(shownIcons()).toEqual(["primary", workingId, agentIds[0]]);
+        expect(nameWidth()).toBeGreaterThan(48);
+      });
+
+      // The idle agent drops before the one at work.
+      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 335 });
       await vi.waitFor(
         () => {
           expectRowFits();
@@ -2538,7 +2556,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
         { timeout: 8_000, interval: 16 },
       );
 
-      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 335 });
+      await mounted.setViewport({ ...PHONE_VIEWPORT, width: 320 });
       await vi.waitFor(
         () => {
           expectRowFits();
@@ -2672,6 +2690,553 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     } finally {
       await mounted.cleanup();
     }
+  });
+
+  describe("peer messages", () => {
+    const targetThreadId = "peer-release-review" as ThreadId;
+    const crossProject = {
+      senderProjectId: "project-build" as ProjectId,
+      senderProjectTitle: "Build tools",
+      targetProjectId: "project-releases" as ProjectId,
+      targetProjectTitle: "Releases",
+    };
+    const proposed: PeerMessageProposal = {
+      runtimeAgentId: "fixture-agent",
+      requestId: "peer-approval",
+      senderThreadId: THREAD_ID,
+      targetThreadId,
+      targetTitle: "Release review",
+      message: "The prototype is ready for the signing check.",
+      mode: "wake",
+      turnId: "turn-peer" as TurnId,
+      participantId: null,
+      sessionKey: "fixture-session",
+      canRemember: true,
+      ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
+      createdAt: NOW_ISO,
+    };
+    const snapshot = (request: PeerMessageProposal) => {
+      const base = createSnapshotForTargetUser({
+        targetMessageId: "peer-origin" as MessageId,
+        targetText: "Let the review session know.",
+      });
+      return {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          title: "Signing prototype",
+          peerMessages: { pending: [request], receipts: [], inbox: [] },
+        })),
+      };
+    };
+    const answers = () =>
+      wsRequests.filter(
+        (rpc) =>
+          rpc._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          rpc["type"] === "thread.peer-message.respond",
+      );
+
+    it.each([DEFAULT_VIEWPORT, PHONE_VIEWPORT])(
+      "picks a peer destination without sending or sharing its transcript on $name",
+      async (viewport) => {
+        const base = createSnapshotForTargetUser({
+          targetMessageId: "current" as MessageId,
+          targetText: "Check the build.",
+        });
+        const chats = [
+          [targetThreadId, "Release review", true],
+          ["release-docs" as ThreadId, "Release notes", true],
+          ["signing" as ThreadId, "Check the signing certificate", false],
+          ["child" as ThreadId, "Attached child", false],
+        ] as const;
+        const snapshot = chats.reduce((state, [id]) => addThreadToSnapshot(state, id), base);
+        const mounted = await mountChatView({
+          viewport,
+          snapshot: {
+            ...snapshot,
+            projects: [
+              { ...base.projects[0]!, title: "Build tools" },
+              {
+                ...base.projects[0]!,
+                id: crossProject.targetProjectId,
+                title: crossProject.targetProjectTitle,
+              },
+            ],
+            threads: snapshot.threads.map((thread) => {
+              const chat = chats.find(([id]) => id === thread.id);
+              if (!chat) return { ...thread, title: "Signing prototype" };
+              return {
+                ...thread,
+                title: chat[1],
+                projectId: chat[2] ? crossProject.targetProjectId : thread.projectId,
+                ...(chat[1] === "Attached child"
+                  ? { attachedToParent: true, parentThreadId: THREAD_ID }
+                  : {}),
+                messages: [
+                  createUserMessage({
+                    id: ("private-" + thread.id) as MessageId,
+                    text: "Private draft",
+                    offsetSeconds: 1,
+                  }),
+                ],
+              };
+            }),
+          },
+        });
+        try {
+          const editor = page.getByTestId("composer-editor");
+          await editor.fill("Send the signing results to");
+          await userEvent.keyboard("{End}");
+          await page.getByRole("button", { name: "Add to message" }).click();
+          const action = page.getByText("Chat to message…", { exact: true });
+          await expect.element(action).toBeVisible();
+          await document.fonts.ready;
+          await page.screenshot({
+            element: action.element().closest('[role="menu"],[data-composer-add-sheet]')!,
+            path: `chat/preview-output/peer-menu-${viewport.name}.png`,
+          });
+          await action.click();
+          const dialog = page.getByRole("dialog", { name: "Choose a chat" });
+          await expect.element(dialog.getByText("Release review")).toBeVisible();
+          expect(dialog.getByText("Attached child").query()).toBeNull();
+          expect(dialog.getByText("Signing prototype").query()).toBeNull();
+          await page.screenshot({
+            element: dialog.element(),
+            path: `chat/preview-output/peer-picker-${viewport.name}.png`,
+          });
+          await page.getByPlaceholder("Search chats and projects").fill("releases review");
+          await expect.element(dialog.getByText("Release notes")).not.toBeInTheDocument();
+          if (viewport === PHONE_VIEWPORT) await dialog.getByRole("option").click();
+          else await userEvent.keyboard("{Enter}");
+          const remove = page.getByRole("button", { name: "Remove Releases / Release review" });
+          await expect.element(remove).toBeVisible();
+          expect(composerDraftFor(THREAD_ID)?.prompt).toBe(
+            "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review) ",
+          );
+          expect(answers()).toEqual([]);
+          document
+            .querySelector<HTMLButtonElement>(
+              'button[aria-label="Dismiss version mismatch warning"]',
+            )
+            ?.click();
+          await nextFrames(2);
+          await page.screenshot({
+            element: editor.element().closest("[data-chat-composer-form]")!,
+            path: `chat/preview-output/peer-draft-${viewport.name}.png`,
+          });
+          const sent = () =>
+            wsRequests.find(
+              (r) =>
+                r._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                (r.type === "thread.turn.start" || r.type === "thread.follow-up.submit"),
+            );
+          expect(sent()).toBeUndefined();
+          if (viewport === PHONE_VIEWPORT) {
+            await remove.click();
+            await vi.waitFor(() =>
+              expect(composerDraftFor(THREAD_ID)?.prompt.trim()).toBe(
+                "Send the signing results to",
+              ),
+            );
+          } else {
+            await expect.element(editor).toHaveFocus();
+            await userEvent.keyboard("{Enter}");
+            await vi.waitFor(() =>
+              expect(sent()).toMatchObject({
+                threadId: THREAD_ID,
+                titleSeed: "Send the signing results to another chat",
+                message: {
+                  text: "Send the signing results to @thread_peer_send(targetProjectId=project-releases,threadId=peer-release-review)",
+                },
+              }),
+            );
+            await expect
+              .element(page.getByText("Releases / Release review", { exact: true }))
+              .toBeVisible();
+          }
+        } finally {
+          await mounted.cleanup();
+        }
+      },
+    );
+
+    it("keeps higher-access chats and existing recipients out of keyboard selection", async () => {
+      const base = addThreadToSnapshot(
+        addThreadToSnapshot(
+          createSnapshotForTargetUser({
+            targetMessageId: "current" as MessageId,
+            targetText: "Check the build.",
+          }),
+          targetThreadId,
+        ),
+        "restricted" as ThreadId,
+      );
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            title: thread.id === targetThreadId ? "Release review" : "Signing",
+            runtimeMode: thread.id === "restricted" ? "full-access" : "approval-required",
+          })),
+        },
+      });
+      try {
+        const open = async () => {
+          await page.getByRole("button", { name: "Add to message" }).click();
+          await page.getByText("Chat to message…", { exact: true }).click();
+          const dialog = page.getByRole("dialog", { name: "Choose a chat" });
+          await expect.element(dialog.getByText("Has more access than this chat")).toBeVisible();
+          return dialog;
+        };
+        const picker = await open();
+        await expect.element(picker.getByRole("option").getByText("Release review")).toBeVisible();
+        await userEvent.keyboard("{Enter}");
+        await expect
+          .element(page.getByRole("button", { name: "Remove Project / Release review" }))
+          .toBeVisible();
+        const reopened = await open();
+        await expect.element(reopened.getByText("Already in draft")).toBeVisible();
+        expect(reopened.getByRole("option").query()).toBeNull();
+        await userEvent.keyboard("{Escape}");
+        await expect.element(page.getByTestId("composer-editor")).toHaveFocus();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    const approvalCases = [
+      {
+        viewport: PHONE_VIEWPORT,
+        decision: "allowSession",
+        label: "Allow this session",
+        mode: "wake",
+        theme: "dark",
+      },
+      {
+        viewport: DEFAULT_VIEWPORT,
+        decision: "allowOnce",
+        label: "Allow once",
+        mode: "quiet",
+        theme: "light",
+      },
+      {
+        viewport: PHONE_VIEWPORT,
+        decision: "deny",
+        label: "Deny",
+        mode: "quiet",
+        theme: "light",
+      },
+    ] as const;
+    it.each(approvalCases.flatMap((test) => [false, true].map((cross) => ({ ...test, cross }))))(
+      "reviews and records $decision on $viewport.name (cross-project: $cross)",
+      async ({ viewport, decision, label, mode, theme, cross }) => {
+        const request = {
+          ...proposed,
+          mode,
+          canRemember: decision !== "deny",
+          ...(cross ? { crossProject } : {}),
+        };
+        localStorage.setItem("threadlines:theme", theme);
+        const mounted = await mountChatView({ viewport, snapshot: snapshot(request) });
+        try {
+          const card = await waitForElement(
+            () => document.querySelector<HTMLElement>('section[aria-label="Message approval"]'),
+            "The pending message did not reach the composer.",
+          );
+          expect(card.textContent).toContain("Signing prototype");
+          expect(card.textContent).toContain(request.targetTitle);
+          expect(card.textContent).toContain(
+            mode === "wake" ? "Wake if idle, queue if busy" : "Leave a quiet note",
+          );
+          expect(card.querySelector("blockquote")?.textContent).toBe(request.message);
+          expect(card.textContent?.includes("any eligible chat in this project")).toBe(
+            request.canRemember && !cross,
+          );
+          if (cross) {
+            const [from, to] = card.querySelectorAll("dd");
+            expect(from?.textContent).toBe("Build tools / Signing prototype");
+            expect(to?.textContent).toBe("Releases / Release review");
+            expect(card.textContent?.includes("this chat only")).toBe(request.canRemember);
+          }
+          const controls = [...card.querySelectorAll("button")];
+          expect(controls.some((button) => button.textContent === "Allow this session")).toBe(
+            request.canRemember,
+          );
+          for (const element of [card, ...controls]) {
+            const rect = element.getBoundingClientRect();
+            expect(rect.left).toBeGreaterThanOrEqual(0);
+            expect(rect.right).toBeLessThanOrEqual(viewport.width);
+          }
+          if (request.canRemember) {
+            await document.fonts.ready;
+            await page.screenshot({
+              element: card,
+              path: `chat/preview-output/peer-approval-${cross ? "cross-project-" : ""}${viewport.name}.png`,
+            });
+          }
+          const button = controls.find((item) => item.textContent === label)!;
+          button.click();
+          button.click();
+          await vi.waitFor(() =>
+            expect(answers()).toEqual([
+              expect.objectContaining({
+                threadId: THREAD_ID,
+                requestId: request.requestId,
+                decision,
+              }),
+            ]),
+          );
+          if (cross && decision !== "deny") {
+            expect(answers()[0]?.["confirmedTargetProjectId"]).toBe(crossProject.targetProjectId);
+          } else {
+            expect(answers()[0]).not.toHaveProperty("confirmedTargetProjectId");
+          }
+          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+            kind: "event",
+            event: {
+              sequence: fixture.snapshot.snapshotSequence + 1,
+              eventId: EventId.make("peer-resolved"),
+              aggregateKind: "thread",
+              aggregateId: THREAD_ID,
+              occurredAt: NOW_ISO,
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "thread.peer-message-resolved",
+              payload: {
+                threadId: THREAD_ID,
+                receipt: {
+                  proposal: request,
+                  decision: cross && decision === "allowSession" ? "allowOnce" : decision,
+                  ...(cross && decision === "allowSession"
+                    ? { destinationGrantCeiling: request.ceiling }
+                    : {}),
+                  createdAt: NOW_ISO,
+                },
+              },
+            },
+          });
+          await vi.waitFor(() => expect(card.isConnected).toBe(false));
+          const destination = cross ? "Releases / Release review" : "Release review";
+          const receiptText = {
+            allowSession: `Message queued for a turn in ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
+            allowOnce: `Message added to the quiet inbox for ${destination}.`,
+            deny: `Quiet message to ${destination} denied.`,
+          }[decision];
+          await expect
+            .element(page.getByRole("status").filter({ hasText: receiptText }))
+            .toBeVisible();
+        } finally {
+          await mounted.cleanup();
+        }
+      },
+    );
+
+    it("names the project and chat that sent a wake message on the recipient's timeline", async () => {
+      const base = addThreadToSnapshot(snapshot(proposed), targetThreadId);
+      const project = base.projects[0]!;
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: {
+          ...base,
+          projects: [
+            ...base.projects,
+            {
+              ...project,
+              id: crossProject.senderProjectId,
+              title: crossProject.senderProjectTitle,
+            },
+          ],
+          threads: base.threads.map((thread) =>
+            thread.id === targetThreadId
+              ? { ...thread, title: "Build sender", projectId: crossProject.senderProjectId }
+              : {
+                  ...thread,
+                  messages: [
+                    ...thread.messages,
+                    {
+                      ...createUserMessage({
+                        id: "cross-project-wake" as MessageId,
+                        text: "The signing check passed.",
+                        offsetSeconds: 300,
+                      }),
+                      fromThread: {
+                        threadId: targetThreadId,
+                        requestId: ChildRequestId.make("wake"),
+                        kind: "request",
+                        peer: true,
+                        crossProject: { ...crossProject, targetProjectId: project.id },
+                      },
+                    },
+                  ],
+                },
+          ),
+        },
+      });
+      try {
+        await expect
+          .element(page.getByText("Build tools / Build sender", { exact: true }))
+          .toBeVisible();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("shows the latest sender receipt after reopening the chat", async () => {
+      const base = snapshot(proposed);
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            peerMessages: {
+              pending: [],
+              inbox: [],
+              receipts: [
+                { proposal: proposed, decision: "deny" as const, createdAt: NOW_ISO },
+                {
+                  proposal: { ...proposed, requestId: "peer-next" },
+                  decision: "remembered" as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            },
+          })),
+        },
+      });
+      try {
+        await expect
+          .element(
+            page.getByText(
+              "Message queued for a turn in Release review. Sent using this session’s approval.",
+              { exact: true },
+            ),
+          )
+          .toBeVisible();
+        expect(
+          page.getByText("Wake request to Release review denied.", { exact: true }).elements(),
+        ).toHaveLength(0);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("tells the user when another decision reached the host before their tap", async () => {
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: snapshot(proposed),
+      });
+      try {
+        const api = readEnvironmentApi(LOCAL_ENVIRONMENT_ID)!;
+        const dispatchCommand = vi.fn().mockRejectedValue(new Error(PEER_MESSAGE_ALREADY_DECIDED));
+        __setEnvironmentApiOverrideForTests(LOCAL_ENVIRONMENT_ID, {
+          ...api,
+          orchestration: { ...api.orchestration, dispatchCommand },
+        });
+        await page.getByRole("button", { name: "Deny" }).click();
+        await expect
+          .element(page.getByText("This message request was already settled", { exact: true }))
+          .toBeVisible();
+        expect(dispatchCommand).toHaveBeenCalledTimes(1);
+      } finally {
+        __resetEnvironmentApiOverridesForTests();
+        await mounted.cleanup();
+      }
+    });
+
+    it("explains when a pending request expired without a user decision", async () => {
+      const base = snapshot(proposed);
+      const mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: {
+          ...base,
+          threads: base.threads.map((thread) => ({
+            ...thread,
+            peerMessages: {
+              pending: [],
+              inbox: [],
+              receipts: [
+                {
+                  proposal: proposed,
+                  decision: "deny" as const,
+                  expired: true as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            },
+          })),
+        },
+      });
+      try {
+        await expect
+          .element(
+            page.getByText("Message request to Release review expired before approval.", {
+              exact: true,
+            }),
+          )
+          .toBeVisible();
+        expect(page.getByRole("button", { name: "Allow once" }).elements()).toHaveLength(0);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it.each([false, true])(
+      "shows an incoming quiet message while the recipient is idle (cross-project: %s)",
+      async (cross) => {
+        const snapshot = createSnapshotForTargetUser({
+          targetMessageId: "peer-target" as MessageId,
+          targetText: "Check the release notes.",
+        });
+        const mounted = await mountChatView({ viewport: PHONE_VIEWPORT, snapshot });
+        try {
+          await waitForThreadDetailSubscription(THREAD_ID);
+          rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+            kind: "event",
+            event: {
+              sequence: snapshot.snapshotSequence + 1,
+              eventId: EventId.make("peer-quiet"),
+              aggregateKind: "thread",
+              aggregateId: THREAD_ID,
+              occurredAt: NOW_ISO,
+              commandId: null,
+              causationEventId: null,
+              correlationId: null,
+              metadata: {},
+              type: "thread.peer-message-received",
+              payload: {
+                threadId: THREAD_ID,
+                incoming: {
+                  requestId: "quiet-note",
+                  senderThreadId: targetThreadId,
+                  senderTitle: "Release review",
+                  targetThreadId: THREAD_ID,
+                  mode: "quiet",
+                  message: "The signing check passed.",
+                  ...(cross ? { crossProject } : {}),
+                  ceiling: { runtimeMode: "approval-required", interactionMode: "default" },
+                  createdAt: NOW_ISO,
+                },
+              },
+            },
+          });
+          await page.getByText("Quiet messages (1)").click();
+          await expect.element(page.getByText("The signing check passed.")).toBeVisible();
+          if (cross) {
+            await expect
+              .element(page.getByText("From Build tools / Release review", { exact: false }))
+              .toBeVisible();
+          }
+          expect(answers()).toEqual([]);
+        } finally {
+          await mounted.cleanup();
+        }
+      },
+    );
   });
 
   describe("an agent's settings change", () => {

@@ -6,8 +6,8 @@ packages:
   - scripts
 
 catalog:
-  "@anthropic-ai/claude-agent-sdk": ^0.3.340
-  "@anthropic-ai/sdk": ^1.17.0
+  "@anthropic-ai/claude-agent-sdk": ^0.3.350
+  "@anthropic-ai/sdk": ^1.20.0
   "@effect/atom-react": 4.1.2
   "@effect/openapi-generator": 4.1.2
   "@effect/platform-bun": 4.1.2
@@ -19,7 +19,7 @@ catalog:
   "@github/copilot-sdk": 1.0.34
   "@pierre/diffs": 1.6.2
   "@types/bun": ^1.4.5
-  "@types/node": ^24.19.4
+  "@types/node": ^24.19.5
   "@vitest/browser-playwright": 5.1.1
   effect: 4.1.2
   typescript: 7.0.2
@@ -78,6 +78,8 @@ overrides:
   postcss: 8.5.34
   # Move temp@0.9.4 off rimraf 2 (glob 7.2.3, CVE-2026-144291); temp@0.9.4 is patched below for rimraf 6.
   rimraf@2: ^6.1.4
+  # Keep semver 7 on a release that fixes CVE-2026-137201 / GHSA-rfgr-cjwv-66j6 (fixed in 7.8.6).
+  semver@7: ^7.8.6
   sharp: 0.35.6
   # Move electron-builder and node-gyp off vulnerable tar 7; node-gyp@12.4.0 is patched below for tar 8.
   tar@7: ^8.1.2

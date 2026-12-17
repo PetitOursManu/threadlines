@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ComputerGrantRegistry } from "../computerUse/computerUsePolicy.ts";
 import { DesktopOverlayCoordinator } from "../computerUse/DesktopOverlayCoordinator.ts";
@@ -151,6 +151,34 @@ describe("liveChrome chromeDiscovery", () => {
     expect(parseDevToolsActivePort("9222").ok).toBe(false);
   });
 
+  it("discovers Windows Chrome and Edge independently under a temporary user profile", () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-win-profile-"));
+    try {
+      const local = path.join(homeDir, "AppData", "Local");
+      const chrome = path.join(local, "Google", "Chrome", "User Data");
+      const edge = path.join(local, "Microsoft", "Edge", "User Data");
+      fs.mkdirSync(chrome, { recursive: true });
+      fs.mkdirSync(edge, { recursive: true });
+      const before = discoverChromiumDebugEndpoints({ platform: "win32", homeDir });
+      expect(before.find((entry) => entry.id === "edge")).toMatchObject({
+        status: "toggle_off",
+        detail: expect.stringContaining("edge://inspect/#remote-debugging"),
+      });
+      fs.writeFileSync(
+        path.join(edge, "DevToolsActivePort"),
+        "49152\r\n/devtools/browser/edge-1\r\n",
+      );
+      const entries = discoverChromiumDebugEndpoints({ platform: "win32", homeDir });
+      expect(entries.find((entry) => entry.id === "chrome")?.status).toBe("toggle_off");
+      expect(entries.find((entry) => entry.id === "edge")).toMatchObject({
+        status: "ready",
+        wsUrl: "ws://127.0.0.1:49152/devtools/browser/edge-1",
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies ready, toggle_off, not_installed, and invalid_port_file without reading profile databases", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tl-chrome-disc-"));
     try {
@@ -240,8 +268,13 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     const addr = server.address() as { port: number };
     try {
       await expect(
-        CdpClient.connect(`ws://127.0.0.1:${addr.port}/devtools/browser/deny`),
-      ).rejects.toMatchObject({ code: "CHROME_CONSENT_DENIED" });
+        CdpClient.connect(`ws://127.0.0.1:${addr.port}/devtools/browser/deny`, {
+          browserLabel: "Microsoft Edge",
+        }),
+      ).rejects.toMatchObject({
+        code: "CHROME_CONSENT_DENIED",
+        message: expect.stringContaining("Microsoft Edge"),
+      });
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -1745,11 +1778,15 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-redir-races-"));
     const sockets: Duplex[] = [];
     let targetSeq = 0;
+    let lateScreenshot: (() => void) | undefined;
+    let stalledCaptures = 0;
     let mode:
       | "load_then_www_during_frametree"
       | "attach_revoked_during_paint"
       | "inflight_nav_delayed_detach"
       | "idle_redirect_before_nav"
+      | "stalled_frame_tree"
+      | "stalled_screenshot"
       | "redirect_during_screenshot" = "load_then_www_during_frametree";
 
     let detachAcked = false;
@@ -1885,6 +1922,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               reply({ id: msg.id, result: { frameId: "f_main" } });
             }
           } else if (msg.method === "Page.getFrameTree") {
+            if (mode === "stalled_frame_tree") continue;
             if (mode === "load_then_www_during_frametree") {
               // While Page.getFrameTree is pending after Page.loadEventFired, emit a second
               // navigation to www.google.com — must NOT silently auto-promote.
@@ -1935,7 +1973,10 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               },
             });
           } else if (msg.method === "Page.captureScreenshot") {
-            if (mode === "redirect_during_screenshot") {
+            if (mode === "stalled_screenshot") {
+              stalledCaptures += 1;
+              lateScreenshot = () => reply({ id: msg.id, result: { data: "late" } });
+            } else if (mode === "redirect_during_screenshot") {
               // Tab redirects while captureScreenshot is in flight.
               reply({
                 method: "Page.frameNavigated",
@@ -1981,7 +2022,9 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               });
             }
             const expr = String(msg.params?.expression ?? "");
-            if (expr.includes("iframe")) {
+            if (expr.includes("injected.ariaSnapshot(")) {
+              reply({ id: msg.id, result: { result: { value: "Orders" } } });
+            } else if (expr.includes("iframe")) {
               reply({ id: msg.id, result: { result: { value: false } } });
             } else {
               reply({ id: msg.id, result: { result: { value: { ok: true } } } });
@@ -2018,6 +2061,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       overlay,
       excludedOrigins: new Set(),
       browserCandidates: [{ id: "chrome", label: "Google Chrome", userDataDir: tmpDir }],
+      screenshotTimeoutMs: 500,
       getInjectedSource: () => "globalThis.__mock = true;",
     });
 
@@ -2140,7 +2184,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         expect(preRevokedNav.error.redirect?.toOrigin).toBe("https://docs.stripe.com");
       }
 
-      // 5. Redirect during Page.captureScreenshot discards pixels and returns ORIGIN_CHANGED + query-free redirect.
+      // A stalled screenshot must leave the same grant usable for an accessibility snapshot.
       mode = "idle_redirect_before_nav";
       currentFrame = {
         url: "https://stripe.com/",
@@ -2155,6 +2199,43 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       });
       expect(shotGrant.ok).toBe(true);
       if (!shotGrant.ok) return;
+      mode = "stalled_frame_tree";
+      const unreachable = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "screenshot" },
+      });
+      expect(unreachable).toMatchObject({ ok: false, error: { code: "TAB_UNREACHABLE" } });
+
+      mode = "stalled_screenshot";
+      const send = vi.spyOn(liveChrome["clientsByBrowser"].get("chrome")!, "send");
+      const timedOut = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "screenshot" },
+      });
+      const capture = send.mock.calls.find(([method]) => method === "Page.captureScreenshot");
+      send.mockRestore();
+      expect(capture?.[3]).toBeGreaterThan(0);
+      expect(capture?.[3]).toBeLessThanOrEqual(500);
+      expect(timedOut).toMatchObject({
+        ok: false,
+        error: {
+          code: "CDP_TIMEOUT",
+          retryable: false,
+          message: expect.stringContaining("chrome_snapshot"),
+        },
+      });
+      expect(stalledCaptures).toBe(1);
+      lateScreenshot?.();
+      const snapshot = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "snapshot" },
+      });
+      expect(snapshot).toMatchObject({ ok: true, result: { ariaSnapshot: "Orders" } });
+
+      // A redirect during capture still discards pixels and returns a query-free redirect.
       mode = "redirect_during_screenshot";
       const shotRedir = await liveChrome.invokeTabOperation({
         grantId: shotGrant.result.grantId,

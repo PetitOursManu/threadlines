@@ -50,12 +50,15 @@ export const PREVIEW_PERMISSION_PROMPT_DISMISS_CHANNEL =
 export const PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL =
   "desktop:preview-permission-prompt-resolve";
 export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_CLIP_CHANNEL = "desktop:preview-clip";
 export const PREVIEW_START_FLOW_RECORDING_CHANNEL = "desktop:preview-start-flow-recording";
 export const PREVIEW_STOP_FLOW_RECORDING_CHANNEL = "desktop:preview-stop-flow-recording";
 export const PREVIEW_USER_CONTROL_CHANNEL = "desktop:preview-user-control";
 export const PREVIEW_BROWSER_COMMAND_CHANNEL = "desktop:preview-browser-command";
 export const PREVIEW_CLEAR_BROWSING_DATA_CHANNEL = "desktop:preview-clear-browsing-data";
 export const PREVIEW_CLEAR_CACHE_CHANNEL = "desktop:preview-clear-cache";
+export const PREVIEW_STORAGE_USAGE_CHANNEL = "desktop:preview-storage-usage";
+export const PREVIEW_CLEAR_CACHES_CHANNEL = "desktop:preview-clear-caches";
 export const PREVIEW_CLEAR_ALL_BROWSING_DATA_CHANNEL = "desktop:preview-clear-all-browsing-data";
 export const PREVIEW_PROFILE_PARTITION_CHANNEL = "desktop:preview-profile-partition";
 export const PREVIEW_TUNNEL_SERVE_CHANNEL = "desktop:preview-tunnel-serve";

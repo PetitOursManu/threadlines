@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { setTimeout as sleepRealTime } from "node:timers/promises";
 
@@ -16,12 +16,14 @@ import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import { ChildProcessSpawner } from "effect/process";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
 import { GitInstallProbe } from "./gitLaunch.ts";
 
 const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
@@ -154,6 +156,8 @@ const initRepoWithCommit = (
     yield* driver.initRepo({ cwd });
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
     yield* git(cwd, ["config", "user.name", "Test"]);
+    // Keep LF verbatim in test fixtures regardless of host core.autocrlf defaults (e.g. Git for Windows).
+    yield* git(cwd, ["config", "core.autocrlf", "false"]);
     yield* writeTextFile(cwd, "README.md", "# test\n");
     yield* git(cwd, ["add", "."]);
     yield* git(cwd, ["commit", "-m", "initial commit"]);
@@ -291,6 +295,47 @@ describe("GitVcsDriver git launch", () => {
 
 it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
   describe("repository status", () => {
+    it.effect("reads config and origin HEAD once per paired status refresh", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const commands: string[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            commands.push(options.name);
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        const refresh = Effect.all(
+          [driver.statusDetailsLocal(cwd), driver.statusDetailsRemote(cwd)],
+          { concurrency: "unbounded" },
+        ).pipe(withPairedStatusReads, Effect.withTracer(tracer));
+        const setDefault = (branch: string) =>
+          git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${branch}`]);
+
+        yield* git(cwd, ["remote", "add", "origin", "."]);
+        yield* setDefault(initialBranch);
+        const [local, remote] = yield* refresh;
+        assert.isTrue(local.isDefaultBranch);
+        assert.isTrue(remote.isDefaultBranch);
+
+        yield* setDefault("another-branch");
+        yield* git(cwd, ["config", "remote.origin.url", "../other"]);
+        const [nextLocal, nextRemote] = yield* refresh;
+        assert.isFalse(nextLocal.isDefaultBranch);
+        assert.isFalse(nextRemote.isDefaultBranch);
+        assert.equal(nextLocal.configSnapshot?.get("remote.origin.url"), "../other");
+        assert.equal(nextRemote.configSnapshot?.get("remote.origin.url"), "../other");
+        for (const name of [
+          "GitVcsDriver.readConfigSnapshot",
+          "GitVcsDriver.resolveDefaultBranchName",
+        ]) {
+          assert.equal(commands.filter((command) => command === name).length, 2, name);
+        }
+      }),
+    );
+
     it.effect("reports non-repository directories without failing", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -333,14 +378,10 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           worktrees.map((worktree) => worktree.lockReason),
           [undefined, undefined, "initializing"],
         );
-        // Git reports checkouts by their real path, which on macOS resolves
-        // the temp directory's symlink. On Windows git writes it with forward
-        // slashes, and the listing passes it on as git wrote it.
+        // Git reports checkouts by their real path (resolving macOS temp symlinks),
+        // normalized to this system's native path form.
         const liveRealPath = yield* fileSystem.realPath(livePath);
-        assert.equal(
-          worktrees[1]?.path,
-          process.platform === "win32" ? liveRealPath.replaceAll("\\", "/") : liveRealPath,
-        );
+        assert.equal(worktrees[1]?.path, liveRealPath);
         assert.isUndefined(worktrees.find((worktree) => worktree.branch === "deleted-branch"));
 
         // The same enumeration backs listRefs' branch-to-checkout mapping,
@@ -895,6 +936,80 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         assert.equal(status.upstreamHeadSha, peerHead);
         assert.notEqual(status.upstreamHeadSha, (yield* git(cwd, ["rev-parse", "HEAD"])).trim());
       }),
+    );
+
+    it.effect(
+      "shares one status fetch across linked branches and refreshes both tracking refs",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+          const sibling = (yield* Path.Path).join(yield* makeTmpDir(), "linked");
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+          yield* git(cwd, ["worktree", "add", "-b", "feature/linked", sibling]);
+          yield* git(sibling, ["push", "-u", "origin", "feature/linked"]);
+          const third = (yield* Path.Path).join(yield* makeTmpDir(), "third");
+          yield* git(cwd, ["worktree", "add", "-b", "third", third]);
+          yield* git(third, ["push", "-u", "origin", "third"]);
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "advance both"]);
+          yield* git(cwd, ["push", "origin", initialBranch, "HEAD:feature/linked"]);
+          // Simulate tracking refs that have not seen either push.
+          for (const branch of [initialBranch, "feature/linked"]) {
+            yield* git(cwd, ["update-ref", "refs/remotes/origin/" + branch, "HEAD~1"]);
+          }
+          let fetches = 0;
+          const tracer = Tracer.make({
+            span: (options) => {
+              if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          const read = (root: string) =>
+            driver
+              .statusDetailsRemote(root, { upstreamMaxAgeMs: 30_000 })
+              .pipe(Effect.withTracer(tracer));
+          const together = () => Effect.all([read(cwd), read(sibling)], { concurrency: 2 });
+          const [main, linked] = yield* together();
+          assert.equal(main.aheadCount, 0);
+          assert.equal(linked.behindCount, 1);
+          assert.equal(fetches, 1);
+          yield* read(sibling);
+          assert.equal(fetches, 1);
+          yield* TestClock.adjust("31 seconds");
+          yield* together();
+          assert.equal(fetches, 2);
+
+          // A remote outage shares one failed fetch and one cooldown.
+          yield* git(cwd, ["remote", "set-url", "origin", remote + "/not-found"]);
+          yield* TestClock.adjust("31 seconds");
+          yield* together();
+          assert.equal(fetches, 3);
+          yield* together();
+          assert.equal(fetches, 3);
+          yield* git(cwd, ["remote", "set-url", "origin", remote]);
+          yield* TestClock.adjust("11 minutes");
+
+          // A deleted upstream makes Git reject a multi-ref fetch. The other
+          // branch still advances, and unrelated remote branches stay absent.
+          yield* git(remote, ["update-ref", "-d", "refs/heads/feature/linked"]);
+          yield* git(remote, ["update-ref", "refs/heads/unrelated", "refs/heads/" + initialBranch]);
+          yield* git(cwd, ["update-ref", "refs/remotes/origin/" + initialBranch, "HEAD~1"]);
+          yield* TestClock.adjust("31 seconds");
+          const [refreshed, other] = yield* Effect.all([read(cwd), read(third)], {
+            concurrency: 2,
+          });
+          assert.equal(refreshed.aheadCount, 0);
+          assert.equal(other.hasUpstream, true);
+          assert.equal(fetches, 5);
+          assert.equal(
+            (yield* git(cwd, ["branch", "-r", "--list", "origin/unrelated"])).trim(),
+            "",
+          );
+        }),
     );
 
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
@@ -3437,8 +3552,6 @@ it.effect(
       const fileSystem = yield* FileSystem.FileSystem;
       const repoDir = yield* makeTmpDir("git-vcs-snapshot-repo-");
       const { initialBranch } = yield* initRepoWithCommit(repoDir);
-      // Keep LF verbatim on restore regardless of host core.autocrlf defaults (e.g. Git for Windows).
-      yield* git(repoDir, ["config", "core.autocrlf", "false"]);
       yield* writeTextFile(repoDir, ".gitignore", ".env\n");
       yield* writeTextFile(repoDir, ".worktreeinclude", ".env\n");
       yield* writeTextFile(repoDir, "tracked.txt", "version-A\n");
@@ -3610,6 +3723,7 @@ it.effect(
       // 2. Unborn worktree snapshot & restore (--orphan)
       const unbornRepo = yield* makeTmpDir("git-vcs-unborn-snap-");
       yield* git(unbornRepo, ["init"]);
+      yield* git(unbornRepo, ["config", "core.autocrlf", "false"]);
       const orphanPath = pathService.join(yield* makeTmpDir("git-vcs-unborn-wt-"), "orphan-wt");
       yield* git(unbornRepo, ["worktree", "add", "--orphan", "-b", "draft-init", orphanPath]);
       yield* writeTextFile(orphanPath, "draft.txt", "before first commit\n");
@@ -4350,5 +4464,82 @@ it.effect(
         .pipe(Effect.flip);
       assert.match(subRefused.detail, /submodule/iu);
       assert.strictEqual(yield* fileSystem.exists(subWt), true);
+    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "re-reads branch-sensitive pushDefault config if HEAD switches during a background status fetch, and resolves gitCommonDir once for local-only trunk repos",
+  () =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const pathService = yield* Path.Path;
+
+      // 1. Local-only custom default branch (`trunk`): listWorktreeStatuses resolves commonDir once.
+      const trunkRepo = yield* makeTmpDir("git-vcs-trunk-common-dir-");
+      yield* git(trunkRepo, ["init", "-b", "trunk"]);
+      yield* git(trunkRepo, ["config", "user.email", "test@example.com"]);
+      yield* git(trunkRepo, ["config", "user.name", "Test"]);
+      yield* writeTextFile(trunkRepo, "README.md", "trunk\n");
+      yield* git(trunkRepo, ["add", "."]);
+      yield* git(trunkRepo, ["commit", "-m", "initial"]);
+      const trunkWt = pathService.join(yield* makeTmpDir("git-vcs-trunk-wt-"), "wt");
+      yield* git(trunkRepo, ["worktree", "add", "-b", "feat/trunk-wt", trunkWt]);
+
+      const trunkSpans: string[] = [];
+      const trunkTracer = Tracer.make({
+        span: (options) => {
+          trunkSpans.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      yield* driver.listWorktreeStatuses({ cwd: trunkRepo }).pipe(Effect.withTracer(trunkTracer));
+      const commonDirCalls = trunkSpans.filter(
+        (name) =>
+          name === "GitVcsDriver.listWorktreeStatuses.commonDir" ||
+          name === "GitVcsDriver.resolveGitCommonDir",
+      );
+      assert.strictEqual(commonDirCalls.length, 1);
+
+      // 2. Branch switch during background fetch re-reads `[includeIf "onbranch:release"]`.
+      const originBare = yield* makeTmpDir("git-vcs-onbranch-origin-");
+      const forkBare = yield* makeTmpDir("git-vcs-onbranch-fork-");
+      yield* git(originBare, ["init", "--bare"]);
+      yield* git(forkBare, ["init", "--bare"]);
+
+      const repo = yield* makeTmpDir("git-vcs-onbranch-repo-");
+      yield* initRepoWithCommit(repo);
+      const mainBranch = yield* git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      yield* git(repo, ["remote", "add", "origin", originBare]);
+      yield* git(repo, ["remote", "add", "fork", forkBare]);
+      yield* git(repo, ["push", "-u", "origin", mainBranch]);
+      yield* git(repo, ["checkout", "-b", "release"]);
+      yield* git(repo, ["push", "-u", "origin", "release"]);
+      yield* git(repo, ["push", "fork", "release"]);
+      yield* git(repo, ["checkout", mainBranch]);
+
+      const releaseCfg = pathService.join(repo, ".git", "release.gitconfig");
+      yield* fileSystem.writeFileString(releaseCfg, "[remote]\n  pushDefault = fork\n");
+      yield* git(repo, ["config", "includeIf.onbranch:release.path", releaseCfg]);
+
+      let switched = false;
+      const fetchTracer = Tracer.make({
+        span: (options) => {
+          if (options.name === "GitVcsDriver.fetchRemoteForStatus" && !switched) {
+            switched = true;
+            execFileSync("git", ["-C", repo, "checkout", "release"], { stdio: "ignore" });
+          }
+          return new Tracer.NativeSpan(options);
+        },
+      });
+
+      const [, remoteAfterSwitch] = yield* Effect.all(
+        [driver.statusDetailsLocal(repo), driver.statusDetailsRemote(repo)],
+        { concurrency: "unbounded" },
+      ).pipe(withPairedStatusReads, Effect.withTracer(fetchTracer));
+
+      assert.isTrue(switched);
+      assert.strictEqual(remoteAfterSwitch.branch, "release");
+      assert.strictEqual(remoteAfterSwitch.pushRemoteName, "fork");
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );

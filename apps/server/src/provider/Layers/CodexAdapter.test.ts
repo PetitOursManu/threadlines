@@ -76,6 +76,7 @@ import {
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
 
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
+const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 it.effect("discovers compatible root Codex conversations without exposing subagents", () => {
@@ -444,6 +445,9 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   }
 
   getSession = Effect.promise(() => this.startImpl());
+  supportsAudio = vi.fn((model?: string) =>
+    Effect.succeed((model ?? this.options.model) === "gpt-6.3-astra"),
+  );
 
   sendTurn(input: CodexSessionRuntimeSendTurnInput) {
     return Effect.promise(() => this.sendTurnImpl(input));
@@ -702,6 +706,47 @@ validationLayer("CodexAdapterLive validation", (it) => {
       assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
     }),
   );
+  it.effect("keeps the live Codex session when a required resume lacks a usable thread ID", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const threadId = asThreadId("thread-invalid-resume");
+      yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+      const originalRuntime = validationRuntimeFactory.lastRuntime;
+      assert.ok(originalRuntime);
+      validationRuntimeFactory.factory.mockClear();
+      for (const resumeCursor of [undefined, {}, { threadId: 7 }, { threadId: "  " }]) {
+        const result = yield* adapter
+          .startSession({
+            threadId,
+            runtimeMode: "full-access",
+            resumePolicy: "required",
+            resumeCursor,
+          })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.ok(isProviderAdapterValidationError(result.failure));
+        assert.equal(yield* adapter.hasSession(threadId), true);
+      }
+      assert.equal(originalRuntime.closeImpl.mock.calls.length, 0);
+      assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
+    }),
+  );
+  it.effect("passes a required Codex resume to the runtime with its original cursor", () =>
+    Effect.gen(function* () {
+      validationRuntimeFactory.factory.mockClear();
+      const adapter = yield* CodexAdapter;
+      const resumeCursor = { threadId: "native-thread", rolloutPath: "/tmp/moved/rollout.jsonl" };
+      yield* adapter.startSession({
+        threadId: asThreadId("thread-valid-resume"),
+        runtimeMode: "full-access",
+        resumePolicy: "required",
+        resumeCursor,
+      });
+      const input = validationRuntimeFactory.factory.mock.calls[0]?.[0];
+      assert.deepStrictEqual(input?.resumeCursor, resumeCursor);
+      assert.equal(input?.resumeRequired, true);
+    }),
+  );
   it.effect("maps codex model options before starting a session", () =>
     Effect.gen(function* () {
       validationRuntimeFactory.factory.mockClear();
@@ -871,12 +916,18 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                     item: {
                       id: "child-user-1",
                       type: "userMessage",
-                      content: [{ type: "text", text: "Earlier instruction" }],
+                      content: [
+                        { type: "text", text: "Earlier instruction" },
+                        {
+                          type: "image",
+                          imageRef: { index: 0, itemId: "child-user-1", turnId: "child-turn" },
+                        },
+                      ],
                     },
                   },
                 ],
                 nextCursor: "page-3",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse)
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse)
             : ({
                 data: [
                   {
@@ -889,7 +940,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                   },
                 ],
                 nextCursor: "page-2",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse),
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse),
         ),
       );
 
@@ -907,7 +958,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
           {
             id: "child-user-1",
             role: "user",
-            text: "Earlier instruction",
+            text: "Earlier instruction\n[image]",
             toolUses: [],
           },
           {
@@ -926,6 +977,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 2,
           },
@@ -933,6 +985,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 1,
             cursor: "page-2",
@@ -1210,6 +1263,88 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
     }),
   );
 
+  it.effect("sends supported audio on start and steer and keeps other files as path notes", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const { attachmentsDir } = yield* ServerConfig;
+      const threadId = asThreadId("sess-audio");
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("codex"),
+        "gpt-6.3-astra",
+      );
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        runtimeMode: "full-access",
+        modelSelection,
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime;
+      assert.ok(runtime);
+      const attachments = (
+        [
+          ["voice.WAV", "audio/x-wav"],
+          ["music.mp3", "application/octet-stream"],
+          ["recording.m4a", "audio/mp4"],
+          ["sound.webm", "audio/webm"],
+          ["tone.ogg", "audio/ogg"],
+          ["movie.webm", "video/webm"],
+          ["archive.flac", "audio/flac"],
+        ] as const
+      ).map(([name, mimeType], index) => ({
+        type: "file" as const,
+        kind: "other" as const,
+        id: `sess-audio-12345678-1234-1234-1234-123456789ab${index}`,
+        name,
+        mimeType,
+        sizeBytes: 1,
+      }));
+      const paths = attachments.map((file) =>
+        path.join(attachmentsDir, attachmentRelativePath(file)),
+      );
+      fs.mkdirSync(attachmentsDir, { recursive: true });
+      for (const file of paths) {
+        fs.writeFileSync(file, Buffer.of(0));
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(file, { force: true })));
+      }
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "Listen",
+        modelSelection,
+        attachments,
+      });
+      yield* adapter.steerTurn!({
+        threadId,
+        expectedTurnId: turn.turnId,
+        input: "Again",
+        attachments,
+      });
+      for (const call of [
+        runtime.sendTurnImpl.mock.calls[0],
+        runtime.steerTurnImpl.mock.calls[0],
+      ]) {
+        const items = call?.[0].attachments;
+        assert.deepStrictEqual(
+          items?.slice(0, 5),
+          paths.slice(0, 5).map((path) => ({ type: "localAudio", path })),
+        );
+        assert.deepStrictEqual(
+          items?.slice(5).map((item) => item.type),
+          ["text", "text"],
+        );
+      }
+      assert.deepStrictEqual(runtime.supportsAudio.mock.calls, [["gpt-6.3-astra"], [undefined]]);
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Open the file",
+        attachments: attachments.slice(0, 1),
+        modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.2-sol"),
+      });
+      const note = runtime.sendTurnImpl.mock.calls[1]?.[0].attachments?.[0];
+      assert.ok(note?.type === "text" && note.text.includes(paths[0]!));
+    }),
+  );
+
   it.effect("keeps legacy fastMode selections working for Codex turns", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
@@ -1424,7 +1559,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       });
       const runtime = suggestionsRuntimeFactory.lastRuntime;
       assert.ok(runtime);
-      const send = (turnId: string, suggestNextMessage: boolean) =>
+      const send = (turnId: string, suggestNextMessage: boolean, ready = true) =>
         Effect.gen(function* () {
           runtime.sendTurnImpl.mockResolvedValueOnce({ threadId, turnId: asTurnId(turnId) });
           yield* adapter.sendTurn({
@@ -1432,7 +1567,9 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
             input: "Next step?",
             modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-test"),
             attachments: [],
-            ...(suggestNextMessage ? { suggestNextMessage: true } : {}),
+            ...(suggestNextMessage
+              ? { suggestNextMessage: true, suggestionReady: Effect.succeed(ready) }
+              : {}),
           });
         });
       const turnEvent = (method: "turn/started" | "turn/completed", turnId: string) =>
@@ -1480,6 +1617,11 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       // Another agent's or a task's turn: nobody is about to type.
       yield* send("turn-agent", false);
       yield* turnEvent("turn/completed", "turn-agent");
+      yield* settle;
+      assert.equal(runtime.sampleThreadCalls.length, 1);
+
+      yield* send("turn-queued", true, false);
+      yield* turnEvent("turn/completed", "turn-queued");
       yield* settle;
       assert.equal(runtime.sampleThreadCalls.length, 1);
 
@@ -1664,12 +1806,15 @@ const lifecycleLayer = it.layer(
   ),
 );
 
-function startLifecycleRuntime() {
+function startLifecycleRuntime(model?: string) {
   return Effect.gen(function* () {
     const adapter = yield* CodexAdapter;
     yield* adapter.startSession({
       provider: ProviderDriverKind.make("codex"),
       threadId: asThreadId("thread-1"),
+      ...(model
+        ? { modelSelection: createModelSelection(ProviderInstanceId.make("codex"), model) }
+        : {}),
       runtimeMode: "full-access",
     });
     const runtime = lifecycleRuntimeFactory.lastRuntime;
@@ -2530,6 +2675,111 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
+  for (const [selected, resolved] of [
+    ["gpt-6.3-astra", "gpt-6.3-astra"],
+    ["gpt-5.5-codex", "gpt-5.5"],
+  ] as const) {
+    it.effect(`hides the Codex resume warning only for the selected model ${selected}`, () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime(selected);
+        const firstEvent = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        const warning = (model: string) =>
+          "This session was recorded with model `gpt-6.2-astra` but is resuming with `" +
+          model +
+          "`. Consider switching back to `gpt-6.2-astra` as it may affect Codex performance.";
+        for (const model of [resolved, "gpt-6.1-sol"]) {
+          yield* runtime.emit({
+            id: asEventId(model),
+            kind: "notification",
+            provider: ProviderDriverKind.make("codex"),
+            threadId: asThreadId("thread-1"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            method: "warning",
+            payload: { threadId: "thread-1", message: warning(model) },
+          });
+        }
+        const event = yield* Fiber.join(firstEvent);
+        assert.ok(Option.isSome(event) && event.value.type === "runtime.warning");
+        assert.equal(event.value.payload.message, warning("gpt-6.1-sol"));
+      }),
+    );
+  }
+  it.effect("drops HTTPS fallback on success and keeps the same warning on a later failure", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const events = yield* Stream.take(adapter.streamEvents, 10).pipe(
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const base = {
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+      } as const;
+      const message =
+        "Falling back from WebSockets to HTTPS transport. stream disconnected before completion";
+      for (const status of ["completed", "failed", "interrupted"] as const) {
+        const turnId = asTurnId(`turn-${status}`);
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`start-${status}`),
+          method: "turn/started",
+          providerThreadId: "thread-1",
+          turnId,
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("child-warning"),
+            method: "warning",
+            payload: { threadId: "child", message },
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`warning-${status}`),
+          method: "warning",
+          payload: { threadId: "thread-1", message },
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("socket-error"),
+            method: "process/stderr",
+            message: "failed to connect to websocket",
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`end-${status}`),
+          method: "turn/completed",
+          turnId,
+          payload: { threadId: "thread-1", turn: { id: turnId, items: [], status } },
+        });
+      }
+      const results = Array.from(yield* Fiber.join(events).pipe(Effect.timeout("1 second")));
+      assert.deepStrictEqual(
+        results.map((event) => event.type),
+        [
+          "turn.started",
+          "runtime.warning",
+          "runtime.error",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+        ],
+      );
+      assert.equal(results[1]?.eventId, "child-warning");
+      assert.equal(results[5]?.turnId, "turn-failed");
+      assert.equal(results[8]?.turnId, "turn-interrupted");
+    }),
+  );
+
   it.effect("shows a config warning once, not again for each thread Codex opens", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
@@ -3327,7 +3577,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("projects async question messages once with choices and free-text questions", () =>
+  it.effect("keeps native async choices single-select regardless of the prompt wording", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
       const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
@@ -3342,6 +3592,10 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         questions: [
           { title: "Which providers are signed in?", options: ["Both", "Only one"] },
           { title: "Anything else I should know?" },
+          {
+            title: "Exports are ready.\nSelect all that apply. Which formats do you want?",
+            options: ["PDF (Recommended)", "CSV (Recommended)", "  ", "HTML"],
+          },
         ],
       };
       const base = {
@@ -3384,7 +3638,11 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           events[0].payload.questions.map((question) =>
             question.options.map((option) => option.label),
           ),
-          [["Both", "Only one"], []],
+          [["Both", "Only one"], [], ["PDF (Recommended)", "CSV (Recommended)", "HTML"]],
+        );
+        assert.deepEqual(
+          events[0].payload.questions.map((question) => question.multiSelect),
+          [false, false, false],
         );
       }
       assert.equal(events[1]?.type, "content.delta");

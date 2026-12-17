@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as TestClock from "effect/testing/TestClock";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -23,6 +25,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
@@ -31,6 +34,8 @@ import { PROJECT_BRIEF_CLEARED_NOTE, projectBriefHash } from "../projectBriefPre
 import {
   buildPermissionsApprovalResponse,
   buildTurnStartParams,
+  buildTurnSteerParams,
+  canIgnoreModelRefreshFailure,
   classifyCodexStderrLine,
   codexRequestTimeoutError,
   enrichCollabAgentToolPayload,
@@ -231,17 +236,79 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
+  const panelContext = {
+    threadlines_controls: {
+      kind: "application",
+      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+    },
+  };
+
+  it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
+    for (const mode of ["default", "plan", undefined] as const) {
+      const params = Effect.runSync(
+        buildTurnStartParams({
+          threadId: "provider-thread-controls",
+          runtimeMode: "full-access",
+          ...(mode ? { interactionMode: mode } : {}),
+          computerTools: true,
+        }),
+      );
+      const controls = params.additionalContext?.threadlines_controls;
+      assert.equal(controls?.kind, "application");
+      assert.ok(controls?.value.includes("mcp__threadlines_browser__browser_snapshot"));
+      assert.ok(controls?.value.includes("threadlines-place:plugins.connections"));
+      assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
+      assert.equal(
+        controls?.value.includes("mcp__threadlines_computer__computer_apps"),
+        process.platform !== "win32",
+      );
+      assert.equal(
+        Boolean(params.additionalContext?.threadlines_browser_demos),
+        mode === "default",
+      );
+    }
+  });
+
+  it("preserves native audio on starts and steers and sends Persistent as a Codex effort", () => {
+    const attachments = [{ type: "localAudio", path: "/tmp/clip.wav" }] as const;
+    const threadId = "provider-audio";
+    const start = Effect.runSync(
+      buildTurnStartParams({
+        threadId,
+        runtimeMode: "approval-required",
+        model: "gpt-6.3-astra",
+        effort: "persistent",
+        interactionMode: "default",
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(start.input, attachments);
+    assert.equal(start.effort, "persistent");
+    assert.equal(start.collaborationMode?.settings.reasoning_effort, "persistent");
+    const steer = Effect.runSync(
+      buildTurnSteerParams({
+        threadId,
+        expectedTurnId: TurnId.make("turn-audio"),
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(steer.input, attachments);
+  });
+
   it("keeps a side answer read-only with no approvals, whatever the thread's mode", () => {
     const params = Effect.runSync(
       buildTurnStartParams({
         threadId: "provider-thread-side",
         runtimeMode: "full-access",
         prompt: "What does this do?",
+        interactionMode: "default",
+        computerTools: true,
         lockdown: true,
       }),
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
+    assert.deepStrictEqual(params.additionalContext, {});
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -257,6 +324,11 @@ describe("buildTurnStartParams", () => {
       }),
     );
 
+    assert.ok(
+      !params.collaborationMode?.settings.developer_instructions?.includes(
+        "browser_recording_start",
+      ),
+    );
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       clientUserMessageId: "message-user-1",
@@ -272,12 +344,13 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
+      additionalContext: panelContext,
       collaborationMode: {
         mode: "plan",
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -303,6 +376,7 @@ describe("buildTurnStartParams", () => {
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "workspaceWrite",
       },
@@ -316,12 +390,16 @@ describe("buildTurnStartParams", () => {
           url: "data:image/png;base64,abc",
         },
       ],
+      additionalContext: {
+        ...panelContext,
+        threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
+      },
       model: "gpt-5.3-codex",
       collaborationMode: {
         mode: "default",
         settings: {
           model: "gpt-5.3-codex",
-          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -376,7 +454,7 @@ describe("buildTurnStartParams", () => {
 
     const normal = instructionsOf({});
     assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(normal.includes("<threadlines_browser>"));
+    assert.ok(!normal.includes("<threadlines_browser>"));
 
     const lockedDown = instructionsOf({ lockdown: true });
     assert.ok(!lockedDown.includes("<threadlines_schedules>"));
@@ -412,8 +490,10 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "readOnly",
       },
@@ -436,6 +516,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
@@ -947,8 +1028,6 @@ describe("isRecoverableThreadResumeError", () => {
 
 describe("classifyCodexStderrLine", () => {
   it("filters benign Codex startup stderr noise", () => {
-    const modelRefreshWarning =
-      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: timeout while fetching models";
     const mcpWorkerClosedWarning =
       "2026-05-27T03:14:38.810814Z ERROR mcp-transport-worker: worker quit with fatal: Transport channel closed, when attempting to receive initialized notification";
     const currentMcpWorkerClosedWarning =
@@ -956,10 +1035,43 @@ describe("classifyCodexStderrLine", () => {
     const rmcpWorkerClosedWarning =
       '2026-06-01T18:44:20.841238Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer error=\\"invalid_request\\"", error_description=\\"No access token was provided in this request\\"" })';
 
-    assert.equal(classifyCodexStderrLine(modelRefreshWarning), null);
     assert.equal(classifyCodexStderrLine(mcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(currentMcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(rmcpWorkerClosedWarning), null);
+  });
+
+  it("hides model refresh network errors only with a readable, populated model cache", async () => {
+    const prefix =
+      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: ";
+    const cached = Effect.succeed('{"models":[{"slug":"gpt-6.3-astra"}]}');
+    for (const reason of [
+      "timeout while fetching models",
+      "request timed out",
+      "Connection failed: error sending request",
+      "stream disconnected before completion: connection reset by peer",
+    ]) {
+      const classified = classifyCodexStderrLine(prefix + reason);
+      assert.ok(classified);
+      assert.equal(
+        await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cached)),
+        true,
+      );
+      for (const cache of [
+        Effect.fail("missing"),
+        Effect.succeed("{"),
+        Effect.succeed('{"models":[]}'),
+        Effect.succeed('{"models":[{"slug":""}]}'),
+      ]) {
+        assert.equal(
+          await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cache)),
+          false,
+        );
+      }
+    }
+    assert.equal(
+      await Effect.runPromise(canIgnoreModelRefreshFailure(prefix + "401 Unauthorized", cached)),
+      false,
+    );
   });
 
   it("keeps actionable Codex stderr lines visible", () => {
@@ -1025,6 +1137,61 @@ describe("classifyCodexStderrLine", () => {
 });
 
 describe("openCodexThread", () => {
+  it("allows slow project instructions and pins manual approvals on a resume", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const opened = yield* openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(
+              method: M,
+              params: CodexRpc.ClientRequestParamsByMethod[M],
+            ) => {
+              assert.equal(method, "thread/resume");
+              assert.equal(params.approvalsReviewer, "user");
+              return Effect.sleep("5 minutes").pipe(
+                Effect.as(
+                  makeThreadOpenResponse("resumed") as CodexRpc.ClientRequestResponsesByMethod[M],
+                ),
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "auto-accept-edits",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "resumed",
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 minutes");
+        assert.equal((yield* Fiber.join(opened)).thread.id, "resumed");
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  it("does not discard a carried session when its resume times out", async () => {
+    const calls: string[] = [];
+    const error = codexRequestTimeoutError("resume a Codex thread");
+    const result = await Effect.runPromise(
+      openCodexThread({
+        client: {
+          request: (method) => {
+            calls.push(method);
+            return Effect.fail(error);
+          },
+        },
+        threadId: ThreadId.make("thread-1"),
+        runtimeMode: "approval-required",
+        cwd: "/tmp/project",
+        requestedModel: undefined,
+        serviceTier: undefined,
+        resumeThreadId: "carried",
+        resumePath: "/tmp/session",
+      }).pipe(Effect.result),
+    );
+    assert.equal(result._tag, "Failure");
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
   it("falls back to thread/start when resume fails recoverably", async () => {
     const calls: Array<{
       method: "thread/start" | "thread/resume" | "thread/fork";
@@ -1151,6 +1318,33 @@ describe("openCodexThread", () => {
       ),
       (error: unknown) =>
         isCodexAppServerRequestError(error) && error.errorMessage === "thread not found",
+    );
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
+  it("rejects a different conversation when native resume is required", async () => {
+    const calls: string[] = [];
+    await assert.rejects(
+      Effect.runPromise(
+        openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(method: M) => {
+              calls.push(method);
+              return Effect.succeed(
+                makeThreadOpenResponse("different") as CodexRpc.ClientRequestResponsesByMethod[M],
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "full-access",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "original",
+          resumeRequired: true,
+        }),
+      ),
+      /different conversation/,
     );
     assert.deepStrictEqual(calls, ["thread/resume"]);
   });
@@ -1892,6 +2086,25 @@ describe("Codex room tools", () => {
       const token = typeof tokenValue === "string" ? tokenValue : "";
       return { runtime, args: (spawned?.args ?? []).map(String), token };
     });
+
+  it("looks up audio on later catalog pages and follows the last turn's model for steers", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { runtime } = yield* spawnRuntime({
+          threadId: ThreadId.make("audio-thread"),
+          serverPort: 0,
+          runtimeMode: "approval-required",
+        });
+        yield* runtime.start();
+        assert.equal(yield* runtime.supportsAudio(), false);
+        assert.equal(yield* runtime.supportsAudio("gpt-6.3-astra"), true);
+        assert.equal(yield* runtime.supportsAudio("custom-model"), false);
+        yield* runtime.sendTurn({ input: "Listen", model: "gpt-6.3-astra" });
+        assert.equal(yield* runtime.supportsAudio(), true);
+        yield* runtime.close;
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+    );
+  });
 
   it("a conversation it couldn't reopen starts fresh and says so, so the thread is given its history", async () => {
     await Effect.runPromise(

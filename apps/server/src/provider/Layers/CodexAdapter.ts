@@ -7,6 +7,7 @@
  *
  * @module CodexAdapterLive
  */
+import { computerStandbyKey } from "../../computerUse/platform.ts";
 import {
   type ChatAttachment,
   type CanonicalItemType,
@@ -61,7 +62,7 @@ import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
+import { getModelSelectionStringOptionValue, normalizeModelSlug } from "@threadlines/shared/model";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
 import { isRootAgentPath } from "@threadlines/shared/subagentPath";
 import { isMcpAppResourceUri, mcpToolUiFromMeta } from "@threadlines/shared/mcpApps";
@@ -78,7 +79,10 @@ import {
 import { type CodexAdapterShape } from "../Services/CodexAdapter.ts";
 import { addProviderAuthHint, isProviderAuthErrorMessage } from "../providerAuthHints.ts";
 import { isAgentOutputEvent } from "../turnLatency.ts";
-import { CODEX_SUGGESTION_PROMPT, codexSuggestionFromSample } from "./CodexPromptSuggestions.ts";
+import {
+  CODEX_SUGGESTION_PROMPT,
+  inspectCodexSuggestionFromSample,
+} from "./CodexPromptSuggestions.ts";
 import { httpStatusFailureCategory, withFailureCategory } from "../providerFailureCategory.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
@@ -91,6 +95,7 @@ import {
   type CodexSessionRuntimeError,
   type CodexSessionRuntimeOptions,
   type CodexSessionRuntimeShape,
+  type CodexStoredThread,
 } from "./CodexSessionRuntime.ts";
 import {
   borrowCodexSignIn,
@@ -144,7 +149,6 @@ const CODEX_EXTERNAL_THREAD_SOURCE_KINDS = [
   "unknown",
 ] as const;
 
-type CodexStoredThread = EffectCodexSchema.V2ThreadReadResponse["thread"];
 type CodexStoredThreadItem = CodexStoredThread["turns"][number]["items"][number];
 type CodexPaginatedThreadItem = EffectCodexSchema.V2ThreadItemsListResponse["data"][number]["item"];
 type CodexListedThread = EffectCodexSchema.V2ThreadListResponse["data"][number];
@@ -196,6 +200,7 @@ function codexUserInputText(
         case "text":
           return part.text;
         case "image":
+          if ("imageRef" in part) return "[image]";
           return `[Image attachment: ${"url" in part ? part.url : part.fileId}]`;
         case "localImage":
           return `[Image attachment: ${part.path}]`;
@@ -329,6 +334,10 @@ function mapCodexStoredItem(
               return "[image]";
             case "localImage":
               return `[local image: ${content.path}]`;
+            case "audio":
+              return "[audio]";
+            case "localAudio":
+              return `[local audio: ${content.path}]`;
             case "skill":
               return `[$${content.name} skill]`;
             case "mention":
@@ -563,9 +572,7 @@ function mapCodexPaginatedTranscriptEntries(
   items: ReadonlyArray<CodexPaginatedThreadItem>,
 ): ReadonlyArray<ProviderSubagentTranscriptEntry> {
   return items.flatMap((item) => {
-    // The generated item unions for thread/read and thread/items/list are the
-    // same protocol shape but carry response-scoped TypeScript aliases.
-    const mapped = mapCodexStoredItem(item as CodexStoredThreadItem);
+    const mapped = mapCodexStoredItem(item);
     return mapped === undefined ? [] : [{ ...mapped, id: item.id }];
   });
 }
@@ -604,6 +611,10 @@ export function codexFailureCategory(info: unknown): ProviderFailureCategory | u
       case "sessionBudgetExceeded":
         return "execution_limit";
       case "usageLimitExceeded":
+      case "apiKeySpendLimitExceeded":
+      case "projectSpendLimitExceeded":
+      case "organizationSpendLimitExceeded":
+      case "gatewaySpendLimitExceeded":
       case "rateLimitExceeded":
         return "rate_limit";
       case "serverOverloaded":
@@ -723,8 +734,12 @@ export interface CodexAdapterLiveOptions {
 
 /** A session's suggestions: the turns to suggest after, and the one being made. */
 interface CodexSuggestionState {
+  readonly allowed: boolean;
   /** Turns a person started, with the model each runs on, until they end. */
-  readonly awaiting: Map<TurnId, { readonly model: string | undefined }>;
+  readonly awaiting: Map<
+    TurnId,
+    { readonly model: string | undefined; readonly ready: Effect.Effect<boolean> }
+  >;
   /**
    * The last few turns that ended before `sendTurn` had their id to mark
    * them (a turn quicker than its own start reply), so it still can.
@@ -746,6 +761,15 @@ interface CodexThreadUsageState {
 }
 
 const CODEX_THREAD_USAGE_READ_TIMEOUT = Duration.seconds(5);
+
+// Codex chooses a decoder by extension. WebM and Ogg can also carry video.
+function isCodexAudioFile(attachment: ChatAttachment): boolean {
+  if (attachment.type !== "file" || attachment.kind !== "other") return false;
+  const mime = attachment.mimeType.toLowerCase();
+  return mime.startsWith("audio/")
+    ? /\.(wav|mp3|m4a|webm|ogg)$/iu.test(attachment.name)
+    : mime === "application/octet-stream" && /\.(wav|mp3|m4a)$/iu.test(attachment.name);
+}
 
 interface CodexAdapterSessionContext {
   readonly threadId: ThreadId;
@@ -996,7 +1020,7 @@ function toCanonicalItemType(raw: string | undefined | null): CanonicalItemType 
   if (type.includes("file change") || type.includes("patch") || type.includes("edit"))
     return "file_change";
   if (type.includes("mcp")) return "mcp_tool_call";
-  if (type.includes("dynamic tool")) return "dynamic_tool_call";
+  if (type === "sleep" || type.includes("dynamic tool")) return "dynamic_tool_call";
   if (type.includes("sub agent activity")) return "collab_agent_tool_call";
   if (type.includes("collab")) return "collab_agent_tool_call";
   if (type.includes("web search")) return "web_search";
@@ -1102,6 +1126,8 @@ function completedItemStatus(item: CodexLifecycleItem): "completed" | "failed" |
 }
 
 function itemDetail(item: CodexLifecycleItem): string | undefined {
+  if (item.type === "sleep") return `sleep ${item.durationMs} ms`;
+  if (item.type === "webSearch") return trimText(item.query);
   const candidates = [
     "command" in item ? item.command : undefined,
     "title" in item ? item.title : undefined,
@@ -1843,6 +1869,9 @@ function plainWarningText(event: ProviderEvent): string | undefined {
   }
   return undefined;
 }
+
+const resumeModelWarning =
+  /^This session was recorded with model `([^`]+)` but is resuming with `([^`]+)`\. Consider switching back to `\1` as it may affect Codex performance\.$/;
 
 export function mapToRuntimeEvents(
   event: ProviderEvent,
@@ -3435,7 +3464,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           agentPages: input.agentPages,
           commandRequests: input.commandRequests,
           deviceTools: input.deviceTools,
-          computerTools: input.computerTools,
+          computerTools: computerStandbyKey(input.computerTools),
           hasRealtimeAudio: options?.publishRealtimeAudio !== undefined,
         }),
       ),
@@ -3580,6 +3609,24 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           });
         }
 
+        const sideKind = roomSideKindOf(input.lockdown);
+        const resumeCursor = isCodexResumeCursorSchema(input.resumeCursor)
+          ? input.resumeCursor
+          : undefined;
+        // Without a native ID the runtime would start fresh. Reject this
+        // before stopping a live session when the caller requires a resume.
+        if (
+          sideKind === undefined &&
+          input.resumePolicy === "required" &&
+          (resumeCursor === undefined || resumeCursor.threadId.trim().length === 0)
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "startSession",
+            issue: "Cannot resume this Codex conversation without a valid thread ID.",
+          });
+        }
+
         const existing = sessions.get(input.threadId);
         if (existing && !existing.stopped) {
           yield* Effect.suspend(() => stopSessionInternal(existing));
@@ -3592,7 +3639,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // A room's side answer runs in a home of its own, continuing a copy of
         // the answering agent's conversation; see codexSideAnswerHome.ts. An
         // independent review never continues one: it starts fresh.
-        const sideKind = roomSideKindOf(input.lockdown);
         const sideForkFrom = sideKind === "ask" ? input.forkFrom : undefined;
         const sideAnswer =
           sideKind !== undefined
@@ -3662,9 +3708,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
             : {
                 ...(codexConfig.homePath ? { homePath: codexConfig.homePath } : {}),
-                ...(isCodexResumeCursorSchema(input.resumeCursor)
-                  ? { resumeCursor: input.resumeCursor }
-                  : {}),
+                ...(resumeCursor !== undefined ? { resumeCursor } : {}),
                 ...(input.forkFrom !== undefined ? { forkFrom: input.forkFrom } : {}),
               }),
           ...(input.resumePolicy === "required" ? { resumeRequired: true } : {}),
@@ -3808,6 +3852,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         const turnProgress: CodexTurnProgress = { workedTurnIds: new Set() };
         const suggestions: CodexSuggestionState = {
+          allowed: input.promptSuggestions !== false && !input.lockdown,
           awaiting: new Map(),
           endedUnmarked: new Map(),
           making: undefined,
@@ -3821,6 +3866,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         };
         let resendingTurn = false;
         const shownWarnings = new Set<string>();
+        const requestedModel = normalizeModelSlug(runtimeInput.model);
+        // Codex sends the HTTPS warning without a turn id. Keep it with the
+        // running turn until we know whether the switch worked.
+        let runningTurn:
+          | {
+              id: TurnId;
+              providerThreadId: string | undefined;
+              fallback?: ProviderEvent;
+            }
+          | undefined;
 
         // The session context owns and explicitly interrupts this fiber. It
         // must not inherit the short-lived caller that happens to start the
@@ -3874,7 +3929,26 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             const warningText = plainWarningText(event);
+            if (
+              event.method === "warning" &&
+              runningTurn !== undefined &&
+              (event.turnId === undefined || event.turnId === runningTurn.id) &&
+              warningText?.startsWith("Falling back from WebSockets to HTTPS transport.")
+            ) {
+              const source =
+                firstStringField(event.payload, ["threadId"]) ?? event.providerThreadId;
+              if (source === undefined || source === runningTurn.providerThreadId) {
+                runningTurn.fallback ??= { ...event, turnId: runningTurn.id };
+                return;
+              }
+            }
             if (warningText !== undefined) {
+              if (
+                event.method === "warning" &&
+                resumeModelWarning.exec(warningText)?.[2] === requestedModel
+              ) {
+                return;
+              }
               if (shownWarnings.has(warningText)) {
                 return;
               }
@@ -3932,6 +4006,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 itemId: event.itemId,
               });
               return;
+            }
+            for (const current of runtimeEvents) {
+              const startsTurn =
+                current.type === "turn.started" && current.turnId !== runningTurn?.id;
+              const endsTurn =
+                ((current.type === "turn.completed" || current.type === "turn.aborted") &&
+                  (current.turnId === undefined || current.turnId === runningTurn?.id)) ||
+                (current.type === "runtime.error" &&
+                  current.turnId !== undefined &&
+                  current.turnId === runningTurn?.id);
+              if (!startsTurn && !endsTurn && current.type !== "session.exited") continue;
+              const succeeded =
+                current.type === "turn.completed" &&
+                current.payload.state === "completed" &&
+                current.turnId === runningTurn?.id;
+              if (runningTurn?.fallback && !succeeded) {
+                yield* Queue.offerAll(
+                  runtimeEventQueue,
+                  mapToRuntimeEvents(runningTurn.fallback, event.threadId),
+                );
+              }
+              runningTurn =
+                startsTurn && current.turnId
+                  ? { id: current.turnId, providerThreadId: event.providerThreadId }
+                  : undefined;
             }
             yield* Queue.offerAll(runtimeEventQueue, runtimeEvents);
             if (sideAnswer === undefined && runtime.readThreadUsage !== undefined) {
@@ -4060,7 +4159,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // Render the cross-driver handoff seed once at start; consumed on the
             // first turn. Only honored when there is no native resume cursor.
             pendingContextSeedText:
-              input.contextSeed !== undefined && !isCodexResumeCursorSchema(input.resumeCursor)
+              input.contextSeed !== undefined && resumeCursor === undefined
                 ? renderThreadContextSeed(input.contextSeed)
                 : undefined,
             stopped: false,
@@ -4098,6 +4197,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const resolveAttachment = Effect.fn("resolveAttachment")(function* (
     method: "turn/start" | "turn/steer",
     attachment: ChatAttachment,
+    supportsAudio: boolean,
   ) {
     const attachmentPath = resolveAttachmentPath({
       attachmentsDir: serverConfig.attachmentsDir,
@@ -4111,8 +4211,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       });
     }
     if (attachment.type === "file") {
-      // Codex app-server input has no document type; the agent reads the
-      // staged file from disk instead (see buildFileAttachmentNote).
       const stagedFileExists = yield* fileSystem
         .exists(attachmentPath)
         .pipe(Effect.catch(() => Effect.succeed(false)));
@@ -4122,6 +4220,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           method,
           detail: `Attachment file '${attachment.name}' is missing.`,
         });
+      }
+      if (supportsAudio && isCodexAudioFile(attachment)) {
+        return { type: "localAudio" as const, path: attachmentPath };
       }
       return {
         type: "text" as const,
@@ -4143,6 +4244,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       type: "image" as const,
       url: `data:${attachment.mimeType};base64,${Buffer.from(bytes).toString("base64")}`,
     };
+  });
+
+  const resolveAttachments = Effect.fn("resolveAttachments")(function* (
+    session: CodexAdapterSessionContext,
+    method: "turn/start" | "turn/steer",
+    attachments: ReadonlyArray<ChatAttachment>,
+    model?: string,
+  ) {
+    const supportsAudio =
+      attachments.some(isCodexAudioFile) && (yield* session.runtime.supportsAudio(model));
+    return yield* Effect.forEach(
+      attachments,
+      (attachment) => resolveAttachment(method, attachment, supportsAudio),
+      { concurrency: method === "turn/start" ? 4 : 1 },
+    );
   });
 
   // Reload MCP servers in-session when Settings changed them after this
@@ -4170,13 +4286,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     });
 
   const sendTurn: CodexAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
-    const codexAttachments = yield* Effect.forEach(
-      input.attachments ?? [],
-      (attachment) => resolveAttachment("turn/start", attachment),
-      { concurrency: 4 },
-    );
-
     const session = yield* requireSession(input.threadId);
+    const model =
+      input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection.model : undefined;
+    const codexAttachments = yield* resolveAttachments(
+      session,
+      "turn/start",
+      input.attachments ?? [],
+      model,
+    );
     yield* reloadMcpServersIfStale(session);
     // The last turn's suggestion is moot once another message goes.
     yield* dropSuggestion(session.suggestions);
@@ -4198,9 +4316,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       .sendTurn({
         ...(input.messageId !== undefined ? { clientUserMessageId: input.messageId } : {}),
         ...(seededInput !== undefined ? { input: seededInput } : {}),
-        ...(input.modelSelection?.instanceId === boundInstanceId
-          ? { model: input.modelSelection.model }
-          : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(reasoningEffort
           ? {
               effort: reasoningEffort as EffectCodexSchema.V2TurnStartParams__ReasoningEffort,
@@ -4231,16 +4347,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       session.pendingContextSeedText = undefined;
     }
     const promptSuggestions = options?.promptSuggestions;
-    if (input.suggestNextMessage === true && promptSuggestions && !session.lockdown) {
-      const model =
-        input.modelSelection?.instanceId === boundInstanceId
-          ? input.modelSelection.model
-          : undefined;
+    if (
+      input.suggestNextMessage === true &&
+      input.interactionMode !== "plan" &&
+      promptSuggestions &&
+      session.suggestions.allowed
+    ) {
       // A turn quicker than its own start reply has ended already.
       const ended = session.suggestions.endedUnmarked.get(turn.turnId);
       session.suggestions.endedUnmarked.delete(turn.turnId);
       if (ended === undefined) {
-        session.suggestions.awaiting.set(turn.turnId, { model });
+        session.suggestions.awaiting.set(turn.turnId, {
+          model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
+        });
       } else if (ended.completed) {
         yield* startSuggestion({
           promptSuggestions,
@@ -4250,6 +4370,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           suggestions: session.suggestions,
           turnId: turn.turnId,
           model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
           completedEventId: ended.eventId,
         });
       }
@@ -4260,13 +4381,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const steerTurn: NonNullable<CodexAdapterShape["steerTurn"]> = Effect.fn("steerTurn")(function* (
     input: ProviderSteerTurnInput,
   ) {
-    const codexAttachments = yield* Effect.forEach(
-      input.attachments ?? [],
-      (attachment) => resolveAttachment("turn/steer", attachment),
-      { concurrency: 1 },
-    );
-
     const session = yield* requireSession(input.threadId);
+    const codexAttachments = yield* resolveAttachments(
+      session,
+      "turn/steer",
+      input.attachments ?? [],
+    );
     // A resend wouldn't carry what is steered in.
     session.turnProgress.workedTurnIds.add(input.expectedTurnId);
     return yield* session.runtime
@@ -4608,6 +4728,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const page = yield* context.runtime
             .readStoredThreadItems({
               threadId: candidate.id,
+              deferImages: true,
               sortDirection: "desc",
               limit: limit - descendingEntries.length,
               ...(cursor !== undefined ? { cursor } : {}),
@@ -4913,11 +5034,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly runtime: CodexSessionRuntimeShape;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) =>
     Effect.gen(function* () {
       const { promptSuggestions } = input;
-      if (!(yield* promptSuggestions.shouldSuggest)) return;
+      if (!(yield* promptSuggestions.shouldSuggest) || !(yield* input.ready)) return;
       const effort = yield* promptSuggestions.effortFor(input.model);
       const sample = yield* input.runtime.sampleThread({
         expectedTurnId: input.turnId,
@@ -4925,10 +5047,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ...(effort !== undefined ? { effort } : {}),
         disableMcp: true,
       });
-      const suggestion = codexSuggestionFromSample(sample.text);
+      const inspected = inspectCodexSuggestionFromSample(sample.text);
+      const suggestion = inspected.accepted ? inspected.suggestion : undefined;
       // Samples write no transcript, so their usage is only here.
       yield* Effect.annotateCurrentSpan({
-        "codex.suggestion.kept": suggestion !== undefined,
+        "codex.suggestion.kept": inspected.accepted,
+        ...(!inspected.accepted ? { "codex.suggestion.filter_reason": inspected.reason } : {}),
         "codex.suggestion.input_tokens": sample.inputTokens ?? -1,
         "codex.suggestion.cached_input_tokens": sample.cachedInputTokens ?? -1,
         "codex.suggestion.output_tokens": sample.outputTokens ?? -1,
@@ -4960,6 +5084,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly suggestions: CodexSuggestionState;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) {
     yield* dropSuggestion(input.suggestions);
@@ -4979,7 +5104,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly runtimeEvents: ReadonlyArray<ProviderRuntimeEvent>;
   }) {
     const promptSuggestions = options?.promptSuggestions;
-    if (!promptSuggestions) return;
+    if (!promptSuggestions || !input.suggestions.allowed) return;
     const { suggestions } = input;
     for (const event of input.runtimeEvents) {
       if (event.type === "turn.started") {
@@ -5007,6 +5132,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         suggestions,
         turnId: event.turnId,
         model: awaited.model,
+        ready: awaited.ready,
         completedEventId: event.eventId,
       });
     }

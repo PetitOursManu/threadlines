@@ -29,6 +29,16 @@ export type PullRequestChecksState = typeof PullRequestChecksState.Type;
 export const PullRequestMergeability = Schema.Literals(["mergeable", "conflicting", "unknown"]);
 export type PullRequestMergeability = typeof PullRequestMergeability.Type;
 
+/** Queue policy and actionable queue outcomes for the pull request's base branch. */
+export const PullRequestMergeQueueStatus = Schema.Literals([
+  "disabled",
+  "enabled",
+  "queued",
+  "failed",
+  "missing-checks",
+]);
+export type PullRequestMergeQueueStatus = typeof PullRequestMergeQueueStatus.Type;
+
 /**
  * Whether the host's own rules would take a merge right now. `blocked` is a
  * protection rule in the way: required checks still running or failed, a
@@ -187,6 +197,7 @@ export const PullRequestListEntry = Schema.Struct({
   mergeGate: Schema.optionalKey(PullRequestMergeGate),
   /** True when the branch is behind and must be updated before merging. */
   needsBranchUpdate: Schema.optionalKey(Schema.Boolean),
+  mergeQueueStatus: Schema.optionalKey(PullRequestMergeQueueStatus),
   /** Auto-merge is enabled or the PR is in the merge queue; absent where the host does not say. */
   autoMergeEnabled: Schema.optionalKey(Schema.Boolean),
   labels: Schema.Array(PullRequestLabel),
@@ -250,6 +261,21 @@ export const PullRequestListResult = Schema.Struct({
 });
 export type PullRequestListResult = typeof PullRequestListResult.Type;
 
+/** Projects can finish out of order. The last frame supplies the remaining rows. */
+export const PullRequestListProgress = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("project"),
+    index: NonNegativeInt,
+    viewer: Schema.NullOr(Schema.String),
+    entries: Schema.Array(PullRequestListEntry),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("complete"),
+    result: PullRequestListResult,
+  }),
+]);
+export type PullRequestListProgress = typeof PullRequestListProgress.Type;
+
 /**
  * What the server last heard from the host about one pull request, kept per
  * pull request and sent to every client as it changes, whoever asked: the
@@ -286,6 +312,7 @@ export const PullRequestObservation = Schema.Struct({
   mergeGate: Schema.optionalKey(PullRequestMergeGate),
   /** Whether the branch must be updated before merging, from the newest read that knew. */
   needsBranchUpdate: Schema.optionalKey(Schema.Boolean),
+  mergeQueueStatus: Schema.optionalKey(PullRequestMergeQueueStatus),
   /**
    * The checks on the head commit, from the newest full read of this pull
    * request (listings do not say which commit their checks ran on).
@@ -300,6 +327,9 @@ export const PullRequestObservation = Schema.Struct({
   ),
 });
 export type PullRequestObservation = typeof PullRequestObservation.Type;
+
+/** How long the server shares a lookup that can still change. */
+export const PULL_REQUEST_LOOKUP_SHARED_TTL_MS = 30_000;
 
 /** How many pull requests one lookup may ask about. */
 export const PULL_REQUEST_LOOKUP_LIMIT = 50;
@@ -358,6 +388,8 @@ export const PullRequestLookupAnswer = Schema.Struct({
   pullRequest: Schema.NullOr(PullRequestLookupEntry),
   /** When the host gave this answer, which a cached one keeps. */
   answeredAt: IsoDateTime,
+  /** Age at dispatch, independent of clock differences between computers. */
+  cacheAgeMs: Schema.optionalKey(NonNegativeInt),
   /**
    * When the read behind this answer began, on the server's clock; see
    * `PullRequestListEntry.observedAt`. Absent from older servers.

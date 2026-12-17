@@ -143,7 +143,8 @@ const shellOf = (thread: OrchestrationThread): OrchestrationThreadShell =>
     linkedPullRequests: thread.linkedPullRequests ?? [],
     effectiveCwd: thread.effectiveCwd ?? null,
     hasPendingApprovals:
-      collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0,
+      collectOpenPendingRequests(thread.activities, APPROVAL_ACTIVITY_KINDS).length > 0 ||
+      (thread.peerMessages?.pending.length ?? 0) > 0,
     hasPendingUserInput:
       collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS).length > 0,
     hasActionableProposedPlan: hasActionableProposedPlan({
@@ -286,7 +287,7 @@ const makeWorld = (
     /** Agents' scheduled-task changes waiting for the user. */
     readonly scheduleRequests?: ReadonlyArray<ScheduledTaskRequest>;
     /** The assistants' event record, for `inbox`. */
-    readonly record?: Pick<AssistantEventsShape, "position" | "since">;
+    readonly record?: Pick<AssistantEventsShape, "position" | "since" | "latest">;
     /** The pull request records, for `thread_changes`. */
     readonly pullRequests?: Pick<PullRequestServiceShape, "list" | "lookup">;
     /** Linked computers calls may name (`computer`). */
@@ -601,6 +602,13 @@ describe("connect tools: access", () => {
         ).toBe("not_yours");
 
         const world = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
+        const read = yield* world.handlers.thread_read(CALLER, { threadId: USER_THREAD });
+        expect(
+          read.waiting?.find((item) => item.requestId === "q-1")?.questions?.[1],
+        ).toMatchObject({
+          multiSelect: true,
+          options: [{ label: "Fries" }, { label: "Soda" }],
+        });
         const answer = (
           waitingId: string,
           answers: ReadonlyArray<string | ReadonlyArray<string>>,
@@ -615,7 +623,16 @@ describe("connect tools: access", () => {
           "isn't one of the options",
         );
         expect((yield* answer("q-1", [["Red", "Blue"], "Fries"])).detail).toContain("Pick one");
+        expect((yield* answer("q-1", ["Red", ["Fries", "No extras"]])).outcome).toBe("invalid");
         expect(world.dispatched).toHaveLength(0);
+        const custom = yield* makeWorld({ grant: { access: "work" }, threads: [thread] });
+        expect(
+          (yield* custom.handlers.thread_answer(CALLER, {
+            threadId: USER_THREAD,
+            waitingId: "q-1",
+            answers: ["Red", "No extras"],
+          })).outcome,
+        ).toBe("answered");
 
         // Free text where one option is picked, labels where several may be.
         expect((yield* answer("q-1", ["Green, actually", ["Fries", "Soda"]])).outcome).toBe(
@@ -3210,11 +3227,11 @@ const approval = (requestId: string, payload: Record<string, unknown> = {}) => (
   createdAt: AT,
 });
 
-/** The assistants' record over a list, as AssistantEvents.since reads it. */
+/** The assistants' record over a list, as AssistantEvents.since and .latest read it. */
 const makeRecord = (
   events: Array<AssistantEvent>,
   options: { readonly prunedThroughSeq?: () => number; readonly running?: boolean } = {},
-): Pick<AssistantEventsShape, "position" | "since"> => {
+): Pick<AssistantEventsShape, "position" | "since" | "latest"> => {
   const lastSeq = () => events.reduce((max, event) => Math.max(max, event.seq), 0);
   return {
     position: Effect.sync(() => ({
@@ -3234,6 +3251,21 @@ const makeRecord = (
         const more = matching.length > input.limit;
         const page = matching.slice(0, input.limit);
         return { events: page, more, upTo: more ? page.at(-1)!.seq : lastSeq() };
+      }),
+    latest: (input) =>
+      Effect.sync(() => {
+        const matching = events.filter(
+          (event) =>
+            (input.before === undefined || event.seq < input.before) &&
+            (input.names === undefined || input.names.includes(event.name)) &&
+            (input.projectIds === undefined || input.projectIds.includes(event.projectId)),
+        );
+        const truncated = matching.length > input.limit;
+        return {
+          events: truncated ? matching.slice(matching.length - input.limit) : matching,
+          upTo: lastSeq(),
+          truncated,
+        };
       }),
   };
 };
@@ -3329,46 +3361,169 @@ describe("inbox", () => {
       }),
   );
 
-  it.effect("leaves out a thread that moved out of the connection's projects since its event", () =>
-    Effect.gen(function* () {
-      // Recorded while the thread was in "app"; it lives in a private project now.
-      const moved = makeThread({ title: "Secret plans", projectId: PRIVATE });
-      const world = yield* makeWorld({
-        grant: { access: "see", projectIds: [APP] },
-        threads: [moved],
-        record: makeRecord([recordedEvent(1, { threadId: moved.id, projectId: APP })]),
-      });
-      const result = yield* world.handlers.inbox(CALLER, {});
-      expect(result.finished).toEqual([]);
-      expect(JSON.stringify(result)).not.toContain("Secret plans");
-    }),
+  it.effect(
+    "leaves out a thread that moved out of the connection's projects since its event, without crowding out visible events",
+    () =>
+      Effect.gen(function* () {
+        const atSeq = (seq: number) => new Date(Date.parse(AT) + seq * 60_000).toISOString();
+        // Recorded while the thread was in "app"; it lives in a private project now.
+        const moved = makeThread({
+          id: ThreadId.make("moved-thread"),
+          title: "Secret plans",
+          projectId: PRIVATE,
+        });
+        const visible = makeThread({ title: "Visible work", projectId: APP });
+        const events = [
+          recordedEvent(1, { threadId: visible.id, projectId: APP, occurredAt: atSeq(1) }),
+          ...Array.from({ length: 50 }, (_, index) =>
+            recordedEvent(index + 2, {
+              threadId: moved.id,
+              projectId: APP,
+              occurredAt: atSeq(index + 2),
+            }),
+          ),
+        ];
+        const world = yield* makeWorld({
+          grant: { access: "see", projectIds: [APP] },
+          threads: [visible, moved],
+          record: makeRecord(events),
+        });
+        const result = yield* world.handlers.inbox(CALLER, {});
+        expect(result.finished).toHaveLength(1);
+        expect(result.finished[0]).toMatchObject({
+          threadId: visible.id,
+          title: "Visible work",
+          at: atSeq(1),
+        });
+        expect(result.more).toBe(false);
+        expect(result.truncated).toBeUndefined();
+        expect(JSON.stringify(result)).not.toContain("Secret plans");
+
+        // When visible events straddle a block of moved events and exceed 50 total,
+        // backfill collects the exact newest 50 visible events in oldest-first order.
+        const mixedEvents = [
+          ...Array.from({ length: 40 }, (_, index) =>
+            recordedEvent(index + 1, {
+              threadId: visible.id,
+              projectId: APP,
+              occurredAt: atSeq(index + 1),
+            }),
+          ),
+          ...Array.from({ length: 30 }, (_, index) =>
+            recordedEvent(index + 41, {
+              threadId: moved.id,
+              projectId: APP,
+              occurredAt: atSeq(index + 41),
+            }),
+          ),
+          ...Array.from({ length: 20 }, (_, index) =>
+            recordedEvent(index + 71, {
+              threadId: visible.id,
+              projectId: APP,
+              occurredAt: atSeq(index + 71),
+            }),
+          ),
+        ];
+        const mixedWorld = yield* makeWorld({
+          grant: { access: "see", projectIds: [APP] },
+          threads: [visible, moved],
+          record: makeRecord(mixedEvents),
+        });
+        const mixed = yield* mixedWorld.handlers.inbox(CALLER, {});
+        expect(mixed.finished).toHaveLength(50);
+        expect(mixed.finished[0]?.at).toBe(atSeq(11));
+        expect(mixed.finished[29]?.at).toBe(atSeq(40));
+        expect(mixed.finished[30]?.at).toBe(atSeq(71));
+        expect(mixed.finished[49]?.at).toBe(atSeq(90));
+        expect(mixed.more).toBe(false);
+        expect(mixed.truncated).toBe(true);
+      }),
   );
 
-  it.effect("pages through many events, and starts over from a cursor it no longer keeps", () =>
-    Effect.gen(function* () {
-      const events = Array.from({ length: 57 }, (_, index) => recordedEvent(index + 1));
-      let pruned = 0;
-      const world = yield* makeWorld({
-        threads: [makeThread({})],
-        record: makeRecord(events, { prunedThroughSeq: () => pruned }),
-      });
-      const first = yield* world.handlers.inbox(CALLER, {});
-      expect(first.finished).toHaveLength(50);
-      expect(first.more).toBe(true);
-      const rest = yield* world.handlers.inbox(CALLER, { since: first.cursor! });
-      expect(rest.finished).toHaveLength(7);
-      expect(rest.more).toBe(false);
-      expect(rest.truncated).toBeUndefined();
+  it.effect(
+    "returns the newest events without a cursor, pages forward from a cursor, and resets when pruned or unknown",
+    () =>
+      Effect.gen(function* () {
+        const atSeq = (seq: number) => new Date(Date.parse(AT) + seq * 60_000).toISOString();
+        const events = Array.from({ length: 57 }, (_, index) =>
+          recordedEvent(index + 1, { occurredAt: atSeq(index + 1) }),
+        );
+        let pruned = 0;
+        const world = yield* makeWorld({
+          threads: [makeThread({})],
+          record: makeRecord(events, { prunedThroughSeq: () => pruned }),
+        });
 
-      // Older than what is kept, or not a cursor this computer gave out: from the start.
-      pruned = 52;
-      const old = yield* world.handlers.inbox(CALLER, { since: first.cursor! });
-      expect(old).toMatchObject({ truncated: true });
-      expect(old.finished).toHaveLength(50);
-      expect(yield* world.handlers.inbox(CALLER, { since: "junk" })).toMatchObject({
-        truncated: true,
-      });
-    }),
+        // Without a cursor: newest 50 (8..57), oldest first, cursor at 57, truncated because 1..7 exist.
+        const first = yield* world.handlers.inbox(CALLER, {});
+        expect(first.finished).toHaveLength(50);
+        expect(first.finished[0]?.at).toBe(atSeq(8));
+        expect(first.finished.at(-1)?.at).toBe(atSeq(57));
+        expect(first.more).toBe(false);
+        expect(first.truncated).toBe(true);
+
+        // From a valid cursor: pages forward oldest-first while more is true.
+        for (let seq = 58; seq <= 114; seq += 1) {
+          events.push(recordedEvent(seq, { occurredAt: atSeq(seq) }));
+        }
+        const page1 = yield* world.handlers.inbox(CALLER, { since: first.cursor! });
+        expect(page1.finished).toHaveLength(50);
+        expect(page1.finished[0]?.at).toBe(atSeq(58));
+        expect(page1.finished.at(-1)?.at).toBe(atSeq(107));
+        expect(page1.more).toBe(true);
+        expect(page1.truncated).toBeUndefined();
+
+        const page2 = yield* world.handlers.inbox(CALLER, { since: page1.cursor! });
+        expect(page2.finished).toHaveLength(7);
+        expect(page2.finished[0]?.at).toBe(atSeq(108));
+        expect(page2.finished.at(-1)?.at).toBe(atSeq(114));
+        expect(page2.more).toBe(false);
+        expect(page2.truncated).toBeUndefined();
+
+        // Older than what is kept, or not a cursor this computer gave out: newest 50 and truncated.
+        pruned = 60;
+        const old = yield* world.handlers.inbox(CALLER, { since: first.cursor! });
+        expect(old).toMatchObject({ truncated: true, more: false });
+        expect(old.finished).toHaveLength(50);
+        expect(old.finished[0]?.at).toBe(atSeq(65));
+        expect(old.finished.at(-1)?.at).toBe(atSeq(114));
+
+        const junk = yield* world.handlers.inbox(CALLER, { since: "junk" });
+        expect(junk).toMatchObject({ truncated: true, more: false });
+        expect(junk.finished).toHaveLength(50);
+        expect(junk.finished[0]?.at).toBe(atSeq(65));
+        expect(junk.finished.at(-1)?.at).toBe(atSeq(114));
+
+        // Malformed empty-sequence cursor (`ae1:record-1:`) must also reset to newest 50, not seq 0.
+        pruned = 0;
+        const emptySeq = yield* world.handlers.inbox(CALLER, { since: "YWUxOnJlY29yZC0xOg" });
+        expect(emptySeq).toMatchObject({ truncated: true, more: false });
+        expect(emptySeq.finished).toHaveLength(50);
+        expect(emptySeq.finished[0]?.at).toBe(atSeq(65));
+        expect(emptySeq.finished.at(-1)?.at).toBe(atSeq(114));
+      }),
+  );
+
+  it.effect(
+    "does not mark inbox truncated when hidden projects push total events over the page limit",
+    () =>
+      Effect.gen(function* () {
+        const events = [
+          ...Array.from({ length: 60 }, (_, index) =>
+            recordedEvent(index + 1, { projectId: PRIVATE }),
+          ),
+          recordedEvent(61, { projectId: APP }),
+        ];
+        const world = yield* makeWorld({
+          grant: { access: "see", projectIds: [APP] },
+          threads: [makeThread({})],
+          record: makeRecord(events),
+        });
+        const result = yield* world.handlers.inbox(CALLER, {});
+        expect(result.finished).toHaveLength(1);
+        expect(result.more).toBe(false);
+        expect(result.truncated).toBeUndefined();
+      }),
   );
 
   it.effect(
@@ -3901,6 +4056,61 @@ describe("what a thread waits on", () => {
         waitingOn: "plan",
         waiting: [{ kind: "plan", requestId: "plan-1", title: "Move the cache" }],
       });
+    }),
+  );
+
+  it.effect("lists a pending peer message as an approval on the sending thread", () =>
+    Effect.gen(function* () {
+      const asking = makeThread({
+        peerMessages: {
+          pending: [
+            {
+              requestId: "peer-1",
+              senderThreadId: USER_THREAD,
+              targetThreadId: ThreadId.make("recipient"),
+              targetTitle: "Recipient",
+              message: "Private context for the recipient",
+              mode: "quiet",
+              turnId: TurnId.make("turn-1"),
+              participantId: null,
+              sessionKey: "session",
+              runtimeAgentId: "agent",
+              canRemember: true,
+              ceiling: { runtimeMode: "auto", interactionMode: "default" },
+              createdAt: AT,
+            },
+          ],
+          inbox: [],
+          receipts: [],
+        },
+      });
+      const world = yield* makeWorld({ threads: [asking] });
+      const read = yield* world.handlers.thread_read(CALLER, { threadId: USER_THREAD });
+      expect(read.waiting).toEqual([
+        {
+          kind: "approval",
+          asks: "peer-message",
+          requestId: "peer-1",
+          askedAt: AT,
+          summary: "Wants to send a message to another thread",
+        },
+      ]);
+      const inbox = yield* world.handlers.inbox(CALLER, {});
+      expect(inbox.needsYou).toEqual([
+        {
+          kind: "approval",
+          requestId: "peer-1",
+          askedAt: AT,
+          threadId: USER_THREAD,
+          title: "Thread",
+          projectId: APP,
+          project: "app",
+          summary: "Wants to send a message to another thread",
+          link: `https://app.threadlines.dev/env-mac/${USER_THREAD}`,
+        },
+      ]);
+      yield* world.update(makeThread({}));
+      expect((yield* world.handlers.inbox(CALLER, {})).needsYou).toEqual([]);
     }),
   );
 

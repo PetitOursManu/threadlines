@@ -16,6 +16,8 @@ export const RoomReviewTag = memo(function RoomReviewTag(props: {
   /** The review's request message. */
   request: Pick<ChatMessage, "text" | "reviewInput">;
   timestampFormat: TimestampFormat;
+  compact?: boolean;
+  label?: string;
 }) {
   const input = props.request.reviewInput;
   return (
@@ -29,7 +31,15 @@ export const RoomReviewTag = memo(function RoomReviewTag(props: {
           />
         }
       >
-        {ROOM_REVIEW_TAG}
+        {props.label ??
+          (props.compact ? (
+            <>
+              <span className="@max-lg/side-status:hidden">{ROOM_REVIEW_TAG}</span>
+              <span className="@lg/side-status:hidden">Review</span>
+            </>
+          ) : (
+            ROOM_REVIEW_TAG
+          ))}
       </PopoverTrigger>
       <PopoverPopup
         align="start"

@@ -44,7 +44,21 @@ export interface WsProtocolLifecycleHandlers {
   readonly isCloseIntentional?: () => boolean;
   readonly isActive?: () => boolean;
   readonly onAttempt?: (socketUrl: string) => void;
+  /** A saved computer can slow retries after an extended outage. */
+  readonly getRetryDelayMs?: (normalDelayMs: number) => number;
+  /** The actual retry delay after jitter, in milliseconds. */
+  readonly onRetryScheduled?: (delayMs: number) => void;
   readonly onOpen?: () => void;
+  /**
+   * Fires inside Effect `RpcClient.ConnectionHooks.onConnect`, strictly after
+   * `makeProtocolSocket` clears its `currentError` and accepts sends again.
+   */
+  readonly onProtocolConnect?: () => void;
+  /**
+   * Fires inside Effect `RpcClient.ConnectionHooks.onDisconnect` when the
+   * protocol read loop exits for the current socket.
+   */
+  readonly onProtocolDisconnect?: () => void;
   /**
    * First inbound frame on a socket connection. On relay transports the relay
    * forwards only desktop frames to devices, so this is the earliest proof
@@ -324,13 +338,21 @@ export function createWsRpcProtocolLayer(
   const reports = reportsAppConnection(handlers);
   let reconnectAttempt = 0;
   let currentSocket: WebSocket | null = null;
+  // Monotonic socket sequence within this session so delayed events (such as a
+  // slow close after a heartbeat timeout) from a superseded physical socket
+  // cannot clobber the replacement socket's connection state.
+  let latestSocketId = 0;
 
   const openSocket = (socketUrl: string) => {
+    const socketId = ++latestSocketId;
     lifecycle.onAttempt(socketUrl);
     const usesSecureSocket = options?.secureSocket !== undefined;
     const socket = options?.secureSocket
       ? options.secureSocket(socketUrl, {
           onHostActivity: () => {
+            if (socketId !== latestSocketId) {
+              return;
+            }
             lifecycle.onHostActivity();
           },
         })
@@ -344,6 +366,9 @@ export function createWsRpcProtocolLayer(
     socket.addEventListener(
       "open",
       () => {
+        if (socketId !== latestSocketId) {
+          return;
+        }
         reconnectAttempt = 0;
         lifecycle.onOpen();
       },
@@ -353,6 +378,9 @@ export function createWsRpcProtocolLayer(
     // funnels message listeners and does not honor listener options.
     let sawFirstMessage = false;
     socket.addEventListener("message", () => {
+      if (socketId !== latestSocketId) {
+        return;
+      }
       lifecycle.onMessage();
       if (!usesSecureSocket) {
         lifecycle.onHostActivity();
@@ -366,6 +394,9 @@ export function createWsRpcProtocolLayer(
     socket.addEventListener(
       "error",
       () => {
+        if (socketId !== latestSocketId) {
+          return;
+        }
         lifecycle.onError("Unable to connect to the Threadlines server WebSocket.");
       },
       { once: true },
@@ -376,6 +407,9 @@ export function createWsRpcProtocolLayer(
         if (currentSocket === socket) {
           currentSocket = null;
           lifecycle.onSocketChange(null);
+        }
+        if (socketId !== latestSocketId) {
+          return;
         }
         lifecycle.onClose(
           {
@@ -422,7 +456,10 @@ export function createWsRpcProtocolLayer(
         250,
         Math.round(baseDelayMs * (0.85 + Math.random() * 0.15)),
       );
-      return Duration.millis(jitteredDelayMs);
+      if (!lifecycle.isActive()) return Duration.millis(jitteredDelayMs);
+      const delayMs = handlers?.getRetryDelayMs?.(jitteredDelayMs) ?? jitteredDelayMs;
+      handlers?.onRetryScheduled?.(delayMs);
+      return Duration.millis(delayMs);
     }),
   );
   // A heartbeat timeout should fail only the requests in flight on the silent
@@ -445,8 +482,13 @@ export function createWsRpcProtocolLayer(
   const connectionHooksLayer = Layer.succeed(
     RpcClient.ConnectionHooks,
     RpcClient.ConnectionHooks.of({
-      onConnect: Effect.sync(releaseHeld),
-      onDisconnect: Effect.void,
+      onConnect: Effect.sync(() => {
+        releaseHeld();
+        handlers?.onProtocolConnect?.();
+      }),
+      onDisconnect: Effect.sync(() => {
+        handlers?.onProtocolDisconnect?.();
+      }),
     }),
   );
   const sendWhenConnected = (
@@ -504,6 +546,12 @@ export function createWsRpcProtocolLayer(
             }
             if (request._tag === "Interrupt") {
               if (reports) acknowledgeRpcRequest(String(request.requestId));
+              // After a heartbeat timeout the server-side socket is already gone;
+              // trying to write an Interrupt blocks the stream finalizer until a
+              // replacement socket opens and then sends a stale cancel onto it.
+              if (heldUntilConnected !== undefined) {
+                return Effect.void;
+              }
               return send;
             }
             if (request._tag !== "Request") {

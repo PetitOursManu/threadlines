@@ -619,126 +619,639 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
     labels: [],
   });
 
-  it.effect("keeps queued rows armed and clears rows removed from the queue", () =>
+  const graphqlListNode = (input: {
+    readonly number: number;
+    readonly author: Record<string, unknown>;
+    readonly overrides?: Record<string, unknown>;
+  }) => ({
+    ...listRow({ number: input.number, author: input.author }),
+    reviewRequests: { nodes: [] },
+    labels: { nodes: [] },
+    ...input.overrides,
+  });
+
+  it.effect("batches uncached protection rules for different base branches", () =>
     Effect.gen(function* () {
-      let queued = true;
-      let lookupFails = false;
       mockExecute.mockImplementation((input) => {
-        if (input.args[0] === "api" && lookupFails) {
+        const repo = input.stdin?.includes("branchProtectionRule")
+          ? { ref: null, ref1: null }
+          : {
+              pullRequests: {
+                nodes: ["main", "release"].map((baseRefName, i) =>
+                  graphqlListNode({
+                    number: i + 1,
+                    author: { login: "octocat" },
+                    overrides: {
+                      baseRefName,
+                      headRefOid: "abc",
+                      mergeStateStatus: "BLOCKED",
+                      isMergeQueueEnabled: false,
+                    },
+                  }),
+                ),
+              },
+            };
+        return Effect.succeed(processOutput(JSON.stringify({ data: { repository: repo } })));
+      });
+      const provider = yield* GitHubPullRequestProvider.make();
+      const list = () => provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
+      yield* list();
+      yield* list();
+      const rules = calls().filter((call) => call.stdin?.includes("branchProtectionRule"));
+      assert.lengthOf(rules, 1);
+      assert.include(rules[0]?.stdin ?? "", "refs/heads/main");
+      assert.include(rules[0]?.stdin ?? "", "refs/heads/release");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "distinguishes queue failures and missing required checks from ordinary lag on a strict base in one list query",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        const cases = [
+          { gate: "BEHIND", checks: ["CI"] },
+          { gate: "BLOCKED", checks: ["Other"] },
+          { gate: "BEHIND", checks: ["Other"], running: true },
+          { gate: "BEHIND", checks: ["CI"], failed: true },
+          { gate: "BLOCKED", checks: ["CI"], queued: true },
+          { gate: "BEHIND", checks: ["CI"], disabled: true },
+          { gate: "UNKNOWN", checks: [] },
+          { gate: "BLOCKED", checks: ["Other"], failing: true },
+        ];
+        mockExecute.mockImplementation((input) => {
+          const query = String(input.stdin ?? "");
+          if (query.includes("pullRequests(first:")) {
+            assert.ok(query.includes("isMergeQueueEnabled"));
+            assert.ok(query.includes("RemovedFromMergeQueueEvent"));
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequests: {
+                        nodes: cases.map((item, i) =>
+                          graphqlListNode({
+                            number: i + 1,
+                            author: {
+                              __typename: "User",
+                              login: "octocat",
+                              avatarUrl: "https://github.example.com/octocat.png",
+                            },
+                            overrides: {
+                              baseRefName: item.disabled ? "release" : "main",
+                              headRefOid: "aaa111",
+                              id: String(i),
+                              mergeStateStatus: item.gate,
+                              isMergeQueueEnabled: !item.disabled,
+                              isInMergeQueue: !!item.queued,
+                              autoMergeRequest: item.failed || item.queued ? null : {},
+                              timelineItems: {
+                                nodes: item.failed ? [{ reason: "failed_checks" }] : [],
+                              },
+                              commits: {
+                                nodes: [
+                                  {
+                                    commit: {
+                                      statusCheckRollup: {
+                                        state: item.failing
+                                          ? "FAILURE"
+                                          : item.running
+                                            ? "PENDING"
+                                            : "SUCCESS",
+                                        contexts: {
+                                          pageInfo: { hasNextPage: false },
+                                          nodes: item.checks.map((name) => ({
+                                            __typename: "CheckRun",
+                                            name,
+                                            status: item.running ? "IN_PROGRESS" : "COMPLETED",
+                                            conclusion: item.running
+                                              ? null
+                                              : item.failing
+                                                ? "FAILURE"
+                                                : "SUCCESS",
+                                          })),
+                                        },
+                                      },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          }),
+                        ),
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (query.includes("branchProtectionRule")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      ref: {
+                        branchProtectionRule: {
+                          requiresStrictStatusChecks: true,
+                          requiredStatusChecks: [{ context: "CI", app: null }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
           return Effect.fail(
-            new GitHubCli.GitHubCliError({ operation: "execute", detail: "offline" }),
+            new GitHubCli.GitHubCliError({ operation: "execute", detail: "unexpected query" }),
           );
-        }
-        return Effect.succeed(
-          processOutput(
-            JSON.stringify(
-              input.args[0] === "api"
-                ? {
-                    data: {
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 30,
+        });
+        assert.deepStrictEqual(
+          rows.map((row) => row.mergeQueueStatus),
+          [
+            "enabled",
+            "missing-checks",
+            "enabled",
+            "failed",
+            "queued",
+            "disabled",
+            "missing-checks",
+            "enabled",
+          ],
+        );
+        assert.strictEqual(rows[1]?.checksState, "pending");
+        assert.ok(rows.every((row) => !row.needsBranchUpdate));
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "keeps queued rows armed and clears rows removed from the queue in a single GraphQL call",
+    () =>
+      Effect.gen(function* () {
+        let queued = true;
+        mockExecute.mockImplementation(() =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequests: {
                       nodes: [
-                        { id: "PR_1", isInMergeQueue: queued, autoMergeRequest: null },
-                        { id: "PR_2", isInMergeQueue: false, autoMergeRequest: {} },
+                        graphqlListNode({
+                          number: 1,
+                          author: { __typename: "User", login: "octocat", avatarUrl: null },
+                          overrides: { id: "PR_1", isInMergeQueue: queued, autoMergeRequest: null },
+                        }),
+                        graphqlListNode({
+                          number: 2,
+                          author: { __typename: "User", login: "octocat", avatarUrl: null },
+                          overrides: { id: "PR_2", isInMergeQueue: false, autoMergeRequest: {} },
+                        }),
                       ],
                     },
-                  }
-                : [1, 2].map((number) => ({
-                    ...listRow({ number, author: { login: "octocat" } }),
-                    id: `PR_${number}`,
-                    autoMergeRequest: number === 1 ? null : {},
-                  })),
+                  },
+                },
+              }),
             ),
           ),
         );
-      });
-      const provider = yield* GitHubPullRequestProvider.make();
-      const read = () => provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
-      assert.deepStrictEqual(
-        (yield* read()).map((row) => row.autoMergeEnabled),
-        [true, true],
-      );
-      queued = false;
-      assert.deepStrictEqual(
-        (yield* read()).map((row) => row.autoMergeEnabled),
-        [false, true],
-      );
-      lookupFails = true;
-      assert.deepStrictEqual(
-        (yield* read()).map((row) => row.autoMergeEnabled),
-        [false, true],
-      );
-    }).pipe(Effect.provide(layer)),
+        const provider = yield* GitHubPullRequestProvider.make();
+        const read = () => provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
+        assert.deepStrictEqual(
+          (yield* read()).map((row) => row.autoMergeEnabled),
+          [true, true],
+        );
+        queued = false;
+        assert.deepStrictEqual(
+          (yield* read()).map((row) => row.autoMergeEnabled),
+          [false, true],
+        );
+        expect(calls()).toHaveLength(2);
+      }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("derives a plain login's picture and looks up the rest in one request", () =>
-    Effect.gen(function* () {
-      mockExecute.mockImplementation((input) =>
-        Effect.succeed(
-          processOutput(
-            input.args[0] === "api"
-              ? JSON.stringify({
+  it.effect(
+    "reads user and bot avatars directly in the single GraphQL list query without follow-up avatar lookups",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockReturnValue(
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequests: {
+                      nodes: [
+                        graphqlListNode({
+                          number: 1,
+                          author: {
+                            __typename: "User",
+                            login: "octocat",
+                            id: "U_1",
+                            avatarUrl: "https://github.example.com/octocat.png?size=80",
+                          },
+                        }),
+                        graphqlListNode({
+                          number: 2,
+                          author: {
+                            __typename: "Bot",
+                            login: "dependabot[bot]",
+                            id: "BOT_1",
+                            avatarUrl: "https://avatars.example/bot",
+                          },
+                        }),
+                      ],
+                    },
+                  },
+                },
+              }),
+            ),
+          ),
+        );
+        const provider = yield* GitHubPullRequestProvider.make();
+
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 30,
+        });
+
+        assert.deepStrictEqual(
+          rows.map((row) => [row.number, row.author?.isBot, row.author?.avatarUrl]),
+          [
+            [1, false, "https://github.example.com/octocat.png?size=80"],
+            [2, true, "https://avatars.example/bot"],
+          ],
+        );
+        expect(calls()).toHaveLength(1);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "omits reportedChecks when check contexts are paginated past 100 so required checks are not falsely marked missing",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        mockExecute.mockImplementation((input) => {
+          const query = String(input.stdin ?? "");
+          if (query.includes("pullRequests(first:")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequests: {
+                        nodes: [
+                          graphqlListNode({
+                            number: 7,
+                            author: { __typename: "User", login: "octocat", avatarUrl: null },
+                            overrides: {
+                              id: "PR_7",
+                              baseRefName: "main",
+                              headRefOid: "abc123",
+                              mergeStateStatus: "BLOCKED",
+                              isMergeQueueEnabled: true,
+                              isInMergeQueue: false,
+                              autoMergeRequest: {},
+                              commits: {
+                                nodes: [
+                                  {
+                                    commit: {
+                                      statusCheckRollup: {
+                                        state: "SUCCESS",
+                                        contexts: {
+                                          pageInfo: { hasNextPage: true },
+                                          nodes: [
+                                            {
+                                              __typename: "CheckRun",
+                                              name: "Other",
+                                              status: "COMPLETED",
+                                              conclusion: "SUCCESS",
+                                            },
+                                          ],
+                                        },
+                                      },
+                                    },
+                                  },
+                                ],
+                              },
+                            },
+                          }),
+                        ],
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.fail(
+            new GitHubCli.GitHubCliError({ operation: "execute", detail: "unexpected query" }),
+          );
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 30,
+        });
+        assert.strictEqual(rows[0]?.mergeQueueStatus, "enabled");
+        assert.strictEqual(rows[0]?.checksState, "success");
+        // Omitting `reportedChecks` skips `branchProtectionRule` lookup (otherwise mocked to fail).
+        expect(calls()).toHaveLength(1);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "flags missing-checks when a head commit has statusCheckRollup: null and a required check rule exists",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        mockExecute.mockImplementation((input) => {
+          const body = JSON.parse(input.stdin ?? "{}") as { query: string };
+          if (body.query.includes("pullRequests(first:")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequests: {
+                        nodes: [
+                          graphqlListNode({
+                            number: 11,
+                            author: { __typename: "User", login: "octocat", avatarUrl: null },
+                            overrides: {
+                              id: "PR_11",
+                              mergeStateStatus: "BLOCKED",
+                              isMergeQueueEnabled: true,
+                              isInMergeQueue: false,
+                              autoMergeRequest: {},
+                              commits: {
+                                nodes: [{ commit: { statusCheckRollup: null } }],
+                              },
+                            },
+                          }),
+                        ],
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          if (body.query.includes("branchProtectionRule")) {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      ref: {
+                        branchProtectionRule: {
+                          requiresStrictStatusChecks: false,
+                          requiredStatusChecks: [{ context: "ci/test", app: null }],
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+            );
+          }
+          return Effect.fail(
+            new GitHubCli.GitHubCliError({ operation: "execute", detail: "unexpected query" }),
+          );
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 30,
+        });
+        assert.strictEqual(rows[0]?.mergeQueueStatus, "missing-checks");
+        assert.strictEqual(rows[0]?.checksState, "pending");
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "raises maxOutputBytes above 1 MB for GraphQL PR listings and decodes responses exceeding 1 MB",
+    () =>
+      Effect.gen(function* () {
+        const bigContexts = Array.from({ length: 60 }, (_, index) => ({
+          __typename: "CheckRun",
+          name: `check-${index}-${"x".repeat(320)}`,
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+        }));
+        const bigNodes = Array.from({ length: 50 }, (_, index) =>
+          graphqlListNode({
+            number: index + 1,
+            author: { __typename: "User", login: "octocat", avatarUrl: null },
+            overrides: {
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      statusCheckRollup: {
+                        state: "SUCCESS",
+                        contexts: {
+                          pageInfo: { hasNextPage: false },
+                          nodes: bigContexts,
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        );
+        const rawJson = JSON.stringify({
+          data: { repository: { pullRequests: { nodes: bigNodes } } },
+        });
+        assert.isAbove(Buffer.byteLength(rawJson, "utf8"), 1_000_000);
+        mockExecute.mockReturnValue(Effect.succeed(processOutput(rawJson)));
+
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          state: "open",
+          limit: 50,
+        });
+        assert.equal(rows.length, 50);
+        const listCall = calls()[0];
+        assert.isAbove(listCall?.maxOutputBytes ?? 0, 1_000_000);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "falls back to gh pr list on multiline fragment schema rejections such as RemovedFromMergeQueueEvent",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          const query = String(input.stdin ?? "");
+          if (input.args[0] === "api" && query.includes("pullRequests(first:")) {
+            return Effect.fail(
+              new GitHubCli.GitHubCliError({
+                operation: "execute",
+                detail: [
+                  "gh: GraphQL error",
+                  "No such type RemovedFromMergeQueueEvent, so it can't be a fragment condition",
+                ].join("\n"),
+              }),
+            );
+          }
+          if (input.args[0] === "api") {
+            return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [] } })));
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                listRow({ number: 5, author: { login: "octocat", is_bot: false, id: "U_1" } }),
+              ]),
+            ),
+          );
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listChangeRequests({
+          ...repository,
+          host: "ghes-old-fragment.example.com",
+          state: "open",
+          limit: 30,
+        });
+        assert.deepStrictEqual(
+          rows.map((row) => row.number),
+          [5],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "falls back to gh pr list when an older host rejects merge-queue GraphQL fields and remembers that host",
+    () =>
+      Effect.gen(function* () {
+        mockExecute.mockImplementation((input) => {
+          const query = String(input.stdin ?? "");
+          if (input.args[0] === "api" && query.includes("pullRequests(first:")) {
+            return Effect.fail(
+              new GitHubCli.GitHubCliError({
+                operation: "execute",
+                detail: "Field 'isMergeQueueEnabled' doesn't exist on type 'PullRequest'",
+              }),
+            );
+          }
+          if (input.args[0] === "api") {
+            return Effect.succeed(
+              processOutput(
+                JSON.stringify({
                   data: {
                     nodes: [{ login: "dependabot[bot]", avatarUrl: "https://avatars.example/bot" }],
                   },
-                })
-              : JSON.stringify([
-                  listRow({ number: 1, author: { login: "octocat", is_bot: false, id: "U_1" } }),
-                  listRow({
-                    number: 2,
-                    author: { login: "dependabot[bot]", is_bot: true, id: "BOT_1" },
-                  }),
-                ]),
-          ),
-        ),
-      );
-      const provider = yield* GitHubPullRequestProvider.make();
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                listRow({ number: 1, author: { login: "octocat", is_bot: false, id: "U_1" } }),
+                listRow({
+                  number: 2,
+                  author: { login: "dependabot[bot]", is_bot: true, id: "BOT_1" },
+                }),
+              ]),
+            ),
+          );
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
 
-      const rows = yield* provider.listChangeRequests({
-        ...repository,
-        state: "open",
-        limit: 30,
-      });
+        const first = yield* provider.listChangeRequests({
+          ...repository,
+          host: "ghes.internal",
+          state: "open",
+          limit: 30,
+        });
+        assert.deepStrictEqual(
+          first.map((row) => [row.number, row.author?.avatarUrl]),
+          [
+            [1, "https://github.example.com/octocat.png?size=80"],
+            [2, "https://avatars.example/bot"],
+          ],
+        );
 
-      assert.deepStrictEqual(
-        rows.map((row) => [row.number, row.author?.avatarUrl]),
-        [
-          // Derived from the login on the row's own host, so Enterprise works.
-          [1, "https://github.example.com/octocat.png?size=80"],
-          [2, "https://avatars.example/bot"],
-        ],
-      );
-      // One listing, then one lookup naming only the account it had to ask about.
-      const lookup = calls()[1];
-      assert.deepStrictEqual(lookup?.args, ["api", "graphql", "--input", "-"]);
-      assert.deepStrictEqual(
-        (JSON.parse(lookup?.stdin ?? "{}") as { variables: Record<string, unknown> }).variables,
-        { ids: ["BOT_1"] },
-      );
-      expect(calls()).toHaveLength(2);
-    }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect("asks the host nothing extra when every login speaks for itself", () =>
-    Effect.gen(function* () {
-      mockExecute.mockReturnValue(
-        Effect.succeed(
-          processOutput(
-            JSON.stringify([
-              listRow({ number: 1, author: { login: "octocat", is_bot: false, id: "U_1" } }),
-            ]),
-          ),
-        ),
-      );
-      const provider = yield* GitHubPullRequestProvider.make();
-
-      const rows = yield* provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
-
-      assert.equal(rows[0]?.author?.avatarUrl, "https://github.example.com/octocat.png?size=80");
-      expect(calls()).toHaveLength(1);
-    }).pipe(Effect.provide(layer)),
+        assert.isFalse(provider.listIncludesWriteAccess?.("ghes.internal"));
+        assert.isTrue(provider.listIncludesWriteAccess?.("github.com"));
+        // Second call on the same GHES host goes straight to `gh pr list` without retrying GraphQL.
+        mockExecute.mockClear();
+        const second = yield* provider.listChangeRequests({
+          ...repository,
+          host: "ghes.internal",
+          state: "open",
+          limit: 30,
+        });
+        assert.strictEqual(second.length, 2);
+        assert.strictEqual(calls()[0]?.args[0], "pr");
+        assert.strictEqual(calls()[0]?.args[1], "list");
+      }).pipe(Effect.provide(layer)),
   );
 });
 
 describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
+  it.effect(
+    "checks missing CI for outside repositories in one batch and skips workspace duplicates",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-31T10:10:00Z"));
+        const nodes = ["octocat/workspace", "octocat/external"].map((nameWithOwner, number) => ({
+          id: nameWithOwner,
+          repository: { nameWithOwner },
+          number: number + 1,
+          title: "Test",
+          url: "https://github.com/" + nameWithOwner + "/pull/" + (number + 1),
+          headRefName: "fix",
+          baseRefName: "main",
+          state: "OPEN",
+          isMergeQueueEnabled: true,
+          mergeStateStatus: "BLOCKED",
+          createdAt: "2026-08-30T00:00:00Z",
+          updatedAt: "2026-08-31T10:00:00Z",
+        }));
+        const outside = {
+          id: "octocat/external",
+          baseRef: { refUpdateRule: { requiredStatusCheckContexts: ["CI"] } },
+          commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+        };
+        mockExecute.mockImplementation((input) => {
+          const body = JSON.parse(input.stdin ?? "{}");
+          if (body.query.includes("search(query:")) {
+            return Effect.succeed(processOutput(JSON.stringify({ data: { search: { nodes } } })));
+          }
+          assert.deepStrictEqual(body.variables.ids, ["octocat/external"]);
+          return Effect.succeed(processOutput(JSON.stringify({ data: { nodes: [outside] } })));
+        });
+        const provider = yield* GitHubPullRequestProvider.make();
+        const rows = yield* provider.listAuthoredChangeRequests!({
+          cwd: repository.cwd,
+          viewer: "octocat",
+          state: "open",
+          limit: 30,
+          includeRepository: (name) => name !== "octocat/workspace",
+        });
+        assert.deepStrictEqual(
+          rows.map((row) => row.mergeQueueStatus),
+          ["enabled", "missing-checks"],
+        );
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("searches the whole host for the viewer's own work, on stdin", () =>
     Effect.gen(function* () {
       mockExecute.mockReturnValue(
@@ -1759,39 +2272,49 @@ describe("GitHubPullRequestProvider host scoping", () => {
     () =>
       Effect.gen(function* () {
         mockExecute.mockImplementation((input) => {
-          if (input.args[0] === "pr" && input.args[1] === "list") {
+          const stdin = String(input.stdin ?? "");
+          if (stdin.includes("pullRequests(first:")) {
             return Effect.succeed(
               processOutput(
-                JSON.stringify([
-                  {
-                    number: 1256,
-                    title: "Stuck behind strict main",
-                    url: "https://github.com/octocat/example-app/pull/1256",
-                    author: { login: "octocat", is_bot: false },
-                    headRefName: "fix/stuck",
-                    headRefOid: "aaa111",
-                    baseRefName: "main",
-                    state: "OPEN",
-                    mergedAt: null,
-                    closedAt: null,
-                    isDraft: false,
-                    additions: 10,
-                    deletions: 2,
-                    createdAt: "2026-08-30T10:00:00Z",
-                    updatedAt: "2026-08-31T10:00:00Z",
-                    mergeable: "MERGEABLE",
-                    mergeStateStatus: "BLOCKED",
-                    reviewDecision: "APPROVED",
-                    reviewRequests: [],
-                    labels: [],
-                    statusCheckRollup: [],
-                    autoMergeRequest: { enabledAt: "2026-08-31T09:00:00Z" },
+                JSON.stringify({
+                  data: {
+                    repository: {
+                      pullRequests: {
+                        nodes: [
+                          {
+                            number: 1256,
+                            title: "Stuck behind strict main",
+                            url: "https://github.com/octocat/example-app/pull/1256",
+                            author: { __typename: "User", login: "octocat", avatarUrl: null },
+                            headRefName: "fix/stuck",
+                            headRefOid: "aaa111",
+                            baseRefName: "main",
+                            state: "OPEN",
+                            mergedAt: null,
+                            closedAt: null,
+                            isDraft: false,
+                            additions: 10,
+                            deletions: 2,
+                            createdAt: "2026-08-30T10:00:00Z",
+                            updatedAt: "2026-08-31T10:00:00Z",
+                            mergeable: "MERGEABLE",
+                            mergeStateStatus: "BLOCKED",
+                            reviewDecision: "APPROVED",
+                            reviewRequests: { nodes: [] },
+                            labels: { nodes: [] },
+                            commits: { nodes: [] },
+                            autoMergeRequest: { enabledAt: "2026-08-31T09:00:00Z" },
+                            isInMergeQueue: false,
+                            isMergeQueueEnabled: false,
+                          },
+                        ],
+                      },
+                    },
                   },
-                ]),
+                }),
               ),
             );
           }
-          const stdin = String(input.stdin ?? "");
           if (stdin.includes("branchProtectionRule")) {
             return Effect.succeed(
               processOutput(

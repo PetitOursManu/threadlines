@@ -14,8 +14,10 @@
  * @module PullRequestObservations
  */
 import type {
+  VcsStatusRemoteResult,
   PullRequestChecksState,
   PullRequestMergeGate,
+  PullRequestMergeQueueStatus,
   PullRequestObservation,
   PullRequestState,
   SourceControlProviderKind,
@@ -60,6 +62,7 @@ export interface PullRequestRead {
   readonly isCrossRepository?: boolean | undefined;
   /** Branch-rule gate; absent where the read does not say. */
   readonly mergeGate?: PullRequestMergeGate | undefined;
+  readonly mergeQueueStatus?: PullRequestMergeQueueStatus | undefined;
   /** Whether the branch must be updated before merging; absent where the read does not know. */
   readonly needsBranchUpdate?: boolean | undefined;
   /** Present only from a read of the pull request itself, which knows its head. */
@@ -81,6 +84,7 @@ export interface StoredPullRequestRecord {
   readonly isCrossRepository?: boolean | undefined;
   readonly isCrossRepositoryReadAtMs: number | null;
   readonly mergeGateReadAtMs: number | null;
+  readonly mergeQueueReadAtMs: number | null;
   readonly needsBranchUpdateReadAtMs: number | null;
   readonly checksReadAtMs: number | null;
 }
@@ -114,6 +118,9 @@ export function recordPullRequestRead(
   const takesCrossRepository =
     read.isCrossRepository !== undefined &&
     (previous?.isCrossRepositoryReadAtMs == null || readAtMs >= previous.isCrossRepositoryReadAtMs);
+  const takesQueue =
+    read.mergeQueueStatus !== undefined &&
+    (previous?.mergeQueueReadAtMs == null || readAtMs >= previous.mergeQueueReadAtMs);
   const takesMergeGate =
     read.mergeGate !== undefined &&
     (previous?.mergeGateReadAtMs == null || readAtMs >= previous.mergeGateReadAtMs);
@@ -136,6 +143,11 @@ export function recordPullRequestRead(
   const isCrossRepository = takesCrossRepository
     ? read.isCrossRepository
     : previous?.isCrossRepository;
+  const mergeQueueStatus = open
+    ? takesQueue
+      ? read.mergeQueueStatus
+      : before?.mergeQueueStatus
+    : undefined;
   const mergeGate = open ? (takesMergeGate ? read.mergeGate : before?.mergeGate) : undefined;
   const needsBranchUpdate = open
     ? takesNeedsBranchUpdate
@@ -166,6 +178,7 @@ export function recordPullRequestRead(
     ...(settledAt == null ? {} : { settledAt }),
     ...(autoMergeEnabled === undefined ? {} : { autoMergeEnabled }),
     ...(mergeGate === undefined ? {} : { mergeGate }),
+    ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
     ...(needsBranchUpdate === undefined ? {} : { needsBranchUpdate }),
     ...(checks === undefined ? {} : { checks }),
   };
@@ -178,6 +191,7 @@ export function recordPullRequestRead(
     isCrossRepositoryReadAtMs: takesCrossRepository
       ? readAtMs
       : (previous?.isCrossRepositoryReadAtMs ?? null),
+    mergeQueueReadAtMs: takesQueue ? readAtMs : (previous?.mergeQueueReadAtMs ?? null),
     mergeGateReadAtMs: takesMergeGate ? readAtMs : (previous?.mergeGateReadAtMs ?? null),
     needsBranchUpdateReadAtMs: takesNeedsBranchUpdate
       ? readAtMs
@@ -200,6 +214,7 @@ function sameShownRecord(left: PullRequestObservation, right: PullRequestObserva
     left.settledAt === right.settledAt &&
     left.autoMergeEnabled === right.autoMergeEnabled &&
     left.mergeGate === right.mergeGate &&
+    left.mergeQueueStatus === right.mergeQueueStatus &&
     left.needsBranchUpdate === right.needsBranchUpdate &&
     left.checks?.headSha === right.checks?.headSha &&
     left.checks?.state === right.checks?.state
@@ -213,6 +228,14 @@ export interface ObservedRead<A> {
   readonly observedAt: string;
 }
 
+interface ListedHead {
+  readonly baseBranch: string;
+  readonly headBranch: string;
+  readonly headSha?: string;
+  readonly number: number;
+  readonly isCrossRepository?: boolean;
+}
+
 export interface PullRequestObservationsShape {
   /**
    * Runs `read`, a call that goes to the host, and records what it said about
@@ -222,6 +245,19 @@ export interface PullRequestObservationsShape {
     read: Effect.Effect<A, E, R>,
     toReads: (result: A) => ReadonlyArray<PullRequestRead>,
   ) => Effect.Effect<ObservedRead<A>, E, R>;
+  /** Only complete open lists can identify a unique head for automatic status reads. */
+  readonly rememberOpenList: (
+    repositoryKey: string,
+    rows: readonly ListedHead[],
+    observedAt: string,
+  ) => void;
+  readonly discardOpenLists: () => void;
+  readonly listedPullRequest: (input: {
+    readonly repositoryKey: string;
+    readonly branch: string;
+    readonly headSha: string;
+    readonly sinceMs: number;
+  }) => Effect.Effect<VcsStatusRemoteResult["pr"]>;
   /** Every record kept, oldest change first, then each change as it lands. */
   readonly stream: Stream.Stream<PullRequestObservation>;
   /**
@@ -256,6 +292,56 @@ interface State {
 export const make = Effect.gen(function* () {
   const pubsub = yield* PubSub.unbounded<PullRequestObservation>();
   const state = yield* Ref.make<State>({ generation: 0, sequence: 0, records: new Map() });
+
+  // Keep only the fields status needs that the observation stream lacks.
+  // A newer observation of the PR takes precedence over this listing.
+  const lists = new Map<string, { readAtMs: number; heads: Map<string, ListedHead | null> }>();
+  const discardOpenLists = () => lists.clear();
+  const rememberOpenList: PullRequestObservationsShape["rememberOpenList"] = (
+    key,
+    rows,
+    observedAt,
+  ) => {
+    const readAtMs = Date.parse(observedAt);
+    if ((lists.get(key)?.readAtMs ?? -Infinity) > readAtMs) return;
+    const heads = new Map<string, ListedHead | null>();
+    for (const { headBranch, headSha, baseBranch, number, isCrossRepository } of rows) {
+      if (isCrossRepository === true) continue;
+      heads.set(
+        headBranch,
+        !heads.has(headBranch) && isCrossRepository === false && headSha
+          ? { headBranch, headSha, baseBranch, number }
+          : null,
+      );
+    }
+    lists.delete(key);
+    lists.set(key, { readAtMs, heads });
+    if (lists.size > 64) lists.delete(lists.keys().next().value!);
+  };
+  const listedPullRequest: PullRequestObservationsShape["listedPullRequest"] = (input) =>
+    Ref.get(state).pipe(
+      Effect.map(({ records }) => {
+        const list = lists.get(input.repositoryKey);
+        if (!list || list.readAtMs <= input.sinceMs) return null;
+        const head = list.heads.get(input.branch);
+        if (!head || head.headSha !== input.headSha) return null;
+        const stored = records.get(`${input.repositoryKey}#${head.number}`);
+        if (!stored || stored.stateReadAtMs !== list.readAtMs || stored.isCrossRepository !== false)
+          return null;
+        const row = stored.observation;
+        if (row.provider !== "github" || row.state !== "open" || row.headBranch !== input.branch)
+          return null;
+        return {
+          number: row.number,
+          title: row.title,
+          url: row.url,
+          state: row.state,
+          baseRef: head.baseBranch,
+          headRef: row.headBranch,
+          ...(row.autoMergeEnabled === undefined ? {} : { autoMergeEnabled: row.autoMergeEnabled }),
+        };
+      }),
+    );
 
   const record = (
     reads: ReadonlyArray<PullRequestRead>,
@@ -431,7 +517,15 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  return { observe, stream, known, clear } satisfies PullRequestObservationsShape;
+  return {
+    observe,
+    stream,
+    known,
+    clear: clear.pipe(Effect.tap(() => Effect.sync(discardOpenLists))),
+    rememberOpenList,
+    discardOpenLists,
+    listedPullRequest,
+  } satisfies PullRequestObservationsShape;
 });
 
 export const layer = Layer.effect(PullRequestObservations, make);

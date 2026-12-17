@@ -9,7 +9,13 @@
  * cursor is the sequence of the oldest message on the page. Output is
  * bounded per message and per page; attachments are listed, never inlined.
  */
-import type { OrchestrationMessage, ThreadId } from "@threadlines/contracts";
+import type {
+  OrchestrationAgentRequest,
+  OrchestrationAgentRequestStatus,
+  OrchestrationMessage,
+  RoomAgentRequestOutcome,
+  ThreadId,
+} from "@threadlines/contracts";
 
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { messageAuthor } from "@threadlines/shared/messageAuthor";
@@ -37,10 +43,13 @@ export interface RoomHistoryEntry {
   readonly origin: "user" | "agent";
   /** A room request or reply: ask, review, hand_off or reply. */
   readonly requestKind?: string;
+  readonly requestStatus?: OrchestrationAgentRequestStatus;
+  readonly requestOutcome?: RoomAgentRequestOutcome;
   /** Asked and answered on the side, read-only, outside the working turn. */
   readonly onTheSide?: boolean;
   readonly text: string;
   readonly clipped?: boolean;
+  readonly nextOffset?: number;
   readonly streaming?: boolean;
   /** It never reached the agent (OrchestrationMessage.notSent): shown, never acted on. */
   readonly notSent?: boolean;
@@ -60,8 +69,24 @@ const compareMessages = (left: OrchestrationMessage, right: OrchestrationMessage
   left.createdAt.localeCompare(right.createdAt) ||
   left.id.localeCompare(right.id);
 
-const clip = (text: string, limit: number) =>
-  text.length > limit ? { text: `${text.slice(0, limit)}…`, clipped: true } : { text };
+// Keep a UTF-16 surrogate pair on the same page.
+const boundary = (text: string, index: number) =>
+  index > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(index)) ? index - 1 : index;
+
+function excerpt(text: string, query: string) {
+  if (text.length <= MESSAGE_CHAR_LIMIT) return { text };
+  const match = query ? text.toLowerCase().indexOf(query) : 0;
+  const context = Math.max(0, Math.floor((MESSAGE_CHAR_LIMIT - query.length) / 2));
+  const start = boundary(
+    text,
+    Math.max(0, Math.min(match - context, text.length - MESSAGE_CHAR_LIMIT)),
+  );
+  const end = boundary(text, start + MESSAGE_CHAR_LIMIT);
+  return {
+    text: (start > 0 ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : ""),
+    clipped: true,
+  };
+}
 
 /** One message, labelled. */
 function labelMessage(
@@ -69,6 +94,7 @@ function labelMessage(
   entries: ReadonlyArray<RoomAgentEntry>,
   questionsBySideTurn: ReadonlyMap<string, OrchestrationMessage>,
   threadTitles: ReadonlyMap<ThreadId, string>,
+  requestStatus: OrchestrationAgentRequestStatus | undefined,
 ): Omit<RoomHistoryEntry, "text" | "clipped"> {
   const onTheSide = message.sideTurnId !== undefined;
   const base = {
@@ -76,6 +102,8 @@ function labelMessage(
     sequence: sequenceOf(message),
     at: message.createdAt,
     ...(message.requestKind !== undefined ? { requestKind: message.requestKind } : {}),
+    ...(requestStatus !== undefined ? { requestStatus } : {}),
+    ...(message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {}),
     ...(onTheSide ? { onTheSide: true } : {}),
     ...(message.streaming ? { streaming: true } : {}),
     ...(message.notSent === true ? { notSent: true } : {}),
@@ -121,12 +149,18 @@ function labelMessage(
 
 export function roomHistoryPage(input: {
   readonly messages: ReadonlyArray<OrchestrationMessage>;
+  readonly openRequests?: ReadonlyArray<
+    Pick<OrchestrationAgentRequest, "requestMessageId" | "status">
+  >;
+  readonly queuedFollowUps?: ReadonlyArray<{ readonly messageId: string }> | undefined;
   readonly entries: ReadonlyArray<RoomAgentEntry>;
   /** Titles of the threads its cross-thread messages came from, when known. */
   readonly threadTitles?: ReadonlyMap<ThreadId, string> | undefined;
   readonly before?: number | undefined;
   readonly limit?: number | undefined;
   readonly query?: string | undefined;
+  readonly messageId?: string | undefined;
+  readonly offset?: number | undefined;
 }): RoomHistoryPage {
   const limit = Math.max(
     1,
@@ -146,19 +180,57 @@ export function roomHistoryPage(input: {
     }
   }
   const threadTitles = input.threadTitles ?? new Map<ThreadId, string>();
+  // A reply shares its request's id but waits in the queue independently.
+  const statusByMessage = new Map<string, OrchestrationAgentRequestStatus>();
+  for (const request of input.openRequests ?? []) {
+    statusByMessage.set(request.requestMessageId, request.status);
+  }
+  for (const queued of input.queuedFollowUps ?? []) {
+    statusByMessage.set(queued.messageId, "queued");
+  }
   const query = input.query?.trim().toLowerCase() ?? "";
   const visibleTextOf = (message: OrchestrationMessage) => {
     const trimmed = message.text.trim();
     return (message.attachments?.length ?? 0) > 0 && isAttachmentOnlyBootstrapPrompt(trimmed)
       ? ""
-      : trimmed;
+      : message.text;
   };
+  if (input.messageId !== undefined) {
+    const message = sorted.find((entry) => entry.id === input.messageId);
+    if (!message) return { messages: [], before: null };
+    const text = visibleTextOf(message);
+    const start = boundary(text, input.offset ?? 0);
+    if (start > text.length) return { messages: [], before: null };
+    const end = boundary(text, Math.min(text.length, start + PAGE_CHAR_LIMIT));
+    return {
+      messages: [
+        {
+          ...labelMessage(
+            message,
+            input.entries,
+            questionsBySideTurn,
+            threadTitles,
+            statusByMessage.get(message.id),
+          ),
+          text: text.slice(start, end),
+          ...(end < text.length ? { clipped: true, nextOffset: end } : {}),
+        },
+      ],
+      before: null,
+    };
+  }
   const labelled = sorted
     .filter((message) => input.before === undefined || sequenceOf(message) < input.before)
     .map((message) => ({
       message,
-      visibleText: visibleTextOf(message),
-      label: labelMessage(message, input.entries, questionsBySideTurn, threadTitles),
+      visibleText: visibleTextOf(message).trim(),
+      label: labelMessage(
+        message,
+        input.entries,
+        questionsBySideTurn,
+        threadTitles,
+        statusByMessage.get(message.id),
+      ),
     }))
     .filter(
       ({ visibleText, label }) =>
@@ -173,7 +245,7 @@ export function roomHistoryPage(input: {
   let used = 0;
   for (let index = labelled.length - 1; index >= 0 && page.length < limit; index -= 1) {
     const { visibleText, label } = labelled[index]!;
-    const clipped = clip(visibleText, MESSAGE_CHAR_LIMIT);
+    const clipped = excerpt(visibleText, query);
     if (page.length > 0 && used + clipped.text.length > PAGE_CHAR_LIMIT) {
       break;
     }

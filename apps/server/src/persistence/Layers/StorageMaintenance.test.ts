@@ -11,11 +11,16 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import { StorageMaintenance } from "../Services/StorageMaintenance.ts";
+import { SqliteWalCheckpointer } from "../walCheckpointer.ts";
 import {
+  COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES,
+  COMPACT_PAYLOAD_BATCH_MAX_BYTES,
   DELETE_BATCH_SIZE,
   isSupersededToolUpdatePayload,
+  partitionPayloadCompactionBatches,
   StorageMaintenanceLive,
 } from "./StorageMaintenance.ts";
 import {
@@ -78,6 +83,93 @@ const countEvents = (sql: SqlClient.SqlClient, streamId: string) =>
   `.pipe(Effect.map((rows) => rows[0]?.count ?? -1));
 
 layer("StorageMaintenance", (it) => {
+  it.effect("keeps command previews that the timeline reads only from updates", () =>
+    Effect.sync(() => {
+      const item = { command: "ls", aggregatedOutput: "README.md" };
+      const update = { itemType: "command_execution", toolCallId: "cmd", data: { item } };
+      const completed = { ...update, data: { item: { ...item, exitCode: 0 } } };
+      assert.isFalse(isSupersededToolUpdatePayload(JSON.stringify(update), JSON.stringify(update)));
+      assert.isFalse(
+        isSupersededToolUpdatePayload(JSON.stringify(update), JSON.stringify(completed), true),
+      );
+    }),
+  );
+
+  it.effect(
+    "an idle thread with a running turn neither consumes a slot nor finishes its historical pass",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const maintenance = yield* StorageMaintenance;
+        const stale = new Date((yield* Clock.currentTimeMillis) - 20 * 86400000).toISOString();
+        // No session reports an active turn. One batch of legacy turns still
+        // has unsequenced activity, and one more turn has sequenced activity.
+        yield* sql`
+        WITH RECURSIVE n(i) AS (
+          SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < ${DELETE_BATCH_SIZE}
+        )
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        SELECT 'stale-' || i, 'proj-stale', 'Stale', ${stale}, ${stale}, '{}' FROM n
+      `;
+        yield* sql`
+        INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, checkpoint_files_json)
+        SELECT thread_id, 'running-' || thread_id, 'running', ${stale}, '[]'
+        FROM projection_threads WHERE project_id = 'proj-stale'
+      `;
+        yield* sql`
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence, event_sequence
+        )
+        SELECT 'activity-' || thread_id, thread_id, turn_id, 'tool', 'tool.started', 'Run', '{}',
+          ${stale}, 1, CASE WHEN thread_id = 'stale-0' THEN 100 ELSE NULL END
+        FROM projection_turns WHERE thread_id LIKE 'stale-%'
+      `;
+        yield* sql`
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        VALUES ('settled-history', 'proj-stale', 'Settled', ${stale}, ${stale}, '{}')
+      `;
+        yield* setProjectorCheckpoint(sql, 100);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 1);
+        assert.deepEqual(
+          yield* sql`SELECT thread_id FROM storage_maintenance_thread_cursors
+          WHERE thread_id LIKE 'stale-%' OR thread_id = 'settled-history'`,
+          [{ thread_id: "settled-history" }],
+        );
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 0);
+
+        yield* sql`UPDATE projection_turns SET state = 'completed' WHERE thread_id LIKE 'stale-%'`;
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, DELETE_BATCH_SIZE);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 1);
+        assert.equal((yield* maintenance.runOnce).historicalThreadsChecked, 0);
+      }),
+  );
+
+  it.effect("preserves intermediate values and arrays missing from the final result", () =>
+    Effect.sync(() => {
+      const update = JSON.stringify({ itemType: "command", data: { stdout: ["partial"] } });
+      for (const data of [
+        { stdout: ["other"] },
+        { stdout: ["partial", "more"] },
+        { exitCode: 0 },
+      ]) {
+        assert.isFalse(
+          isSupersededToolUpdatePayload(
+            update,
+            JSON.stringify({ itemType: "command", data }),
+            true,
+          ),
+        );
+      }
+      assert.isTrue(
+        isSupersededToolUpdatePayload(
+          update,
+          JSON.stringify({ itemType: "command", data: { stdout: ["partial"], exitCode: 0 } }),
+          true,
+        ),
+      );
+    }),
+  );
+
   it.effect("prunes command receipts past the TTL and keeps fresh ones", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -870,11 +962,1285 @@ layer("StorageMaintenance", (it) => {
           WHERE thread_id = 'thread-legacy-live'
         `;
         assert.equal(legacyCursorAfterPass2[0]?.count, 1);
+
+        // The normal pass already covered these events while the thread was
+        // recent. Once it ages out, revisit it exactly once, even after restart.
+        const stale = new Date((yield* Clock.currentTimeMillis) - 20 * 86400000).toISOString();
+        yield* sql`UPDATE projection_threads SET updated_at = ${stale} WHERE thread_id = 'thread-rl-live'`;
+        yield* sql`UPDATE storage_maintenance_thread_cursors SET updated_at = ${stale} WHERE thread_id = 'thread-rl-live'`;
+        const pass3 = yield* storageMaintenance.runOnce;
+        assert.equal(pass3.historicalThreadsChecked, 1);
+        assert.equal(pass3.deletedProjectedActivities, 1);
+        assert.isAbove(pass3.databaseBytes, 0);
+        assert.isAtMost(pass3.reusableBytes, pass3.databaseBytes);
+        const survivors = yield* sql<{
+          id: string;
+        }>`SELECT activity_id AS id FROM projection_thread_activities
+          WHERE thread_id = 'thread-rl-live' AND kind LIKE 'tool.%' ORDER BY sequence`;
+        assert.deepEqual(
+          survivors.map((entry) => entry.id),
+          ["cmd-start", "cmd-done"],
+        );
+        assert.equal((yield* storageMaintenance.runOnce).historicalThreadsChecked, 0);
+      }),
+  );
+
+  it.effect(
+    "prunes all per-thread projection tables and FTS5 rows for deleted threads while keeping remote-child delivery receipts and skipping write transactions on repeat runs",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, created_at, updated_at, deleted_at, model_selection_json
+          )
+          VALUES
+            ('thread-del-full', 'proj-del', 'Deleted Full', ${NOW_ISO}, ${NOW_ISO}, ${NOW_ISO}, '{}'),
+            ('thread-keep-full', 'proj-del', 'Alive Full', ${NOW_ISO}, ${NOW_ISO}, NULL, '{}')
+        `;
+        yield* insertEvent(sql, {
+          sequence: 95_001,
+          streamId: "thread-del-full",
+          eventType: "thread.created",
+        });
+        yield* insertEvent(sql, {
+          sequence: 95_002,
+          streamId: "thread-del-full",
+          eventType: "thread.deleted",
+        });
+
+        // Seed all 10 per-thread projection tables for both the deleted thread and the live thread.
+        yield* sql`
+          INSERT INTO projection_thread_messages (
+            message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at
+          )
+          VALUES
+            ('msg-del-user', 'thread-del-full', 'turn-1', 'user', 'unique_deleted_fts_token', 0, ${NOW_ISO}, ${NOW_ISO}),
+            ('child-report:req-remote-1', 'thread-del-full', 'turn-1', 'assistant', 'remote answer body', 0, ${NOW_ISO}, ${NOW_ISO}),
+            ('msg-keep-user', 'thread-keep-full', 'turn-1', 'user', 'unique_alive_fts_token', 0, ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_proposed_plans (
+            plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at
+          )
+          VALUES
+            ('plan-del', 'thread-del-full', 'turn-1', '# Plan', ${NOW_ISO}, ${NOW_ISO}),
+            ('plan-keep', 'thread-keep-full', 'turn-1', '# Keep', ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, state, requested_at, checkpoint_files_json
+          )
+          VALUES
+            ('thread-del-full', 'turn-del', 'completed', ${NOW_ISO}, '[]'),
+            ('thread-keep-full', 'turn-keep', 'completed', ${NOW_ISO}, '[]')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_sessions (
+            thread_id, status, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'idle', ${NOW_ISO}),
+            ('thread-keep-full', 'idle', ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_pending_approvals (
+            request_id, thread_id, turn_id, status, created_at
+          )
+          VALUES
+            ('appr-del', 'thread-del-full', 'turn-1', 'resolved', ${NOW_ISO}),
+            ('appr-keep', 'thread-keep-full', 'turn-1', 'resolved', ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_pages (
+            thread_id, page_id, turn_id, version_id, version, title, kind, height, created_at, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'p1', 'turn-1', 'v1', 1, 'Page', 'html', 200, ${NOW_ISO}, ${NOW_ISO}),
+            ('thread-keep-full', 'p1', 'turn-1', 'v1', 1, 'Page', 'html', 200, ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_command_requests (thread_id, request_id, request_json)
+          VALUES
+            ('thread-del-full', 'cr1', '{}'),
+            ('thread-keep-full', 'cr1', '{}')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_command_runs (thread_id, run_id, run_json, output)
+          VALUES
+            ('thread-del-full', 'run1', '{}', 'out'),
+            ('thread-keep-full', 'run1', '{}', 'out')
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_subagents (
+            thread_id, subagent_id, status, created_at, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'sub1', 'completed', ${NOW_ISO}, ${NOW_ISO}),
+            ('thread-keep-full', 'sub1', 'completed', ${NOW_ISO}, ${NOW_ISO})
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_workflow_runs (
+            thread_id, task_id, status, started_at, run_json, updated_at
+          )
+          VALUES
+            ('thread-del-full', 'wf1', 'completed', ${NOW_ISO}, '{}', ${NOW_ISO}),
+            ('thread-keep-full', 'wf1', 'completed', ${NOW_ISO}, '{}', ${NOW_ISO})
+        `;
+        yield* setProjectorCheckpoint(sql, 95_010);
+
+        const report1 = yield* storageMaintenance.runOnce;
+        assert.equal(report1.deletedProjectedMessages, 2);
+        assert.equal(report1.deletedProjectedThreadRows, 9);
+
+        // Deleted thread header and tombstone stay intact.
+        const headerRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_threads WHERE thread_id = 'thread-del-full'
+        `;
+        assert.equal(headerRows[0]?.count, 1);
+
+        // FTS5 index no longer matches deleted message text, while live thread stays searchable.
+        const deletedFts = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_thread_messages_fts
+          WHERE projection_thread_messages_fts MATCH 'unique_deleted_fts_token'
+        `;
+        const aliveFts = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count" FROM projection_thread_messages_fts
+          WHERE projection_thread_messages_fts MATCH 'unique_alive_fts_token'
+        `;
+        assert.equal(deletedFts[0]?.count, 0);
+        assert.equal(aliveFts[0]?.count, 1);
+
+        // Remote-child delivery receipt survived message pruning; normal message did not.
+        const receipts = yield* sql<{ readonly messageId: string }>`
+          SELECT message_id AS "messageId" FROM deleted_child_report_receipts
+        `;
+        assert.deepEqual(
+          receipts.map((row) => row.messageId),
+          ["child-report:req-remote-1"],
+        );
+
+        // Every per-thread projection table is empty for thread-del-full and intact for thread-keep-full.
+        for (const table of [
+          "projection_thread_messages",
+          "projection_thread_proposed_plans",
+          "projection_turns",
+          "projection_thread_sessions",
+          "projection_pending_approvals",
+          "projection_thread_pages",
+          "projection_thread_command_requests",
+          "projection_thread_command_runs",
+          "projection_thread_subagents",
+          "projection_thread_workflow_runs",
+        ]) {
+          const [delCount] = yield* sql.unsafe<{ readonly count: number }>(
+            `SELECT COUNT(*) AS "count" FROM ${table} WHERE thread_id = ?`,
+            ["thread-del-full"],
+          );
+          const [keepCount] = yield* sql.unsafe<{ readonly count: number }>(
+            `SELECT COUNT(*) AS "count" FROM ${table} WHERE thread_id = ?`,
+            ["thread-keep-full"],
+          );
+          assert.equal(delCount?.count, 0, `${table} should be empty for deleted thread`);
+          assert.equal(keepCount?.count, 1, `${table} should remain intact for live thread`);
+        }
+
+        // Second pass must execute zero DELETE statements against already-cleaned deleted threads.
+        const executedDeletes: string[] = [];
+        const report2 = yield* storageMaintenance.runOnce.pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            const [compiled] = statement.compile();
+            if (
+              /^\s*DELETE\b/i.test(compiled) &&
+              !compiled.includes("orchestration_command_receipts")
+            ) {
+              executedDeletes.push(compiled);
+            }
+            return Effect.succeed(statement);
+          }),
+        );
+        assert.equal(report2.deletedProjectedMessages, 0);
+        assert.equal(report2.deletedProjectedThreadRows, 0);
+        assert.deepEqual(executedDeletes, []);
+
+        // Verify the 15-table EXISTS probe uses an index on every table (no full table SCAN).
+        const probePlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT
+            EXISTS(SELECT 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = 'thread-del-full' AND sequence < 95002 LIMIT 1),
+            EXISTS(SELECT 1 FROM checkpoint_diff_blobs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_media WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_activities WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_messages WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_proposed_plans WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_turns WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_sessions WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_pending_approvals WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_pages WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_command_requests WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_command_runs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_subagents WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM projection_thread_workflow_runs WHERE thread_id = 'thread-del-full' LIMIT 1),
+            EXISTS(SELECT 1 FROM storage_maintenance_thread_cursors WHERE thread_id = 'thread-del-full' LIMIT 1)
+        `;
+        const fullScans = probePlan
+          .map((row) => row.detail)
+          .filter((detail) => /\bSCAN\b(?!\s+CONSTANT ROW\b)/i.test(detail));
+        assert.deepEqual(fullScans, []);
+      }),
+  );
+
+  it.effect(
+    "compacts oversized historical tool.* payloads in byte-bounded batches without disturbing checkpoint lists, images, or historical cursor timestamps",
+    () =>
+      Effect.gen(function* () {
+        // Pure batching guard: 2 MiB screenshots are processed 1 row per batch.
+        const batches = partitionPayloadCompactionBatches([
+          { id: "a", payloadBytes: 2 * 1024 * 1024 },
+          { id: "b", payloadBytes: 2 * 1024 * 1024 },
+          { id: "c", payloadBytes: 100 * 1024 },
+          { id: "d", payloadBytes: 100 * 1024 },
+        ]);
+        assert.deepEqual(
+          batches.map((b) => b.map((entry) => entry.id)),
+          [["a"], ["b"], ["c", "d"]],
+        );
+
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const recentIso = new Date((yield* Clock.currentTimeMillis) - 2 * 86_400_000).toISOString();
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, created_at, updated_at, model_selection_json
+          )
+          VALUES ('thread-compact-acts', 'proj-cmp', 'Compact Acts', ${recentIso}, ${recentIso}, '{}')
+        `;
+        yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json
+          )
+          VALUES ('thread-compact-acts', 'turn-cmp-1', 'completed', ${recentIso}, ${recentIso}, '[]')
+        `;
+
+        const bigStdout = Array.from({ length: 400 }, (_, i) => `output line ${i}`).join("\n");
+        assert.isAbove(bigStdout.length, COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES);
+        // 1,500-char ASCII old_string sits between 1,200 and 2,048 bytes and must still be compacted.
+        const mediumOldString = "a".repeat(1_500);
+        const hundredFiles = Array.from({ length: 100 }, (_, i) => ({
+          path: `src/f-${i}.ts`,
+          additions: 1,
+          deletions: 0,
+        }));
+        const imageData = `iVBORw0KGgo${"A".repeat(4_500)}`;
+
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES
+            (
+              'act-big-stdout',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Ran command',
+              ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigStdout } } })},
+              1,
+              ${recentIso},
+              101001
+            ),
+            (
+              'act-big-edit',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.started',
+              'Edit',
+              ${JSON.stringify({ itemType: "file_change", data: { input: { old_string: mediumOldString } } })},
+              2,
+              ${recentIso},
+              101002
+            ),
+            (
+              'checkpoint-files:thread-compact-acts:turn-cmp-1:1',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Changed files',
+              ${JSON.stringify({ itemType: "file_change", data: { files: hundredFiles } })},
+              3,
+              ${recentIso},
+              101003
+            ),
+            (
+              'act-screenshot',
+              'thread-compact-acts',
+              'turn-cmp-1',
+              'tool',
+              'tool.completed',
+              'Screenshot',
+              ${JSON.stringify({
+                itemType: "mcp_tool_call",
+                data: {
+                  result: {
+                    content: [
+                      {
+                        type: "image",
+                        source: { type: "base64", media_type: "image/png", data: imageData },
+                      },
+                    ],
+                  },
+                },
+              })},
+              4,
+              ${recentIso},
+              101004
+            )
+        `;
+        yield* setProjectorCheckpoint(sql, 101_010);
+
+        const pass1 = yield* storageMaintenance.runOnce;
+        assert.equal(pass1.compactedProjectedActivities, 2);
+        assert.isAbove(pass1.compactedActivityBytes, 4_000);
+
+        const rows = yield* sql<{ readonly id: string; readonly payloadJson: string }>`
+          SELECT activity_id AS "id", payload_json AS "payloadJson"
+          FROM projection_thread_activities
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        const byId = new Map(rows.map((r) => [r.id, JSON.parse(r.payloadJson) as any] as const));
+        assert.isAtMost(byId.get("act-big-stdout").data.item.stdout.length, 1_200);
+        assert.isAtMost(byId.get("act-big-edit").data.input.old_string.length, 1_200);
+        assert.equal(
+          byId.get("checkpoint-files:thread-compact-acts:turn-cmp-1:1").data.files.length,
+          100,
+        );
+        assert.equal(byId.get("act-screenshot").data.result.content[0].source.data, imageData);
+
+        // Second pass skips the already-compacted thread.
+        const pass2 = yield* storageMaintenance.runOnce;
+        assert.equal(pass2.compactedProjectedActivities, 0);
+        assert.equal(pass2.compactedActivityBytes, 0);
+
+        // Compaction updates only compacted_through_event_sequence, leaving
+        // pruning cursor fields (updated_at / pruned_through_event_sequence) intact.
+        const agedCursorIso = new Date(
+          (yield* Clock.currentTimeMillis) - 20 * 86_400_000,
+        ).toISOString();
+        yield* sql`
+          UPDATE storage_maintenance_thread_cursors
+          SET updated_at = ${agedCursorIso}
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES (
+            'act-big-stdout-2',
+            'thread-compact-acts',
+            'turn-cmp-1',
+            'tool',
+            'tool.completed',
+            'Ran command 2',
+            ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigStdout } } })},
+            5,
+            ${recentIso},
+            101015
+          )
+        `;
+        yield* setProjectorCheckpoint(sql, 101_020);
+        yield* sql`
+          UPDATE storage_maintenance_thread_cursors
+          SET pruned_through_event_sequence = 101020
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        const pass3 = yield* storageMaintenance.runOnce;
+        assert.equal(pass3.compactedProjectedActivities, 1);
+        const [cursorAfterCompact] = yield* sql<{
+          readonly updatedAt: string;
+          readonly compactedThrough: number | null;
+        }>`
+          SELECT
+            updated_at AS "updatedAt",
+            compacted_through_event_sequence AS "compactedThrough"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = 'thread-compact-acts'
+        `;
+        assert.equal(cursorAfterCompact?.updatedAt, agedCursorIso);
+        assert.equal(cursorAfterCompact?.compactedThrough, 101_015);
+      }),
+  );
+
+  it.effect(
+    "supports unbounded offline run() caps while preserving the 25-thread background cap and not inserting cursors for un-pruned threads",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const staleIso = new Date((yield* Clock.currentTimeMillis) - 20 * 86_400_000).toISOString();
+        const threadCount = DELETE_BATCH_SIZE + 5;
+        const bigOutput = "z".repeat(4_000);
+
+        for (let i = 0; i < threadCount; i += 1) {
+          const threadId = `thread-bulk-${i}`;
+          yield* sql`
+            INSERT INTO projection_threads (
+              thread_id, project_id, title, created_at, updated_at, model_selection_json
+            )
+            VALUES (${threadId}, 'proj-bulk', 'Bulk', ${staleIso}, ${staleIso}, '{}')
+          `;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+            )
+            VALUES (
+              ${`act-bulk-${i}`},
+              ${threadId},
+              'turn-1',
+              'tool',
+              'tool.completed',
+              'Run',
+              ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: bigOutput } } })},
+              1,
+              ${staleIso},
+              ${200_000 + i}
+            )
+          `;
+        }
+        yield* setProjectorCheckpoint(sql, 200_500);
+
+        // Background runOnce honors the 25-thread historical cap and compaction must NOT
+        // create cursor rows for the remaining 5 threads (which would skip their historical pass).
+        const backgroundReport = yield* storageMaintenance.runOnce;
+        assert.equal(backgroundReport.historicalThreadsChecked, DELETE_BATCH_SIZE);
+        assert.equal(backgroundReport.compactedProjectedActivities, DELETE_BATCH_SIZE);
+        const [cursorCountAfterBg] = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS "count"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id LIKE 'thread-bulk-%'
+        `;
+        assert.equal(cursorCountAfterBg?.count, DELETE_BATCH_SIZE);
+
+        // Offline unbounded run() finishes the remaining 5 threads without incremental_vacuum.
+        const offlineReport = yield* storageMaintenance.run({
+          historicalThreadLimit: Number.POSITIVE_INFINITY,
+          compactionThreadLimit: Number.POSITIVE_INFINITY,
+          skipIncrementalVacuum: true,
+          maxDurationMillis: Number.POSITIVE_INFINITY,
+        });
+        assert.equal(offlineReport.historicalThreadsChecked, 5);
+        assert.equal(offlineReport.compactedProjectedActivities, 5);
+        assert.equal(offlineReport.reclaimedPages, 0);
+        assert.equal(offlineReport.budgetExhausted, false);
+      }),
+  );
+
+  it.effect(
+    "resumes intra-thread payload compaction safely when slice budget expires mid-thread",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+
+        const threadId = "thread-intra-compact";
+        yield* sql`
+          INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+          VALUES (${threadId}, 'proj-compact', 'Large compaction thread', ${nowIso}, ${nowIso}, '{}')
+        `;
+        yield* sql`
+          INSERT INTO storage_maintenance_thread_cursors (thread_id, pruned_through_event_sequence, updated_at)
+          VALUES (${threadId}, 400040, ${nowIso})
+        `;
+
+        // Four oversized payloads, each larger than half COMPACT_PAYLOAD_BATCH_MAX_BYTES so
+        // partitionPayloadCompactionBatches splits them into separate batches.
+        const hugeOutput = "z".repeat(Math.floor(COMPACT_PAYLOAD_BATCH_MAX_BYTES * 0.65));
+        const sequences = [400_010, 400_020, 400_030, 400_040] as const;
+        for (let i = 0; i < sequences.length; i += 1) {
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+            )
+            VALUES (
+              ${`act-intra-compact-${i}`},
+              ${threadId},
+              'turn-1',
+              'tool',
+              'tool.completed',
+              'Run',
+              ${JSON.stringify({ itemType: "command_execution", data: { item: { stdout: hugeOutput } } })},
+              ${i + 1},
+              ${nowIso},
+              ${sequences[i]}
+            )
+          `;
+        }
+        yield* setProjectorCheckpoint(sql, 400_050);
+
+        let virtualNowMs = 1_000_000;
+        let compactionUpdatesSeen = 0;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        const advanceOnFirstCompactionUpdate: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (query.includes("UPDATE projection_thread_activities")) {
+            compactionUpdatesSeen += 1;
+            if (compactionUpdatesSeen === 1) {
+              virtualNowMs += 500;
+            }
+          }
+          return Effect.succeed(statement);
+        };
+
+        const pass1 = yield* storageMaintenance
+          .run({ maxDurationMillis: 600 })
+          .pipe(
+            Effect.provideService(Clock.Clock, steppingClock),
+            Effect.provideService(Statement.CurrentTransformer, advanceOnFirstCompactionUpdate),
+          );
+
+        assert.equal(pass1.budgetExhausted, true);
+        assert.equal(pass1.madeProgress, true);
+        assert.equal(pass1.compactedProjectedActivities, 1);
+        assert.equal(pass1.compactedCursorThreadsAdvanced, 1);
+        assert.isAtLeast(pass1.stageDurationMillis.payloadCompaction, 500);
+
+        const [cursorAfterPass1] = yield* sql<{ readonly compacted: number | null }>`
+          SELECT compacted_through_event_sequence AS "compacted"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        // Cursor must advance strictly before the second (unfinished) batch at seq 400_020.
+        assert.equal(cursorAfterPass1?.compacted, 400_019);
+
+        // Pass 2 resumes from the durable cursor and finishes the remaining 3 payloads.
+        const pass2 = yield* storageMaintenance.run({ maxDurationMillis: 60_000 });
+        assert.equal(pass2.budgetExhausted, false);
+        assert.equal(pass2.compactedProjectedActivities, 3);
+        const [cursorAfterPass2] = yield* sql<{ readonly compacted: number | null }>`
+          SELECT compacted_through_event_sequence AS "compacted"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        assert.equal(cursorAfterPass2?.compacted, 400_040);
+      }),
+  );
+
+  it.effect(
+    "resumes intra-thread superseded-activity pruning safely between turns without skipping unfinished turns",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+
+        const threadId = "thread-intra-prune";
+        yield* sql`
+          INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+          VALUES (${threadId}, 'proj-prune', 'Multi-turn thread', ${nowIso}, ${nowIso}, '{}')
+        `;
+
+        const payload = JSON.stringify({
+          itemType: "file_read",
+          toolCallId: "tc-1",
+          data: { path: "README.md" },
+        });
+        // Three settled turns, each with tool.started + superseded tool.updated + tool.completed.
+        const turns = [
+          { turnId: "t1", baseSeq: 500_010 },
+          { turnId: "t2", baseSeq: 500_020 },
+          { turnId: "t3", baseSeq: 500_030 },
+        ] as const;
+        for (const t of turns) {
+          for (const [offset, kind] of [
+            [0, "tool.started"],
+            [1, "tool.updated"],
+            [2, "tool.completed"],
+          ] as const) {
+            yield* sql`
+              INSERT INTO projection_thread_activities (
+                activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+              )
+              VALUES (
+                ${`act-${t.turnId}-${kind}`},
+                ${threadId},
+                ${t.turnId},
+                'tool',
+                ${kind},
+                'Read',
+                ${payload},
+                ${offset + 1},
+                ${nowIso},
+                ${t.baseSeq + offset}
+              )
+            `;
+          }
+        }
+        yield* setProjectorCheckpoint(sql, 500_050);
+
+        let virtualNowMs = 2_000_000;
+        let activityDeletesSeen = 0;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        const advanceAfterFirstTurnDelete: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (query.includes("DELETE FROM projection_thread_activities")) {
+            activityDeletesSeen += 1;
+            if (activityDeletesSeen === 1) {
+              virtualNowMs += 500;
+            }
+          }
+          return Effect.succeed(statement);
+        };
+
+        const pass1 = yield* storageMaintenance
+          .run({ maxDurationMillis: 600 })
+          .pipe(
+            Effect.provideService(Clock.Clock, steppingClock),
+            Effect.provideService(Statement.CurrentTransformer, advanceAfterFirstTurnDelete),
+          );
+
+        assert.equal(pass1.budgetExhausted, true);
+        assert.equal(pass1.madeProgress, true);
+        assert.equal(pass1.deletedProjectedActivities, 1);
+        assert.equal(pass1.prunedCursorThreadsAdvanced, 1);
+
+        // Cursor must advance strictly before turn 2's first candidate sequence (500_021).
+        const [cursorAfterPass1] = yield* sql<{ readonly seq: number | null }>`
+          SELECT pruned_through_event_sequence AS "seq"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        assert.equal(cursorAfterPass1?.seq, 500_020);
+
+        // Pass 2 resumes and deletes the superseded updates from turns 2 and 3.
+        const pass2 = yield* storageMaintenance.run({ maxDurationMillis: 60_000 });
+        assert.equal(pass2.budgetExhausted, false);
+        assert.equal(pass2.deletedProjectedActivities, 2);
+        const [cursorAfterPass2] = yield* sql<{ readonly seq: number | null }>`
+          SELECT pruned_through_event_sequence AS "seq"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        assert.equal(cursorAfterPass2?.seq, 500_032);
+      }),
+  );
+
+  it.effect(
+    "rotates deleted-thread resume cursor past already-cleaned tombstones and rotates stages to prevent starvation",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowMillis = yield* Clock.currentTimeMillis;
+        const oldReceiptIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis - 14 * 86_400_000));
+
+        // Insert > 25 expired receipts so Stage 1 runs multiple batches.
+        for (let i = 0; i < DELETE_BATCH_SIZE + 5; i += 1) {
+          yield* insertReceipt(sql, {
+            commandId: `cmd-starve-${i}`,
+            acceptedAt: oldReceiptIso,
+          });
+        }
+        // Insert two already-clean deleted tombstones plus a third deleted thread with events.
+        yield* insertEvent(sql, {
+          sequence: 600_010,
+          streamId: "deleted-clean-1",
+          eventType: "thread.deleted",
+        });
+        yield* insertEvent(sql, {
+          sequence: 600_020,
+          streamId: "deleted-clean-2",
+          eventType: "thread.deleted",
+        });
+        yield* insertEvent(sql, {
+          sequence: 600_025,
+          streamId: "deleted-dirty-3",
+          eventType: "thread.created",
+        });
+        yield* insertEvent(sql, {
+          sequence: 600_030,
+          streamId: "deleted-dirty-3",
+          eventType: "thread.deleted",
+        });
+        yield* setProjectorCheckpoint(sql, 600_050);
+
+        // Pass 1: Stage 1 (expiredReceipts) overshoots the entire 600 ms budget on its first batch,
+        // so Stage 2 (deletedThreads) is skipped on Pass 1.
+        let virtualNowMs = 3_000_000;
+        let receiptDeletesSeen = 0;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        const overshootStage1: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (query.includes("DELETE FROM orchestration_command_receipts")) {
+            receiptDeletesSeen += 1;
+            if (receiptDeletesSeen === 1) {
+              virtualNowMs += 700;
+            }
+          }
+          return Effect.succeed(statement);
+        };
+
+        const pass1 = yield* storageMaintenance
+          .run({ maxDurationMillis: 600 })
+          .pipe(
+            Effect.provideService(Clock.Clock, steppingClock),
+            Effect.provideService(Statement.CurrentTransformer, overshootStage1),
+          );
+        assert.equal(pass1.budgetExhausted, true);
+        assert.equal(pass1.deletedReceipts, DELETE_BATCH_SIZE);
+        assert.equal(pass1.deletedThreadEvents, 0);
+
+        // Pass 2: Stage rotation starts at Stage 2 (deletedThreads). Even if probing the first
+        // tombstone exhausts deletedThreads' budget, Pass 2 records the resume cursor and madeProgress.
+        let tombstoneProbesSeen = 0;
+        const slowFirstTombstoneProbe: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (query.includes('AS "hasEvents"')) {
+            tombstoneProbesSeen += 1;
+            if (tombstoneProbesSeen === 1) {
+              virtualNowMs += 500;
+            }
+          }
+          return Effect.succeed(statement);
+        };
+        const pass2 = yield* storageMaintenance
+          .run({ maxDurationMillis: 600 })
+          .pipe(
+            Effect.provideService(Clock.Clock, steppingClock),
+            Effect.provideService(Statement.CurrentTransformer, slowFirstTombstoneProbe),
+          );
+        assert.equal(pass2.budgetExhausted, true);
+        assert.equal(pass2.madeProgress, true);
+        assert.equal(tombstoneProbesSeen, 1);
+        // Equal-share budgeting still left time for Stage 1 to finish the remaining 5 receipts.
+        assert.equal(pass2.deletedReceipts, 5);
+
+        // Pass 3 resumes past deleted-clean-1 and cleans deleted-dirty-3.
+        const pass3 = yield* storageMaintenance.run({ maxDurationMillis: 60_000 });
+        assert.equal(pass3.budgetExhausted, false);
+        assert.equal(pass3.deletedThreadEvents, 1);
+        assert.equal(pass3.deletedReceipts, 0);
+        assert.equal(yield* countEvents(sql, "deleted-dirty-3"), 1);
+      }),
+  );
+
+  it.effect(
+    "completes clean tombstone sweeps under repeated fixed budgets without looping on the 5-minute schedule",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+
+        for (let i = 0; i < 4; i += 1) {
+          yield* insertEvent(sql, {
+            sequence: 700_010 + i * 10,
+            streamId: `clean-tombstone-${i}`,
+            eventType: "thread.deleted",
+          });
+        }
+        yield* setProjectorCheckpoint(sql, 700_100);
+
+        let virtualNowMs = Date.UTC(2026, 6, 3, 12, 0, 0);
+        let probesInPass = 0;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        const slowEveryTwoProbes: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (query.includes('AS "hasEvents"')) {
+            probesInPass += 1;
+            if (probesInPass === 2) {
+              virtualNowMs += 500;
+            }
+          }
+          return Effect.succeed(statement);
+        };
+
+        let exhaustedPasses = 0;
+        let finished = false;
+        for (let pass = 0; pass < 6; pass += 1) {
+          probesInPass = 0;
+          const report = yield* storageMaintenance
+            .run({ maxDurationMillis: 600 })
+            .pipe(
+              Effect.provideService(Clock.Clock, steppingClock),
+              Effect.provideService(Statement.CurrentTransformer, slowEveryTwoProbes),
+            );
+          if (report.budgetExhausted) {
+            exhaustedPasses += 1;
+          } else {
+            finished = true;
+            break;
+          }
+        }
+        assert.isAtLeast(exhaustedPasses, 1);
+        assert.isTrue(finished);
+      }),
+  );
+
+  it.effect(
+    "completes historical revisits past 500 rows and reaches later threads under repeated fixed budgets without premature completion timestamps",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowMillis = Date.UTC(2026, 6, 25, 12, 0, 0);
+        const staleIso = DateTime.formatIso(
+          DateTime.makeUnsafe(nowMillis - 20 * 24 * 60 * 60 * 1_000),
+        );
+
+        yield* sql`
+          INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+          VALUES
+            ('hist-fixed-a', 'proj-hist', 'Historical A', ${staleIso}, ${staleIso}, '{}'),
+            ('hist-fixed-b', 'proj-hist', 'Historical B', ${staleIso}, ${staleIso}, '{}')
+        `;
+        // Mark hist-fixed-a already visited before the 14-day idle window so it triggers a historical revisit.
+        yield* sql`
+          INSERT INTO storage_maintenance_thread_cursors (thread_id, pruned_through_event_sequence, updated_at)
+          VALUES ('hist-fixed-a', 710600, ${staleIso})
+        `;
+
+        // 503 clean rows plus a historical-only superseded pair at 710_504 / 710_505.
+        for (let i = 1; i <= 503; i += 1) {
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+            )
+            VALUES (
+              ${`act-hist-a-${i}`}, 'hist-fixed-a', 'turn-clean', 'info', 'task.progress',
+              'Step', '{}', ${i}, ${staleIso}, ${710_000 + i}
+            )
+          `;
+        }
+        const updPayload = JSON.stringify({
+          itemType: "file_read",
+          toolCallId: "tc-hist",
+          data: { path: "a.ts" },
+        });
+        const donePayload = JSON.stringify({
+          itemType: "file_read",
+          toolCallId: "tc-hist",
+          data: { path: "a.ts", lines: 12 },
+        });
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES
+            ('act-hist-a-s', 'hist-fixed-a', 'turn-end', 'tool', 'tool.started', 'Read', ${updPayload}, 504, ${staleIso}, 710504),
+            ('act-hist-a-u', 'hist-fixed-a', 'turn-end', 'tool', 'tool.updated', 'Read', ${updPayload}, 505, ${staleIso}, 710505),
+            ('act-hist-a-c', 'hist-fixed-a', 'turn-end', 'tool', 'tool.completed', 'Read', ${donePayload}, 506, ${staleIso}, 710506),
+            ('act-hist-b-s', 'hist-fixed-b', 'turn-b', 'tool', 'tool.started', 'Read', ${updPayload}, 1, ${staleIso}, 710601),
+            ('act-hist-b-u', 'hist-fixed-b', 'turn-b', 'tool', 'tool.updated', 'Read', ${updPayload}, 2, ${staleIso}, 710602),
+            ('act-hist-b-c', 'hist-fixed-b', 'turn-b', 'tool', 'tool.completed', 'Read', ${donePayload}, 3, ${staleIso}, 710603)
+        `;
+        yield* setProjectorCheckpoint(sql, 710_700);
+
+        let virtualNowMs = nowMillis;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        // Every 500-row sequenced page scan consumes the stage slice.
+        const slowPerSequencedPage: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (
+            query.includes("FROM projection_thread_activities") &&
+            query.includes("AND event_sequence >") &&
+            query.includes("LIMIT")
+          ) {
+            virtualNowMs += 500;
+          }
+          return Effect.succeed(statement);
+        };
+
+        const pass1 = yield* storageMaintenance
+          .run({ maxDurationMillis: 600 })
+          .pipe(
+            Effect.provideService(Clock.Clock, steppingClock),
+            Effect.provideService(Statement.CurrentTransformer, slowPerSequencedPage),
+          );
+        assert.equal(pass1.budgetExhausted, true);
+        // Pass 1 stopped after page 1 of hist-fixed-a: must NOT mark historical revisit complete yet.
+        const [cursorAfterPass1] = yield* sql<{ readonly updatedAt: string }>`
+          SELECT updated_at AS "updatedAt"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = 'hist-fixed-a'
+        `;
+        assert.equal(cursorAfterPass1?.updatedAt, staleIso);
+
+        let totalDeleted = pass1.deletedProjectedActivities;
+        let finished = false;
+        for (let pass = 0; pass < 8; pass += 1) {
+          const report = yield* storageMaintenance
+            .run({ maxDurationMillis: 600 })
+            .pipe(
+              Effect.provideService(Clock.Clock, steppingClock),
+              Effect.provideService(Statement.CurrentTransformer, slowPerSequencedPage),
+            );
+          totalDeleted += report.deletedProjectedActivities;
+          if (!report.budgetExhausted) {
+            finished = true;
+            break;
+          }
+        }
+        assert.isTrue(finished);
+        assert.equal(totalDeleted, 2);
+        const [cursorFinalA] = yield* sql<{ readonly updatedAt: string }>`
+          SELECT updated_at AS "updatedAt"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = 'hist-fixed-a'
+        `;
+        assert.notEqual(cursorFinalA?.updatedAt, staleIso);
+      }),
+  );
+
+  it.effect(
+    "completes 501 legacy NULL-sequenced rows across pruning and compaction (including unshrinkable batches) under repeated fixed budgets",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowMillis = Date.UTC(2026, 6, 3, 12, 0, 0);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis));
+
+        const threadId = "thread-legacy-null-fixed";
+        yield* sql`
+          INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+          VALUES (${threadId}, 'proj-null', 'Legacy NULL thread', ${nowIso}, ${nowIso}, '{}')
+        `;
+
+        // Batch 1 (seq 1): genuinely unshrinkable inline image payload; rows 2..500: plain legacy rows;
+        // rows 501..504: superseded tool pair + shrinkable oversized payload past page 1.
+        const unshrinkablePayload = JSON.stringify({
+          itemType: "custom_tool",
+          data: {
+            imageUrl: `data:image/png;base64,${"A".repeat(Math.floor(COMPACT_PAYLOAD_BATCH_MAX_BYTES * 0.65))}`,
+          },
+        });
+        const shrinkablePayload = JSON.stringify({
+          itemType: "command_execution",
+          toolCallId: "tc-null",
+          data: {
+            item: {
+              stdout: "y".repeat(Math.floor(COMPACT_PAYLOAD_BATCH_MAX_BYTES * 0.65)),
+            },
+          },
+        });
+        const smallToolPayload = JSON.stringify({
+          itemType: "file_read",
+          toolCallId: "tc-null-prune",
+          data: { path: "foo.ts" },
+        });
+
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES (
+            'act-null-0001', ${threadId}, 'turn-legacy', 'tool', 'tool.completed', 'Custom',
+            ${unshrinkablePayload}, 1, ${nowIso}, NULL
+          )
+        `;
+        for (let i = 2; i <= 500; i += 1) {
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+            )
+            VALUES (
+              ${`act-null-${String(i).padStart(4, "0")}`}, ${threadId}, 'turn-legacy', 'info', 'task.progress',
+              'Step', '{}', ${i}, ${nowIso}, NULL
+            )
+          `;
+        }
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+          )
+          VALUES
+            ('act-null-0501', ${threadId}, 'turn-legacy-end', 'tool', 'tool.started', 'Read', ${smallToolPayload}, 501, ${nowIso}, NULL),
+            ('act-null-0502', ${threadId}, 'turn-legacy-end', 'tool', 'tool.updated', 'Read', ${smallToolPayload}, 502, ${nowIso}, NULL),
+            ('act-null-0503', ${threadId}, 'turn-legacy-end', 'tool', 'tool.completed', 'Read', ${smallToolPayload}, 503, ${nowIso}, NULL),
+            ('act-null-0504', ${threadId}, 'turn-legacy-end', 'tool', 'tool.completed', 'Run', ${shrinkablePayload}, 504, ${nowIso}, NULL)
+        `;
+        yield* setProjectorCheckpoint(sql, 720_000);
+
+        let virtualNowMs = nowMillis;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        const slowPerNullPageOrBatch: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (
+            query.includes("AND event_sequence IS NULL") ||
+            query.includes('payload_json AS "payloadJson"')
+          ) {
+            virtualNowMs += 500;
+          }
+          return Effect.succeed(statement);
+        };
+
+        let totalDeleted = 0;
+        let totalCompacted = 0;
+        let finished = false;
+        for (let pass = 0; pass < 12; pass += 1) {
+          const report = yield* storageMaintenance
+            .run({ maxDurationMillis: 600 })
+            .pipe(
+              Effect.provideService(Clock.Clock, steppingClock),
+              Effect.provideService(Statement.CurrentTransformer, slowPerNullPageOrBatch),
+            );
+          totalDeleted += report.deletedProjectedActivities;
+          totalCompacted += report.compactedProjectedActivities;
+          if (!report.budgetExhausted) {
+            finished = true;
+            break;
+          }
+        }
+        assert.isTrue(finished);
+        assert.equal(totalDeleted, 1);
+        assert.equal(totalCompacted, 1);
+        const [cursorRow] = yield* sql<{ readonly compacted: number | null }>`
+          SELECT compacted_through_event_sequence AS "compacted"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        assert.equal(cursorRow?.compacted, 0);
+      }),
+  );
+
+  it.effect(
+    "pauses and resumes a single large settled turn cleanly across repeated fixed budgets",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const storageMaintenance = yield* StorageMaintenance;
+        const baseClock = yield* Clock.Clock;
+        const nowMillis = Date.UTC(2026, 6, 3, 12, 0, 0);
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(nowMillis));
+
+        const threadId = "thread-large-single-turn";
+        yield* sql`
+          INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+          VALUES (${threadId}, 'proj-turn', 'Huge single turn', ${nowIso}, ${nowIso}, '{}')
+        `;
+
+        // 30 tool calls (90 rows) in a single turn so inner toolCallId, payload, and delete
+        // loops each span multiple DELETE_BATCH_SIZE (25) chunks.
+        let seq = 730_000;
+        for (let i = 0; i < 30; i += 1) {
+          const payload = JSON.stringify({
+            itemType: "file_read",
+            toolCallId: `tc-big-${i}`,
+            data: { path: `src/file-${i}.ts` },
+          });
+          for (const kind of ["tool.started", "tool.updated", "tool.completed"] as const) {
+            seq += 1;
+            yield* sql`
+              INSERT INTO projection_thread_activities (
+                activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+              )
+              VALUES (
+                ${`act-big-${i}-${kind}`}, ${threadId}, 'turn-huge', 'tool', ${kind},
+                'Read', ${payload}, ${seq - 730_000}, ${nowIso}, ${seq}
+              )
+            `;
+          }
+        }
+        yield* setProjectorCheckpoint(sql, 731_000);
+
+        let virtualNowMs = nowMillis;
+        const steppingClock: Clock.Clock = {
+          ...baseClock,
+          currentTimeMillis: Effect.sync(() => virtualNowMs),
+          currentTimeMillisUnsafe: () => virtualNowMs,
+        };
+        // Every inner chunk query inside the turn exhausts the stage slice.
+        const slowPerInnerChunk: Statement.Transformer = (statement) => {
+          const [query] = statement.compile();
+          if (
+            query.includes("json_extract(payload_json") ||
+            query.includes('tone, summary, payload_json AS "payloadJson"')
+          ) {
+            virtualNowMs += 500;
+          }
+          return Effect.succeed(statement);
+        };
+
+        let exhaustedPasses = 0;
+        let totalDeleted = 0;
+        let finished = false;
+        for (let pass = 0; pass < 20; pass += 1) {
+          const report = yield* storageMaintenance
+            .run({ maxDurationMillis: 600 })
+            .pipe(
+              Effect.provideService(Clock.Clock, steppingClock),
+              Effect.provideService(Statement.CurrentTransformer, slowPerInnerChunk),
+            );
+          totalDeleted += report.deletedProjectedActivities;
+          if (report.budgetExhausted) {
+            exhaustedPasses += 1;
+          } else {
+            finished = true;
+            break;
+          }
+        }
+        assert.isAtLeast(exhaustedPasses, 2);
+        assert.isTrue(finished);
+        assert.equal(totalDeleted, 30);
+        const [cursorRow] = yield* sql<{ readonly seq: number | null }>`
+          SELECT pruned_through_event_sequence AS "seq"
+          FROM storage_maintenance_thread_cursors
+          WHERE thread_id = ${threadId}
+        `;
+        assert.equal(cursorRow?.seq, seq);
       }),
   );
 });
 
+layer("Payload compaction pagination", (it) => {
+  it.effect("compacts tied events across pages with both null and numeric sequences", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* StorageMaintenance;
+      const payload = JSON.stringify({
+        itemType: "command_execution",
+        data: { item: { stdout: "x".repeat(4000) } },
+      });
+      yield* sql`
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        VALUES ('payload-pages', 'proj', 'Pages', ${NOW_ISO}, ${NOW_ISO}, '{}')
+      `;
+      yield* sql`
+        INSERT INTO storage_maintenance_thread_cursors (thread_id, pruned_through_event_sequence, updated_at)
+        VALUES ('payload-pages', 410003, ${NOW_ISO})
+      `;
+      // Rows 501 and 1001 share an event with the last row of the previous page.
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1002)
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+        )
+        SELECT printf('payload-%04d', i), 'payload-pages', 'tool', 'tool.completed', 'Run',
+          CASE WHEN i IN (501, 1001, 1002) THEN ${payload} ELSE '{}' END,
+          CASE WHEN i > 501 THEN i END, ${NOW_ISO},
+          CASE WHEN i <= 501 THEN 410001 WHEN i <= 1001 THEN 410002 ELSE 410003 END
+        FROM n
+      `;
+      yield* setProjectorCheckpoint(sql, 410002);
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      const rows = yield* sql<{ readonly activityId: string }>`
+        SELECT activity_id AS "activityId" FROM projection_thread_activities
+        WHERE thread_id = 'payload-pages' AND payload_json = ${payload}
+      `;
+      assert.deepEqual(
+        rows.map((row) => row.activityId),
+        ["payload-1002"],
+      );
+    }),
+  );
+});
+
 it.layer(NodeServices.layer)("Sqlite incremental auto_vacuum on disk", (it) => {
+  it.effect(
+    "separates embedded post-vacuum WAL checkpoint timing from incrementalVacuum duration",
+    () =>
+      Effect.gen(function* () {
+        const tmpDir = yield* Effect.promise(() =>
+          NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "threadlines-maint-timing-")),
+        );
+        try {
+          const dbPath = NodePath.join(tmpDir, "state.sqlite");
+          const baseClock = yield* Clock.Clock;
+          let virtualNowMs = Date.UTC(2026, 6, 3, 12, 0, 0);
+          const steppingClock: Clock.Clock = {
+            ...baseClock,
+            currentTimeMillis: Effect.sync(() => virtualNowMs),
+            currentTimeMillisUnsafe: () => virtualNowMs,
+          };
+
+          const stubWalCheckpointer = Layer.succeed(SqliteWalCheckpointer, {
+            checkpointNow: Effect.sync(() => {
+              virtualNowMs += 10;
+              return { busy: 0, log: 0, checkpointed: 0 };
+            }),
+            withMmapSuspended: (body, options) =>
+              Effect.gen(function* () {
+                virtualNowMs += 15;
+                const value = yield* body;
+                virtualNowMs += 25;
+                options?.onCheckpoint?.({ busy: 0, log: 4, checkpointed: 4 }, 25);
+                return value;
+              }),
+            isWorkerActive: Effect.succeed(true),
+          });
+
+          const fileLayer = StorageMaintenanceLive.pipe(
+            Layer.provideMerge(stubWalCheckpointer),
+            Layer.provideMerge(
+              makeSqlitePersistenceLive(dbPath, { backgroundWalCheckpoint: false }),
+            ),
+          );
+
+          const report = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const storageMaintenance = yield* StorageMaintenance;
+            const oldIso = DateTime.formatIso(
+              DateTime.makeUnsafe(virtualNowMs - 30 * 24 * 60 * 60 * 1_000),
+            );
+            const bigError = "e".repeat(64 * 1024);
+            for (let i = 0; i < 6; i += 1) {
+              yield* sql`
+                INSERT INTO orchestration_command_receipts (
+                  command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error
+                )
+                VALUES (${`cmd-vac-${i}`}, 'thread', 'thread-vac', ${oldIso}, 1, 'rejected', ${bigError})
+              `;
+            }
+            return yield* storageMaintenance
+              .run({ maxDurationMillis: 60_000 })
+              .pipe(Effect.provideService(Clock.Clock, steppingClock));
+          }).pipe(Effect.provide(fileLayer));
+
+          assert.equal(report.deletedReceipts, 6);
+          assert.isAbove(report.reclaimedPages, 0);
+          assert.equal(report.stageDurationMillis.incrementalVacuum, 15);
+          assert.equal(report.stageDurationMillis.walCheckpoint, 25);
+        } finally {
+          yield* Effect.promise(() => NodeFs.rm(tmpDir, { recursive: true, force: true }));
+        }
+      }),
+  );
   it.effect("enables incremental auto_vacuum and WAL on fresh file-backed databases", () =>
     Effect.gen(function* () {
       const tmpDir = yield* Effect.promise(() =>

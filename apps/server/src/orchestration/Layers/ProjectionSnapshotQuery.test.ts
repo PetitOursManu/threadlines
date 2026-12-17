@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   CheckpointRef,
   ChildRequestBatchId,
   ChildRequestId,
@@ -7,9 +8,12 @@ import {
   MessageId,
   type OrchestrationChildRequest,
   OrchestrationChildRequestState,
+  OrchestrationQueuedFollowUp,
+  OrchestrationThreadGoal,
   type RemoteChildStart,
   ProjectId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -23,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { RepositoryIdentityResolver } from "../../project/Services/RepositoryIdentityResolver.ts";
@@ -30,6 +35,7 @@ import { RepositoryIdentityResolverLive } from "../../project/Layers/RepositoryI
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { messageQuestionClosures, unansweredResponseRefusal } from "../userInput.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -39,6 +45,10 @@ const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(val
 const encodeChildRequests = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationChildRequestState),
 );
+const encodeQueue = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(OrchestrationQueuedFollowUp)),
+);
+const encodeGoal = Schema.encodeEffect(Schema.fromJsonString(OrchestrationThreadGoal));
 
 const projectionSnapshotLayer = it.layer(
   OrchestrationProjectionSnapshotQueryLive.pipe(
@@ -486,6 +496,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
 
       const shellSnapshot = yield* snapshotQuery.getShellSnapshot();
       assert.equal(shellSnapshot.snapshotSequence, 5);
+      assert.deepEqual(yield* snapshotQuery.listProjectShells(), shellSnapshot.projects);
       assert.deepEqual(shellSnapshot.projects, [
         {
           id: asProjectId("project-1"),
@@ -708,6 +719,159 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         [ThreadId.make("thread-archived")],
       );
       assert.equal(archivedShellSnapshot.threads[0]?.archivedAt, "2026-04-06T00:00:06.000Z");
+      const selection = {
+        threadIds: [ThreadId.make("thread-archived")],
+        projectIds: [ProjectId.make("project-archive-test")],
+      };
+      assert.deepEqual(yield* snapshotQuery.listThreadShells(selection), []);
+      const single = yield* snapshotQuery.listThreadShells({ ...selection, includeArchived: true });
+      assert.equal(single.length, 1);
+      assert.equal(single[0]?.archivedAt, "2026-04-06T00:00:06.000Z");
+    }),
+  );
+
+  it.effect("reads peer approval badges without decoding private message history", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("peer-badge-thread");
+      const at = "2026-10-21T00:00:00.000Z";
+      // The sidebar needs only the pending flag, even if the full receipt or inbox
+      // body has a shape this version's thread-detail schema cannot decode.
+      const history = JSON.stringify({ pending: [{}], receipts: [{}], inbox: [{}] });
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at, peer_messages
+        ) VALUES (
+          ${id}, 'peer-badge-project', 'Peer badge', '{"provider":"codex","model":"gpt-5-codex"}',
+          ${at}, ${at}, ${history}
+        )
+      `;
+      const active = (yield* query.getShellSnapshot()).threads.find((thread) => thread.id === id);
+      assert.isTrue(active?.pendingPeerMessage);
+      assert.isTrue(active?.hasPendingApprovals);
+      const one = yield* query.getThreadShellById(id);
+      assert.isTrue(one._tag === "Some" && one.value.pendingPeerMessage);
+      const list = yield* query.listThreadShells({ threadIds: [id] });
+      assert.isTrue(list[0]?.pendingPeerMessage);
+
+      yield* sql`UPDATE projection_threads SET archived_at = ${at} WHERE thread_id = ${id}`;
+      const archived = (yield* query.getArchivedShellSnapshot()).threads.find((t) => t.id === id);
+      assert.isTrue(archived?.pendingPeerMessage);
+
+      yield* sql`
+        UPDATE projection_threads SET peer_messages = json_remove(peer_messages, '$.pending[0]')
+        WHERE thread_id = ${id}
+      `;
+      const cleared = yield* query.listThreadShells({ threadIds: [id], includeArchived: true });
+      assert.isUndefined(cleared[0]?.pendingPeerMessage);
+      assert.isFalse(cleared[0]?.hasPendingApprovals);
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
+    }),
+  );
+
+  it.effect("selects active queues and goals in the same order as the startup snapshot", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM projection_threads`;
+      const at = "2026-10-21T00:00:00.000Z";
+      const later = "2026-10-21T01:00:00.000Z";
+      const model = '{"provider":"codex","model":"gpt-5-codex"}';
+      const queue = yield* encodeQueue([
+        {
+          messageId: asMessageId("report"),
+          text: "Done",
+          attachments: [],
+          fromThread: {
+            threadId: ThreadId.make("child"),
+            requestId: ChildRequestId.make("request"),
+            kind: "report",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: at,
+        },
+      ]);
+      const goal = yield* encodeGoal({
+        threadId: ThreadId.make("goal"),
+        objective: "Finish the work",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at,
+          queued_follow_ups, goal, archived_at, deleted_at
+        ) VALUES
+          ('second', 'p', 'Second', ${model}, ${later}, ${later}, ${queue}, NULL, NULL, NULL),
+          ('first', 'p', 'First', ${model}, ${at}, ${at}, ${queue}, NULL, NULL, NULL),
+          ('goal', 'p', 'Goal', ${model}, ${at}, ${at}, '[]', ${goal}, NULL, NULL),
+          ('archived', 'p', 'Archived', ${model}, ${at}, ${at}, ${queue}, NULL, ${at}, NULL),
+          ('deleted', 'p', 'Deleted', ${model}, ${at}, ${at}, ${queue}, NULL, NULL, ${at})
+      `;
+      const queued = yield* query.listThreadShells({ with: "queuedFollowUps", order: "snapshot" });
+      assert.deepEqual(
+        queued.map((thread) => thread.id),
+        ["first", "second"],
+      );
+      assert.equal(queued[0]?.queuedFollowUps?.[0]?.fromThread?.kind, "report");
+      const byActivity = yield* query.listThreadShells({ with: "queuedFollowUps" });
+      assert.deepEqual(
+        byActivity.map((thread) => thread.id),
+        ["second", "first"],
+      );
+      const goals = yield* query.listThreadShells({ with: "goal", order: "snapshot" });
+      assert.deepEqual(
+        goals.map((thread) => thread.id),
+        ["goal"],
+      );
+    }),
+  );
+
+  it.effect("skips history only for goal checks on threads without a stored goal", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("goal-check");
+      const at = "2026-10-21T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        ) VALUES (
+          ${id}, 'p', 'Goal check', '{"provider":"codex","model":"gpt-5-codex"}', ${at}, ${at}
+        )
+      `;
+      let reads = 0;
+      const checkGoal = query.getThreadDetailById(id, { requireGoal: true }).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads += 1;
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.equal((yield* checkGoal)._tag, "None");
+      assert.equal(reads, 1);
+      assert.equal((yield* query.getThreadDetailById(id))._tag, "Some");
+
+      const goal = yield* encodeGoal({
+        threadId: id,
+        objective: "Finish the work",
+        status: "paused",
+        tokenBudget: null,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: at,
+        updatedAt: at,
+      });
+      yield* sql`UPDATE projection_threads SET goal = ${goal} WHERE thread_id = ${id}`;
+      const detail = yield* query.getThreadDetailById(id);
+      assert.equal(detail._tag, "Some");
+      assert.deepEqual(yield* checkGoal, detail);
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
     }),
   );
 
@@ -864,6 +1028,15 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       ];
       const shell = yield* snapshotQuery.getShellSnapshot();
       const parent = shell.threads.find((thread) => thread.id === ThreadId.make("thread-parent"));
+      const pending = yield* snapshotQuery.listThreadShells({
+        with: "openChildRequests",
+        order: "snapshot",
+      });
+      assert.deepEqual(
+        pending.map((thread) => thread.id),
+        ["thread-parent"],
+      );
+      assert.isTrue(pending[0]?.pendingChildApproval);
       assert.deepEqual(parent?.remoteChildren, expectedChildren);
       assert.deepEqual(parent?.remoteChildStarts, expectedStarts);
       assert.deepEqual(parent?.localChildStarts, expectedLocalStarts);
@@ -1339,6 +1512,41 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("uses separate indexes for prompts and delegated questions in thread detail", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const id = ThreadId.make("activity-indexes");
+      const at = "2026-10-21T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        ) VALUES (
+          ${id}, 'p', 'Activity indexes', '{"instanceId":"codex","model":"gpt-5-codex"}', ${at}, ${at}
+        )
+      `;
+
+      // Explain the actual query. Even one extra kind can rule out a partial index.
+      const reads: Statement.Statement<unknown>[] = [];
+      yield* query.getThreadDetailById(id).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          reads.push(statement);
+          return Effect.succeed(statement);
+        }),
+      );
+      const activities = reads.find((read) =>
+        read.compile()[0].includes("projection_thread_activities"),
+      );
+      assert.isDefined(activities);
+      const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${activities}`;
+      const details = plan.map((row) => row.detail).join("\n");
+      assert.include(details, "idx_projection_thread_activities_prompt_kinds");
+      assert.include(details, "idx_projection_thread_activities_requester_questions");
+      assert.include(details, "idx_projection_thread_activities_turn (thread_id=? AND turn_id=?)");
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${id}`;
+    }),
+  );
+
   it.effect("caps timeline rows, and the full snapshot drops superseded context readings", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;
@@ -1504,6 +1712,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       }
       assert.equal(snapshot.threads[0]?.activities.length, MAX_THREAD_ACTIVITIES);
       assert.equal(snapshot.threads[0]?.subagents?.[0]?.id, "agent-durable");
+      const restarted = yield* snapshotQuery.getCommandReadModel();
+      assert.equal(restarted.threads[0]?.subagents?.[0]?.id, "agent-durable");
+      assert.equal(restarted.threads[0]?.activities.length, 0);
 
       // Old open questions and approvals must survive a busy turn. Closed
       // prompt history still leaves the recent activity window as usual.
@@ -1514,6 +1725,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           payload: { requestId: "question", isBlocking: false },
         },
         { id: "open-approval", kind: "approval.requested", payload: { requestId: "approval" } },
+        { id: "requester", kind: "agent.requester-question", payload: { requestId: "sender" } },
         { id: "closed-question", kind: "user-input.requested", payload: { requestId: "closed" } },
         {
           id: "closed-question-resolved",
@@ -1555,10 +1767,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       assert.equal(retainedDetail._tag, "Some");
       if (retainedDetail._tag === "Some") {
         const activities = retainedDetail.value.activities;
-        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 4);
+        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 5);
         assert.deepEqual(
-          activities.slice(0, 4).map((activity) => activity.id),
-          ["plan-turn-start", "plan-latest", "open-question", "open-approval"],
+          activities.slice(0, 5).map((activity) => activity.id),
+          ["plan-turn-start", "plan-latest", "open-question", "open-approval", "requester"],
         );
         assert.equal(
           activities.some((activity) => activity.id === "closed-question"),
@@ -1569,6 +1781,56 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           false,
         );
         assert.deepEqual(retainedSnapshot.threads[0]?.activities, activities);
+      }
+
+      // A plan without a turn keeps just its newest update. An approval
+      // inside the recent window also matches the prompt query, but appears once.
+      yield* sql`
+        UPDATE projection_thread_activities SET turn_id = NULL WHERE kind = 'turn.plan.updated'
+      `;
+      yield* sql`
+        UPDATE projection_thread_activities SET sequence = ${totalActivities + 1}
+        WHERE activity_id = 'open-approval'
+      `;
+      const overlapping = yield* snapshotQuery.getThreadDetailById(
+        ThreadId.make("thread-activity-cap"),
+      );
+      assert.equal(overlapping._tag, "Some");
+      if (overlapping._tag === "Some") {
+        const activities = overlapping.value.activities;
+        assert.equal(activities.length, MAX_THREAD_ACTIVITIES + 3);
+        assert.deepEqual(
+          activities.slice(0, 3).map((activity) => activity.id),
+          ["plan-latest", "open-question", "requester"],
+        );
+        assert.equal(activities.filter((activity) => activity.id === "open-approval").length, 1);
+      }
+      yield* sql`
+        UPDATE projection_threads
+        SET latest_turn_id = 'turn-review'
+        WHERE thread_id = 'thread-activity-cap'
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+        ) VALUES
+          ('old-review', 'thread-activity-cap', 'turn-older', 'info', 'thread.action-requested',
+           'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
+          ('review', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-requested',
+           'Requested archive', '{}', 0, '2026-01-01T00:00:00.000Z'),
+          ('receipt', 'thread-activity-cap', 'turn-review', 'info', 'thread.action-answered',
+           'Declined request', '{"activityId":"review"}', 1, '2026-01-01T00:00:01.000Z')
+      `;
+      const withReview = yield* snapshotQuery.getSnapshot();
+      const reviewDetail = yield* snapshotQuery.getThreadDetailById(
+        ThreadId.make("thread-activity-cap"),
+      );
+      assert.equal(reviewDetail._tag, "Some");
+      if (reviewDetail._tag === "Some") {
+        const ids = reviewDetail.value.activities.map((item) => item.id);
+        assert.includeMembers(ids, ["review", "receipt"]);
+        assert.notInclude(ids, asEventId("old-review"));
+        assert.deepEqual(withReview.threads[0]?.activities, reviewDetail.value.activities);
       }
 
       yield* sql`DELETE FROM projection_thread_activities`;
@@ -1954,6 +2216,100 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       }),
   );
 
+  it.effect("keeps only open questions actionable after a settled thread restarts", () =>
+    Effect.gen(function* () {
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("question-restart");
+      const agentId = ThreadParticipantId.make("origin");
+      const now = "2026-04-02T00:00:00.000Z";
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+          pending_user_input_count, created_at, updated_at
+        ) VALUES (
+          ${threadId}, 'questions', 'Report', '{"provider":"codex","model":"gpt-5-codex"}',
+          'approval-required', 'default', 2, ${now}, ${now}
+        )
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_sessions (
+          thread_id, status, provider_name, runtime_mode, active_turn_id, updated_at
+        ) VALUES (${threadId}, 'ready', 'codex', 'approval-required', NULL, ${now})
+      `;
+      const question = {
+        isBlocking: false,
+        responseMode: "message",
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "extras",
+            header: "Extras",
+            question: "Which extras?",
+            multiSelect: true,
+            options: ["Photos", "Costs"].map((label) => ({ label, description: label })),
+          },
+        ],
+      };
+      const events = [
+        ["user-input.requested", "answered", agentId, question],
+        ["user-input.requested", "stale", agentId, question],
+        ["user-input.resolved", "answered", agentId, { answers: { extras: ["Costs"] } }],
+        [
+          "provider.user-input.respond.failed",
+          "stale",
+          agentId,
+          { detail: "Unknown pending user-input request" },
+        ],
+        ["user-input.requested", "open", agentId, question],
+        ["approval.requested", "approval", agentId, {}],
+        ["user-input.requested", "other", "other-agent", question],
+        [
+          "provider.user-input.respond.failed",
+          "open",
+          agentId,
+          { detail: "Temporary connection failure" },
+        ],
+      ] as const;
+      for (const [index, [kind, requestId, participant, payload]] of events.entries()) {
+        yield* sql`
+          INSERT INTO projection_thread_activities (
+            activity_id, thread_id, turn_id, participant_id, tone, kind, summary, payload_json,
+            event_sequence, created_at
+          ) VALUES (
+            ${"question-event-" + index}, ${threadId}, ${"turn-" + requestId}, ${participant}, 'info',
+            ${kind}, 'Prompt', ${JSON.stringify({ requestId, ...payload })}, ${index + 1}, ${now}
+          )
+        `;
+      }
+      const model = yield* snapshotQuery.getCommandReadModel();
+      const thread = model.threads.find((item) => item.id === threadId);
+      assert.isDefined(thread);
+      assert.equal(thread.session?.status, "ready");
+      const response = { requestId: "open", answers: {} };
+      for (const reason of ["dismissed", "skipped", "replied_in_chat"] as const) {
+        assert.isUndefined(
+          unansweredResponseRefusal(thread, {
+            ...response,
+            unanswered: { extras: reason },
+            ...(reason === "replied_in_chat" ? { reply: { text: "Include both" } } : {}),
+          }),
+        );
+      }
+      assert.deepEqual(
+        thread.activities.map((activity) => activity.id),
+        ["question-event-4", "question-event-6"],
+      );
+      const closed = messageQuestionClosures({ thread, agentId, agentLeft: true, createdAt: now });
+      assert.equal(closed.length, 1);
+      assert.equal(closed[0]?.requestId, ApprovalRequestId.make("open"));
+      assert.equal(closed[0]?.activity.turnId, asTurnId("turn-open"));
+      yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = ${threadId}`;
+      yield* sql`DELETE FROM projection_thread_sessions WHERE thread_id = ${threadId}`;
+      yield* sql`DELETE FROM projection_threads WHERE thread_id = ${threadId}`;
+    }),
+  );
+
   it.effect("hydrates thread messages into the command read model", () =>
     Effect.gen(function* () {
       const snapshotQuery = yield* ProjectionSnapshotQuery;
@@ -2246,7 +2602,28 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         }),
       );
 
+      // A second long chat has legacy messages with no event sequence and
+      // identical timestamps. The message id breaks ties, not insertion order.
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, created_at, updated_at
+        )
+        SELECT 'legacy', project_id, title, model_selection_json, created_at, updated_at
+        FROM projection_threads WHERE thread_id = 'thread-message-cap'
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_messages (
+          message_id, thread_id, role, text, is_streaming, created_at, updated_at
+        )
+        SELECT 'legacy-' || message_id, 'legacy', role, text, 0,
+          ${messageCreatedAt(0)}, ${messageCreatedAt(0)}
+        FROM projection_thread_messages WHERE thread_id = 'thread-message-cap'
+        ORDER BY message_id DESC
+      `;
       const commandReadModel = yield* snapshotQuery.getCommandReadModel();
+      const legacy = commandReadModel.threads.find((entry) => entry.id === ThreadId.make("legacy"));
+      assert.equal(legacy?.messages.length, MAX_THREAD_MESSAGES);
+      assert.equal(legacy?.messages[0]?.id, asMessageId(`legacy-${messageIdAt(6)}`));
       const thread = commandReadModel.threads.find(
         (entry) => entry.id === ThreadId.make("thread-message-cap"),
       );
@@ -2682,6 +3059,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
 
       const shellSnapshot = yield* snapshotQuery.getShellSnapshot();
       assert.equal(shellSnapshot.projects.length, 0);
+      assert.deepEqual(yield* snapshotQuery.listProjectShells(), []);
       assert.equal(shellSnapshot.threads.length, 0);
     }),
   );
@@ -3225,6 +3603,62 @@ it.effect(
       assert.deepStrictEqual(resolveCalls.toSorted(), ["/tmp/deleted-root", "/tmp/shared-root"]);
       assert.equal(fullSnapshot.projects.length, 3);
       assert.equal(fullSnapshot.projects[2]?.repositoryIdentity?.rootPath, "/tmp/deleted-root");
+
+      resolveCalls.length = 0;
+
+      // Internal callers opting out of repository identity resolution skip every resolver call.
+      const shellWithoutIdentities = yield* snapshotQuery.getShellSnapshot({
+        includeRepositoryIdentities: false,
+      });
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.equal(shellWithoutIdentities.projects.length, 2);
+      assert.equal(shellWithoutIdentities.projects[0]?.repositoryIdentity, null);
+
+      const archivedWithoutIdentities = yield* snapshotQuery.getArchivedShellSnapshot({
+        includeRepositoryIdentities: false,
+      });
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.equal(archivedWithoutIdentities.projects.length, 0);
+
+      // Seed an active thread, an archived thread with a session, and an empty archived thread.
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at
+        )
+        VALUES
+          (
+            'thread-active-settle', 'project-1', 'Active', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:00.000Z', '2026-04-04T00:00:00.000Z', NULL
+          ),
+          (
+            'thread-archived-with-session', 'project-1', 'Archived live', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:01.000Z', '2026-04-04T00:00:01.000Z', '2026-04-04T00:01:00.000Z'
+          ),
+          (
+            'thread-archived-empty', 'project-1', 'Archived empty', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:02.000Z', '2026-04-04T00:00:02.000Z', '2026-04-04T00:01:00.000Z'
+          )
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_sessions (
+          thread_id, status, provider_name, runtime_mode, updated_at
+        )
+        VALUES (
+          'thread-archived-with-session', 'running', 'codex', 'full-access', '2026-04-04T00:01:00.000Z'
+        )
+      `;
+
+      const settlement = yield* snapshotQuery.listStartupSessionSettlementState!();
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.deepStrictEqual(
+        settlement.activeThreads.map((thread) => thread.id),
+        ["thread-active-settle"],
+      );
+      assert.deepStrictEqual(
+        settlement.archivedThreads.map((thread) => thread.threadId),
+        ["thread-archived-with-session"],
+      );
     }).pipe(Effect.provide(layer));
   },
 );

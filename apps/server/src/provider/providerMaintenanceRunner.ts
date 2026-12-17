@@ -20,6 +20,7 @@ import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -33,7 +34,10 @@ import { ProviderRegistry } from "./Services/ProviderRegistry.ts";
 import { analyticsAgentProperties } from "../telemetry/AnalyticsProperties.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import { makeProviderMaintenanceCommandCoordinator } from "./providerMaintenanceCommandCoordinator.ts";
-import { enrichProviderSnapshotWithVersionAdvisory } from "./providerMaintenance.ts";
+import {
+  enrichProviderSnapshotWithVersionAdvisory,
+  pinProviderUpdate,
+} from "./providerMaintenance.ts";
 import type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandAction,
@@ -98,6 +102,12 @@ export interface ProviderMaintenanceRunnerShape {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
           readonly action?: ServerProviderMaintenanceAction | undefined;
+          /** Internal only. Recheck the request under the package lock before starting. */
+          readonly whenIdle?: {
+            readonly version: string;
+            readonly command: string;
+            readonly claim: Effect.Effect<boolean>;
+          };
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
   readonly resolveUpdateBlockers: (
@@ -106,6 +116,7 @@ export interface ProviderMaintenanceRunnerShape {
       | {
           readonly provider: ProviderDriverKind;
           readonly instanceId?: ProviderInstanceId | undefined;
+          readonly action?: ServerProviderMaintenanceAction | undefined;
         },
   ) => Effect.Effect<ServerProviderUpdateBlockerResolutionResult, ServerProviderUpdateError>;
 }
@@ -501,23 +512,44 @@ function shouldPrepareSessionsForUpdate(input: {
   );
 }
 
+function isFolderPermissionFailure(output: string): boolean {
+  if (!/\b(?:EACCES|EPERM|EROFS)\b/i.test(output)) return false;
+  // npm reports the syscall separately. Node includes it in the error text.
+  // A denied connect or spawn would need a different fix.
+  const operation =
+    /\bsyscall\s+(\w+)/i.exec(output)?.[1] ??
+    /(?:permission denied|operation not permitted|read-only file system),\s*(\w+)/i.exec(
+      output,
+    )?.[1];
+  return /^(?:mkdir|open|rename|unlink|rmdir|symlink|link|copyfile|chmod|write)$/i.test(
+    operation ?? "",
+  );
+}
+
 function failureMessage(
   provider: ProviderDriverKind,
   result: ProviderMaintenanceCommandResult,
   action: ServerProviderMaintenanceAction = "update",
+  options?: { readonly canAutoStopBlockers?: boolean },
 ): string {
   const copy = PROVIDER_MAINTENANCE_ACTION_COPY[action];
   if (result.timedOut) {
     return copy.timedOut;
   }
   if (isWindowsExecutableReplaceFailure(result)) {
-    return windowsClaudeProcessLockMessage(provider, 0);
+    return options?.canAutoStopBlockers
+      ? windowsClaudeProcessLockMessage(provider, 0)
+      : "Another running process is using a file that needs to be replaced. Close running sessions and try again.";
   }
   // Commands run through WSL (fx on Windows) fail before reaching Linux when
   // WSL isn't set up; its own reason beats a bare exit code of 4294967295.
-  const wslFailure = describeWslLaunchFailure(`${result.stdout}\n${result.stderr}`);
+  const output = `${result.stdout}\n${result.stderr}`;
+  const wslFailure = describeWslLaunchFailure(output);
   if (wslFailure) {
     return `WSL isn't ready: ${wslFailure} ${WSL_SETUP_HINT}`;
+  }
+  if (isFolderPermissionFailure(output)) {
+    return "Permission denied. Check that Threadlines can write to the agent's install folder, then try again.";
   }
   if (result.exitCode !== null && result.exitCode !== 0) {
     return copy.exitCode(result.exitCode);
@@ -771,7 +803,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       instanceId,
       provider,
     );
-    const update = maintenanceAction(action, capabilities);
+    const idle = typeof target === "string" ? undefined : target.whenIdle;
+    const pinned =
+      idle && action === "update" && capabilities.update?.command === idle.command
+        ? pinProviderUpdate(capabilities, idle.version)
+        : null;
+    const update = idle ? pinned?.update : maintenanceAction(action, capabilities);
     if (!update) {
       return yield* new ServerProviderUpdateError({
         provider,
@@ -856,7 +893,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               }),
             );
 
-            const preflight = shouldPrepareSessionsForUpdate({ provider, update })
+            const canAutoStopBlockers = shouldPrepareSessionsForUpdate({ provider, update });
+            const preflight = canAutoStopBlockers
               ? yield* checkWindowsClaudeProcessLocks(provider)
               : ({
                   status: "ready",
@@ -882,7 +920,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   status: "failed",
                   startedAt,
                   finishedAt: yield* nowIso,
-                  message: failureMessage(provider, firstResult, action),
+                  message: failureMessage(provider, firstResult, action, {
+                    canAutoStopBlockers,
+                  }),
                   output: commandOutput(firstResult),
                 }),
               );
@@ -895,7 +935,8 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             // download failed and still reports success, which leaves a CLI
             // that cannot start. Running the reinstall once fetches what the
             // first run left out. Only under the lock this run already holds.
-            const repair = action === "repair" ? undefined : capabilities.repair;
+            const repair =
+              action === "repair" ? undefined : idle ? pinned?.repair : capabilities.repair;
             const reinstalled =
               repair !== undefined &&
               repair.lockKey === update.lockKey &&
@@ -973,8 +1014,13 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       .withCommandLock({
         targetKey,
         lockKey: update.lockKey,
-        onQueued: setQueuedState,
-        run: runProviderUpdate(),
+        ...(idle ? {} : { onQueued: setQueuedState }),
+        run: idle
+          ? Effect.gen(function* () {
+              if (!(yield* idle.claim)) return { providers: yield* providerRegistry.getProviders };
+              return yield* restartAdmission.admit(runProviderUpdate());
+            })
+          : runProviderUpdate(),
       })
       .pipe(
         Effect.mapError((error) =>
@@ -996,11 +1042,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       typeof target === "string"
         ? defaultInstanceIdForDriver(provider)
         : (target.instanceId ?? defaultInstanceIdForDriver(provider));
+    const targetKey = `instance:${instanceId}`;
+    const action: ServerProviderMaintenanceAction =
+      typeof target === "string" ? "update" : (target.action ?? "update");
     const capabilities = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
       instanceId,
       provider,
     );
-    const update = capabilities.update;
+    const update = maintenanceAction(action, capabilities);
     if (!update || !shouldPrepareSessionsForUpdate({ provider, update })) {
       return yield* new ServerProviderUpdateError({
         provider,
@@ -1011,63 +1060,27 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     const setUpdateState = (state: ServerProviderUpdateState | null) =>
       providerRegistry.setProviderMaintenanceActionState({
         instanceId,
-        action: "update",
+        action,
         state,
       });
-    const startedAt = yield* nowIso;
-    yield* setUpdateState(
-      makeUpdateState({
-        status: "running",
-        startedAt,
-        finishedAt: null,
-        message: "Stopping Claude processes that are blocking the update.",
-      }),
-    );
 
-    const finish = Effect.fn("ProviderMaintenanceRunner.finishResolveUpdateBlockers")(function* (
-      result: WindowsClaudeProcessStopResult,
-    ) {
-      const message = windowsClaudeProcessStopMessage(provider, result);
-      const state = makeUpdateState({
-        status: result.remainingProcessCount > 0 ? "failed" : "unchanged",
-        startedAt,
-        finishedAt: yield* nowIso,
-        message,
-        output: null,
-      });
-      // "unchanged" here means the blockers are gone and the update can run.
-      if (state.status === "failed") {
-        yield* logUnsuccessfulMaintenance({
-          provider,
-          instanceId,
-          action: "resolve-update-blockers",
-          state,
-        });
-      }
-      const providers = yield* setUpdateState(state);
-      return {
-        providers,
-        stoppedProcessCount: result.stoppedProcessCount,
-        remainingProcessCount: result.remainingProcessCount,
-        message,
-      } satisfies ServerProviderUpdateBlockerResolutionResult;
-    });
+    // Stopping blockers is not an update run: never publish `status: "running"`,
+    // which would make update buttons spin as "Updating" and open a bogus
+    // "Updating Claude" progress toast.
+    const runStopBlockers = Effect.fn("ProviderMaintenanceRunner.runStopBlockers")(function* () {
+      const startedAt = yield* nowIso;
 
-    return yield* stopWindowsClaudeProcesses().pipe(
-      Effect.flatMap(finish),
-      Effect.catchCause((cause) =>
-        Effect.gen(function* () {
-          const failure = Cause.squash(cause);
-          const reason =
-            failure instanceof Error
-              ? failure.message
-              : "Threadlines could not stop provider update blockers.";
+      const finish = Effect.fn("ProviderMaintenanceRunner.finishResolveUpdateBlockers")(function* (
+        result: WindowsClaudeProcessStopResult,
+      ) {
+        const message = windowsClaudeProcessStopMessage(provider, result);
+        if (result.remainingProcessCount > 0) {
           const state = makeUpdateState({
             status: "failed",
             startedAt,
             finishedAt: yield* nowIso,
-            message: reason,
-            output: failure instanceof WindowsClaudeStopError ? failure.output : null,
+            message,
+            output: null,
           });
           yield* logUnsuccessfulMaintenance({
             provider,
@@ -1075,25 +1088,88 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             action: "resolve-update-blockers",
             state,
           });
-          yield* setUpdateState(state);
-          return yield* new ServerProviderUpdateError({
-            provider,
-            reason,
-          });
-        }),
-      ),
-    );
+          const providers = yield* setUpdateState(state);
+          return {
+            providers,
+            stoppedProcessCount: result.stoppedProcessCount,
+            remainingProcessCount: result.remainingProcessCount,
+            message,
+          } satisfies ServerProviderUpdateBlockerResolutionResult;
+        }
+
+        // All blockers are gone: clear the stale lock error so callers can
+        // immediately start the update without showing an "unchanged" warning.
+        const providers = yield* setUpdateState(null);
+        return {
+          providers,
+          stoppedProcessCount: result.stoppedProcessCount,
+          remainingProcessCount: 0,
+          message,
+        } satisfies ServerProviderUpdateBlockerResolutionResult;
+      });
+
+      return yield* stopWindowsClaudeProcesses().pipe(
+        Effect.flatMap(finish),
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            const failure = Cause.squash(cause);
+            const reason =
+              failure instanceof Error
+                ? failure.message
+                : "Threadlines could not stop provider update blockers.";
+            const state = makeUpdateState({
+              status: "failed",
+              startedAt,
+              finishedAt: yield* nowIso,
+              message: reason,
+              output: failure instanceof WindowsClaudeStopError ? failure.output : null,
+            });
+            yield* logUnsuccessfulMaintenance({
+              provider,
+              instanceId,
+              action: "resolve-update-blockers",
+              state,
+            });
+            yield* setUpdateState(state);
+            return yield* new ServerProviderUpdateError({
+              provider,
+              reason,
+            });
+          }),
+        ),
+      );
+    });
+
+    return yield* commandCoordinator
+      .withCommandLock({
+        targetKey,
+        lockKey: update.lockKey,
+        run: runStopBlockers(),
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          isServerProviderUpdateError(error)
+            ? new ServerProviderUpdateError({
+                provider,
+                reason: error.reason,
+              })
+            : error,
+        ),
+      );
   });
 
   return ProviderMaintenanceRunner.of({
     updateProvider: (target) =>
-      Effect.uninterruptibleMask((restore) =>
-        updateProvider(target).pipe(
-          Effect.interruptible,
-          Effect.forkIn(scope),
-          Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
-        ),
-      ),
+      typeof target !== "string" && target.whenIdle
+        ? updateProvider(target)
+        : Effect.uninterruptibleMask((restore) =>
+            updateProvider(target).pipe(
+              restartAdmission.admit,
+              Effect.interruptible,
+              Effect.forkIn(scope),
+              Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
+            ),
+          ),
     resolveUpdateBlockers,
   });
 });

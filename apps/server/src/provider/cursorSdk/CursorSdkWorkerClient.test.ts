@@ -5,13 +5,18 @@ import * as NodePath from "node:path";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { managedNodeReleaseFor } from "../managedRuntime/ManagedNode.ts";
 import type { CursorSdkWorkerEvent } from "./CursorSdkProtocol.ts";
-import type { CursorSdkInstalled, CursorSdkManagedRuntime } from "./CursorSdkRuntime.ts";
+import {
+  CURSOR_SDK_PINNED_VERSION,
+  type CursorSdkInstalled,
+  type CursorSdkManagedRuntime,
+} from "./CursorSdkRuntime.ts";
 import { makeCursorSdkWorkerClient } from "./CursorSdkWorkerClient.ts";
 
 const tempDirs: Array<string> = [];
@@ -133,6 +138,7 @@ export const Agent = {
 export async function createAgentPlatform({ localStore }) {
   return {
     prewarmLocalWorkspace: async (opts) => {
+      if (opts?.local?.onMcpElicitation) throw new Error("Unexpected prewarm handler");
       // Ignore internal empty-source preload from counting against repo prewarms.
       if (opts?.local?.settingSources?.length > 0) {
         prewarmCount += 1;
@@ -192,6 +198,28 @@ function makeAgentHandle(agentId, localStore, opts) {
     },
     send: async (message, sendOpts) => {
       const text = typeof message === "string" ? message : message.text;
+      if (text.startsWith("APPROVAL")) {
+        const controller = new AbortController();
+        const request = text === "APPROVAL_FUTURE"
+          ? { kind: "future", scope: "project" }
+          : { kind: "write", path: "a.txt", isNewFile: true, diff: "é".repeat(65536) };
+        const ask = () => opts.local.onToolApproval(request, { signal: controller.signal });
+        const early = text === "APPROVAL_EARLY" || text === "APPROVAL_FUTURE" ? ask() : null;
+        if (text === "APPROVAL_FUTURE") controller.abort();
+        return {
+          id: "approval-" + (++runCounter),
+          async *stream() {},
+          wait: async () => {
+            const result = text === "APPROVAL_FLAGS" ? {
+              autoReview: opts.local.autoReview, sandboxEnabled: opts.local.sandboxOptions.enabled,
+              handler: typeof opts.local.onToolApproval === "function",
+              elicitation: typeof opts.local.onMcpElicitation === "function",
+            } : await (early ?? ask());
+            return { status: "finished", result: JSON.stringify(result) };
+          },
+          cancel: async () => controller.abort(),
+        };
+      }
       if (text === "TRIGGER_BENIGN_REJECTION") {
         const err = new Error("write after end");
         err.name = "WriteIterableClosedError";
@@ -271,15 +299,32 @@ function makeAgentHandle(agentId, localStore, opts) {
         },
       });
 
+      if (text.startsWith("ELICIT")) {
+        const ask = () => opts.local.onMcpElicitation({
+          serverName: "calendar", toolCallId: "call", toolName: "list", mode: "url",
+          elicitationId: "server-id", host: "example.org", url: "https://example.org/login", message: "Sign in",
+        });
+        const early = text === "ELICIT_LATE" ? null : ask();
+        if (text === "ELICIT_APPROVAL") {
+          void opts.local.onToolApproval({ kind: "read", path: "notes" }, { signal: new AbortController().signal });
+        }
+        return {
+          id: runId,
+          async *stream() {},
+          wait: async () => ({
+            status: "finished",
+            result: text === "ELICIT_COMPLETE" ? "done" : JSON.stringify(await (early ?? ask())),
+          }),
+          cancel: async () => { await early; },
+        };
+      }
       const reply =
         "echo:" +
         text +
         "|prewarms=" +
         prewarmCount +
         "|mcp=" +
-        Object.keys(sendOpts?.mcpServers ?? {}).join(",") +
-        "|envKeys=" +
-        [process.env.CURSOR_API_KEY ?? "", process.env.GROK_BUILD_API_KEY ?? ""].join(":");
+        Object.keys(sendOpts?.mcpServers ?? {}).join(",");
       sendOpts?.onDelta?.({ update: { type: "text-delta", text: reply } });
       return {
         id: runId,
@@ -302,12 +347,15 @@ function makeAgentHandle(agentId, localStore, opts) {
 }
 `;
 
-function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
+function makeStubRuntime(
+  sdkEntryPath: string,
+  version: string = CURSOR_SDK_PINNED_VERSION,
+): CursorSdkManagedRuntime {
   const release =
     managedNodeReleaseFor(process.platform, process.arch) ??
     managedNodeReleaseFor("darwin", "arm64")!;
   const installed: CursorSdkInstalled = {
-    version: "1.5.4",
+    version,
     releaseId: "0123456789abcdef",
     payloadDir: NodePath.dirname(sdkEntryPath),
     sdkEntryPath,
@@ -321,8 +369,8 @@ function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
     nodeRelease: release,
   };
   return {
-    installed: Effect.succeed("1.5.4"),
-    install: () => Effect.succeed("1.5.4"),
+    installed: Effect.succeed(version),
+    install: () => Effect.succeed(version),
     acquire: Effect.succeed(installed),
     prune: Effect.void,
     remove: Effect.void,
@@ -330,6 +378,298 @@ function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
 }
 
 describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
+  it.each(["1.5.4", "1.6.0"])(
+    "routes approvals using the worker's installed SDK %s",
+    async (version) => {
+      const tmp = await makeTempDir("cursor-worker-approval-");
+      const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+      await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE);
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* makeCursorSdkWorkerClient({
+              stateDir: tmp,
+              instanceId: "cursor",
+              isDefaultInstance: true,
+              apiEndpoint: "",
+              environment: {},
+              instanceEnvApiKey: "test-key",
+              runtime: makeStubRuntime(sdkEntry, version),
+            });
+            const events = yield* client.subscribeEvents;
+            const next = PubSub.take(events).pipe(Effect.timeout("3 seconds"));
+            const sessionKey = "thread";
+            const params = {
+              sessionKey,
+              cwd: tmp,
+              model: { id: "default" },
+              mode: "agent" as const,
+              autoReview: false,
+              sandboxEnabled: false,
+              toolApprovalEnabled: true,
+            };
+            const { agentId } = yield* client.request("agent.create", params);
+            const send = (text: string) => client.request("agent.send", { sessionKey, text });
+            yield* send("APPROVAL_FLAGS");
+            const flags = yield* next;
+            if (flags.type !== "run.completed") throw new Error(flags.type);
+            expect(JSON.parse(flags.result!)).toEqual({
+              handler: version === "1.6.0",
+              elicitation: version === "1.6.0",
+              autoReview: version === "1.5.4",
+              sandboxEnabled: version === "1.5.4" && process.platform !== "win32",
+            });
+            if (version === "1.5.4") return;
+            // Both callbacks fire before send returns. The unknown operation must
+            // still reach the adapter and its abort must follow the same run id.
+            const future = yield* send("APPROVAL_FUTURE");
+            const opened = yield* next;
+            if (opened.type !== "run.approval_request") throw new Error(opened.type);
+            expect(opened).toMatchObject({
+              runId: future.runId,
+              request: { kind: "unknown", original: { kind: "future", scope: "project" } },
+            });
+            expect(yield* next).toMatchObject({
+              type: "run.approval_aborted",
+              runId: future.runId,
+              approvalId: opened.approvalId,
+            });
+            expect(yield* next).toMatchObject({ type: "run.completed", runId: future.runId });
+            for (const action of ["accept", "abort", "close"]) {
+              if (action === "abort") {
+                expect(yield* client.request("agent.resume", { ...params, agentId })).toMatchObject(
+                  { resumed: true },
+                );
+              }
+              const { runId } = yield* send(action === "accept" ? "APPROVAL_EARLY" : "APPROVAL");
+              const request = yield* next;
+              if (request.type !== "run.approval_request" || request.request.kind !== "write")
+                throw new Error(request.type);
+              expect(request).toMatchObject({ sessionKey, runId });
+              expect(Buffer.byteLength(request.request.diff)).toBeLessThanOrEqual(65536);
+              expect(request.request.diff.endsWith("…")).toBe(true);
+              const { approvalId } = request;
+              const respond = (key: string) =>
+                client.request("agent.approval.respond", {
+                  sessionKey: key,
+                  approvalId,
+                  decision: { kind: "approved" },
+                });
+              expect(yield* respond("wrong-session")).toEqual({ resolved: false });
+              if (action === "accept") {
+                expect(yield* respond(sessionKey)).toEqual({ resolved: true });
+              } else {
+                if (action === "abort") yield* client.request("agent.cancel", { sessionKey });
+                else yield* client.request("agent.close", { sessionKey });
+                expect(yield* next).toEqual({
+                  type: "run.approval_aborted",
+                  sessionKey,
+                  runId,
+                  approvalId,
+                });
+              }
+              expect(yield* respond(sessionKey)).toEqual({ resolved: false });
+              expect(yield* next).toMatchObject({
+                type: "run.completed",
+                runId,
+                result: JSON.stringify(
+                  action === "accept"
+                    ? { kind: "approved" }
+                    : { kind: "rejected", reason: "Run cancelled." },
+                ),
+              });
+            }
+          }),
+        ),
+      );
+    },
+  );
+
+  it("routes URL prompts without tool approvals and cancels outstanding callbacks", async () => {
+    const tmp = await makeTempDir("cursor-worker-url-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makeCursorSdkWorkerClient({
+            stateDir: tmp,
+            instanceId: "cursor",
+            isDefaultInstance: true,
+            apiEndpoint: "",
+            environment: {},
+            instanceEnvApiKey: "test-key",
+            runtime: makeStubRuntime(sdkEntry, "1.6.0"),
+          });
+          const events = yield* client.subscribeEvents;
+          const next = PubSub.take(events).pipe(Effect.timeout("3 seconds"));
+          const sessionKey = "thread";
+          const params = {
+            sessionKey,
+            cwd: tmp,
+            model: { id: "default" },
+            mode: "agent" as const,
+            autoReview: false,
+            sandboxEnabled: false,
+          };
+          const { agentId } = yield* client.request("agent.create", params);
+          for (const action of [
+            "accept",
+            "decline",
+            "cancel",
+            "complete",
+            "interrupt",
+            "rewind",
+            "approval",
+            "close",
+            "shutdown",
+          ] as const) {
+            if (action === "decline" || action === "approval" || action === "shutdown") {
+              expect(
+                yield* client.request("agent.resume", {
+                  ...params,
+                  agentId,
+                  toolApprovalEnabled: action === "approval",
+                }),
+              ).toMatchObject({
+                resumed: true,
+              });
+            }
+            const text =
+              action === "complete"
+                ? "ELICIT_COMPLETE"
+                : action === "decline"
+                  ? "ELICIT_LATE"
+                  : action === "approval"
+                    ? "ELICIT_APPROVAL"
+                    : "ELICIT";
+            const { runId } = yield* client.request("agent.send", { sessionKey, text });
+            const opened = yield* next;
+            if (opened.type !== "run.elicitation_request") throw new Error(opened.type);
+            expect(opened).toMatchObject({
+              sessionKey,
+              runId,
+              request: {
+                mode: "url",
+                elicitationId: "server-id",
+                url: "https://example.org/login",
+                serverName: "calendar",
+              },
+            });
+            const { elicitationRequestId } = opened;
+            const respond = (key: string, answer: "accept" | "decline" | "cancel") =>
+              client.request("agent.elicitation.respond", {
+                sessionKey: key,
+                elicitationRequestId,
+                response: { action: answer },
+              });
+            if (action === "accept" || action === "decline" || action === "cancel") {
+              expect(yield* respond("other", action)).toEqual({ resolved: false });
+              expect(yield* respond(sessionKey, action)).toEqual({ resolved: true });
+            } else {
+              switch (action) {
+                case "complete":
+                  expect(yield* next).toMatchObject({
+                    type: "run.completed",
+                    runId,
+                    result: "done",
+                  });
+                  break;
+                case "approval": {
+                  const approval = yield* next;
+                  if (approval.type !== "run.approval_request") throw new Error(approval.type);
+                  yield* client.request("agent.approval.respond", {
+                    sessionKey,
+                    approvalId: approval.approvalId,
+                    decision: { kind: "rejected", reason: "Cancelled by user.", interrupt: true },
+                  });
+                  break;
+                }
+                case "interrupt":
+                  yield* client.request("agent.cancel", { sessionKey });
+                  break;
+                case "rewind":
+                  expect(
+                    yield* client.request("agent.rewind", {
+                      sessionKey,
+                      agentId,
+                      targetRunId: runId,
+                    }),
+                  ).toMatchObject({ rolledBack: true });
+                  break;
+                case "close":
+                  yield* client.request("agent.close", { sessionKey });
+                  break;
+                case "shutdown":
+                  yield* client.request("shutdown", {});
+                  break;
+              }
+              expect(yield* next).toEqual({
+                type: "run.elicitation_aborted",
+                sessionKey,
+                runId,
+                elicitationRequestId,
+              });
+            }
+            if (action !== "shutdown")
+              expect(yield* respond(sessionKey, "accept")).toEqual({ resolved: false });
+            if (action !== "complete")
+              expect(yield* next).toMatchObject({
+                type: "run.completed",
+                runId,
+                result: JSON.stringify({
+                  action: action === "accept" || action === "decline" ? action : "cancel",
+                }),
+              });
+          }
+        }),
+      ),
+    );
+  });
+
+  it.each([true, false])(
+    "strips credentials before loading the SDK (default instance: %s)",
+    async (isDefaultInstance) => {
+      const tmp = await makeTempDir("cursor-worker-env-");
+      const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+      const environment = {
+        CURSOR_API_KEY: "cursor-key",
+        CURSOR_API_KEY_FILE: "/unused/key",
+        CURSOR_SERVICE_ACCOUNT_KEY: "service-key",
+        GROK_BUILD_API_KEY: "grok-key",
+      };
+      await NodeFS.writeFile(
+        sdkEntry,
+        `
+      for (const key of ${JSON.stringify(Object.keys(environment))}) {
+        if (key in process.env) throw new Error("Worker leaked " + key);
+      }
+      ${FAKE_SDK_MODULE}
+    `,
+      );
+
+      const status = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* makeCursorSdkWorkerClient({
+              stateDir: tmp,
+              instanceId: isDefaultInstance ? "cursor" : "work",
+              isDefaultInstance,
+              apiEndpoint: "",
+              environment,
+              runtime: makeStubRuntime(sdkEntry),
+            });
+            return yield* client.request("auth.status", {});
+          }),
+        ),
+      );
+      expect(status).toEqual({
+        authenticated: isDefaultInstance,
+        source: isDefaultInstance ? "processEnv" : "none",
+      });
+    },
+  );
+
   it("survives SDK stdout noise and benign rejections, streams deltas, rewinds checkpoints, and cleans up disk state", async () => {
     const tmp = await makeTempDir("cursor-worker-test-");
     const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
@@ -343,11 +683,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           instanceId: "cursor",
           isDefaultInstance: true,
           apiEndpoint: "",
-          environment: {
-            ...process.env,
-            CURSOR_API_KEY: "leaked-cursor-key",
-            GROK_BUILD_API_KEY: "leaked-grok-key",
-          },
+          environment: {},
           instanceEnvApiKey: "test-key",
           runtime: makeStubRuntime(sdkEntry),
         }).pipe(Effect.provideService(Scope.Scope, scope)),
@@ -357,7 +693,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       expect(await Effect.runPromise(client.pid)).toBeUndefined();
 
       const pong = await Effect.runPromise(client.request("ping", {}));
-      expect(pong).toEqual({ ok: true, sdkVersion: "1.5.4" });
+      expect(pong).toEqual({ ok: true, sdkVersion: CURSOR_SDK_PINNED_VERSION });
       expect(await Effect.runPromise(client.isRunning)).toBe(true);
       expect(typeof (await Effect.runPromise(client.pid))).toBe("number");
 
@@ -438,8 +774,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           (e) =>
             e.type === "run.delta" &&
             e.update.type === "text-delta" &&
-            String(e.update.text).includes("mcp=threadlines_browser") &&
-            String(e.update.text).includes("envKeys=:"),
+            String(e.update.text).includes("mcp=threadlines_browser"),
         ),
       ).toBe(true);
 
@@ -518,7 +853,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
 
       // Next request respawns seamlessly
       const respawned = await Effect.runPromise(client.request("ping", {}));
-      expect(respawned).toEqual({ ok: true, sdkVersion: "1.5.4" });
+      expect(respawned).toEqual({ ok: true, sdkVersion: CURSOR_SDK_PINNED_VERSION });
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }

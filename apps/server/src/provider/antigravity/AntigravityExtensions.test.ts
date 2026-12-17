@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,6 +5,9 @@ import { join } from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@threadlines/contracts";
+
+import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
+import { makeZip } from "../testUtils/archiveFixtures.ts";
 
 import {
   ANTIGRAVITY_EAGER_TOKEN_LIMIT,
@@ -47,6 +49,7 @@ import {
 import {
   antigravityProjectOverridesPath,
   materializeAntigravityProjectOverlay,
+  resolveAntigravityProjectKey,
   setAntigravityProjectSkillOverride,
 } from "./AntigravityProjectOverrides.ts";
 
@@ -482,20 +485,24 @@ describe("AntigravityExtensions", () => {
       );
       await fs.writeFile(join(srcDir, "rules", "AGENTS.md"), "# Rule\n");
 
-      const zipPath = join(root, "demo-kit.zip");
-      execFileSync("python3", [
-        "-c",
-        `import os, sys, zipfile
-src, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(dst, "w") as zf:
-  for r, _, files in os.walk(src):
-    for f in files:
-      full = os.path.join(r, f)
-      zf.write(full, os.path.relpath(full, src))`,
-        srcDir,
-        zipPath,
+      const zipBytes = makeZip([
+        {
+          name: "plugin.json",
+          data: await fs.readFile(join(srcDir, "plugin.json")),
+        },
+        {
+          name: "skills/hello-skill/SKILL.md",
+          data: await fs.readFile(join(srcDir, "skills", "hello-skill", "SKILL.md")),
+        },
+        {
+          name: "mcp_config.json",
+          data: await fs.readFile(join(srcDir, "mcp_config.json")),
+        },
+        {
+          name: "rules/AGENTS.md",
+          data: await fs.readFile(join(srcDir, "rules", "AGENTS.md")),
+        },
       ]);
-      const zipBytes = await fs.readFile(zipPath);
       const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
       const archiveUrl = "https://www.gstatic.com/antigravity/plugins/demo-kit/demo-kit.zip";
 
@@ -638,6 +645,7 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.symlink(
         join(profileB, "config", "plugins"),
         antigravityProfilePluginsDir(profileDir),
+        process.platform === "win32" ? "junction" : "dir",
       );
       let uninstallErr: unknown;
       try {
@@ -651,7 +659,11 @@ with zipfile.ZipFile(dst, "w") as zf:
         .then(() => true)
         .catch(() => false);
       assert.isTrue(victimStillExists);
-      await fs.unlink(antigravityProfilePluginsDir(profileDir));
+      if (process.platform === "win32") {
+        await fs.rmdir(antigravityProfilePluginsDir(profileDir));
+      } else {
+        await fs.unlink(antigravityProfilePluginsDir(profileDir));
+      }
 
       // 2. Copied MCP entry pointing MCP_REMOTE_CONFIG_DIR at profileB must NOT touch profileB tokens.
       const url = "https://mcp.posthog.com/mcp";
@@ -813,13 +825,22 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.writeFile(join(outsideDir, "plugin.json"), JSON.stringify({ name: "leaked" }));
 
       const projectDir = join(root, "repo");
-      await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-manifest"), {
-        recursive: true,
-      });
-      await fs.symlink(
-        join(outsideDir, "plugin.json"),
-        join(projectDir, ".agents", "plugins", "escape-manifest", "plugin.json"),
-      );
+      await fs.mkdir(join(projectDir, ".agents", "plugins"), { recursive: true });
+      if (canMakeSymlinks) {
+        await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-manifest"), {
+          recursive: true,
+        });
+        await fs.symlink(
+          join(outsideDir, "plugin.json"),
+          join(projectDir, ".agents", "plugins", "escape-manifest", "plugin.json"),
+        );
+      } else {
+        await fs.symlink(
+          outsideDir,
+          join(projectDir, ".agents", "plugins", "escape-manifest"),
+          "junction",
+        );
+      }
       await fs.mkdir(join(projectDir, ".agents", "plugins", "escape-agents"), { recursive: true });
       await fs.writeFile(
         join(projectDir, ".agents", "plugins", "escape-agents", "plugin.json"),
@@ -828,6 +849,7 @@ with zipfile.ZipFile(dst, "w") as zf:
       await fs.symlink(
         outsideDir,
         join(projectDir, ".agents", "plugins", "escape-agents", "agents"),
+        process.platform === "win32" ? "junction" : "dir",
       );
       await fs.writeFile(
         join(projectDir, ".agents", "mcp_config.json"),
@@ -1143,10 +1165,21 @@ with zipfile.ZipFile(dst, "w") as zf:
       );
       // Symlinked workflow outside projectBoundary must be ignored.
       await fs.writeFile(join(outsideDir, "escape.md"), "---\nname: escape\n---\n");
-      await fs.symlink(
-        join(outsideDir, "escape.md"),
-        join(projectDir, ".agents", "workflows", "escape.md"),
+      await fs.writeFile(
+        join(outsideDir, "workflow.json"),
+        JSON.stringify({ name: "escape-dir", description: "Outside workflow" }),
       );
+      await fs.symlink(
+        outsideDir,
+        join(projectDir, ".agents", "workflows", "escape-dir"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      if (canMakeSymlinks) {
+        await fs.symlink(
+          join(outsideDir, "escape.md"),
+          join(projectDir, ".agents", "workflows", "escape.md"),
+        );
+      }
 
       // Configure two MCP servers: one lazy-by-default with 25 large schemas and 1 eager + 2 disabled tools,
       // and one whose tool cache has a corrupt JSON file (partial/truncated).
@@ -1239,14 +1272,20 @@ with zipfile.ZipFile(dst, "w") as zf:
       assert.isFalse(budget.topContributors.some((c) => c.id === "escape"));
 
       // Compact Threadlines tool baseline stays well under 5,500 tokens on 1.5.24-1.5.25,
-      // and drops significantly on 1.5.26+ where on-demand browser/room/theme tools load lazily.
+      // and drops significantly on 1.5.26+ where on-demand browser/room/theme tools load lazily
+      // while thread_start stays billed eagerly when agent threads are enabled.
       const threadlinesBaseline = measureThreadlinesEagerMcpTools(undefined);
       const threadlinesNativeLazy = measureThreadlinesEagerMcpTools(undefined, {
         nativeLazyMcp: true,
       });
+      const threadlinesNativeLazyNoThreads = measureThreadlinesEagerMcpTools(
+        { agentThreads: "off" } as never,
+        { nativeLazyMcp: true },
+      );
       assert.isBelow(Math.ceil(threadlinesBaseline.bytes / 4), 5_500);
       assert.isBelow(threadlinesNativeLazy.bytes, threadlinesBaseline.bytes - 6_000);
       assert.isBelow(Math.ceil(threadlinesNativeLazy.bytes / 4), 3_000);
+      assert.isAbove(threadlinesNativeLazy.bytes - threadlinesNativeLazyNoThreads.bytes, 1_000);
 
       const budget1526 = await computeAntigravityCustomizationBudget({
         profileDir,
@@ -1261,6 +1300,208 @@ with zipfile.ZipFile(dst, "w") as zf:
       const toolsSegment1525 = budget.segments.find((s) => s.id === "threadlinesTools")!;
       const toolsSegment1526 = budget1526.segments.find((s) => s.id === "threadlinesTools")!;
       assert.isBelow(toolsSegment1526.tokens, toolsSegment1525.tokens - 1_500);
+    });
+  });
+
+  it("excludes Antigravity built-in skills from the 20,000-token customization budget on 1.5.30+", async () => {
+    await withTempProfile(async ({ profileDir }) => {
+      const builtinSkillDir = join(profileDir, "antigravity-acp", "builtin", "skills", "agy-guide");
+      await fs.mkdir(builtinSkillDir, { recursive: true });
+      await fs.writeFile(
+        join(builtinSkillDir, "SKILL.md"),
+        `---\nname: agy-guide\ndescription: ${"Built-in guide ".repeat(30)}\n---\n`,
+      );
+
+      const [budgetUnknown, budget1529, budget1530, budget1531] = await Promise.all([
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: [],
+          scope: "machine",
+        }),
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: [],
+          antigravityVersion: "1.5.29",
+          scope: "machine",
+        }),
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: [],
+          antigravityVersion: "1.5.30",
+          scope: "machine",
+        }),
+        computeAntigravityCustomizationBudget({
+          profileDir,
+          installedPlugins: [],
+          skills: [],
+          mcpServers: [],
+          antigravityVersion: "1.5.31",
+          scope: "machine",
+        }),
+      ]);
+
+      const builtinUnknown = budgetUnknown.segments.find((s) => s.id === "builtin");
+      const builtin1529 = budget1529.segments.find((s) => s.id === "builtin");
+      assert.isDefined(builtinUnknown);
+      assert.isDefined(builtin1529);
+      assert.equal(builtin1529!.itemCount, 1);
+      assert.isAbove(builtin1529!.tokens, 0);
+      assert.equal(
+        budget1530.segments.find((s) => s.id === "builtin"),
+        undefined,
+      );
+      assert.equal(
+        budget1531.segments.find((s) => s.id === "builtin"),
+        undefined,
+      );
+      assert.equal(budget1530.estimatedTokens, budget1529.estimatedTokens - builtin1529!.tokens);
+      assert.equal(budget1531.estimatedTokens, budget1530.estimatedTokens);
+    });
+  });
+
+  it("expands leading ~ in plugins.json on 1.5.30+, leaves ~name literal, and confines project manifests", async () => {
+    await withTempProfile(async ({ profileDir, root }) => {
+      const userHome = join(root, "home");
+      const projectDir = join(root, "project");
+      const tildePlugins = join(userHome, "my-plugins");
+      const tildePluginDir = join(tildePlugins, "tilde-plugin");
+      await fs.mkdir(tildePluginDir, { recursive: true });
+      await fs.writeFile(
+        join(tildePluginDir, "plugin.json"),
+        JSON.stringify({ name: "tilde", description: "Loaded via tilde path.", disabled: true }),
+      );
+
+      // `~backup` must stay a literal relative folder next to the manifest, never `userHome/backup`.
+      const wrongTildeDir = join(userHome, "backup", "wrong-plugin");
+      await fs.mkdir(wrongTildeDir, { recursive: true });
+      await fs.writeFile(join(wrongTildeDir, "plugin.json"), JSON.stringify({ name: "wrong" }));
+      const literalTildeDir = join(profileDir, "config", "~backup", "literal-plugin");
+      await fs.mkdir(literalTildeDir, { recursive: true });
+      await fs.writeFile(join(literalTildeDir, "plugin.json"), JSON.stringify({ name: "literal" }));
+
+      await fs.mkdir(join(profileDir, "config"), { recursive: true });
+      await fs.writeFile(
+        join(profileDir, "config", "plugins.json"),
+        JSON.stringify({
+          entries: [{ path: "~/my-plugins" }, { path: "~backup" }],
+        }),
+      );
+
+      // Project manifest referencing `~/my-plugins` must stay confined inside projectBoundary.
+      await fs.mkdir(join(projectDir, ".agents"), { recursive: true });
+      await fs.writeFile(
+        join(projectDir, ".agents", "plugins.json"),
+        JSON.stringify({ entries: [{ path: "~/my-plugins" }] }),
+      );
+
+      const expanded = await listAntigravityPlugins({
+        profileDir,
+        userHome,
+        expandHomeInManifests: true,
+        includeCatalog: false,
+      });
+      assert.deepEqual(
+        expanded.installedRecords.map((r) => r.dirName),
+        ["literal-plugin", "tilde-plugin"],
+      );
+
+      // Plugin detail and project enablement must also resolve `~/` manifest plugins.
+      const detail = await readAntigravityPluginDetail({
+        profileDir,
+        userHome,
+        pluginName: "tilde-plugin",
+      });
+      assert.equal(detail.name, "tilde-plugin");
+      assert.equal(detail.description, "Loaded via tilde path.");
+
+      await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "tilde-plugin",
+        enabled: true,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        userHome,
+      });
+      const projectExpanded = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        userHome,
+        expandHomeInManifests: true,
+        includeCatalog: false,
+      });
+      const tildeInProject = projectExpanded.plugins.find((p) => p.id === "tilde-plugin");
+      assert.equal(tildeInProject?.enabled, true);
+      assert.equal(tildeInProject?.defaultEnabled, false);
+      assert.equal(tildeInProject?.projectOverride, true);
+
+      const legacy = await listAntigravityPlugins({
+        profileDir,
+        userHome,
+        expandHomeInManifests: false,
+        includeCatalog: false,
+      });
+      assert.deepEqual(
+        legacy.installedRecords.map((r) => r.dirName),
+        ["literal-plugin"],
+      );
+
+      // Remove user plugins.json so only project manifest could contribute `tilde-plugin`.
+      await fs.rm(join(profileDir, "config", "plugins.json"));
+      const projectConfined = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: projectDir,
+        projectBoundary: projectDir,
+        userHome,
+        expandHomeInManifests: true,
+        includeCatalog: false,
+      });
+      assert.deepEqual(projectConfined.installedRecords, []);
+    });
+  });
+
+  it("shares Antigravity project overrides across pure .jj repos and secondary jj workspaces", async () => {
+    await withTempProfile(async ({ profileDir, root }) => {
+      const pluginDir = join(antigravityProfilePluginsDir(profileDir), "jj-plugin");
+      await fs.mkdir(pluginDir, { recursive: true });
+      await fs.writeFile(join(pluginDir, "plugin.json"), JSON.stringify({ name: "jj-plugin" }));
+
+      const jjMain = join(root, "jj-main");
+      const jjNested = join(jjMain, "apps", "api");
+      const jjSecondary = join(root, "jj-secondary");
+      await fs.mkdir(join(jjMain, ".jj", "repo", "store"), { recursive: true });
+      await fs.mkdir(jjNested, { recursive: true });
+      await fs.mkdir(join(jjSecondary, ".jj"), { recursive: true });
+      await fs.writeFile(join(jjSecondary, ".jj", "repo"), "../../jj-main/.jj/repo\n");
+
+      const [mainKey, nestedKey, secondaryKey] = await Promise.all([
+        resolveAntigravityProjectKey(jjMain),
+        resolveAntigravityProjectKey(jjNested),
+        resolveAntigravityProjectKey(jjSecondary),
+      ]);
+      assert.equal(nestedKey, mainKey);
+      assert.equal(secondaryKey, mainKey);
+
+      await setAntigravityPluginEnabled({
+        profileDir,
+        pluginId: "jj-plugin",
+        enabled: false,
+        projectCwd: jjNested,
+      });
+
+      const secondaryPlugins = await listAntigravityPlugins({
+        profileDir,
+        projectCwd: jjSecondary,
+        includeCatalog: false,
+      });
+      assert.equal(secondaryPlugins.plugins[0]?.enabled, false);
+      assert.equal(secondaryPlugins.plugins[0]?.projectOverride, true);
     });
   });
 

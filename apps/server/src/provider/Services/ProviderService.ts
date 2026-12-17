@@ -183,14 +183,20 @@ export interface ProviderServiceShape {
    * Send a provider turn.
    */
   readonly sendTurn: (
-    input: ProviderSendTurnInput,
+    input: ProviderSendTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   /**
    * Add user input to a running provider turn.
    */
   readonly steerTurn: (
-    input: ProviderSteerTurnInput,
+    input: ProviderSteerTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   /**
@@ -485,6 +491,7 @@ export interface ProviderServiceShape {
    */
   readonly getCapabilities: (
     instanceId: ProviderInstanceId,
+    goal?: Pick<RuntimeThreadGoalSnapshot, "checks"> | null,
   ) => Effect.Effect<ProviderAdapterCapabilities, ProviderServiceError>;
 
   readonly getInstanceInfo: (

@@ -1,3 +1,4 @@
+import { REQUESTER_QUESTION } from "@threadlines/shared/threadActivityRetention";
 import { liveSideTurn } from "@threadlines/shared/sideTurns";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
@@ -57,6 +58,10 @@ import { turnAdmission } from "../turnAdmission.ts";
 import { metricAttributes, providerFirstOutputDuration } from "../../observability/Metrics.ts";
 import { isAgentOutputEvent } from "../../provider/turnLatency.ts";
 import {
+  isAttachmentBootstrapPromptEcho,
+  repeatsAttachmentPrompt,
+} from "../../provider/promptSuggestions.ts";
+import {
   checkpointFileFromParsedDiff,
   parseTurnDiffFilesFromUnifiedDiff,
 } from "../../checkpointing/Diffs.ts";
@@ -86,8 +91,13 @@ import {
   subagentSessionProviderStamp,
   type ProviderActivityStreamSnapshot,
 } from "./ProviderActivityProjection.ts";
+import { questionRecipient } from "../requesterQuestions.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
-import { childDeliveryForEndedTurn, staleOwedReports } from "../childThreadDelivery.ts";
+import {
+  childDeliveryForEndedTurn,
+  lastAnswerOfTurn,
+  staleOwedReports,
+} from "../childThreadDelivery.ts";
 import { RemoteRequestTurnEnds } from "../Services/RemoteRequestTurnEnds.ts";
 import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
@@ -2940,14 +2950,6 @@ const make = Effect.gen(function* () {
     if (request === undefined) {
       return;
     }
-    const reply = [...detail.messages]
-      .reverse()
-      .find(
-        (message) =>
-          message.role === "assistant" &&
-          message.turnId === input.turnId &&
-          message.text.trim().length > 0,
-      );
     yield* orchestrationEngine
       .dispatch({
         type: "thread.agent-request.settle",
@@ -2959,7 +2961,7 @@ const make = Effect.gen(function* () {
           ? {
               reply: {
                 messageId: MessageId.make(`hand-off-reply:${request.requestId}`),
-                text: handOffReplyText(reply?.text),
+                text: handOffReplyText(lastAnswerOfTurn(detail, input.turnId)),
               },
             }
           : { error: "The agent's turn did not finish." }),
@@ -3645,6 +3647,185 @@ const make = Effect.gen(function* () {
       }
       if (event.type === "session.check-backs.updated") {
         yield* recordCheckBacks(event, thread);
+        return;
+      }
+      if (event.type === "turn.prompt-suggestion.updated") {
+        const suggestionText =
+          typeof event.payload.suggestion === "string" ? event.payload.suggestion : null;
+        if (suggestionText !== null && isAttachmentBootstrapPromptEcho(suggestionText)) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored attachment-placeholder prompt suggestion",
+            {
+              eventId: event.eventId,
+              threadId: thread.id,
+              turnId: event.turnId,
+            },
+          );
+          return;
+        }
+        const eventParticipantId = event.participantId ?? null;
+        const participantSelection =
+          eventParticipantId === null
+            ? thread.modelSelection
+            : thread.participants.find(
+                (entry) => entry.id === eventParticipantId && entry.leftAt === null,
+              )?.modelSelection;
+        if (participantSelection === undefined) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored a departed room agent's event",
+            {
+              eventId: event.eventId,
+              eventType: event.type,
+              threadId: thread.id,
+              participantId: eventParticipantId,
+            },
+          );
+          return;
+        }
+        const holdsSlot = eventParticipantId === sessionSlotParticipantId(thread.session);
+        const turnId = toTurnId(event.turnId);
+        let projectedTurn:
+          | Effect.Success<ReturnType<typeof projectionTurnRepository.getByTurnId>>
+          | undefined;
+        let detail: Effect.Success<ReturnType<typeof resolveThreadDetail>> | undefined;
+        if (holdsSlot) {
+          if (
+            STRICT_PROVIDER_LIFECYCLE_GUARD &&
+            !runtimeEventMatchesThreadSession(event, thread.session)
+          ) {
+            yield* Effect.logDebug("provider runtime ingestion ignored stale provider event", {
+              eventId: event.eventId,
+              eventType: event.type,
+              eventProvider: event.provider,
+              eventProviderInstanceId: event.providerInstanceId,
+              threadId: thread.id,
+              sessionProvider: thread.session?.providerName,
+              sessionProviderInstanceId: thread.session?.providerInstanceId,
+            });
+            return;
+          }
+        } else {
+          // A room agent's background prompt suggestion can finish after
+          // another agent takes the session slot. Keep it only for an active
+          // participant's own completed turn on its current provider instance.
+          const matchesInstance =
+            !STRICT_PROVIDER_LIFECYCLE_GUARD ||
+            event.providerInstanceId === undefined ||
+            sameId(event.providerInstanceId, participantSelection.instanceId);
+          projectedTurn =
+            turnId !== undefined && matchesInstance
+              ? yield* projectionTurnRepository
+                  .getByTurnId({ threadId: thread.id, turnId })
+                  .pipe(Effect.orElseSucceed(() => Option.none()))
+              : Option.none();
+          detail =
+            Option.isSome(projectedTurn) && projectedTurn.value.state === "completed"
+              ? yield* resolveThreadDetail(thread.id)
+              : undefined;
+          const turnOwnerMessage =
+            detail !== undefined && Option.isSome(projectedTurn)
+              ? ((projectedTurn.value.assistantMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.assistantMessageId)
+                  : undefined) ??
+                (projectedTurn.value.pendingMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.pendingMessageId)
+                  : undefined) ??
+                detail.messages.find(
+                  (message) =>
+                    message.role === "assistant" &&
+                    message.sideTurnId === undefined &&
+                    message.turnId === turnId,
+                ))
+              : undefined;
+          const ownsTurn =
+            turnOwnerMessage !== undefined &&
+            (turnOwnerMessage.participantId ?? null) === eventParticipantId;
+          if (!matchesInstance || !ownsTurn) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored an idle room agent's event",
+              {
+                eventId: event.eventId,
+                eventType: event.type,
+                threadId: thread.id,
+                participantId: eventParticipantId,
+              },
+            );
+            return;
+          }
+        }
+        if (suggestionText !== null && turnId !== undefined) {
+          if (projectedTurn === undefined) {
+            projectedTurn = yield* projectionTurnRepository
+              .getByTurnId({ threadId: thread.id, turnId })
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+          }
+          if (detail === undefined) {
+            detail = yield* resolveThreadDetail(thread.id);
+          }
+          const boundMessageId = Option.isSome(projectedTurn)
+            ? projectedTurn.value.pendingMessageId
+            : null;
+          const canUsePendingTurnStart =
+            boundMessageId === null &&
+            holdsSlot &&
+            thread.latestTurn?.turnId === turnId &&
+            (Option.isNone(projectedTurn) || projectedTurn.value.providerInitiated !== true);
+          const pendingMessageId =
+            boundMessageId ??
+            (canUsePendingTurnStart
+              ? Option.getOrNull(
+                  yield* projectionTurnRepository
+                    .getPendingTurnStartByThreadId({ threadId: thread.id })
+                    .pipe(
+                      Effect.map(Option.map((pending) => pending.messageId)),
+                      Effect.orElseSucceed(() => Option.none()),
+                    ),
+                )
+              : null);
+          const turnUserMessages =
+            detail === undefined
+              ? []
+              : detail.messages.filter(
+                  (message) =>
+                    message.role === "user" &&
+                    message.sideTurnId === undefined &&
+                    ((pendingMessageId !== null && message.id === pendingMessageId) ||
+                      message.turnId === turnId),
+                );
+          if (repeatsAttachmentPrompt(turnUserMessages, suggestionText)) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored attachment-echo prompt suggestion",
+              {
+                eventId: event.eventId,
+                threadId: thread.id,
+                turnId,
+              },
+            );
+            return;
+          }
+        }
+        // Only compare against the slot session's providerThreadId when this
+        // agent holds the slot; another agent's session would misattribute it
+        // as a subagent.
+        const attribution = holdsSlot
+          ? providerThreadIdFromEvent(event) !== undefined &&
+            !thread.session?.providerThreadId?.trim()
+            ? (detail ?? (yield* resolveThreadDetail(thread.id)) ?? thread)
+            : thread
+          : { session: null, subagents: [] };
+        const activities = yield* projectRuntimeActivities(event, attribution, thread.id);
+        yield* Effect.forEach(activities, (activity) =>
+          orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(event, "thread-activity-append"),
+            threadId: thread.id,
+            activity:
+              event.participantId != null && activity.participantId === undefined
+                ? { ...activity, participantId: event.participantId }
+                : activity,
+            createdAt: activity.createdAt,
+          }),
+        ).pipe(Effect.asVoid);
         return;
       }
       // A thread moving or moved to another computer is frozen here: its
@@ -5029,7 +5210,51 @@ const make = Effect.gen(function* () {
       yield* recordMcpAppCall(event, thread.id);
 
       const activities = yield* projectRuntimeActivities(event, attributionThread, thread.id);
-      yield* Effect.forEach(activities, (activity) =>
+      // A message question needs no RPC response. Keep it out of the person's
+      // inbox only when this exact turn has a reply path to the agent that asked.
+      let recipient: ReturnType<typeof questionRecipient>;
+      if (
+        event.type === "user-input.requested" &&
+        event.payload.isBlocking === false &&
+        event.payload.responseMode === "message" &&
+        event.payload.elicitation === undefined &&
+        event.turnId &&
+        event.sideTurnId === undefined
+      ) {
+        const turn = yield* projectionTurnRepository
+          .getByTurnId({ threadId: thread.id, turnId: TurnId.make(event.turnId) })
+          .pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          );
+        if (turn?.pendingMessageId) {
+          const detail = yield* getLoadedThreadDetail();
+          if (detail) {
+            recipient = questionRecipient(
+              detail,
+              turn.pendingMessageId,
+              TurnId.make(event.turnId),
+              event.participantId ?? null,
+            );
+          }
+        }
+      }
+      const routed = recipient
+        ? activities.map((activity) =>
+            activity.kind === "user-input.requested"
+              ? {
+                  ...activity,
+                  kind: REQUESTER_QUESTION,
+                  payload: {
+                    ...(typeof activity.payload === "object" ? activity.payload : {}),
+                    ...recipient,
+                  },
+                  summary: "Question for the requesting agent",
+                }
+              : activity,
+          )
+        : activities;
+      yield* Effect.forEach(routed, (activity) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
           commandId: providerCommandId(event, "thread-activity-append"),

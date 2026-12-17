@@ -1,5 +1,6 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
+  DEFAULT_SERVER_SETTINGS,
   RELAY_DEVICE_SESSION_SUBJECT,
   SideTurnId,
   ThreadId,
@@ -36,7 +37,22 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpComputerServer from "./McpComputerServer.ts";
 import { MCP_COMPUTER_ROUTE_PATH } from "./McpHttpServer.ts";
 import { mcpSessionRegistry } from "./McpSessionRegistry.ts";
-import { COMPUTER_TOOLS } from "./computerTools.ts";
+import {
+  computerToolsEnabled,
+  windowsBrowserControlAvailable,
+  windowsInspectionAvailable,
+  windowsInteractionAvailable,
+  windowsTools,
+  computerStandbyKey,
+  setProviderWindowsTools,
+} from "../computerUse/platform.ts";
+import { measureThreadlinesEagerMcpTools } from "../provider/antigravity/AntigravityCustomizationBudget.ts";
+import { buildComputerInstructions } from "../provider/computerInstructions.ts";
+import {
+  COMPUTER_TOOLS,
+  claudeComputerToolIds,
+  computerToolsForPlatform,
+} from "./computerTools.ts";
 
 const THREAD = ThreadId.make("4b7a3f12-9c8d-4e51-a2b3-0192837465ab");
 const AGENT_A = ThreadParticipantId.make("a1111111-2222-4333-8444-555555555551");
@@ -47,6 +63,7 @@ const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
 const DESKTOP_CLIENT: ComputerApprovalClientSession = {
+  localDesktopRenderer: true,
   subject: DESKTOP_BOOTSTRAP_SUBJECT,
   role: "owner",
   client: {
@@ -264,6 +281,9 @@ async function startFakeDesktopBridge(
         });
         return;
       }
+      case "/v1/computer/cancel_picker":
+        reply({ ok: true, result: {} });
+        return;
       case "/v1/computer/snapshot": {
         const grantId = String(body.grantId ?? "");
         if (!grants.has(grantId)) {
@@ -461,6 +481,9 @@ const waitFor = async (predicate: () => Promise<boolean> | boolean, timeoutMs = 
 const withComputerTestHarness = async <A>(
   options: {
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+    readonly windowsAppInteraction?: boolean;
+    readonly windowsForegroundControl?: boolean;
+    readonly windowsAppInspection?: boolean;
     readonly serviceOptions?: MakeComputerControlServiceOptions;
     readonly bridgeOverrides?: Readonly<Record<string, FakeBridgeRouteOverride>>;
     readonly onAnalyticsEvent?: (
@@ -499,6 +522,9 @@ const withComputerTestHarness = async <A>(
           const configLayer = Layer.succeed(ServerConfig, {
             desktopControlUrl: bridge.url,
             desktopControlToken: bridge.token,
+            windowsAppInspection: options.windowsAppInspection,
+            windowsAppInteraction: options.windowsAppInteraction,
+            windowsForegroundControl: options.windowsForegroundControl,
             desktopLaunchId: "launch-test-1",
           } as never);
           const projectionLayer = Layer.succeed(ProjectionSnapshotQuery, {
@@ -522,7 +548,7 @@ const withComputerTestHarness = async <A>(
           } as never);
           const computerLayer = Layer.effect(
             ComputerControlService,
-            makeComputerControlService(options.serviceOptions),
+            makeComputerControlService({ platform: "darwin", ...options.serviceOptions }),
           ).pipe(Layer.provide(Layer.mergeAll(configLayer, settingsLayer)));
 
           const analyticsLayer =
@@ -545,7 +571,7 @@ const withComputerTestHarness = async <A>(
             projectionLayer,
             computerLayer,
             analyticsLayer,
-            NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }),
+            NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
           );
           return yield* Effect.gen(function* () {
             const service = yield* ComputerControlService;
@@ -642,6 +668,9 @@ describe("trustedApprovalClient & policy guards", () => {
 
   it("detects computer/Chrome settings patches and enforces hard-blocked + browser bundle rules", () => {
     expect(patchTouchesComputerControlSettings({ enableComputerUse: true })).toBe(true);
+    expect(patchTouchesComputerControlSettings({ enableWindowsAppInteraction: true })).toBe(true);
+    expect(patchTouchesComputerControlSettings({ enableWindowsAppInspection: true })).toBe(true);
+    expect(patchTouchesComputerControlSettings({ windowsBlockedApps: [] })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableChromeControl: true })).toBe(true);
     expect(
       patchTouchesComputerControlSettings({ computerAlwaysAllowedApps: ["com.apple.TextEdit"] }),
@@ -666,6 +695,620 @@ describe("trustedApprovalClient & policy guards", () => {
 });
 
 describe("McpComputerServer & ComputerControlService", () => {
+  it("requires the local desktop bridge before offering Windows browser control", () => {
+    const config = { desktopControlUrl: "http://127.0.0.1:1234", desktopControlToken: "test" };
+    expect(windowsBrowserControlAvailable(config, "win32")).toBe(true);
+    expect(windowsBrowserControlAvailable(undefined, "win32")).toBe(false);
+    expect(windowsBrowserControlAvailable({ ...config, desktopControlToken: " " }, "win32")).toBe(
+      false,
+    );
+    expect(
+      windowsBrowserControlAvailable(
+        { ...config, desktopControlUrl: "http://example.org:1234" },
+        "win32",
+      ),
+    ).toBe(false);
+    expect(windowsBrowserControlAvailable(config, "darwin")).toBe(false);
+    const ready = { ...config, windowsAppInspection: true };
+    expect(windowsInspectionAvailable(config, "win32")).toBe(false);
+    expect(windowsInspectionAvailable(ready, "win32")).toBe(true);
+    expect(windowsInteractionAvailable(ready, "win32")).toBe(false);
+    expect(windowsInteractionAvailable({ ...ready, windowsAppInteraction: true }, "win32")).toBe(
+      true,
+    );
+    expect(windowsInteractionAvailable({ ...config, windowsAppInteraction: true }, "win32")).toBe(
+      false,
+    );
+    expect(windowsInspectionAvailable(ready, "darwin")).toBe(false);
+    expect(windowsInspectionAvailable({ ...ready, desktopControlToken: "" }, "win32")).toBe(false);
+  });
+
+  it("ignores a saved Mac app preference when starting Windows sessions", () => {
+    expect(computerToolsEnabled({ enableComputerUse: true }, "win32")).toBe(false);
+    expect(computerToolsEnabled({ enableChromeControl: true }, "win32")).toBe(true);
+    expect(computerToolsEnabled({ enableComputerUse: true }, "darwin")).toBe(true);
+  });
+
+  it("keeps Windows prompts and Claude tools aligned with the active Windows permissions", () => {
+    for (const browser of [false, true])
+      for (const inspection of [false, true])
+        for (const interaction of [false, true])
+          for (const foreground of [false, true]) {
+            const flags = windowsTools(
+              {
+                enableChromeControl: browser,
+                enableWindowsAppInspection: inspection,
+                enableWindowsAppInteraction: interaction,
+                enableWindowsForegroundControl: foreground,
+              },
+              true,
+              true,
+              true,
+            );
+            expect(flags.foreground).toBe(inspection && interaction && foreground);
+            expect(flags.interaction).toBe(inspection && interaction);
+            if (process.platform === "win32") {
+              try {
+                setProviderWindowsTools(flags);
+                expect(computerStandbyKey(true)).toEqual(flags);
+                const base = {
+                  ...DEFAULT_SERVER_SETTINGS,
+                  enableChromeControl: false,
+                  enableWindowsAppInspection: false,
+                  enableWindowsAppInteraction: false,
+                };
+                const measured = measureThreadlinesEagerMcpTools({
+                  ...base,
+                  enableChromeControl: browser,
+                  enableWindowsAppInspection: inspection,
+                  enableWindowsAppInteraction: interaction,
+                  enableWindowsForegroundControl: foreground,
+                });
+                expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
+                  computerToolsForPlatform("win32", flags).length,
+                );
+              } finally {
+                setProviderWindowsTools(undefined);
+              }
+            }
+            const instructions = buildComputerInstructions("", "win32", flags);
+            expect(instructions.includes("chrome_connect")).toBe(browser);
+            expect(instructions.includes("computer_snapshot")).toBe(inspection);
+            expect(instructions.includes("computer_press")).toBe(
+              inspection && interaction && foreground,
+            );
+            expect(instructions.includes("computer_click")).toBe(inspection && interaction);
+            const tools = computerToolsForPlatform("win32", flags);
+            expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
+              tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
+            );
+          }
+  });
+
+  it("changes Windows tools live and scopes phone approval to one window and operation", async () => {
+    const analytics: unknown[] = [];
+    let pickerActive = true;
+    const dispatched = Promise.withResolvers<void>();
+    const releasePress = Promise.withResolvers<void>();
+    await withComputerTestHarness(
+      {
+        windowsAppInspection: true,
+        windowsAppInteraction: true,
+        windowsForegroundControl: true,
+        onAnalyticsEvent: (name, props) => {
+          analytics.push([name, props]);
+        },
+        serviceOptions: { platform: "win32", heartbeatInterval: Duration.millis(75) },
+        settings: { enableWindowsAppInspection: true },
+        bridgeOverrides: {
+          "/v1/grants/pending-windows": async () => ({
+            payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
+          }),
+          "/v1/computer/action": async (body) => {
+            if (body.action === "drag") {
+              pickerActive = false;
+              return {
+                payload: {
+                  ok: false,
+                  error: { code: "USER_TOOK_CONTROL", message: "Stopped", retryable: false },
+                },
+              };
+            }
+            if (body.action === "press") {
+              dispatched.resolve();
+              await releasePress.promise;
+            }
+            return {
+              payload:
+                body.action === "click"
+                  ? {
+                      ok: false,
+                      error: { code: "STALE_SNAPSHOT", message: "Inspect again", retryable: false },
+                    }
+                  : { ok: true, result: { performed: true } },
+            };
+          },
+          "/v1/computer/window_info": async () => ({
+            payload: {
+              ok: true,
+              result: {
+                pickerId: "picker",
+                appName: "Notes",
+                publisher: "Example",
+                windows: [{ windowId: 101, title: "From desktop" }],
+              },
+            },
+          }),
+          "/v1/computer/app_windows": async () => ({
+            payload: {
+              ok: true,
+              result: {
+                pickerId: "picker",
+                appName: "Notes",
+                publisher: "Example",
+                windows: [{ windowId: 101, title: "Private notes" }],
+              },
+            },
+          }),
+        },
+      },
+      async ({ mcpUrl, settingsService, service, bridge }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw Error("session");
+          let clickSchema = "";
+          const tools = async () => {
+            const response = await postMcp(
+              mcpUrl,
+              cred.token,
+              { jsonrpc: "2.0", id: 2, method: "tools/list" },
+              opened.session,
+            );
+            const body = (await response.json()) as { result: { tools: { name: string }[] } };
+            expect(JSON.stringify(body.result.tools)).not.toMatch(
+              /macOS|Apple Vision|ScreenCaptureKit/,
+            );
+            clickSchema = JSON.stringify(
+              body.result.tools.find((t) => t.name === "computer_click") ?? {},
+            );
+            return body.result.tools.map((t) => t.name).sort();
+          };
+          const native = ["computer_apps", "computer_screenshot", "computer_snapshot"];
+          expect(await tools()).toEqual(native);
+          const app = { bundleId: "win:package:Test!Notes", pid: 42 };
+          const read = (name: string, args: object) => callMcpTool(mcpUrl, cred.token, name, args);
+          const request = async () => {
+            let requestId = "";
+            await waitFor(async () => {
+              const s = await Effect.runPromise(
+                service.getState(REMOTE_PHONE_CLIENT, { refresh: false }),
+              );
+              requestId = s.pendingApprovals[0]?.requestId ?? "";
+              return !!requestId;
+            });
+            return requestId;
+          };
+          const first = read("computer_snapshot", app);
+          const requestId = await request();
+          expect(
+            (
+              await Effect.runPromise(
+                service.getState(SAME_MACHINE_BROWSER_CLIENT, { refresh: false }),
+              )
+            ).pendingApprovals,
+          ).toEqual([]);
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(SAME_MACHINE_BROWSER_CLIENT, {
+                requestId,
+                decision: "allow_thread",
+                windowId: 101,
+              }),
+            ),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(REMOTE_PHONE_CLIENT, {
+                requestId,
+                decision: "always_allow",
+                windowId: 101,
+              }),
+            ),
+          ).rejects.toThrow();
+          for (const windowId of [undefined, 999])
+            await expect(
+              Effect.runPromise(
+                service.respondApproval(REMOTE_PHONE_CLIENT, {
+                  requestId,
+                  decision: "allow_once",
+                  ...(windowId ? { windowId } : {}),
+                }),
+              ),
+            ).rejects.toThrow();
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, {
+              requestId,
+              decision: "allow_thread",
+              windowId: 101,
+            }),
+          );
+          const result = await first;
+          const grantId = result.structuredContent?.grantId as string;
+          expect(grantId).toBeTruthy();
+          await Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
+          const follow = { ...app, grantId, windowId: 101 };
+          expect((await read("computer_snapshot", follow)).isError).toBe(false);
+          expect((await read("computer_snapshot", { ...follow, windowId: 102 })).isError).toBe(
+            true,
+          );
+          expect((await read("computer_screenshot", follow)).isError).toBe(true);
+          expect(bridge.calls.some((c) => c.route === "/v1/computer/screenshot")).toBe(false);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsAppInteraction: true }),
+          );
+          await waitFor(() => service.windowsTools?.()?.interaction === true);
+          expect(await tools()).toEqual(
+            [...native, "computer_click", "computer_scroll", "computer_type"].sort(),
+          );
+          const target = { ...app, windowId: 101, snapshotId: "snap", ref: "e2" };
+          for (const patch of [{ grantId }, { grantId: "forged" }, { point: { x: 1, y: 2 } }])
+            expect((await read("computer_click", { ...target, ...patch })).isError).toBe(true);
+          const secret = "PRIVATE FIELD CONTENTS";
+          expect(
+            (await read("computer_type", { ...target, text: secret, submit: true })).isError,
+          ).toBe(true);
+          const once = read("computer_scroll", { ...target, deltaY: 20 });
+          const onceId = await request();
+          expect(
+            (await Effect.runPromise(service.getState(REMOTE_PHONE_CLIENT, { refresh: false })))
+              .pendingApprovals[0],
+          ).toMatchObject({ windows: { actionSummary: "Scrolling", overwriteWarning: true } });
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, {
+              requestId: onceId,
+              windowId: 101,
+              decision: "allow_once",
+              confirmInteraction: true,
+            }),
+          );
+          const onceIdUsed = (await once).structuredContent?.grantId;
+          expect(onceIdUsed).toBeTruthy();
+          expect(
+            (await read("computer_click", { ...target, grantId: onceIdUsed })).structuredContent
+              ?.code,
+          ).toBe("GRANT_MISMATCH");
+          const write = read("computer_type", {
+            ...target,
+            text: secret,
+            clear: true,
+            actionLabel: secret,
+            reason: secret,
+          });
+          const writeId = await request();
+          const status = () =>
+            Effect.runPromise(service.getState(REMOTE_PHONE_CLIENT, { refresh: false }));
+          const pending = await status();
+          expect(JSON.stringify(pending)).not.toContain(secret);
+          expect(pending.pendingApprovals[0]).toMatchObject({
+            windows: {
+              operation: "interact",
+              actionSummary: "Filling a field",
+              overwriteWarning: true,
+              candidates: [{ windowId: 101, title: "From desktop" }],
+            },
+          });
+          const approve = { requestId: writeId, windowId: 101, decision: "allow_thread" as const };
+          await expect(
+            Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, approve)),
+          ).rejects.toThrow();
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, { ...approve, confirmInteraction: true }),
+          );
+          const written = await write;
+          expect(written.structuredContent).toMatchObject({ performed: true, windowId: 101 });
+          const writeTarget = { ...target, grantId: written.structuredContent?.grantId };
+          expect((await read("computer_click", writeTarget)).structuredContent?.code).toBe(
+            "STALE_SNAPSHOT",
+          );
+          expect(JSON.stringify(await status())).not.toContain(secret);
+          expect(JSON.stringify(analytics)).not.toContain(secret);
+          expect(JSON.stringify(written)).not.toContain(secret);
+          for (const name of ["computer_snapshot", "computer_screenshot"])
+            expect((await read(name, writeTarget)).isError).toBe(true);
+          expect((await read("computer_click", { ...writeTarget, windowId: 999 })).isError).toBe(
+            true,
+          );
+          expect((await read("computer_scroll", { ...writeTarget, deltaY: 20 })).isError).toBe(
+            false,
+          );
+          const fgTarget = { ...target, mode: "foreground" };
+          expect(clickSchema).not.toContain("frameId");
+          expect((await read("computer_click", fgTarget)).isError).toBe(true);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: true }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === true);
+          expect(await tools()).toEqual(
+            expect.arrayContaining(["computer_press", "computer_drag", "computer_app"]),
+          );
+          expect(clickSchema).toContain("frameId");
+          for (const args of [
+            { ...fgTarget, grantId: writeTarget.grantId },
+            { ...fgTarget, submit: true },
+          ]) {
+            expect((await read("computer_type", { ...args, text: secret })).isError).toBe(true);
+          }
+          expect(
+            (
+              await read("computer_app", {
+                ...app,
+                windowId: 101,
+                mode: "foreground",
+                action: "launch",
+              })
+            ).isError,
+          ).toBe(true);
+          for (const [name, args] of [
+            ["computer_press", { key: "Alt+Tab" }],
+            ["computer_type", { text: "Hello\n" }],
+            ["computer_scroll", { deltaY: 5, deltaX: 10 }],
+          ] as const) {
+            expect((await read(name, { ...fgTarget, ...args })).isError).toBe(true);
+          }
+          const fg = read("computer_type", {
+            ...fgTarget,
+            text: secret,
+            reason: secret,
+            actionLabel: secret,
+            clear: true,
+          });
+          const consent = {
+            requestId: await request(),
+            decision: "allow_once" as const,
+            windowId: 101,
+            confirmForeground: true,
+          };
+          expect(JSON.stringify(await status())).not.toContain(secret);
+          expect(await status()).toMatchObject({ trustedClient: true, localDesktopClient: false });
+          expect(
+            await Effect.runPromise(service.getState(DESKTOP_CLIENT, { refresh: false })),
+          ).toMatchObject({ trustedClient: true, localDesktopClient: true });
+          expect(
+            await Effect.runPromise(
+              service.getState(SAME_MACHINE_BROWSER_CLIENT, { refresh: false }),
+            ),
+          ).toMatchObject({
+            trustedClient: false,
+            localDesktopClient: false,
+            pendingApprovals: [],
+          });
+          expect((await status()).pendingApprovals[0]).toMatchObject({
+            windows: { operation: "foreground", overwriteWarning: true },
+          });
+          await expect(
+            Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, consent)),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval({ ...DESKTOP_CLIENT, localDesktopRenderer: false }, consent),
+            ),
+          ).rejects.toThrow();
+          for (const patch of [
+            { confirmForeground: false },
+            { decision: "allow_thread" as const },
+            { decision: "always_allow" as const },
+          ]) {
+            await expect(
+              Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, { ...consent, ...patch })),
+            ).rejects.toThrow();
+          }
+          await Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, consent));
+          expect((await fg).structuredContent).toMatchObject({ performed: true });
+          const press = read("computer_press", { ...fgTarget, key: "Enter" });
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: await request() }),
+          );
+          try {
+            await dispatched.promise;
+            const active = (await status()).activeGrants.find((g) => g.inspection === "foreground");
+            expect(active).toBeDefined();
+            const focus = read("computer_app", {
+              ...app,
+              mode: "foreground",
+              windowId: 101,
+              action: "focus",
+            });
+            const next = await request();
+            await expect(
+              Effect.runPromise(
+                service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: next }),
+              ),
+            ).rejects.toThrow(/active/);
+            await Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { requestId: next, decision: "deny" }),
+            );
+            expect((await focus).isError).toBe(true);
+            await Effect.runPromise(service.stopGrant({ grantId: active!.grantId }));
+          } finally {
+            releasePress.resolve();
+          }
+          expect(JSON.stringify(await press)).toContain("OUTCOME_UNKNOWN");
+          const drag = read("computer_drag", {
+            ...app,
+            mode: "foreground",
+            windowId: 101,
+            frameId: "frame",
+            from: { x: 0, y: 0 },
+            to: { x: 10, y: 10 },
+          });
+          const dragId = await request();
+          const waiting = read("computer_press", { ...fgTarget, key: "Tab" });
+          await waitFor(async () => (await status()).pendingApprovals.length === 2);
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: dragId }),
+          );
+          expect(JSON.stringify(await drag)).toContain("USER_TOOK_CONTROL");
+          expect((await status()).pendingApprovals).toEqual([]);
+          expect((await waiting).isError).toBe(true);
+          pickerActive = true;
+          expect(JSON.stringify(analytics)).not.toContain(secret);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: false }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === false);
+          expect(await tools()).not.toContain("computer_press");
+          expect(clickSchema).not.toContain("frameId");
+          expect((await read("computer_scroll", { ...writeTarget, deltaY: 20 })).isError).toBe(
+            false,
+          );
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsAppInteraction: false }),
+          );
+          await waitFor(() => service.windowsTools?.()?.interaction === false);
+          expect(await tools()).toEqual(native);
+          const disabled = await postMcp(
+            mcpUrl,
+            cred.token,
+            {
+              jsonrpc: "2.0",
+              id: 3,
+              method: "tools/call",
+              params: { name: "computer_click", arguments: writeTarget },
+            },
+            opened.session,
+          );
+          expect(await disabled.json()).toMatchObject({ error: { code: expect.any(Number) } });
+          expect((await read("computer_snapshot", follow)).isError).toBe(false);
+          const shot = read("computer_screenshot", app);
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, {
+              requestId: await request(),
+              decision: "allow_once",
+              windowId: 101,
+            }),
+          );
+          expect((await shot).structuredContent).toMatchObject({
+            windowId: 101,
+            grantId: expect.any(String),
+          });
+          expect(bridge.grants.size).toBe(1);
+          await Effect.runPromise(service.stopGrant({ grantId }));
+          expect((await read("computer_snapshot", follow)).isError).toBe(true);
+          const interrupted = read("computer_snapshot", app);
+          await request();
+          pickerActive = false;
+          expect((await interrupted).structuredContent?.code).toBe("PICKER_EXPIRED");
+          pickerActive = true;
+          const denied = read("computer_snapshot", app);
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, {
+              requestId: await request(),
+              decision: "deny",
+            }),
+          );
+          expect((await denied).isError).toBe(true);
+          expect(bridge.calls.some((c) => c.route === "/v1/computer/cancel_picker")).toBe(true);
+          const block = read("computer_snapshot", app);
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, {
+              requestId: await request(),
+              decision: "block",
+            }),
+          );
+          expect((await block).isError).toBe(true);
+          expect((await Effect.runPromise(settingsService.getSettings)).windowsBlockedApps).toEqual(
+            [{ bundleId: app.bundleId, appName: "Notes" }],
+          );
+          for (const [browser, inspection] of [
+            [true, true],
+            [true, false],
+            [false, false],
+          ] as const) {
+            await Effect.runPromise(
+              settingsService.updateSettings({
+                enableChromeControl: browser,
+                enableWindowsAppInspection: inspection,
+              }),
+            );
+            await waitFor(
+              () =>
+                service.windowsTools?.()?.browser === browser &&
+                service.windowsTools?.()?.inspection === inspection,
+            );
+            expect(await tools()).toEqual(
+              [
+                ...(browser
+                  ? COMPUTER_TOOLS.map((t) => t.name).filter((n) => n.startsWith("chrome_"))
+                  : []),
+                ...(inspection ? native : []),
+              ].sort(),
+            );
+          }
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+  it("offers only Chrome on Windows even with Mac settings copied over and skips the Mac helper", async () => {
+    await withComputerTestHarness(
+      {
+        settings: { enableComputerUse: true, enableChromeControl: true },
+        serviceOptions: { platform: "win32" },
+      },
+      async ({ mcpUrl, bridge, service }) => {
+        const status = await Effect.runPromise(service.getState(DESKTOP_CLIENT));
+        expect(status).toMatchObject({
+          trustedClient: true,
+          enableComputerUse: false,
+          enableChromeControl: true,
+          accessibility: "unavailable",
+          screenRecording: "unavailable",
+          chromeBrowsers: [{ id: "chrome", status: "ready" }],
+        });
+        expect(bridge.syncedSettings.at(-1)).toEqual({
+          enableComputerUse: false,
+          enableChromeControl: true,
+        });
+        expect(bridge.calls.some((call) => call.route === "/v1/probe")).toBe(false);
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw new Error("expected session");
+          const response = await postMcp(
+            mcpUrl,
+            cred.token,
+            { jsonrpc: "2.0", id: 2, method: "tools/list" },
+            opened.session,
+          );
+          const body = (await response.json()) as { result: { tools: Array<{ name: string }> } };
+          expect(body.result.tools.map((t) => t.name).toSorted()).toEqual(
+            COMPUTER_TOOLS.map((t) => t.name)
+              .filter((name) => name.startsWith("chrome_"))
+              .toSorted(),
+          );
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+
   it("enforces bearer auth, side-runtime isolation, tools/list schema validity, and outsideLimit", async () => {
     await withComputerTestHarness(
       { settings: { enableComputerUse: true } },
@@ -1010,9 +1653,9 @@ describe("McpComputerServer & ComputerControlService", () => {
     );
   });
 
-  it("handles real Chrome tab picker validation, participant pinning, pause/resume trust, native screenshot images, and allow_once auto-revoke", async () => {
+  it.each(["darwin", "win32"] as const)("enforces tab grants on %s", async (platform) => {
     await withComputerTestHarness(
-      { settings: { enableChromeControl: true } },
+      { settings: { enableChromeControl: true }, serviceOptions: { platform } },
       async ({ mcpUrl, bridge, service }) => {
         const keyA = participantSessionKey(THREAD, AGENT_A);
         const keyB = participantSessionKey(THREAD, AGENT_B);
@@ -1849,16 +2492,18 @@ describe("McpComputerServer & ComputerControlService", () => {
       tabsStartedResolve = resolve;
     });
     let connectedOnDesktop = false;
+    let availableBrowser = { id: "edge", label: "Microsoft Edge" };
 
     await withComputerTestHarness(
       {
         settings: { enableChromeControl: true },
+        serviceOptions: { platform: "win32" },
         bridgeOverrides: {
           "/v1/chrome/probe": async () => ({
             payload: {
               ok: true,
               result: {
-                browsers: [{ id: "chrome", label: "Google Chrome", status: "ready", port: 9222 }],
+                browsers: [{ ...availableBrowser, status: "ready", port: 9222 }],
                 connectedBrowsers: connectedOnDesktop
                   ? [{ id: "chrome", label: "Google Chrome" }]
                   : [],
@@ -1932,7 +2577,6 @@ describe("McpComputerServer & ComputerControlService", () => {
         try {
           // 1) Cold connect publishes `phase: "connecting"` immediately before `/v1/chrome/tabs` finishes.
           const cancelledConnect = callMcpTool(mcpUrl, cred.token, "chrome_connect", {
-            browserId: "chrome",
             reason: "Check billing page",
           });
           await tabsStarted;
@@ -1944,7 +2588,7 @@ describe("McpComputerServer & ComputerControlService", () => {
             const req = st.pendingApprovals[0];
             if (req && req.kind === "chrome_tab" && req.phase === "connecting") {
               connectingReqId = req.requestId;
-              expect(req.connectingBrowserLabel).toBe("Google Chrome");
+              expect(req.connectingBrowserLabel).toBe("Microsoft Edge");
               expect(req.tabs).toEqual([]);
               return true;
             }
@@ -1990,6 +2634,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           tabsStarted = new Promise<void>((resolve) => {
             tabsStartedResolve = resolve;
           });
+          availableBrowser = { id: "chrome", label: "Google Chrome" };
           const connectPromise = callMcpTool(mcpUrl, cred.token, "chrome_connect", {
             browserId: "chrome",
           });

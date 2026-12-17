@@ -32,9 +32,23 @@ export const CLAUDE_ALWAYS_LOAD_META_KEY = "anthropic/alwaysLoad";
 /** The `_meta` key Antigravity CLI 1.5.26+ reads to load a tool eagerly instead of lazily. */
 export const ANTIGRAVITY_ALWAYS_LOAD_META_KEY = "antigravity/alwaysLoad";
 
-/** Marks a tool loaded when the model looks it up, not up front. */
-export const loadedOnDemand = <T extends Tool.Any>(tool: T): T =>
-  tool.annotate(Tool.Meta, { [CLAUDE_ALWAYS_LOAD_META_KEY]: false }) as T;
+/**
+ * Marks a tool loaded when the model looks it up, not up front.
+ *
+ * Pass `{ antigravityUpFront: true }` to keep Claude Code (and other
+ * `anthropic/alwaysLoad` readers) on demand while loading the tool eagerly on
+ * Antigravity 1.5.26+ (`antigravity/alwaysLoad: true`). Use this when
+ * Antigravity's untyped lazy `call_mcp_tool` wrapper trips upstream mid-stream
+ * 400 errors on nested or array arguments (`antigravity-cli` #2310).
+ */
+export const loadedOnDemand = <T extends Tool.Any>(
+  tool: T,
+  options?: { readonly antigravityUpFront?: boolean | undefined },
+): T =>
+  tool.annotate(Tool.Meta, {
+    [CLAUDE_ALWAYS_LOAD_META_KEY]: false,
+    ...(options?.antigravityUpFront === true ? { [ANTIGRAVITY_ALWAYS_LOAD_META_KEY]: true } : {}),
+  }) as T;
 
 /** Marks an up-front tool eager for providers whose MCP tools default to lazy (Antigravity 1.5.26+). */
 export const loadedUpFront = <T extends Tool.Any>(tool: T): T =>
@@ -50,6 +64,10 @@ export const toolMeta = (tool: Tool.Any): Record<string, unknown> | undefined =>
 /** Whether this tool is held in the prompt from the first turn. */
 export const isLoadedUpFront = (tool: Tool.Any): boolean =>
   toolMeta(tool)?.[CLAUDE_ALWAYS_LOAD_META_KEY] !== false;
+
+/** Whether Antigravity 1.5.26+ loads this tool eagerly instead of behind `call_mcp_tool`. */
+export const isAntigravityLoadedUpFront = (tool: Tool.Any): boolean =>
+  toolMeta(tool)?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY] === true;
 
 /**
  * What a Claude session is told about the tools it has to look up: a line for
@@ -79,6 +97,8 @@ export function buildOnDemandToolInstructions(input: {
   const threads = named([
     "thread_start",
     "thread_send",
+    "thread_peer_send",
+    "thread_peer_inbox",
     "thread_read",
     "thread_list",
     "thread_stop",
@@ -87,8 +107,13 @@ export function buildOnDemandToolInstructions(input: {
     "thread_agents",
   ]);
   const agents = named(["room_invite", "room_review", "room_hand_off", "room_available_agents"]);
+  const actions = named(["thread_request_action", "thread_archived"]);
   const alert = named(["alert_assistants"]);
+  const choice = named(["ask_choice"]);
   const lines = [
+    ...(choice
+      ? [`- Ask a choice or typed-answer question while you keep working (${choice}).`]
+      : []),
     ...(input.browserPrefix !== undefined
       ? [
           `- The rest of the browser panel (\`${input.browserPrefix}*\`): tabs, scrolling, key presses, hover, drag, waiting for the page, viewport size, light and dark, page status and running JavaScript.`,
@@ -101,8 +126,11 @@ export function buildOnDemandToolInstructions(input: {
       : []),
     ...(threads.length > 0
       ? [
-          `- Other threads, to work in parallel: start them, then message, read, list, stop and wrap them up (${threads}).`,
+          `- Work with other threads: start and manage child threads, request a message to an independent thread, or read quiet messages addressed to you (${threads}).`,
         ]
+      : []),
+    ...(actions.length > 0
+      ? [`- Only when asked, request archive, restore or deletion (${actions}).`]
       : []),
     ...(agents.length > 0
       ? [

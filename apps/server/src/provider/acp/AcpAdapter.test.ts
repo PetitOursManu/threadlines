@@ -8,6 +8,7 @@ import {
   readFile,
   realpath,
   rm,
+  rmdir,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -35,6 +36,7 @@ import { createModelSelection } from "@threadlines/shared/model";
 
 import {
   ApprovalRequestId,
+  MessageId,
   CursorSettings,
   ProviderDriverKind,
   type ProviderRuntimeEvent,
@@ -56,6 +58,7 @@ import {
   acpDiffFileChanges,
   buildAcpSystemPromptAppend,
   makeAcpAdapter,
+  parseAcpResumeCursor,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
 import {
@@ -455,6 +458,44 @@ nativeControlsAdapterTestLayer("an agent driven through its own controls", (it) 
       }),
   );
 
+  it.effect(
+    "classifies an ACP -32004 overloaded prompt error as overloaded without status-code text",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* NativeControlsAdapter;
+        const serverSettings = yield* ServerSettingsService;
+        const threadId = ThreadId.make("native-controls-overloaded");
+        const wrapperPath = yield* Effect.promise(() =>
+          makeMockAgentWrapper({ T3_ACP_FAIL_FIRST_PROMPT: "overloaded" }),
+        );
+        yield* serverSettings.updateSettings({
+          providers: { cursor: { binaryPath: wrapperPath } },
+        });
+        const turnCompletedFiber = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => String(event.threadId) === String(threadId) && event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId, input: "do the thing", attachments: [] });
+        const turnCompleted = yield* Fiber.join(turnCompletedFiber);
+        assert.equal(turnCompleted._tag, "Some");
+        if (turnCompleted._tag !== "Some" || turnCompleted.value.type !== "turn.completed") {
+          return;
+        }
+        assert.equal(turnCompleted.value.payload.state, "failed");
+        assert.equal(turnCompleted.value.payload.failureCategory, "overloaded");
+        assert.include(
+          turnCompleted.value.payload.errorMessage ?? "",
+          "Service is temporarily busy.",
+        );
+      }),
+  );
+
   it.effect("tells its driver when a model change is refused until sign-in", () =>
     Effect.gen(function* () {
       const adapter = yield* NativeControlsAdapter;
@@ -570,6 +611,98 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     }),
   );
 
+  it.effect("keeps only the earlier turn after an agent rewinds to its reply", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("agent-rewind");
+      const binaryPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({ T3_ACP_MODERN: "after" }),
+      );
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath }),
+      );
+      yield* adapter.startSession({
+        threadId,
+        provider: ProviderDriverKind.make("cursor"),
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      for (const input of ["one", "two"]) {
+        const done = yield* adapter.streamEvents.pipe(
+          Stream.filter((e) => e.type === "turn.completed"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({
+          threadId,
+          input,
+          attachments: [],
+          messageId: MessageId.make(input),
+        });
+        yield* Fiber.join(done);
+      }
+      assert.lengthOf((yield* adapter.readThread(threadId)).turns, 1);
+      const [current] = yield* adapter.listSessions();
+      assert.deepEqual(
+        parseAcpResumeCursor(current?.resumeCursor)?.history.map((entry) => entry.messageId),
+        ["one"],
+      );
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+  for (const mode of ["rewind", "revoke", "autonomous"]) {
+    it.effect("handles ACP cursor updates and title changes: " + mode, () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("modern-" + mode);
+        const binaryPath = yield* Effect.promise(() =>
+          makeMockAgentWrapper({ T3_ACP_MODERN: mode }),
+        );
+        const updates = yield* Queue.unbounded<number>();
+        const adapter = yield* makeAcpAdapter(
+          CURSOR_ACP_DESCRIPTOR,
+          decodeCursorSettings({ enabled: true, binaryPath }),
+          {
+            onQuotaStatus: (snapshot) =>
+              Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
+          },
+        );
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        assert.equal(yield* Queue.take(updates), 1);
+        const events = yield* adapter.streamEvents.pipe(
+          Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const messageId = MessageId.make("local");
+        yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
+        const [title, done] = Array.from(yield* Fiber.join(events));
+        assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
+        assert.equal(done?.type, "turn.completed");
+        assert.equal(yield* Queue.take(updates), 0);
+        if (mode === "autonomous") {
+          assert.deepEqual((yield* adapter.readThread(threadId)).turns, []);
+          const [current] = yield* adapter.listSessions();
+          assert.isFalse(Object.hasOwn(current?.resumeCursor ?? {}, "history"));
+          yield* adapter.stopSession(threadId);
+          return;
+        }
+        const result = yield* adapter.rollbackThread(threadId, 1, {
+          targetUserMessageId: messageId,
+        });
+        assert.equal(result.conversationRolledBack, mode === "rewind");
+        assert.equal(result.turns.length, 0);
+        const session = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
+        assert.equal(Object.hasOwn(session?.resumeCursor ?? {}, "history"), mode === "revoke");
+        yield* adapter.stopSession(threadId);
+      }),
+    );
+  }
   it.effect("starts a session and maps mock ACP prompt flow to runtime events", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;
@@ -926,7 +1059,8 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           [],
         );
         const prompt = requests.find((entry) => entry.method === "session/prompt");
-        const text = (prompt?.params as { prompt: Array<{ text?: string }> }).prompt
+        assert.isDefined(prompt);
+        const text = (prompt.params as { prompt: Array<{ text?: string }> }).prompt
           .map((part) => part.text ?? "")
           .join("");
         assert.include(text, 'Project brief for "Demo".');
@@ -2512,7 +2646,7 @@ it("reads an edit's Windows URL pathnames as the files they name", () => {
   ]);
 });
 
-it.effect(
+it.live(
   "emits prompt suggestions after completed user turns, skips non-user turns, and drops stale suggestions when a new turn starts",
   () =>
     Effect.gen(function* () {
@@ -2524,6 +2658,9 @@ it.effect(
       const sampleStarted = yield* Deferred.make<void>();
       const releaseBlockedSample = yield* Deferred.make<void>();
       let blockNextSample = false;
+      let simulateTypingDuringRetry = false;
+      let composerEmpty = true;
+      const retryFiber = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
       const seenBatches: Array<ReadonlyArray<{ readonly role: string; readonly text: string }>> =
         [];
 
@@ -2534,9 +2671,16 @@ it.effect(
         {
           promptSuggestions: {
             shouldSuggest: () => Effect.succeed(true),
-            sample: ({ messages }) =>
+            hasEmptyComposer: () => composerEmpty,
+            sample: ({ messages, retryIf }) =>
               Effect.gen(function* () {
                 seenBatches.push(messages);
+                if (simulateTypingDuringRetry) {
+                  assert.isTrue(yield* retryIf);
+                  yield* Deferred.succeed(retryFiber, yield* Effect.fiber);
+                  composerEmpty = false;
+                  return "Don't show this retry";
+                }
                 if (blockNextSample) {
                   yield* Deferred.succeed(sampleStarted, undefined);
                   yield* Deferred.await(releaseBlockedSample);
@@ -2634,6 +2778,28 @@ it.effect(
             event.type === "turn.prompt-suggestion.updated" && event.turnId === thirdTurn.turnId,
         ),
         false,
+      );
+
+      simulateTypingDuringRetry = true;
+      const typingTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "Try another",
+        suggestNextMessage: true,
+      });
+      yield* Deferred.await(retryFiber).pipe(
+        Effect.flatMap(Fiber.await),
+        Effect.timeout("5 seconds"),
+      );
+      // Drain any event the retry published before checking what reached the composer.
+      const afterTyping = yield* adapter.sendTurn({ threadId, input: "Next message" });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === afterTyping.turnId,
+      );
+      assert.isFalse(
+        allEvents.some(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" && event.turnId === typingTurn.turnId,
+        ),
       );
 
       assert.equal(closeCalls, 0);
@@ -2910,7 +3076,7 @@ it.live(
         makeMockAgentWrapper({
           T3_ACP_PROMPT_RESPONSE_TEXT: "Updated the API.",
           T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Add API tests",
-          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "40",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "300",
         }),
       );
       const fallbackStarted = yield* Deferred.make<void>();
@@ -3130,6 +3296,113 @@ it.live(
 
       yield* goalAdapter.stopSession(goalThread);
       yield* Fiber.interrupt(goalFiber);
+
+      // Scenario D: Non-empty native prompt_suggestions_update whose candidates are
+      // all locally rejected does NOT suppress the fallback sampler.
+      const unusableNativeBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Done checking.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_DURING: "Thanks!",
+        }),
+      );
+      let unusableFallbackCalls = 0;
+      const unusableAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: unusableNativeBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.succeed(true),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.sync(() => {
+                unusableFallbackCalls += 1;
+                return "Commit the fix";
+              }),
+          },
+        },
+      );
+      const unusableEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const unusableFiber = yield* Stream.runForEach(unusableAdapter.streamEvents, (event) =>
+        Queue.offer(unusableEvents, event).pipe(Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const unusableThread = ThreadId.make("acp-native-unusable-fallback-thread");
+      yield* unusableAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: unusableThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const unusableTurn = yield* unusableAdapter.sendTurn({
+        threadId: unusableThread,
+        input: "Check status",
+        suggestNextMessage: true,
+      });
+      const fallbackAfterUnusable = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(unusableEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === unusableTurn.turnId
+          ) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      assert.equal(unusableFallbackCalls, 1);
+      if (fallbackAfterUnusable.type === "turn.prompt-suggestion.updated") {
+        assert.equal(fallbackAfterUnusable.payload.suggestion, "Commit the fix");
+      }
+      yield* unusableAdapter.stopSession(unusableThread);
+      yield* Fiber.interrupt(unusableFiber);
+
+      // Scenario E: Buffered and async native suggestions respect suggestionReady (e.g. plan mode / queued follow-up).
+      const gatedNativeBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Finished.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_DURING: "Buffered native hint",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Async native hint",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "20",
+        }),
+      );
+      const gatedAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: gatedNativeBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.succeed(true),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () => Effect.succeed("Should not run"),
+          },
+        },
+      );
+      const gatedEvents: Array<ProviderRuntimeEvent> = [];
+      const gatedFiber = yield* Stream.runForEach(gatedAdapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          gatedEvents.push(event);
+        }),
+      ).pipe(Effect.forkScoped);
+
+      const gatedThread = ThreadId.make("acp-native-ready-gated-thread");
+      yield* gatedAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: gatedThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      yield* gatedAdapter.sendTurn({
+        threadId: gatedThread,
+        input: "Work before thread becomes ineligible",
+        suggestNextMessage: true,
+        suggestionReady: Effect.succeed(false),
+      });
+      yield* Effect.sleep(Duration.millis(200));
+      assert.equal(
+        gatedEvents.some((event) => event.type === "turn.prompt-suggestion.updated"),
+        false,
+      );
+      yield* gatedAdapter.stopSession(gatedThread);
+      yield* Fiber.interrupt(gatedFiber);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -3273,7 +3546,9 @@ it.effect(
       const symlinkThreadId = ThreadId.make("acp-symlink-cwd-thread");
       const realAssetsDir = yield* ensurePageAssetsDir(symlinkThreadId);
       const symlinkCwd = path.join(tempDir, "assets-link");
-      yield* Effect.promise(() => symlink(realAssetsDir, symlinkCwd, "dir"));
+      yield* Effect.promise(() =>
+        symlink(realAssetsDir, symlinkCwd, process.platform === "win32" ? "junction" : "dir"),
+      );
       yield* runOneTurn(supportedAdapter, symlinkThreadId, {
         cwd: symlinkCwd,
         agentPages: true,
@@ -3521,7 +3796,7 @@ it.live(
 
       const readLatestRoomToken = Effect.gen(function* () {
         const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
-        const latestNew = logged.filter((entry) => entry.method === "session/new").at(-1);
+        const latestNew = logged.findLast((entry) => entry.method === "session/new");
         const servers =
           (
             latestNew?.params as {
@@ -4913,7 +5188,7 @@ it.effect(
       yield* Effect.promise(async () => {
         await mkdir(worktreeDir, { recursive: true });
         await mkdir(mainDir, { recursive: true });
-        await symlink(worktreeDir, worktreeLink);
+        await symlink(worktreeDir, worktreeLink, process.platform === "win32" ? "junction" : "dir");
       });
       const canonicalWorktreeDir = yield* Effect.promise(() => realpath(worktreeDir));
       const canonicalMainDir = yield* Effect.promise(() => realpath(mainDir));
@@ -5038,8 +5313,12 @@ rl.on("line", (line) => {
 
       // 3. Repointing the symlink to main triggers a fresh session even when requesting the same link path.
       yield* Effect.promise(async () => {
-        await rm(worktreeLink);
-        await symlink(mainDir, worktreeLink);
+        if (process.platform === "win32") {
+          await rmdir(worktreeLink);
+        } else {
+          await rm(worktreeLink);
+        }
+        await symlink(mainDir, worktreeLink, process.platform === "win32" ? "junction" : "dir");
       });
       const retargetedRequiredExit = yield* adapter
         .startSession({

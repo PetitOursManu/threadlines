@@ -54,6 +54,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import * as Fiber from "effect/Fiber";
 import { parseSessionKey, sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import * as Layer from "effect/Layer";
@@ -80,6 +81,7 @@ import {
   ProviderAdapterRequestError,
   ProviderValidationError,
 } from "../Errors.ts";
+import { negotiatesSuggestionsAtStartup } from "../promptSuggestions.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import { ThreadSessionAdmission } from "../Services/ThreadSessionAdmission.ts";
 import { ProjectInstructions } from "../Services/ProjectInstructions.ts";
@@ -1055,8 +1057,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     entry.turnPeakUsedTokens = 0;
   };
 
-  const usesManagedGoals = (adapter: ProviderAdapterShape<ProviderAdapterError>): boolean =>
-    adapter.capabilities.threadGoals !== "supported";
+  const usesManagedGoals = (
+    adapter: ProviderAdapterShape<ProviderAdapterError>,
+    threadId?: ThreadId,
+  ): boolean =>
+    adapter.capabilities.threadGoals !== "supported" ||
+    (adapter.needsManagedGoal !== undefined &&
+      threadId !== undefined &&
+      managedGoals.has(threadId));
 
   const managedGoalSupportsBudget = (
     adapter: ProviderAdapterShape<ProviderAdapterError>,
@@ -1442,7 +1450,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ...(readPersistedStartToolFlag(input.binding.runtimePayload, "computerTools")
               ? { computerTools: true }
               : {}),
-            ...(readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
+            // Older versions persisted false on all unattended threads. Only
+            // ACP needs that choice before the first turn after recovery.
+            ...(negotiatesSuggestionsAtStartup(adapter.provider) &&
+            readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
               ? { promptSuggestions: false }
               : {}),
             runtimeMode: input.binding.runtimeMode ?? "full-access",
@@ -2112,7 +2123,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const fiber = yield* restore(
           startSessionWith(threadId, input, true).pipe(
             Effect.timeoutOrElse({
-              duration: EARLY_SESSION_START_TIMEOUT,
+              // A message can arrive while Codex is still loading project instructions.
+              duration:
+                Option.isSome(adapterOption) && adapterOption.value.provider === "codex"
+                  ? Duration.seconds(320)
+                  : EARLY_SESSION_START_TIMEOUT,
               orElse: () =>
                 Effect.fail(
                   toValidationError(
@@ -2316,7 +2331,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
   const adoptEarlySession: ProviderServiceShape["adoptEarlySession"] = (threadId) =>
     Effect.gen(function* () {
-      yield* awaitEarlyGate(threadId);
+      // A stopped turn gives up the launch it was waiting for. A later start
+      // can reuse this key, so only interrupt the run we found on entry.
+      const run = earlyStartRuns.get(threadId);
+      yield* awaitEarlyGate(threadId).pipe(
+        Effect.onInterrupt(() =>
+          run && earlyStartRuns.get(threadId) === run ? endEarlyStartRun(threadId) : Effect.void,
+        ),
+      );
       const session = earlyStartedSessions.get(threadId);
       earlyStartedSessions.delete(threadId);
       const held = earlySessions.adopt(threadId);
@@ -2644,8 +2666,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.sendTurn",
-          allowRecovery: true,
+          // Ordinary recovery can open an empty conversation after the
+          // reactor has checked the previous one. Never do that on a switch.
+          allowRecovery: input.requireSharedHistory !== true,
         });
+        if (
+          input.requireSharedHistory === true &&
+          (!routed.isActive || routed.instanceId !== input.modelSelection?.instanceId)
+        ) {
+          return yield* toValidationError(
+            "ProviderService.sendTurn",
+            "The prepared account or its conversation changed. No message was sent.",
+          );
+        }
         metricProvider = routed.adapter.provider;
         metricModel = input.modelSelection?.model;
         yield* Effect.annotateCurrentSpan({
@@ -2711,11 +2744,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ? input
             : withMergedContextAttachments(input);
         const turn = yield* routed.adapter
-          .sendTurn(
-            routed.adapter.sendsDeviceNote === true
+          .sendTurn({
+            ...(routed.adapter.sendsDeviceNote === true
               ? normalizedTurnInput
-              : withDeviceNoteInFront(normalizedTurnInput),
-          )
+              : withDeviceNoteInFront(normalizedTurnInput)),
+            ...(rawInput.suggestionReady ? { suggestionReady: rawInput.suggestionReady } : {}),
+          })
           .pipe(
             Effect.onError(() =>
               Effect.sync(() => {
@@ -2918,9 +2952,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           );
         }
 
-        const turn = yield* routed.adapter.steerTurn(
-          routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input),
-        );
+        const turn = yield* routed.adapter.steerTurn({
+          ...(routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input)),
+          ...(rawInput.suggestionReady ? { suggestionReady: rawInput.suggestionReady } : {}),
+        });
         yield* directory.upsert({
           threadId: input.threadId,
           provider: routed.adapter.provider,
@@ -3520,8 +3555,39 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.kind": routed.adapter.provider,
         "provider.thread_id": input.threadId,
       });
-      let goal: RuntimeThreadGoalSnapshot;
-      if (usesManagedGoals(routed.adapter)) {
+      let goal: RuntimeThreadGoalSnapshot | undefined;
+      if (
+        !usesManagedGoals(routed.adapter, routed.threadId) &&
+        !(input.restore && routed.adapter.needsManagedGoal) &&
+        !routed.adapter.needsManagedGoal?.(routed.threadId, input.context, input.tokenBudget)
+      ) {
+        if (routed.adapter.setThreadGoal === undefined) {
+          return yield* toValidationError(
+            "ProviderService.setThreadGoal",
+            `Provider '${routed.adapter.provider}' does not support thread goals.`,
+          );
+        }
+        goal = yield* routed.adapter
+          .setThreadGoal({
+            threadId: routed.threadId,
+            origin: input.origin ?? "user",
+            ...(input.objective !== undefined ? { objective: input.objective } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+            ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+            ...(input.context !== undefined ? { context: input.context } : {}),
+          })
+          .pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "ProviderAdapterRequestError" &&
+                error.code === "nativeGoalUnavailable" &&
+                routed.adapter.needsManagedGoal?.(routed.threadId) === true,
+              () => Effect.succeed(undefined),
+            ),
+          );
+      }
+      if (goal === undefined) {
         const nowMs = yield* Clock.currentTimeMillis;
         const createdAt = yield* nowIso;
         const supportsTokenBudget = managedGoalSupportsBudget(routed.adapter);
@@ -3661,22 +3727,6 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           managedGoals.set(routed.threadId, nextState);
           goal = nextSnapshot;
         }
-      } else {
-        if (routed.adapter.setThreadGoal === undefined) {
-          return yield* toValidationError(
-            "ProviderService.setThreadGoal",
-            `Provider '${routed.adapter.provider}' does not support thread goals.`,
-          );
-        }
-        goal = yield* routed.adapter.setThreadGoal({
-          threadId: routed.threadId,
-          origin: input.origin ?? "user",
-          ...(input.objective !== undefined ? { objective: input.objective } : {}),
-          ...(input.status !== undefined ? { status: input.status } : {}),
-          ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-          ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-          ...(input.context !== undefined ? { context: input.context } : {}),
-        });
       }
       // Project the authoritative response directly: goal notifications keep
       // later autonomous updates flowing, but the requester's own change must
@@ -3728,7 +3778,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.kind": routed.adapter.provider,
         "provider.thread_id": input.threadId,
       });
-      if (usesManagedGoals(routed.adapter)) {
+      if (usesManagedGoals(routed.adapter, routed.threadId)) {
         const existing = managedGoals.get(routed.threadId);
         if (existing !== undefined) {
           existing.revision = allocateManagedGoalRevision();
@@ -3783,7 +3833,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (!routed.isActive) {
         return null;
       }
-      if (usesManagedGoals(routed.adapter)) {
+      if (usesManagedGoals(routed.adapter, routed.threadId)) {
         const entry = managedGoals.get(routed.threadId);
         return entry !== undefined && entry.providerInstanceId === routed.instanceId
           ? entry.snapshot
@@ -3817,7 +3867,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     if (!routed.isActive) {
       return null;
     }
-    if (usesManagedGoals(routed.adapter)) {
+    if (usesManagedGoals(routed.adapter, routed.threadId)) {
       const entry = managedGoals.get(routed.threadId);
       if (entry === undefined || entry.providerInstanceId !== routed.instanceId) {
         return null;
@@ -3905,7 +3955,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           });
           if (
             !routed.isActive ||
-            !usesManagedGoals(routed.adapter) ||
+            !usesManagedGoals(routed.adapter, routed.threadId) ||
             entry.providerInstanceId !== routed.instanceId
           ) {
             return { dispatched: false };
@@ -4595,10 +4645,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
   );
 
-  const getCapabilities: ProviderServiceShape["getCapabilities"] = (instanceId) =>
+  const getCapabilities: ProviderServiceShape["getCapabilities"] = (instanceId, goal) =>
     registry.getByInstance(instanceId).pipe(
       Effect.map((adapter) =>
-        usesManagedGoals(adapter)
+        // The managed loop always saves a check count. Muse's native goals omit it.
+        usesManagedGoals(adapter) ||
+        (adapter.needsManagedGoal !== undefined && goal?.checks !== undefined)
           ? {
               ...adapter.capabilities,
               threadGoals: "supported" as const,
@@ -5628,7 +5680,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   );
 
   return {
-    startSession,
+    startSession: restartAdmission.guard(startSession),
     startEarlySession,
     warmUpStandby,
     discardStandbysForCwd,
@@ -5638,11 +5690,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     abandonEarlySession,
     listExternalThreads,
     readExternalThread,
-    sendTurn,
+    sendTurn: restartAdmission.guard(sendTurn),
     steerTurn,
-    startReview,
+    startReview: restartAdmission.guard(startReview),
     interruptTurn,
-    realtimeStart,
+    realtimeStart: restartAdmission.guard(realtimeStart),
     realtimeStop,
     realtimeAppendAudio,
     realtimeListVoices,
@@ -5653,12 +5705,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     saveWorkflowCommand,
     noteExtensionsChanged,
     readConversation,
-    compactContext,
+    compactContext: restartAdmission.guard(compactContext),
     setThreadGoal,
     pauseThreadGoalForStop,
     getThreadGoal,
     clearThreadGoal,
-    dispatchManagedGoalTurn,
+    dispatchManagedGoalTurn: restartAdmission.guard(dispatchManagedGoalTurn),
     respondToRequest,
     respondToUserInput,
     stopSession,

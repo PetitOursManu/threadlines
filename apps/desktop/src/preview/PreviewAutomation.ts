@@ -12,6 +12,7 @@
  * printed. The buffers reset on navigation so they describe the current page.
  */
 
+import { createPreviewClip } from "./PreviewClip.ts";
 import type {
   DesktopPreviewAnnotationMode,
   DesktopPreviewContainerStep,
@@ -21,6 +22,7 @@ import type {
   DesktopPreviewClickInput,
   DesktopPreviewDragInput,
   DesktopPreviewDragResult,
+  DesktopPreviewClip,
   DesktopPreviewFlowEvent,
   DesktopPreviewFlowRecordingResult,
   DesktopPreviewFrameworkHint,
@@ -89,7 +91,7 @@ import {
   AGENT_SCREENSHOT_PNG_ENCODINGS,
   fitScreenshot,
 } from "./screenshotFit.ts";
-import { toCdpKeyDefinition, toCdpModifierBitmask } from "./keyEvents.ts";
+import { cdpKeyPress, toCdpKeyDefinition, toCdpModifierBitmask } from "./keyEvents.ts";
 import {
   buildPreviewDialogScript,
   MAX_PREVIEW_DIALOG_EVENTS,
@@ -238,6 +240,64 @@ const TEXT_FIELD_POLL = "20 millis";
 const TEXT_FIELD_CLEAR_MS = 200;
 const NO_TEXT_FIELD =
   "the click did not put the cursor in a field that takes text, so nothing was typed; aim at the text field itself, or press keys one at a time for a control like a date picker";
+/** The CDP object group holding the field an agent left focused in a frame. */
+const FRAME_FIELD_OBJECT_GROUP = "threadlines-frame-field";
+/**
+ * The element holding focus in the document the script runs in, following
+ * open shadow roots and the frames it can reach into. A frame it cannot reach
+ * into (one from another site) is returned as the frame's element, to be
+ * followed through that frame's own session. With `skipOwnDocument`, an
+ * element in the script's own document counts as nothing: focus on the top
+ * page needs no remembering.
+ */
+const focusedElementScript = (skipOwnDocument: boolean) => `(() => {
+  let element = document.activeElement;
+  for (let depth = 0; depth < 16 && element !== null; depth += 1) {
+    if (element.shadowRoot && element.shadowRoot.activeElement) {
+      element = element.shadowRoot.activeElement;
+      continue;
+    }
+    if (element.tagName !== "IFRAME" && element.tagName !== "FRAME") break;
+    let inner = null;
+    try {
+      inner = element.contentDocument;
+    } catch {
+      inner = null;
+    }
+    if (inner === null) return element;
+    element = inner.activeElement;
+  }
+  if (element === null || element === element.ownerDocument.body || element === element.ownerDocument.documentElement) return null;
+  return ${skipOwnDocument} && element.ownerDocument === document ? null : element;
+})()`;
+/**
+ * Run on that field. "kept" when it still has focus in its own document, so
+ * nothing took it away; "restored" once its frame and then the field are
+ * focused again; "gone" when the page no longer has it or will not focus it.
+ */
+const REFOCUS_FRAME_FIELD_FUNCTION = `function () {
+  if (!this.isConnected) return "gone";
+  const root = this.getRootNode();
+  if (root.activeElement === this) return "kept";
+  this.ownerDocument.defaultView.focus();
+  this.focus({ preventScroll: true });
+  return root.activeElement === this ? "restored" : "gone";
+}`;
+/** The world the focused field is looked for in, in a frame its parent's script cannot reach. */
+const FRAME_FIELD_WORLD_NAME = "threadlines-frame-field";
+/** How long one frame gets to say whether it shows the text `waitFor` waits for. */
+const FRAME_TEXT_TIMEOUT_MS = 1_000;
+/** The world `waitFor` reads a frame's text in. */
+const FRAME_TEXT_WORLD_NAME = "threadlines-frame-text";
+/** A frame in `Page.getFrameTree`, and the frames inside it. */
+interface FrameTreeNode {
+  readonly frame?: { readonly id?: string };
+  readonly childFrames?: ReadonlyArray<FrameTreeNode>;
+}
+/** How long keys wait for focus to go back to the field in a frame. */
+const FRAME_FIELD_FOCUS_WAIT_MS = 250;
+const FRAME_FIELD_FOCUS_LOST =
+  "the keyboard focus left the field in the frame the agent was typing in, so nothing was typed; click the field again";
 /**
  * An agent's script may wait on purpose (a promise that settles after an
  * animation, a fetch), so it gets nearly all of the broker's deadline.
@@ -601,6 +661,7 @@ export class PreviewAutomation extends Context.Service<
     readonly waitFor: (
       input: DesktopPreviewWaitForInput,
     ) => Effect.Effect<void, PreviewAutomationError>;
+    readonly clip: (input: DesktopPreviewClip) => Effect.Effect<string, PreviewAutomationError>;
     readonly startFlowRecording: (
       webContentsId: number,
     ) => Effect.Effect<void, PreviewAutomationError>;
@@ -682,7 +743,22 @@ const encodeForAgent = (
 
 export const make = Effect.gen(function* PreviewAutomationMake() {
   const scopes = yield* PreviewScopes.PreviewScopes;
+  const clips = new Map<number, ReturnType<typeof createPreviewClip>>();
   const attached = new Map<number, AttachedTab>();
+  /**
+   * Per tab, the field inside a frame that the agent's last click or keys
+   * left focused, as a handle in the CDP session that reaches it (the page's
+   * when undefined), and the tab's control epoch then; see
+   * `returnFocusToFrameField`.
+   */
+  const frameFields = new Map<
+    number,
+    {
+      readonly sessionId: string | undefined;
+      readonly objectId: string;
+      readonly controlEpoch: number;
+    }
+  >();
   /**
    * The pick a page is currently waiting on, if any.
    *
@@ -735,6 +811,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
   void app.whenReady().then(() => {
     powerMonitor.on("lock-screen", () => {
       screenLocked = true;
+      for (const clip of clips.values()) clip.stop();
     });
     powerMonitor.on("unlock-screen", () => {
       screenLocked = false;
@@ -1126,6 +1203,13 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       };
       // On arrival, before anything that waits: the focus is right behind.
       holdUserKeys();
+      const arrivedTab = attached.get(webContentsId);
+      // Whether the page held the keyboard before this loan: only then can the
+      // loan have taken focus from a field in a frame. See
+      // `returnFocusToFrameField`.
+      const arrivedUnfocused =
+        arrivedTab === undefined || arrivedTab.contents.focusedFrame === null;
+      const epochAtStart = controlEpoch ?? arrivedTab?.controlEpoch;
       return resolveAttached(webContentsId).pipe(
         Effect.flatMap((contents) =>
           Effect.gen(function* () {
@@ -1134,6 +1218,11 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             while (contents.focusedFrame === null && Date.now() - startedAt < PAGE_FOCUS_WAIT_MS) {
               yield* Effect.sleep(PAGE_FOCUS_POLL);
             }
+            const inFrameField = yield* returnFocusToFrameField(
+              contents,
+              controlEpoch,
+              arrivedUnfocused,
+            );
             let sent = 0;
             const refusal = () => {
               const tab = attached.get(webContentsId);
@@ -1153,9 +1242,25 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
                 ? `${reason}, so nothing was typed; try again`
                 : `${reason}, so only part of the input reached it; check the field before trying again`;
             };
+            let keysSent = false;
             const send = (method: string, params: Record<string, unknown>) =>
-              sendCommand(contents, method, params, { refusal });
-            return yield* keys(send, { contents, refusal });
+              sendCommand(contents, method, params, {
+                refusal: () => {
+                  // Before the first key only: a key may move focus out of
+                  // the frame on purpose (Tab).
+                  if (inFrameField && !keysSent && topFrameHasFocus(contents)) {
+                    return FRAME_FIELD_FOCUS_LOST;
+                  }
+                  const reason = refusal();
+                  if (reason === null) keysSent = true;
+                  return reason;
+                },
+              });
+            const result = yield* keys(send, { contents, refusal });
+            // Where these keys left focus (a Tab into a frame, a field the
+            // page moved to) is where the next keys start.
+            yield* rememberFrameField(contents, epochAtStart);
+            return result;
           }),
         ),
         Effect.ensuring(Effect.sync(releaseUserKeys)),
@@ -1164,6 +1269,275 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
   const failCommand = (contents: WebContents, method: string, cause: string) =>
     Effect.fail(new PreviewCommandError({ webContentsId: contents.id, method, cause }));
+
+  /** Whether the page's keyboard focus is on its top document rather than in a frame. */
+  const topFrameHasFocus = (contents: WebContents) =>
+    contents.focusedFrame !== null &&
+    contents.focusedFrame.frameTreeNodeId === contents.mainFrame.frameTreeNodeId;
+
+  /**
+   * Whether the page shows `text`, in its top document or in any of its
+   * frames. Each process the page runs in is asked for its frames, and each
+   * frame is read in a world of our own, so a frame's origin does not keep
+   * it out. All are asked at once, each until `deadline`; one that does not
+   * answer counts as not showing it.
+   */
+  const pageShowsText = (contents: WebContents, text: string, deadline: number) => {
+    const timeout = () =>
+      Duration.millis(Math.max(1, Math.min(FRAME_TEXT_TIMEOUT_MS, deadline - Date.now())));
+    const expression = `Boolean(document.body?.innerText.includes(${JSON.stringify(text)}))`;
+    const shown = (answer: unknown) =>
+      (answer as { result?: { value?: unknown } }).result?.value === true;
+    const frameShows = (sessionId: string | undefined, frameId: string) =>
+      Effect.gen(function* () {
+        const world = (yield* sendCommand(
+          contents,
+          "Page.createIsolatedWorld",
+          { frameId, worldName: FRAME_TEXT_WORLD_NAME, grantUniveralAccess: false },
+          { sessionId, timeout: timeout() },
+        )) as { executionContextId?: number };
+        if (world.executionContextId === undefined) return false;
+        return shown(
+          yield* sendCommand(
+            contents,
+            "Runtime.evaluate",
+            { expression, contextId: world.executionContextId, returnByValue: true },
+            { sessionId, timeout: timeout() },
+          ),
+        );
+      }).pipe(Effect.orElseSucceed(() => false));
+    const processShows = (sessionId: string | undefined) =>
+      Effect.gen(function* () {
+        const tree = (yield* sendCommand(
+          contents,
+          "Page.getFrameTree",
+          {},
+          { sessionId, timeout: timeout() },
+        ).pipe(Effect.orElseSucceed(() => null))) as { frameTree?: FrameTreeNode } | null;
+        const frameIds: string[] = [];
+        const collect = (node: FrameTreeNode | undefined, depth: number) => {
+          if (node?.frame?.id === undefined || depth > MAX_FRAME_DEPTH) return;
+          frameIds.push(node.frame.id);
+          for (const child of node.childFrames ?? []) collect(child, depth + 1);
+        };
+        collect(tree?.frameTree, 0);
+        if (frameIds.length === 0) {
+          // No frame list: at least the document this session runs in.
+          return yield* sendCommand(
+            contents,
+            "Runtime.evaluate",
+            { expression, returnByValue: true },
+            { sessionId, timeout: timeout() },
+          ).pipe(
+            Effect.map(shown),
+            Effect.orElseSucceed(() => false),
+          );
+        }
+        const answers = yield* Effect.forEach(frameIds, (id) => frameShows(sessionId, id), {
+          concurrency: "unbounded",
+        });
+        return answers.includes(true);
+      });
+    const sessions: Array<string | undefined> = [
+      undefined,
+      ...new Set(attached.get(contents.id)?.frameSessions.values() ?? []),
+    ];
+    return Effect.forEach(sessions, processShows, { concurrency: "unbounded" }).pipe(
+      Effect.map((answers) => answers.includes(true)),
+    );
+  };
+
+  /** Lets go of the field handle kept for a tab, if there is one. */
+  const forgetFrameField = (contents: WebContents) =>
+    Effect.suspend(() => {
+      const field = frameFields.get(contents.id);
+      frameFields.delete(contents.id);
+      return field === undefined
+        ? Effect.void
+        : sendCommand(
+            contents,
+            "Runtime.releaseObjectGroup",
+            { objectGroup: FRAME_FIELD_OBJECT_GROUP },
+            { sessionId: field.sessionId },
+          ).pipe(Effect.ignore);
+    });
+
+  /**
+   * Puts the keyboard back on the field in a frame that the agent left
+   * focused, when lending the page the keyboard took it away. Says whether
+   * the keys are meant for that field.
+   *
+   * The renderer lends the page the keyboard by focusing its <webview>. When
+   * the webview did not hold focus already (the user was typing in the app),
+   * Chromium treats that as focus entering the page from outside: it gives
+   * focus to the top document and clears the focused element of the frame
+   * that had it. A field the agent clicked in a frame loses focus, and its
+   * keys land on the top page's body. Only that case is undone: the page
+   * arrived without focus, its top body holds focus now, and the field the
+   * agent's last input left focused has lost focus in its own document. Focus
+   * the page moved itself, onto a field of the top page or out of a frame
+   * that kept its field, stays where the page put it.
+   */
+  const returnFocusToFrameField = (
+    contents: WebContents,
+    controlEpoch: number | undefined,
+    arrivedUnfocused: boolean,
+  ) =>
+    Effect.gen(function* () {
+      const field = frameFields.get(contents.id);
+      if (field === undefined) return false;
+      const current = () =>
+        frameFields.get(contents.id) === field &&
+        attached.get(contents.id)?.controlEpoch === field.controlEpoch &&
+        (controlEpoch === undefined || controlEpoch === field.controlEpoch);
+      if (!current()) return false;
+      if (!topFrameHasFocus(contents)) return true;
+      if (!arrivedUnfocused) return false;
+      const onTopBody = (yield* evaluateInjected(
+        contents,
+        `(() => {
+          const active = document.activeElement;
+          return active === null || active === document.body || active === document.documentElement || active.tagName === "IFRAME" || active.tagName === "FRAME";
+        })()`,
+        { returnByValue: true },
+      ).pipe(Effect.orElseSucceed(() => ({ value: false })))) as { value?: unknown };
+      // Checked again after the wait: a user who took over the tab meanwhile
+      // keeps the focus they chose.
+      if (onTopBody.value !== true || !current()) return false;
+      const outcome = yield* sendCommand(
+        contents,
+        "Runtime.callFunctionOn",
+        {
+          objectId: field.objectId,
+          functionDeclaration: REFOCUS_FRAME_FIELD_FUNCTION,
+          returnByValue: true,
+          userGesture: true,
+        },
+        { sessionId: field.sessionId },
+      ).pipe(
+        Effect.map((answer) => (answer as { result?: { value?: unknown } }).result?.value),
+        Effect.orElseSucceed(() => "gone"),
+      );
+      if (outcome === "kept") return false;
+      if (outcome === "restored") {
+        const startedAt = Date.now();
+        while (topFrameHasFocus(contents) && Date.now() - startedAt < FRAME_FIELD_FOCUS_WAIT_MS) {
+          yield* Effect.sleep(PAGE_FOCUS_POLL);
+        }
+        if (!topFrameHasFocus(contents)) return true;
+      }
+      // The field the keys were for is gone or will not take focus, and the
+      // top page holds it instead: the keys would land there.
+      yield* forgetFrameField(contents);
+      return yield* failCommand(contents, "Input.dispatchKeyEvent", FRAME_FIELD_FOCUS_LOST);
+    });
+
+  /**
+   * The field holding focus inside one of the page's frames, as a handle in
+   * the CDP session that reaches its frame, or null when focus is on the top
+   * page or nowhere. Follows focus down from the top page: into a frame from
+   * another site through its own session, and into a frame from another
+   * origin that shares its parent's process through a world of our own in
+   * that frame. So it does not depend on how the input that put focus there
+   * was routed (a click whose frame routing gave up, or a Tab into a frame).
+   */
+  const findFocusedFrameField = (contents: WebContents) => {
+    // Every session a handle was asked for in, so an interrupted walk lets
+    // go of what it holds.
+    const touched = new Set<string | undefined>();
+    return Effect.gen(function* () {
+      const frameSessions = attached.get(contents.id)?.frameSessions;
+      let sessionId: string | undefined;
+      let contextId: number | undefined;
+      for (let depth = 0; depth < MAX_FRAME_DEPTH; depth += 1) {
+        touched.add(sessionId);
+        const found = (yield* sendCommand(
+          contents,
+          "Runtime.evaluate",
+          {
+            expression: focusedElementScript(depth === 0),
+            objectGroup: FRAME_FIELD_OBJECT_GROUP,
+            ...(contextId === undefined ? {} : { contextId }),
+          },
+          { sessionId },
+        )) as { result?: { objectId?: string } };
+        const objectId = found.result?.objectId;
+        if (objectId === undefined) return null;
+        const described = (yield* sendCommand(
+          contents,
+          "DOM.describeNode",
+          { objectId },
+          { sessionId },
+        ).pipe(Effect.orElseSucceed(() => null))) as {
+          node?: { nodeName?: string; frameId?: string };
+        } | null;
+        const node = described?.node;
+        if (node?.frameId === undefined || !FRAME_OWNER_NODE_NAMES.has(node.nodeName ?? "")) {
+          return { sessionId, objectId };
+        }
+        yield* sendCommand(contents, "Runtime.releaseObject", { objectId }, { sessionId }).pipe(
+          Effect.ignore,
+        );
+        const inner = frameSessions?.get(node.frameId);
+        if (inner !== undefined && inner !== sessionId) {
+          sessionId = inner;
+          contextId = undefined;
+          continue;
+        }
+        // The frame runs in this same process, but its origin keeps the
+        // parent's script out.
+        const world = (yield* sendCommand(
+          contents,
+          "Page.createIsolatedWorld",
+          { frameId: node.frameId, worldName: FRAME_FIELD_WORLD_NAME, grantUniveralAccess: false },
+          { sessionId },
+        ).pipe(Effect.orElseSucceed(() => null))) as { executionContextId?: number } | null;
+        if (world?.executionContextId === undefined) return null;
+        contextId = world.executionContextId;
+      }
+      return null;
+    }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.forEach(
+          touched,
+          (sessionId) =>
+            sendCommand(
+              contents,
+              "Runtime.releaseObjectGroup",
+              { objectGroup: FRAME_FIELD_OBJECT_GROUP },
+              { sessionId },
+            ).pipe(Effect.ignore),
+          { discard: true },
+        ),
+      ),
+    );
+  };
+
+  /**
+   * Keeps a handle on the field inside a frame that holds focus after an
+   * agent's click or keys, for `returnFocusToFrameField`, replacing the one
+   * before. Nothing is kept once the user has taken over the tab since the
+   * input (`controlEpoch`).
+   */
+  const rememberFrameField = (contents: WebContents, controlEpoch: number | undefined) =>
+    Effect.gen(function* () {
+      yield* forgetFrameField(contents);
+      if (controlEpoch === undefined) return;
+      const unchanged = () => attached.get(contents.id)?.controlEpoch === controlEpoch;
+      if (!unchanged()) return;
+      const field = yield* findFocusedFrameField(contents);
+      if (field === null) return;
+      if (!unchanged() || frameFields.has(contents.id)) {
+        yield* sendCommand(
+          contents,
+          "Runtime.releaseObject",
+          { objectId: field.objectId },
+          { sessionId: field.sessionId },
+        ).pipe(Effect.ignore);
+        return;
+      }
+      frameFields.set(contents.id, { ...field, controlEpoch });
+    }).pipe(Effect.ignore);
 
   /** One run of the text-receiver script in the frame that holds the keyboard. */
   const askTextReceiver = (contents: WebContents, script: string) =>
@@ -2310,6 +2684,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         if (stale !== undefined) {
           stale.dispose();
           attached.delete(webContentsId);
+          frameFields.delete(webContentsId);
         }
 
         const tab: AttachedTab = {
@@ -2393,6 +2768,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           }
           if (input.type !== "keyDown") return;
           tab.controlEpoch += 1;
+          clips.get(webContentsId)?.stop();
           onHumanControlOfDialogs(webContentsId, contents);
           reportUserControl(contents, "keyboard");
         };
@@ -2407,6 +2783,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             // A press in the page is the user choosing it; their keys are for it.
             if (kind === "mouseDown") tab.holdUserKeysUntil = 0;
             tab.controlEpoch += 1;
+            clips.get(webContentsId)?.stop();
             onHumanControlOfDialogs(webContentsId, contents);
             reportUserControl(contents, kind === "mouseDown" ? "pointer" : "wheel");
           }
@@ -2435,6 +2812,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           params: Record<string, unknown>,
           sessionId?: string,
         ) => {
+          if (method === "Page.screencastFrame" && !sessionId) {
+            clips.get(webContentsId)?.paint(params);
+            return;
+          }
           if (method === "Target.attachedToTarget") {
             const info = params.targetInfo as { targetId?: unknown; type?: unknown } | undefined;
             const childSession = params.sessionId;
@@ -2813,9 +3194,17 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         const onDetach = () => {
           attached.get(webContentsId)?.dispose();
           attached.delete(webContentsId);
+          frameFields.delete(webContentsId);
+          // Detaching the debugger drops Chromium's frozen and focus-emulation
+          // overrides; only Electron's `working` background-throttling override survives.
+          const entry = lifecycles.get(webContentsId);
+          if (entry !== undefined && entry.state !== "working") {
+            entry.state = "active";
+          }
         };
         contents.debugger.on("detach", onDetach);
         tab.dispose = () => {
+          clips.get(webContentsId)?.stop();
           siteIdentity.stop();
           contents.debugger.off("message", onMessage);
           contents.debugger.off("detach", onDetach);
@@ -2882,6 +3271,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               tab.dispose();
               if (attached.get(webContentsId) === tab) {
                 attached.delete(webContentsId);
+                frameFields.delete(webContentsId);
               }
               if (attachedHere && !contents.isDestroyed() && contents.debugger.isAttached()) {
                 try {
@@ -3456,6 +3846,16 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       drawTokens.delete(webContentsId);
       attached.get(webContentsId)?.dispose();
       attached.delete(webContentsId);
+      frameFields.delete(webContentsId);
+      const previousLifecycle = lifecycles.get(webContentsId);
+      if (previousLifecycle?.state === "working" && !contents.isDestroyed()) {
+        try {
+          contents.setBackgroundThrottling(true);
+        } catch {
+          // Best-effort throttling restore when a working guest renderer dies.
+        }
+      }
+      lifecycles.delete(webContentsId);
     };
     contents.on("render-process-gone", onRenderGone);
     contents.once("destroyed", () => {
@@ -3469,6 +3869,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       frameNumbering.delete(webContentsId);
       attached.get(webContentsId)?.dispose();
       attached.delete(webContentsId);
+      frameFields.delete(webContentsId);
       attachLocks.delete(webContentsId);
       lifecycles.delete(webContentsId);
       dialogStates.delete(webContentsId);
@@ -3505,13 +3906,32 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     webContentsId: number,
     state: DesktopPreviewLifecycleState,
   ) {
-    yield* attach(webContentsId);
-    const contents = yield* resolve(webContentsId);
+    yield* resolve(webContentsId);
     const entry = lifecycleOf(webContentsId);
     yield* entry.lock.withPermits(1)(
       Effect.gen(function* () {
-        const from = entry.state;
-        if (from === state) return;
+        const current = yield* resolve(webContentsId);
+        const alreadyAttached = attached.has(webContentsId) && current.debugger.isAttached();
+        if (entry.state === state && alreadyAttached) return;
+        const from: DesktopPreviewLifecycleState = alreadyAttached
+          ? entry.state
+          : entry.state === "working"
+            ? "working"
+            : "active";
+        if (!alreadyAttached && state === "active") {
+          if (from === "working") {
+            // Kept by Electron for the page's life, new renderers included.
+            current.setBackgroundThrottling(true);
+          }
+          entry.state = "active";
+          return;
+        }
+        entry.state = from;
+        yield* attach(webContentsId);
+        const contents = yield* resolve(webContentsId);
+        if (from === state) {
+          return;
+        }
         if (from === "frozen") {
           yield* sendCommand(contents, "Page.setWebLifecycleState", { state: "active" });
         }
@@ -3788,6 +4208,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         if (tab === undefined) return;
         tab.dispose();
         attached.delete(webContentsId);
+        frameFields.delete(webContentsId);
         if (!tab.contents.isDestroyed() && tab.contents.debugger.isAttached()) {
           tab.contents.debugger.detach();
         }
@@ -4903,12 +5324,24 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       // Every guest here is a browser page: the window refuses any other
       // webview at attach.
       const byProcess = new Map<number, number[]>();
+      const lifecycleStates: Array<{
+        readonly webContentsId: number;
+        readonly state: DesktopPreviewLifecycleState;
+      }> = [];
       for (const contents of webContents.getAllWebContents()) {
         if (contents.isDestroyed() || contents.getType() !== "webview") continue;
         const pid = contents.getOSProcessId();
         const ids = byProcess.get(pid) ?? [];
         ids.push(contents.id);
         byProcess.set(pid, ids);
+        const recordedState = lifecycles.get(contents.id)?.state ?? "active";
+        const isAttached = attached.has(contents.id) && contents.debugger.isAttached();
+        const effectiveState: DesktopPreviewLifecycleState = isAttached
+          ? recordedState
+          : recordedState === "working"
+            ? "working"
+            : "active";
+        lifecycleStates.push({ webContentsId: contents.id, state: effectiveState });
       }
       const metrics = app.getAppMetrics();
       return {
@@ -4917,6 +5350,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           workingSetKb: metrics.find((metric) => metric.pid === pid)?.memory.workingSetSize ?? 0,
           webContentsIds,
         })),
+        lifecycles: lifecycleStates,
       };
     }),
     setColorScheme: Effect.fn("PreviewAutomation.setColorScheme")(function* (
@@ -5247,6 +5681,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
     }),
     click: Effect.fn("PreviewAutomation.click")(function* (input: DesktopPreviewClickInput) {
       const contents = yield* resolveAttached(input.webContentsId);
+      const epochAtStart = input.controlEpoch ?? attached.get(contents.id)?.controlEpoch;
       const point = yield* targetPoint(contents, input.target);
       const route = yield* routePoint(contents, point);
       const at = route.at;
@@ -5284,6 +5719,7 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
               { sessionId: route.sessionId },
             );
           }
+          yield* rememberFrameField(contents, epochAtStart);
           return point;
         }),
         { recordTargetSession: true },
@@ -5422,20 +5858,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       );
     }),
     press: Effect.fn("PreviewAutomation.press")(function* (input: DesktopPreviewPressInput) {
-      const definition = toCdpKeyDefinition(input.key);
-      const modifiers = toCdpModifierBitmask(input.modifiers);
+      const { down, up } = cdpKeyPress(input.key, input.modifiers);
       yield* agentKeys(input.webContentsId, input.controlEpoch, (send, { contents }) =>
         withAgentDialogScope(
           contents,
           resolveActiveKeyboardSession(contents.id, dialogStateOf(contents.id)),
           Effect.gen(function* () {
-            yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...definition, modifiers });
-            const { text: _text, ...releasedDefinition } = definition;
-            yield* send("Input.dispatchKeyEvent", {
-              type: "keyUp",
-              ...releasedDefinition,
-              modifiers,
-            });
+            yield* send("Input.dispatchKeyEvent", down);
+            yield* send("Input.dispatchKeyEvent", up);
           }),
         ),
       );
@@ -5550,13 +5980,13 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
         }
 
         if (input.text !== undefined) {
-          const textResult = (yield* sendCommand(contents, "Runtime.evaluate", {
-            expression: `Boolean(document.body?.innerText.includes(${JSON.stringify(input.text)}))`,
-            returnByValue: true,
-          }).pipe(Effect.orElseSucceed(() => ({ result: { value: false } })))) as {
-            result?: { value?: unknown };
-          };
-          if (textResult.result?.value !== true) {
+          const left = timeoutMs - (Date.now() - startedAt);
+          const seen = yield* pageShowsText(
+            contents,
+            input.text,
+            Date.now() + Math.min(FRAME_SEARCH_BUDGET_MS, Math.max(0, left)),
+          );
+          if (!seen) {
             unmet.push(`page text ${JSON.stringify(input.text)}`);
           }
         }
@@ -5579,6 +6009,45 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
 
         yield* Effect.sleep("150 millis");
       }
+    }),
+    clip: Effect.fn("PreviewAutomation.clip")(function* (input) {
+      const { webContentsId, token, action } = input;
+      const current = clips.get(webContentsId);
+      if (action === "stop") {
+        if (current?.token === token) current.stop();
+        return "";
+      }
+      if (action === "frame") {
+        if (!current || current.token !== token) {
+          return yield* new PreviewCommandError({
+            webContentsId,
+            method: "record",
+            cause: "Recording interrupted.",
+          });
+        }
+        return yield* Effect.tryPromise({
+          try: () => current.next(),
+          catch: (cause) => new PreviewCommandError({ webContentsId, method: "record", cause }),
+        });
+      }
+      const contents = yield* resolveAttached(webContentsId);
+      if (isScreenLocked()) return yield* failCommand(contents, "record", SCREEN_LOCKED);
+      if (
+        clips.has(webContentsId) ||
+        attached.get(webContentsId)?.controlEpoch !== input.controlEpoch
+      ) {
+        return yield* failCommand(contents, "record", "The tab is busy or the user took control.");
+      }
+      const clip = createPreviewClip(contents, token, () => clips.delete(webContentsId));
+      clips.set(webContentsId, clip);
+      yield* sendCommand(contents, "Page.startScreencast", {
+        format: "jpeg",
+        quality: 88,
+        maxWidth: 1600,
+        maxHeight: 1200,
+        everyNthFrame: 1,
+      }).pipe(Effect.onError(() => Effect.sync(clip.stop)));
+      return "";
     }),
     startFlowRecording: Effect.fn("PreviewAutomation.startFlowRecording")(function* (
       webContentsId: number,

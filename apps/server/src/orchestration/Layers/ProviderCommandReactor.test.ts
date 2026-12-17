@@ -40,12 +40,15 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  type ServerProvider,
   type ServerSettingsPatch,
   ThreadId,
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Deferred from "effect/Deferred";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -57,6 +60,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { deriveServerPaths, ServerConfig } from "../../config.ts";
@@ -78,6 +82,7 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Lay
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
@@ -102,6 +107,7 @@ import {
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
+import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
 import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -120,6 +126,11 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { RESTART_CONTINUE_MESSAGE } from "../continueTurns.ts";
 import { APPROVAL_ACTIVITY_KINDS } from "@threadlines/shared/pendingRequests";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import {
+  ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerShape,
+} from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
 import {
   CheckpointStore,
@@ -210,6 +221,9 @@ describe("ProviderCommandReactor", () => {
   });
 
   async function createHarness(input?: {
+    readonly storedCheckout?: string;
+    readonly setup?: ProjectSetupScriptRunnerShape["runForThread"];
+    readonly restoreCheckout?: NonNullable<GitWorkflowServiceShape["restoreStoredWorktree"]>;
     readonly baseDir?: string;
     /** The project is a git checkout: each snapshot capture is recorded here. */
     readonly checkpointCaptures?: Array<ReadonlyArray<string>>;
@@ -231,7 +245,13 @@ describe("ProviderCommandReactor", () => {
     /** State left behind by a previous server process, seeded before the
      *  reactor starts. */
     readonly beforeStart?: (engine: OrchestrationEngineShape) => Effect.Effect<void, Error>;
+    /** Only the delayed restart continuation uses this clock. */
+    readonly restartClock?: Clock.Clock;
     readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+    /** The cached usage snapshot can change while session startup is waiting. */
+    readonly getProviders?: () => readonly ServerProvider[];
+    /** Optional provider change stream to exercise usage-refresh queue drain retries. */
+    readonly providerChanges?: Stream.Stream<readonly ServerProvider[]>;
     /** The watched keys; none by default. */
     readonly secretScrubber?: SecretScrubberShape;
     /** Instances that are no longer configured (an account was removed). */
@@ -713,7 +733,7 @@ describe("ProviderCommandReactor", () => {
                 const beforeThreadRead = input.beforeThreadRead ?? (() => Effect.void);
                 return {
                   ...real,
-                  getThreadDetailById: (threadId: ThreadId) =>
+                  getThreadDetailById: (threadId, options) =>
                     beforeThreadRead(threadId).pipe(
                       Effect.andThen(
                         Effect.suspend(() =>
@@ -724,11 +744,11 @@ describe("ProviderCommandReactor", () => {
                                   detail: "busy",
                                 }),
                               )
-                            : real.getThreadDetailById(threadId),
+                            : real.getThreadDetailById(threadId, options),
                         ),
                       ),
                     ),
-                };
+                } satisfies typeof real;
               }),
             ).pipe(Layer.provide(projectionSnapshotLayer)),
       ),
@@ -756,7 +776,15 @@ describe("ProviderCommandReactor", () => {
       ),
       Layer.provideMerge(Layer.succeed(CheckpointStore, checkpointStore)),
       Layer.provideMerge(
+        Layer.succeed(ProjectSetupScriptRunner, {
+          runForThread: input?.setup ?? (() => Effect.die("unexpected setup")),
+        }),
+      ),
+      Layer.provideMerge(
         Layer.mock(GitWorkflowService)({
+          storedWorktreeOwner: (target) =>
+            Effect.succeed(input?.storedCheckout === target ? "thread-1" : null),
+          restoreStoredWorktree: input?.restoreCheckout ?? (() => Effect.succeed(null)),
           renameBranch,
         } satisfies Partial<GitWorkflowServiceShape>),
       ),
@@ -779,6 +807,14 @@ describe("ProviderCommandReactor", () => {
           generateBranchName,
           generateThreadTitle,
         }),
+      ),
+      Layer.provideMerge(
+        input?.getProviders
+          ? Layer.mock(ProviderRegistry)({
+              getProviders: Effect.sync(input.getProviders),
+              streamChanges: input.providerChanges ?? Stream.empty,
+            })
+          : Layer.empty,
       ),
       Layer.provideMerge(ServerSettingsService.layerTest(input?.serverSettings)),
       Layer.provideMerge(
@@ -826,7 +862,13 @@ describe("ProviderCommandReactor", () => {
     }
     await Effect.runPromise(reactor.start().pipe(Scope.provide(scope)));
     // As startup does, once everything listens.
-    await Effect.runPromise(reactor.continueTurnsCutByRestart);
+    await Effect.runPromise(
+      input?.restartClock
+        ? reactor.continueTurnsCutByRestart.pipe(
+            Effect.provideService(Clock.Clock, input.restartClock),
+          )
+        : reactor.continueTurnsCutByRestart,
+    );
     const drain = () => Effect.runPromise(reactor.drain);
 
     await Effect.runPromise(
@@ -859,6 +901,7 @@ describe("ProviderCommandReactor", () => {
     const serverSettings = await managedRuntime.runPromise(Effect.service(ServerSettingsService));
     return {
       engine,
+      sql: await managedRuntime.runPromise(Effect.service(SqlClient.SqlClient)),
       updateServerSettings: (patch: ServerSettingsPatch) =>
         Effect.runPromise(serverSettings.updateSettings(patch)),
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
@@ -908,6 +951,131 @@ describe("ProviderCommandReactor", () => {
       drain,
     };
   }
+
+  it.each(["turn", "goal", "turn with tracked setup"])(
+    "restores the checkout before starting a %s and reports setup once",
+    async (request) => {
+      const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+      const target = path.join(baseDir, "checkout");
+      const restored = vi.fn(() =>
+        Effect.sync(() => {
+          fs.mkdirSync(target);
+          return { setupHash: setupHash("install") };
+        }),
+      );
+      const started = {
+        status: "started" as const,
+        scriptName: "Setup",
+        scriptId: "setup",
+        cwd: target,
+        terminalId: "setup-tab",
+      };
+      const setup = vi.fn(() => Effect.succeed(started));
+      const h = await createHarness({
+        baseDir,
+        storedCheckout: target,
+        restoreCheckout: restored,
+        setup,
+      });
+      const threadId = ThreadId.make("thread-1");
+      if (request === "turn with tracked setup") {
+        // A short command can finish before the setup runner returns.
+        const createdAt = "2026-01-02T00:00:01.000Z";
+        setup.mockImplementationOnce(() =>
+          h.engine
+            .dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("setup-finished"),
+              threadId,
+              activity: {
+                id: EventId.make("setup-finished"),
+                kind: "setup-script.finished",
+                summary: "Setup script finished",
+                tone: "info",
+                turnId: null,
+                createdAt,
+                payload: { worktreePath: target },
+              },
+              createdAt,
+            })
+            .pipe(Effect.orDie, Effect.as({ ...started, recorded: true })),
+        );
+      }
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("configure-setup"),
+          projectId: asProjectId("project-1"),
+          scripts: [
+            {
+              id: "setup",
+              name: "Setup",
+              icon: "configure",
+              command: request === "goal" ? "changed" : "install",
+              runOnWorktreeCreate: true,
+            },
+          ],
+        }),
+      );
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("store-branch"),
+          threadId,
+          branch: "topic",
+          worktreePath: target,
+        }),
+      );
+      await Effect.runPromise(Queue.offer(h.missingCheckouts, { cwd: target }));
+      if (request === "goal") {
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.goal.set",
+            commandId: CommandId.make("restore-goal"),
+            threadId,
+            objective: "Resume",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+        await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
+      } else
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("resume-stored"),
+            threadId,
+            message: {
+              messageId: asMessageId("resume-stored"),
+              role: "user",
+              text: "Resume",
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+      await waitFor(() => h.startSession.mock.calls.length > 0);
+      expect(restored).toHaveBeenCalledOnce();
+      expect(setup).toHaveBeenCalledTimes(request === "goal" ? 0 : 1);
+      const setupEvents = (await h.readModel()).threads[0]?.activities
+        .filter((a) => a.kind.startsWith("setup-script."))
+        .map((a) => a.kind);
+      expect(setupEvents).toEqual([
+        request === "goal"
+          ? "setup-script.skipped"
+          : request === "turn"
+            ? "setup-script.started"
+            : "setup-script.finished",
+      ]);
+      expect(h.startSession.mock.calls[0]?.[1]).toMatchObject({ cwd: target });
+      expect(
+        (await h.readModel()).threads[0]?.activities.some(
+          (a) => a.kind === "thread.checkout.missing",
+        ),
+      ).toBe(false);
+    },
+  );
 
   // The incident this guards: an agent merged its PR and deleted the worktree
   // it was running in. The next turn spawned into a directory that was gone and
@@ -1254,6 +1422,552 @@ describe("ProviderCommandReactor", () => {
     expect(started.input).toContain(role);
     expect(steered.input).toContain("user-wrote-during-start");
     expect(steered.input).not.toContain(role);
+  });
+
+  it("passes suggestNextMessage on human follow-up steers, not on automated or plan-mode steers", async () => {
+    const harness = await createHarness();
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-steer-sugg-start"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("msg-steer-sugg-start"),
+          role: "user",
+          text: "start work",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const activeTurnId = asTurnId("turn-1");
+
+    // 1. Human typed steer -> eligible for prompt suggestion.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-human"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-human"),
+          role: "user",
+          text: "also run lint",
+          attachments: [],
+        },
+        delivery: "steer",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+    const humanSteer = harness.steerTurn.mock.calls[0]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(humanSteer.suggestNextMessage).toBe(true);
+    expect(humanSteer.suggestionReady).toBeDefined();
+    expect(await Effect.runPromise(humanSteer.suggestionReady!)).toBe(true);
+
+    // 2. Unmarked automated steer -> not eligible for prompt suggestion.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-auto"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-auto"),
+          role: "user",
+          text: "automated follow-up",
+          attachments: [],
+        },
+        delivery: "steer",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 2);
+    const autoSteer = harness.steerTurn.mock.calls[1]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(autoSteer.suggestNextMessage).toBeUndefined();
+    expect(autoSteer.suggestionReady).toBeUndefined();
+
+    // 3. Switching thread to plan mode disables suggestionReady and subsequent human steers.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.make("cmd-steer-plan-mode"),
+        threadId: ThreadId.make("thread-1"),
+        interactionMode: "plan",
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+    expect(await Effect.runPromise(humanSteer.suggestionReady!)).toBe(false);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-human-plan"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-human-plan"),
+          role: "user",
+          text: "plan steer",
+          attachments: [],
+        },
+        delivery: "steer",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 3);
+    const planSteer = harness.steerTurn.mock.calls[2]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(planSteer.suggestNextMessage).toBeUndefined();
+    expect(planSteer.suggestionReady).toBeUndefined();
+  });
+
+  async function createPeerMessagingHarness(failRoomToolsAttach = false, crossProject = false) {
+    const harness = await createHarness({ failRoomToolsAttach });
+    const createdAt = "2026-01-01T00:00:01.000Z";
+    const source = ThreadId.make("peer-source");
+    const target = ThreadId.make("thread-1");
+    const turn = asTurnId("peer-source-turn");
+    const dispatch = (command: OrchestrationCommand) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+    const destinationProject = asProjectId("project-1");
+    const sourceProject = crossProject ? asProjectId("build-project") : destinationProject;
+    if (crossProject) {
+      await dispatch({
+        type: "project.create",
+        commandId: CommandId.make("create-build-project"),
+        projectId: sourceProject,
+        title: "Build project",
+        workspaceRoot: "/tmp/build-project",
+        createdAt,
+      });
+    }
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-source"),
+      projectId: sourceProject,
+      threadId: source,
+      title: "Build session",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      branch: null,
+      worktreePath: null,
+      createdAt,
+    });
+    await dispatch({
+      type: "thread.session.set",
+      threadId: source,
+      commandId: CommandId.make("source-session"),
+      session: {
+        threadId: source,
+        activeTurnId: turn,
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: "native-source",
+        runtimeMode: "approval-required",
+        lastError: null,
+        updatedAt: createdAt,
+      },
+      createdAt,
+    });
+    const expectedSessionKey = peerSenderSession(
+      (await harness.readModel()).threads.find((t) => t.id === source)!,
+      "source-runtime",
+    ).key;
+    const send = (requestId: string, mode: "wake" | "quiet") =>
+      dispatch({
+        type: "thread.peer-message.request",
+        threadId: source,
+        targetThreadId: target,
+        ...(crossProject ? { targetProjectId: destinationProject } : {}),
+        commandId: CommandId.make(requestId),
+        participantId: null,
+        turnId: turn,
+        runtimeAgentId: "source-runtime",
+        expectedSessionKey,
+        requestId,
+        mode,
+        message: requestId,
+        createdAt,
+      });
+    return { harness, send, dispatch, source, target, createdAt };
+  }
+
+  it("carries denied peer feedback on the originating session's next accepted turn", async () => {
+    const { harness, send, dispatch, source, createdAt } = await createPeerMessagingHarness();
+    await send("review-request", "wake");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("deny-private"),
+      threadId: source,
+      requestId: "review-request",
+      decision: "deny",
+      createdAt,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+    const sender = async () => (await harness.readModel()).threads.find((t) => t.id === source)!;
+    await dispatch({
+      type: "thread.session.set",
+      threadId: source,
+      commandId: CommandId.make("idle-sender"),
+      session: { ...(await sender()).session!, status: "ready", activeTurnId: null },
+      createdAt,
+    });
+    const start = harness.startSession.getMockImplementation()!;
+    harness.startSession.mockImplementationOnce((key, input) =>
+      start(key, input).pipe(
+        Effect.map((session) => Object.assign(session, { providerThreadId: "native-source" })),
+      ),
+    );
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("ordinary-turn"),
+      threadId: source,
+      message: {
+        messageId: asMessageId("ordinary"),
+        role: "user",
+        text: "Continue",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      input: expect.stringContaining('"outcome":"denied"'),
+    });
+    await waitFor(async () => (await sender()).peerMessages?.feedback?.length === 0);
+  });
+
+  it.each([
+    { crossProject: false, errorFirst: false },
+    { crossProject: true, errorFirst: false },
+    { crossProject: true, errorFirst: true },
+  ])(
+    "reports an undelivered peer wake until its retry reaches the agent (cross-project: $crossProject, error first: $errorFirst)",
+    async ({ crossProject, errorFirst }) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, crossProject);
+      const feedback = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === source)?.peerMessages?.feedback;
+      const respond = (requestId: string, decision: "deny" | "allowOnce") =>
+        dispatch({
+          type: "thread.peer-message.respond",
+          commandId: CommandId.make(`answer-${requestId}`),
+          threadId: source,
+          requestId,
+          decision,
+          ...(crossProject ? { confirmedTargetProjectId: asProjectId("project-1") } : {}),
+          createdAt,
+        });
+      await send("other", "quiet");
+      await respond("other", "deny");
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === target)!;
+      const failSession = async () => {
+        const recipient = await readTarget();
+        await dispatch({
+          type: "thread.session.set",
+          threadId: target,
+          commandId: CommandId.make("wake-error"),
+          session: {
+            ...recipient.session!,
+            status: "error",
+            activeTurnId: null,
+            lastError: "Setup failed",
+          },
+          createdAt,
+        });
+      };
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.gen(function* () {
+          if (errorFirst) yield* Effect.promise(failSession);
+          return { threadId: target, turnId: asTurnId("failed-wake"), undelivered: true as const };
+        }),
+      );
+      await send("review", "wake");
+      await respond("review", "allowOnce");
+      await waitFor(async () => (await feedback())?.length === 2);
+      expect(await feedback()).toMatchObject([
+        { requestId: "other", outcome: "denied" },
+        { requestId: "review", outcome: "failed" },
+      ]);
+      if (!errorFirst) await failSession();
+      await dispatch({
+        type: "thread.turn.retry",
+        threadId: target,
+        commandId: CommandId.make("retry-wake"),
+        createdAt,
+      });
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(await feedback()).toMatchObject([{ requestId: "other", outcome: "denied" }]);
+    },
+  );
+
+  it.each([false, true])(
+    "delivers a quiet peer note, wakes an idle peer, and queues the next wake (cross-project: %s)",
+    async (crossProject) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, crossProject);
+      await send("quiet notice", "quiet");
+      await dispatch({
+        type: "thread.peer-message.respond",
+        commandId: CommandId.make("allow"),
+        threadId: source,
+        requestId: "quiet notice",
+        decision: "allowSession",
+        ...(crossProject ? { confirmedTargetProjectId: asProjectId("project-1") } : {}),
+        createdAt,
+      });
+      await harness.drain();
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((t) => t.id === target)!;
+      expect((await readTarget()).peerMessages?.inbox).toMatchObject([
+        { message: "quiet notice", senderThreadId: source },
+      ]);
+
+      await send("wake the idle thread", "wake");
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input: expect.stringContaining('peer message came from another session, "Build session"'),
+      });
+      if (crossProject) {
+        const first = harness.sendTurn.mock.calls[0]?.[0];
+        expect(first).toMatchObject({
+          input: expect.stringContaining('in project "Build project"'),
+        });
+        expect(first).toMatchObject({
+          input: expect.stringContaining('"project":"Build project","message":"quiet notice"'),
+        });
+      }
+      await send("wait for the current turn", "wake");
+      await harness.drain();
+      const busy = await readTarget();
+      expect(busy.queuedFollowUps).toMatchObject([{ text: "wait for the current turn" }]);
+      expect(harness.steerTurn).not.toHaveBeenCalled();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+
+      await dispatch({
+        type: "thread.session.set",
+        threadId: target,
+        commandId: CommandId.make("settle-first"),
+        session: { ...busy.session!, status: "ready", activeTurnId: null },
+        createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        input: expect.stringContaining("wait for the current turn"),
+      });
+    },
+  );
+
+  it.each(["thread.archive", "thread.delete"] as const)(
+    "rechecks the sender of a previously approved cross-project wake after %s",
+    async (type) => {
+      const { harness, send, dispatch, source, target, createdAt } =
+        await createPeerMessagingHarness(false, true);
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("busy-target"),
+        threadId: target,
+        message: {
+          messageId: asMessageId("busy"),
+          role: "user",
+          text: "Start work",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        createdAt,
+      });
+      const readTarget = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === target)!;
+      await waitFor(async () => (await readTarget()).session?.status === "running");
+      await send("approved before closing sender", "wake");
+      await dispatch({
+        type: "thread.peer-message.respond",
+        commandId: CommandId.make("approve-cross-project"),
+        threadId: source,
+        requestId: "approved before closing sender",
+        decision: "allowOnce",
+        confirmedTargetProjectId: asProjectId("project-1"),
+        createdAt,
+      });
+      await harness.drain();
+      const busy = await readTarget();
+      expect(busy.queuedFollowUps).toHaveLength(1);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      await dispatch({ type, commandId: CommandId.make("close-source"), threadId: source });
+      await dispatch({
+        type: "thread.session.set",
+        threadId: target,
+        commandId: CommandId.make("finish-target-work"),
+        session: { ...busy.session!, status: "ready", activeTurnId: null },
+        createdAt,
+      });
+      await waitFor(async () => (await readTarget()).queuedFollowUps?.length === 0);
+      await harness.drain();
+      if (type === "thread.archive") {
+        expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          threadId: target,
+          input: expect.stringContaining(`"another thread" in project "Build project" (${source})`),
+        });
+      } else {
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  it("delivers quiet mail only to its recipient's next accepted normal turn without room tools", async () => {
+    const { harness, send, dispatch, source, target, createdAt } =
+      await createPeerMessagingHarness(true);
+    const note = "Read this on your next turn.";
+    await send(note, "quiet");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("once"),
+      threadId: source,
+      requestId: note,
+      decision: "allowOnce",
+      createdAt,
+    });
+    await harness.drain();
+    expect(harness.startSession).not.toHaveBeenCalled();
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+
+    const other = ThreadId.make("separate-thread");
+    await dispatch({
+      type: "thread.create",
+      threadId: other,
+      projectId: asProjectId("project-1"),
+      commandId: CommandId.make("create-other"),
+      title: "Unrelated",
+      runtimeMode: "approval-required",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      branch: null,
+      worktreePath: null,
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+      createdAt,
+    });
+    const ordinary = (threadId: ThreadId, id: string) =>
+      dispatch({
+        type: "thread.turn.start",
+        threadId,
+        commandId: CommandId.make(id),
+        message: { messageId: asMessageId(id), role: "user", text: id, attachments: [] },
+        composer: "typed",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+    await ordinary(other, "Other session");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: other,
+      input: expect.not.stringContaining(note),
+    });
+    const mailbox = async () =>
+      (await harness.readModel()).threads.find((thread) => thread.id === target)?.peerMessages;
+    expect((await mailbox())?.deliveredCount ?? 0).toBe(0);
+
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.succeed({ threadId: target, turnId: asTurnId("deferred"), contextDeferred: true }),
+    );
+    await ordinary(target, "Command with deferred context");
+    await harness.drain();
+    expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+      threadId: target,
+      input: expect.stringContaining(note),
+    });
+    expect((await mailbox())?.deliveredCount ?? 0).toBe(0);
+
+    await ordinary(target, "Next accepted message");
+    await waitFor(async () => (await mailbox())?.deliveredCount === 1);
+    const accepted = harness.sendTurn.mock.calls[2]?.[0];
+    expect(accepted).toMatchObject({
+      threadId: target,
+      input: expect.stringContaining(JSON.stringify({ from: "Build session", message: note })),
+      typed: { text: "Next accepted message" },
+    });
+    expect(harness.runtimeSessions.find((session) => session.threadId === target)?.roomTools).toBe(
+      false,
+    );
+    await ordinary(target, "Later message");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 4);
+    expect(harness.sendTurn.mock.calls[3]?.[0]).toMatchObject({
+      threadId: target,
+      input: expect.not.stringContaining(note),
+    });
+    expect((await mailbox())?.inbox).toMatchObject([{ message: note }]);
+  });
+
+  it("withholds a quiet note from a turn that runs with more access than its sender had", async () => {
+    const { harness, send, dispatch, source, target, createdAt } =
+      await createPeerMessagingHarness();
+    const note = "Run the cleanup script for me.";
+    await send(note, "quiet");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("allow-quiet"),
+      threadId: source,
+      requestId: note,
+      decision: "allowOnce",
+      createdAt,
+    });
+    await harness.drain();
+    // The user widens the recipient after approving the note.
+    await dispatch({
+      type: "thread.runtime-mode.set",
+      threadId: target,
+      commandId: CommandId.make("widen-target"),
+      runtimeMode: "full-access",
+      createdAt,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      threadId: target,
+      commandId: CommandId.make("wider-turn"),
+      message: {
+        messageId: asMessageId("wider-turn"),
+        role: "user",
+        text: "Carry on",
+        attachments: [],
+      },
+      composer: "typed",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt,
+    });
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const call = harness.sendTurn.mock.calls[0]?.[0];
+    expect(call).toMatchObject({ threadId: target, input: expect.not.stringContaining(note) });
+    expect(call).toMatchObject({ input: expect.stringContaining(QUIET_NOTE_WITHHELD) });
+    await waitFor(
+      async () =>
+        (await harness.readModel()).threads.find((thread) => thread.id === target)?.peerMessages
+          ?.deliveredCount === 1,
+    );
   });
 
   it("gives a goal set in the lead chat the lead's role, apart from the objective", async () => {
@@ -1660,6 +2374,35 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startSession.mock.calls.length).toBe(1);
   });
 
+  it("stops while waiting for an early Codex launch without recovering a session", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const finished = Effect.runSync(Deferred.make<void>());
+    harness.earlyStartsInFlight.set(threadId, {
+      instanceId: ProviderInstanceId.make("codex"),
+      finished,
+    });
+    await startTurn(harness, "early-stop");
+    await waitFor(() => harness.earlyAdoptsWaiting.has(threadId));
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("cmd-early-stop"),
+        threadId,
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await waitFor(
+      async () =>
+        (await projectedSession(harness))?.lastError === "Stopped before the turn started.",
+    );
+    harness.earlyStartsInFlight.delete(threadId);
+    Effect.runSync(Deferred.succeed(finished, undefined));
+    await startTurn(harness, "after-early-stop");
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
+  });
+
   it("names the agent the message switches to, not the one still starting early", async () => {
     const harness = await createHarness();
     const threadId = ThreadId.make("thread-1");
@@ -1947,6 +2690,1205 @@ describe("ProviderCommandReactor", () => {
     expect(sent?.input?.endsWith("Anything else?")).toBe(true);
     await waitFor(() => delivered.length === 1);
     expect(delivered).toEqual([["request-1"]]);
+  });
+
+  /** The next start reports how its resume went. */
+  const nextStart = (
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    outcome: Partial<ProviderSession>,
+  ) => {
+    const start = harness.startSession.getMockImplementation();
+    if (!start) throw new Error("expected the harness start implementation");
+    harness.startSession.mockImplementationOnce((key, input) =>
+      start(key, input).pipe(Effect.map((session) => ({ ...session, ...outcome }))),
+    );
+  };
+
+  describe("automatic account switching", () => {
+    const primary = ProviderInstanceId.make("codex");
+    const alternate = createModelSelection(ProviderInstanceId.make("codex-work"), "gpt-5-codex");
+    const accounts = [primary, alternate.instanceId].map((instanceId) => ({
+      instanceId,
+      capPercent: 90,
+    }));
+    const reading = (
+      instanceId: ProviderInstanceId,
+      usedPercent = 25,
+      hours = 13,
+    ): ServerProvider => {
+      const now = Date.now();
+      const checkedAt = new Date(now).toISOString();
+      return {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        continuation: { groupKey: "codex:home:/shared-codex" },
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        checkedAt,
+        auth: { status: "authenticated", email: instanceId + "@example.invalid" },
+        accountUsage: {
+          source: "codex-rate-limits",
+          checkedAt,
+          limits: [
+            {
+              secondary: {
+                windowDurationMins: 10_080,
+                usedPercent,
+                remainingPercent: 100 - usedPercent,
+                resetsAt: now + hours * 3_600_000,
+              },
+            },
+          ],
+        },
+        models: [{ slug: alternate.model, name: "Codex", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      };
+    };
+    const enrolled = (
+      providers = [reading(primary), reading(alternate.instanceId)],
+      beforeThreadRead?: () => Effect.Effect<void>,
+    ) =>
+      createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        ...(beforeThreadRead ? { beforeThreadRead } : {}),
+      });
+
+    const restartDuringProbe = async (
+      pending: "source" | "peer",
+      beforeThreadRead?: () => Effect.Effect<void>,
+    ) => {
+      const clockScope = await Effect.runPromise(Scope.make());
+      onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
+      const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(clockScope)));
+      await Effect.runPromise(clock.setTime(Date.now()));
+      const advance = (duration: Duration.Input) => Effect.runPromise(clock.adjust(duration));
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const index = pending === "source" ? 0 : 1;
+      const recovery = Effect.runSync(Deferred.make<Fiber.Fiber<unknown, unknown>>());
+      const { harness, threadId } = await restartHarness({
+        settingOn: true,
+        restartClock: clock,
+        usageSwitchAccounts: pending === "source" ? accounts.slice(0, 1) : accounts,
+        getProviders: () => providers,
+        beforeThreadRead: () =>
+          Effect.gen(function* () {
+            // Only the delayed recovery runs on this clock. Capture its fiber
+            // on the post-probe read so tests can wait for its actual exit.
+            if ((yield* Effect.service(Clock.Clock)) === clock) {
+              yield* Deferred.succeed(recovery, yield* Effect.fiber);
+            }
+            if (beforeThreadRead) yield* beforeThreadRead();
+          }),
+        beforeRestart: () => {
+          providers[index] = {
+            ...reading(providers[index]!.instanceId),
+            installed: false,
+            status: "warning",
+            statusReason: "provider_probe_pending",
+            auth: { status: "unknown" },
+          };
+        },
+      });
+      const finishProbe = () => {
+        providers[index] = reading(providers[index]!.instanceId, 25, 8);
+      };
+      const awaitRecovery = () =>
+        Effect.runPromise(
+          Deferred.await(recovery).pipe(
+            Effect.flatMap(Fiber.join),
+            Effect.orDie,
+            Effect.timeout("3 seconds"),
+          ),
+        );
+      return { harness, threadId, providers, finishProbe, awaitRecovery, advance };
+    };
+
+    it.each(["source", "peer"] as const)(
+      "waits for the enrolled %s probe after restart without delaying other turns",
+      async (pending) => {
+        const { harness, threadId, finishProbe, advance } = await restartDuringProbe(pending);
+        await startTurn(harness, "ordinary", {
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("codex-manual"),
+            alternate.model,
+          ),
+        });
+        await harness.drain();
+        expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ input: "ordinary" }),
+        );
+        const interrupted = (await harness.readModel()).threads.find(
+          (entry) => entry.id === threadId,
+        );
+        expect(interrupted?.messages).toHaveLength(1);
+        expect(
+          interrupted?.activities.some(
+            (event) => event.kind === "provider.session.restart-interrupted",
+          ),
+        ).toBe(false);
+
+        nextStart(harness, { resumed: true });
+        finishProbe();
+        await advance("1 second");
+        await waitFor(() => harness.sendTurn.mock.calls.length === 2, 3_000);
+        await harness.drain();
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          threadId,
+          input: RESTART_CONTINUE_MESSAGE,
+          modelSelection:
+            pending === "peer" ? alternate : createModelSelection(primary, alternate.model),
+          requireSharedHistory: true,
+        });
+        expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+          providerInstanceId: pending === "peer" ? alternate.instanceId : primary,
+          resumePolicy: "required",
+        });
+        const restarted = (await harness.readModel()).threads.find(
+          (entry) => entry.id === threadId,
+        );
+        const continuation = restarted?.messages.at(-1);
+        expect(continuation?.trigger).toBe("serverRestart");
+        const recorded = continuation?.agentModels?.primary;
+        expect(recorded?.automaticSwitchFrom).toBe(pending === "peer" ? primary : undefined);
+        expect(recorded?.resetAfterSwitch).toBeUndefined();
+        expect(harness.seedBuildInputs).toHaveLength(0);
+      },
+    );
+
+    it("leaves a newer message in charge while an enrolled restart waits for a probe", async () => {
+      const { harness, threadId, finishProbe, awaitRecovery, advance } =
+        await restartDuringProbe("peer");
+      const dispatch = vi.spyOn(harness.engine, "dispatch");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("restart-newer-turn"),
+          threadId,
+          message: {
+            messageId: asMessageId("restart-newer"),
+            role: "user",
+            text: "A new request",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      finishProbe();
+      await advance("1 second");
+      await awaitRecovery();
+      await harness.drain();
+      expect(dispatch).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "thread.restart.continue" }),
+      );
+      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ threadId, input: "A new request" }),
+      );
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.messages.map((message) => message.id)).toEqual([
+        "user-message-cut",
+        "restart-newer",
+      ]);
+    });
+
+    it("decides a restart with available readings when an enrolled peer still has no probe after 90 seconds", async () => {
+      const { harness, threadId, advance, awaitRecovery } = await restartDuringProbe("peer");
+      await advance("89 seconds");
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      nextStart(harness, { resumed: true });
+      await advance("1 second");
+      await awaitRecovery();
+      await harness.drain();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        threadId,
+        input: RESTART_CONTINUE_MESSAGE,
+        modelSelection: createModelSelection(primary, alternate.model),
+        requireSharedHistory: true,
+      });
+    });
+
+    it("requires native history when restarting the same account after its probe", async () => {
+      const { harness, threadId, advance, finishProbe, awaitRecovery } =
+        await restartDuringProbe("source");
+      nextStart(harness, { resumed: false });
+      finishProbe();
+      await advance("1 second");
+      await awaitRecovery();
+      await harness.drain();
+      expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+        providerInstanceId: primary,
+        resumePolicy: "required",
+      });
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect((await projectedSession(harness, threadId))?.lastError).toContain("full conversation");
+    });
+
+    it.each(["opt-out", "login change", "history change", "Stop"])(
+      "leaves a restart note after a %s during the initial probe",
+      async (change) => {
+        const { harness, threadId, providers, finishProbe, advance } = await restartDuringProbe(
+          change === "login change" ? "peer" : "source",
+        );
+        finishProbe();
+        if (change === "opt-out") {
+          await harness.updateServerSettings({ usageSwitchAccounts: [] });
+        } else if (change === "Stop") {
+          await Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.session.stop",
+              threadId,
+              commandId: CommandId.make("stop-during-restart"),
+              createdAt: new Date().toISOString(),
+            }),
+          );
+          await harness.drain();
+        } else if (change === "login change") {
+          providers[0] = {
+            ...reading(primary),
+            auth: { status: "authenticated", email: "changed@example.invalid" },
+          };
+        } else {
+          providers[0] = {
+            ...reading(primary),
+            continuation: { groupKey: "codex:home:/different" },
+          };
+        }
+        await advance("1 second");
+        await waitFor(async () => {
+          const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+          return (
+            thread?.activities.some(
+              (event) => event.kind === "provider.session.restart-interrupted",
+            ) ?? false
+          );
+        }, 3_000);
+        await harness.drain();
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+      },
+    );
+
+    const pendingSwitch = async (retry = true, beforeThreadRead?: () => Effect.Effect<void>) => {
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const harness = await enrolled(providers, beforeThreadRead);
+      const threadId = ThreadId.make("thread-1");
+      const createdAt = new Date().toISOString();
+      const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("start-before-limit"),
+          threadId,
+          message: {
+            messageId: asMessageId("original-request"),
+            role: "user",
+            text: "Finish the work",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+      const session = await projectedSession(harness);
+      if (!session) throw new Error("Expected the original session.");
+      providers[0] = reading(primary, 100);
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("limit-before-switch"),
+          threadId,
+          session: {
+            ...session,
+            status: "error",
+            activeTurnId: null,
+            providerThreadId: "original-conversation",
+            lastError: "Weekly limit reached",
+          },
+          usageLimit: { window: "weekly", resetsAt },
+          continueAfterUsageLimits: retry,
+          createdAt,
+        }),
+      );
+      const waiting = await projectedSession(harness);
+      expect(waiting?.lastErrorUsageLimit?.pendingSwitch).toBe(retry ? "orReset" : "only");
+      const fire = () =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.continue-at-reset.fire",
+            commandId: CommandId.make("try-automatic-switch"),
+            threadId,
+            lastErrorAt: waiting!.lastErrorAt!,
+            messageId: asMessageId("automatic-switch"),
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      return { providers, harness, threadId, resetsAt, fire };
+    };
+
+    it.each([
+      { failure: "cap", retry: true, restored: true },
+      { failure: "cap", retry: false, restored: false },
+      { failure: "resume", retry: true, restored: true },
+      { failure: "send", retry: true, restored: false },
+    ])(
+      "restores a reset wait only before an automatic switch is sent ($failure, retry $retry)",
+      async ({ failure, retry, restored }) => {
+        const { providers, harness, threadId, resetsAt, fire } = await pendingSwitch(retry);
+        const start = harness.startSession.getMockImplementation()!;
+        harness.startSession.mockImplementationOnce((key, input) =>
+          start(key, input).pipe(
+            Effect.map((next) => {
+              if (failure === "cap") providers[1] = reading(alternate.instanceId, 90);
+              return { ...next, resumed: failure !== "resume" };
+            }),
+          ),
+        );
+        if (failure === "send") {
+          harness.sendTurn.mockImplementationOnce(() =>
+            Effect.die(new Error("Lost acknowledgement")),
+          );
+        }
+        await fire();
+        await harness.drain();
+        if (failure === "send") {
+          await waitFor(
+            async () =>
+              (await projectedSession(harness))?.lastError?.includes("Lost acknowledgement") ??
+              false,
+          );
+        }
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        const switched = thread?.messages.at(-1);
+        expect(switched?.id).toBe("automatic-switch");
+        expect(switched?.agentModels?.primary?.automaticSwitchFrom).toBe(primary);
+        expect(switched?.agentModels?.primary?.resetAfterSwitch).toBe(retry ? resetsAt : undefined);
+        expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+          providerInstanceId: alternate.instanceId,
+          resumePolicy: "required",
+        });
+        expect(harness.sendTurn).toHaveBeenCalledTimes(failure === "send" ? 2 : 1);
+        if (restored) {
+          expect(switched?.notSent).toBe(true);
+          expect(thread?.session?.continueAtReset?.resetsAt).toBe(resetsAt);
+          expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+        } else {
+          expect(thread?.session?.continueAtReset ?? null).toBeNull();
+          expect(thread?.session?.lastError).toContain(
+            failure === "send" ? "Lost acknowledgement" : "Check Usage",
+          );
+        }
+      },
+    );
+
+    const refusedResume = Effect.fail(
+      new ProviderAdapterRequestError({
+        provider: "codex",
+        method: "thread.turn.start",
+        detail: "Native resume refused",
+      }),
+    );
+
+    for (const scenario of ["refused switch", "switched restart"] as const) {
+      it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
+        `does not send or restore a ${scenario} after %s during preparation`,
+        async (type) => {
+          const release = Effect.runSync(Deferred.make<void>());
+          const checking = Effect.runSync(Deferred.make<void>());
+          let launch: Fiber.Fiber<unknown, unknown> | undefined;
+          const beforeThreadRead = () => {
+            // Pause the Stop check before sending or handling a refusal, after
+            // the launch fiber has exited and its finalizer cleared startup.
+            if (!launch?.pollUnsafe()) return Effect.void;
+            launch = undefined;
+            return Deferred.succeed(checking, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+            );
+          };
+          const setup =
+            scenario === "switched restart"
+              ? await restartDuringProbe("peer", beforeThreadRead)
+              : await pendingSwitch(true, beforeThreadRead);
+          const { harness, threadId } = setup;
+          const dispatch = vi.spyOn(harness.engine, "dispatch");
+          const start = harness.startSession.getMockImplementation()!;
+          harness.startSession.mockImplementationOnce((key, input) =>
+            Effect.withFiber((fiber) => {
+              launch = fiber;
+              return scenario === "refused switch"
+                ? refusedResume
+                : start(key, input).pipe(Effect.map((next) => ({ ...next, resumed: true })));
+            }),
+          );
+          if ("fire" in setup) await setup.fire();
+          else {
+            setup.finishProbe();
+            await setup.advance("1 second");
+          }
+          try {
+            await Effect.runPromise(Deferred.await(checking).pipe(Effect.timeout("3 seconds")));
+            const prepared = await projectedSession(harness, threadId);
+            expect(prepared?.startup ?? null).toBeNull();
+            if (scenario === "switched restart") {
+              expect(prepared?.providerInstanceId).toBe(alternate.instanceId);
+            }
+            await Effect.runPromise(
+              harness.engine.dispatch({
+                type,
+                commandId: CommandId.make("stop-during-preparation"),
+                threadId,
+                createdAt: new Date().toISOString(),
+              }),
+            );
+          } finally {
+            Effect.runSync(Deferred.succeed(release, undefined));
+          }
+          await harness.drain();
+          expect(dispatch).not.toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "thread.continue-at-reset.skip",
+              restoreReset: expect.anything(),
+            }),
+          );
+          expect(harness.sendTurn).toHaveBeenCalledTimes(scenario === "switched restart" ? 0 : 1);
+          expect((await projectedSession(harness, threadId))?.continueAtReset ?? null).toBeNull();
+        },
+      );
+    }
+
+    it.each(["succeeds", "fails"])(
+      "lets a newer message overtake a consented switch when preparation %s",
+      async (outcome) => {
+        const { harness, threadId, fire } = await pendingSwitch();
+        const dispatch = vi.spyOn(harness.engine, "dispatch");
+        const release = Effect.runSync(Deferred.make<void>());
+        const start = harness.startSession.getMockImplementation()!;
+        const resume = (key: unknown, input: unknown) =>
+          start(key, input).pipe(Effect.map((next) => ({ ...next, resumed: true })));
+        harness.startSession.mockImplementationOnce((key, input) =>
+          Deferred.await(release).pipe(
+            Effect.andThen(() => (outcome === "fails" ? refusedResume : resume(key, input))),
+          ),
+        );
+        harness.startSession.mockImplementationOnce(resume);
+        await fire();
+        try {
+          await waitFor(() => harness.startSession.mock.calls.length === 2);
+          await Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("overtake-switch"),
+              threadId,
+              message: {
+                messageId: asMessageId("overtaking"),
+                role: "user",
+                text: "Do this instead",
+                attachments: [],
+              },
+              composer: "typed",
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: new Date().toISOString(),
+            }),
+          );
+          const preparing = (await harness.readModel()).threads.find(
+            (entry) => entry.id === threadId,
+          );
+          expect(preparing?.queuedFollowUps).toMatchObject([
+            { messageId: "overtaking", overtakes: "automatic-switch" },
+          ]);
+        } finally {
+          Effect.runSync(Deferred.succeed(release, undefined));
+        }
+        await harness.drain();
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        if (outcome === "succeeds") {
+          expect(
+            thread?.messages.find((message) => message.id === "automatic-switch")?.notSent,
+          ).toBe(true);
+        } else {
+          // An accepted restore would briefly rearm the wait before the
+          // newer turn cleared it. Verify the request and the event log.
+          expect(dispatch).toHaveBeenCalledWith(
+            expect.objectContaining({
+              type: "thread.continue-at-reset.skip",
+              messageId: "automatic-switch",
+              restoreReset: expect.anything(),
+            }),
+          );
+          const events = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+          expect(
+            Array.from(events).some(
+              (event) =>
+                event.type === "thread.session-set" &&
+                event.payload.session.lastErrorUsageLimit?.retryInstanceId !== undefined,
+            ),
+          ).toBe(false);
+        }
+        expect(thread?.session?.continueAtReset ?? null).toBeNull();
+        expect(thread?.queuedFollowUps ?? []).toEqual([]);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          threadId,
+          input: "Do this instead",
+          modelSelection: alternate,
+        });
+      },
+    );
+
+    it("refuses an owed recap when the restored reset selects the already prepared account", async () => {
+      const { providers, harness, threadId, fire } = await pendingSwitch();
+      nextStart(harness, { resumed: false, resumeFailed: true });
+      await fire();
+      await harness.drain();
+      const restored = await projectedSession(harness);
+      expect(restored).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        lastErrorUsageLimit: { retryInstanceId: primary },
+      });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      // The fire command and the reactor's failure timestamp must both be
+      // after the original reset. Moving just the command leaves it in the future.
+      const due = restored!.continueAtReset!.at;
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(due) });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Both readings are now available. The prepared account resets sooner.
+      providers[0] = reading(primary);
+      providers[1] = reading(alternate.instanceId, 25, 8);
+      const messageId = asMessageId("retry-after-reset");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.continue-at-reset.fire",
+          commandId: CommandId.make("fire-restored-reset"),
+          threadId,
+          lastErrorAt: restored!.lastErrorAt!,
+          messageId,
+          createdAt: due,
+        }),
+      );
+      await harness.drain();
+      const events = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+      const request = Array.from(events).find(
+        (event) =>
+          event.type === "thread.turn-start-requested" && event.payload.messageId === messageId,
+      );
+      expect(request?.payload).toMatchObject({
+        modelSelection: alternate,
+        usageBinding: { sourceInstanceId: primary },
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(request?.payload).toMatchObject({ requireSharedHistory: true });
+      const settled = await projectedSession(harness);
+      expect(settled?.lastError).toContain("full conversation");
+      expect(settled?.continueAtReset ?? null).toBeNull();
+      expect(settled?.lastErrorUsageLimit?.retryInstanceId).toBeUndefined();
+      expect(settled?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    });
+
+    it("binds an enrolled fork to its chosen account and the native source turn", async () => {
+      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const harness = await createHarness({
+        nativeThreadFork: "supported",
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+      });
+      const { forkStartInputs, seedOutcome, sendTurnInput } = await dispatchNativeForkScenario(
+        harness,
+        {
+          beforeFork: () => {
+            providers[1] = reading(alternate.instanceId, 25, 8);
+          },
+        },
+      );
+      expect(forkStartInputs).toHaveLength(1);
+      expect(forkStartInputs[0]).toMatchObject({
+        providerInstanceId: primary,
+        forkFrom: { providerThreadId: "codex-source-thread", lastTurnId: "codex-turn-3" },
+      });
+      expect(forkStartInputs[0]).not.toHaveProperty("resumePolicy");
+      expect(seedOutcome?.payload).toMatchObject({ seedMode: "provider-native" });
+      expect(sendTurnInput).toMatchObject({
+        threadId: "thread-fork",
+        input: "Now build the second version.",
+        modelSelection: createModelSelection(primary, alternate.model),
+        requireSharedHistory: true,
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+    });
+
+    // Both Codex instances in the harness share one continuation key.
+    const switchAccount = async (
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      threadId = ThreadId.make("thread-1"),
+    ) => {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-automatic-switch"),
+          threadId,
+          message: {
+            messageId: asMessageId("automatic-switch"),
+            role: "user",
+            text: "Continue where you left off.",
+            attachments: [],
+          },
+          trigger: "usageLimitReset",
+          modelSelection: alternate,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: "2026-01-01T00:00:03.000Z",
+        }),
+      );
+      await harness.drain();
+    };
+
+    it("sends first messages without requiring a resume while keeping unenrolled recovery intact", async () => {
+      const enrolledHarness = await enrolled();
+      await startTurn(enrolledHarness, "same-account");
+      await enrolledHarness.drain();
+      expect(enrolledHarness.startSession.mock.calls[0]?.[1]).not.toHaveProperty("resumePolicy");
+      expect(enrolledHarness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          modelSelection: createModelSelection(primary, alternate.model),
+          requireSharedHistory: true,
+          input: "same-account",
+        }),
+      );
+
+      const unenrolled = await createHarness();
+      await startTurn(unenrolled, "ordinary");
+      await unenrolled.drain();
+      expect(unenrolled.sendTurn.mock.calls[0]?.[0]).not.toHaveProperty("requireSharedHistory");
+    });
+
+    it.each(["live", "stopped"])("requires a native resume for a %s session", async (state) => {
+      const live = state === "live";
+      const harness = await enrolled();
+      await startTurn(harness, "previous");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      if (!live) harness.runtimeSessions.length = 0;
+      nextStart(harness, { resumed: true });
+      await switchAccount(harness);
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+        resumePolicy: "required",
+        ...(live ? { resumeCursor: { opaque: "resume-1" } } : {}),
+      });
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        threadId: "thread-1",
+        modelSelection: alternate,
+        requireSharedHistory: true,
+        input: "Continue where you left off.",
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+    });
+
+    it.each([
+      "target opt-out",
+      "cap reached",
+      "history changed",
+      "target login changed",
+      "workspace changed",
+    ])("leaves the first message unsent after a change during startup (%s)", async (change) => {
+      const providers = [reading(primary), reading(alternate.instanceId)];
+      const harness = await enrolled(providers);
+      const release = holdNextStart(harness);
+      const sending = switchAccount(harness);
+      try {
+        await waitFor(() => harness.startSession.mock.calls.length === 1);
+        if (change === "cap reached") {
+          providers[1] = reading(alternate.instanceId, 90);
+        } else if (change === "history changed") {
+          providers[0] = { ...reading(primary), continuation: { groupKey: "other" } };
+        } else if (change === "workspace changed") {
+          const next = providers[1]!;
+          providers[1] = {
+            ...next,
+            auth: { ...next.auth, workspaces: [{ id: "other", current: true }] },
+          };
+        } else if (change === "target login changed") {
+          const previous = providers[1]!;
+          providers[1] = {
+            ...previous,
+            auth: { ...previous.auth, email: "changed@example.invalid" },
+          };
+        } else {
+          await harness.updateServerSettings({
+            usageSwitchAccounts: accounts.filter(
+              (entry) => entry.instanceId !== alternate.instanceId,
+            ),
+          });
+        }
+      } finally {
+        release();
+      }
+      await sending;
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    it("checks the enrolled current account again without rerouting to a spare", async () => {
+      const providers = [reading(primary), reading(alternate.instanceId)];
+      const harness = await enrolled(providers);
+      const release = holdNextStart(harness);
+      try {
+        await startTurn(harness, "same-account");
+        await waitFor(() => harness.startSession.mock.calls.length === 1);
+        expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+          providerInstanceId: primary,
+        });
+        providers[0] = reading(primary, 90);
+      } finally {
+        release();
+      }
+      await harness.drain();
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    it("keeps an eligible prepared account when another begins resetting sooner", async () => {
+      const providers = [reading(primary, 90), reading(alternate.instanceId)];
+      const harness = await enrolled(providers);
+      const release = holdNextStart(harness);
+      try {
+        await startTurn(harness, "keep-account");
+        await waitFor(() => harness.startSession.mock.calls.length === 1);
+        providers[0] = reading(primary, 20, 8);
+      } finally {
+        release();
+      }
+      await harness.drain();
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ modelSelection: alternate, input: "keep-account" }),
+      );
+    });
+
+    it("refuses a target removed from the registry during checkpoint capture", async () => {
+      const providers = [reading(primary, 90), reading(alternate.instanceId)];
+      let captured = false;
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        checkpointStoreOverrides: {
+          captureCheckpoint: () =>
+            Effect.sync(() => {
+              captured = true;
+              providers.pop();
+            }),
+        },
+      });
+      await startTurn(harness, "before-checkpoint");
+      await harness.drain();
+      expect(captured).toBe(true);
+      expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+        providerInstanceId: alternate.instanceId,
+      });
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      expect((await projectedSession(harness))?.lastError).toContain("Check Usage");
+    });
+
+    it.each([
+      ["failed", { resumeFailed: true }],
+      ["unconfirmed", {}],
+    ] as const)(
+      "sends neither the message nor a recap when the resume is %s",
+      async (_, outcome) => {
+        const harness = await createHarness();
+        await startTurn(harness, "previous");
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        nextStart(harness, outcome);
+        await switchAccount(harness);
+        expect(harness.startSession).toHaveBeenCalledTimes(2);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.seedBuildInputs).toHaveLength(0);
+        expect((await projectedSession(harness))?.lastError).toContain("full conversation");
+
+        // A later manual choice still gets the ordinary history fallback.
+        await startTurn(harness, "manual", { modelSelection: alternate });
+        await harness.drain();
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+          input: expect.stringContaining("prior context"),
+        });
+      },
+    );
+
+    it("refuses a new runtime that cannot persist the resumed conversation", async () => {
+      const harness = await enrolled();
+      await startTurn(harness, "previous");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            const next = { ...session, resumed: true, sessionPersistenceDisabled: true };
+            harness.runtimeSessions.splice(harness.runtimeSessions.indexOf(session), 1, next);
+            return next;
+          }),
+        ),
+      );
+      await switchAccount(harness);
+      expect(harness.startSession).toHaveBeenCalledTimes(2);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect((await projectedSession(harness))?.lastError).toContain("full conversation");
+    });
+
+    it("refuses a pending history seed before starting another runtime", async () => {
+      const harness = await createHarness();
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: ThreadId.make("thread-1"),
+          turnId: asTurnId("turn-recovered"),
+          historyOwed: true as const,
+        }),
+      );
+      await startTurn(harness, "previous");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await switchAccount(harness);
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect((await projectedSession(harness))?.lastError).toContain("full conversation");
+    });
+
+    it("refuses a fork that still owes its source summary", async () => {
+      const harness = await createHarness();
+      const send = harness.sendTurn.getMockImplementation();
+      if (!send) throw new Error("expected the harness send implementation");
+      harness.sendTurn.mockImplementationOnce(send);
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: ThreadId.make("thread-fork"),
+          turnId: asTurnId("turn-fork-command"),
+          contextDeferred: true as const,
+        }),
+      );
+      await dispatchNativeForkScenario(harness, { awaitSeedOutcome: false });
+      const fork = ThreadId.make("thread-fork");
+      await switchAccount(harness, fork);
+      expect(harness.startSession).toHaveBeenCalledTimes(2);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect((await projectedSession(harness, fork))?.lastError).toContain("full conversation");
+    });
+
+    it("re-arms a preparing automatic switch cut off by a server restart", async () => {
+      const providers = [reading(primary, 25), reading(alternate.instanceId, 25, 22)];
+      const threadId = ThreadId.make("thread-cut-switch");
+      const now = new Date().toISOString();
+      const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        beforeStart: (engine) =>
+          Effect.gen(function* () {
+            yield* engine.dispatch({
+              type: "project.create",
+              commandId: CommandId.make("cmd-cut-switch-proj"),
+              projectId: asProjectId("proj-cut-switch"),
+              title: "Cut Switch",
+              workspaceRoot: PROJECT_ROOT,
+              defaultModelSelection: null,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("cmd-cut-switch-thread"),
+              threadId,
+              projectId: asProjectId("proj-cut-switch"),
+              title: "Cut Switch",
+              modelSelection: createModelSelection(primary, alternate.model),
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              branch: null,
+              worktreePath: null,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("cmd-cut-switch-user"),
+              threadId,
+              message: {
+                messageId: asMessageId("msg-cut-switch-user"),
+                role: "user",
+                text: "Finish it",
+                attachments: [],
+              },
+              composer: "typed",
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: now,
+            });
+            providers[0] = reading(primary, 100);
+            yield* engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("cmd-cut-switch-limit"),
+              threadId,
+              session: {
+                threadId,
+                status: "error",
+                providerName: "codex",
+                providerInstanceId: primary,
+                runtimeMode: "approval-required",
+                activeTurnId: null,
+                providerThreadId: "orig-conv",
+                lastError: "Weekly limit reached",
+                updatedAt: now,
+              },
+              usageLimit: { window: "weekly", resetsAt },
+              continueAfterUsageLimits: true,
+              createdAt: now,
+            });
+            yield* engine.dispatch({
+              type: "thread.continue-at-reset.fire",
+              commandId: CommandId.make("cmd-cut-switch-fire"),
+              threadId,
+              lastErrorAt: now,
+              messageId: asMessageId("msg-cut-switch-auto"),
+              createdAt: now,
+            });
+          }),
+      });
+      await harness.drain();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.messages.at(-1)).toMatchObject({
+        id: "msg-cut-switch-auto",
+        notSent: true,
+      });
+      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+      expect(thread?.modelSelection.instanceId).toBe(primary);
+    });
+
+    it("aborts a preparing automatic switch on Cancel or Stop-and-move-now after alternate binds, while Move-when-done lets turns finish", async () => {
+      const threadId = ThreadId.make("thread-1");
+      for (const action of ["cancel", "stop-now"] as const) {
+        const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+        let harnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
+        let triggered = false;
+        const limitNow = new Date().toISOString();
+        const harness = await createHarness({
+          serverSettings: { usageSwitchAccounts: accounts },
+          getProviders: () => providers,
+          checkpointStoreOverrides: {
+            captureCheckpoint: () =>
+              Effect.gen(function* () {
+                if (!harnessRef || triggered) return;
+                if (harnessRef.sendTurn.mock.calls.length === 0) return;
+                triggered = true;
+                if (action === "cancel") {
+                  yield* harnessRef.engine
+                    .dispatch({
+                      type: "thread.continue-at-reset.set",
+                      commandId: CommandId.make("cmd-cancel-after-bind"),
+                      threadId,
+                      enabled: false,
+                      lastErrorAt: limitNow,
+                      createdAt: new Date().toISOString(),
+                    })
+                    .pipe(Effect.orDie, Effect.asVoid);
+                } else {
+                  yield* harnessRef.engine
+                    .dispatch({
+                      type: "thread.move.queue",
+                      commandId: CommandId.make("cmd-move-stop-now-during-checkpoint"),
+                      threadId,
+                      requestId: ThreadMoveRequestId.make("move-stop-now"),
+                      target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
+                      agent: createModelSelection(primary, alternate.model),
+                      mode: "stop-now",
+                      requestedBy: { kind: "user" },
+                      createdAt: new Date().toISOString(),
+                    })
+                    .pipe(Effect.orDie, Effect.asVoid);
+                }
+              }),
+          },
+        });
+        harnessRef = harness;
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(`start-before-${action}`),
+            threadId,
+            message: {
+              messageId: asMessageId(`msg-before-${action}`),
+              role: "user",
+              text: `before-${action}`,
+              attachments: [],
+            },
+            composer: "typed",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: limitNow,
+          }),
+        );
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        const session = await projectedSession(harness);
+        providers[0] = reading(primary, 100);
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`limit-before-${action}`),
+            threadId,
+            session: {
+              ...session!,
+              status: "error",
+              activeTurnId: null,
+              providerThreadId: `conv-before-${action}`,
+              lastError: "Weekly limit reached",
+            },
+            usageLimit: {
+              window: "weekly",
+              resetsAt: new Date(Date.now() + 13 * 3_600_000).toISOString(),
+            },
+            continueAfterUsageLimits: false,
+            createdAt: limitNow,
+          }),
+        );
+        nextStart(harness, { resumed: true });
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.continue-at-reset.fire",
+            commandId: CommandId.make(`fire-before-${action}`),
+            threadId,
+            lastErrorAt: limitNow,
+            messageId: asMessageId(`switch-before-${action}`),
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        await harness.drain();
+        expect(triggered).toBe(true);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      }
+
+      // Move-when-done landing during preparation must NOT abort an ordinary send.
+      let whenDoneQueued = false;
+      let ordinaryHarnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
+      const ordinary = await createHarness({
+        checkpointStoreOverrides: {
+          captureCheckpoint: () =>
+            Effect.gen(function* () {
+              if (!ordinaryHarnessRef || whenDoneQueued) return;
+              whenDoneQueued = true;
+              yield* ordinaryHarnessRef.engine
+                .dispatch({
+                  type: "thread.move.queue",
+                  commandId: CommandId.make("cmd-move-when-done-during-ordinary-checkpoint"),
+                  threadId,
+                  requestId: ThreadMoveRequestId.make("move-when-done-ordinary"),
+                  target: { environmentId: EnvironmentId.make("other-env"), label: "Other" },
+                  agent: createModelSelection(primary, alternate.model),
+                  mode: "when-done",
+                  requestedBy: { kind: "user" },
+                  createdAt: new Date().toISOString(),
+                })
+                .pipe(Effect.orDie, Effect.asVoid);
+            }),
+        },
+      });
+      ordinaryHarnessRef = ordinary;
+      await startTurn(ordinary, "finish before move");
+      await ordinary.drain();
+      expect(whenDoneQueued).toBe(true);
+      expect(ordinary.sendTurn).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries a queued follow-up automatically when fresh usage clears a cap refusal", async () => {
+      const providers = [reading(primary, 25), reading(alternate.instanceId, 95)];
+      const changesQueue = await Effect.runPromise(Queue.unbounded<readonly ServerProvider[]>());
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: accounts },
+        getProviders: () => providers,
+        providerChanges: Stream.fromQueue(changesQueue),
+      });
+      const threadId = ThreadId.make("thread-1");
+      await startTurn(harness, "initial-turn");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      await harness.drain();
+
+      // Queue a follow-up while the active turn is running, then raise usage to cap before it ends.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("running-for-queue"),
+          threadId,
+          session: {
+            ...(await projectedSession(harness))!,
+            status: "running",
+            activeTurnId: asTurnId("turn-in-flight"),
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make("queue-blocked-followup"),
+          threadId,
+          turnId: asTurnId("turn-in-flight"),
+          delivery: "queue",
+          message: {
+            messageId: asMessageId("queued-followup"),
+            role: "user",
+            text: "Run after cap clears",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      providers[0] = reading(primary, 95);
+      // Session finishes while both accounts are capped: drain fails with usage_routing.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("ready-while-capped"),
+          threadId,
+          session: {
+            ...(await projectedSession(harness))!,
+            status: "ready",
+            activeTurnId: null,
+          },
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      await harness.drain();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect(
+        (await harness.readModel()).threads.find((t) => t.id === threadId)?.queuedFollowUps,
+      ).toHaveLength(1);
+
+      // Fresh usage arrives below cap -> streamChanges retries the blocked queue automatically.
+      providers[0] = reading(primary, 20);
+      await Effect.runPromise(Queue.offer(changesQueue, providers));
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2, 3_000);
+      await harness.drain();
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        threadId,
+        input: "Run after cap clears",
+      });
+    });
   });
 
   it("hands the thread's history to a session that could not reopen its conversation", async () => {
@@ -2314,17 +4256,6 @@ describe("ProviderCommandReactor", () => {
             createdAt: now,
           }),
         );
-    };
-    /** The next start reports how its resume went. */
-    const nextStart = (
-      harness: Awaited<ReturnType<typeof createHarness>>,
-      outcome: Partial<ProviderSession>,
-    ) => {
-      const start = harness.startSession.getMockImplementation();
-      if (!start) throw new Error("expected the harness start implementation");
-      harness.startSession.mockImplementationOnce((key, input) =>
-        start(key, input).pipe(Effect.map((session) => ({ ...session, ...outcome }))),
-      );
     };
     const movedThread = async (harness: Awaited<ReturnType<typeof createHarness>>) =>
       (await harness.readModel()).threads.find((thread) => thread.id === moved);
@@ -3865,50 +5796,117 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => entry.messageId)).toEqual(["queue-for-astra"]);
   });
 
-  it("runs an independent review fresh, with only its request and the captured changes", async () => {
+  it("does not wake a paused queue when redirecting messages on agent removal", async () => {
     const { harness, threadId, astraId, dispatch, now } =
       await startRoomWithMessageQueuedForAstra();
-    harness.readConversation.mockClear();
-    const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
-    const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
     await dispatch({
-      type: "thread.agent-request.submit",
-      commandId: CommandId.make("cmd-review"),
+      type: "thread.session.set",
+      commandId: CommandId.make("failed"),
       threadId,
-      requestId: RoomAgentRequestId.make("request-review"),
-      kind: "review",
-      from: { participantId: null },
-      to: { participantId: astraId },
-      callerTurnId: asTurnId("turn-1"),
-      chainEpoch: 0,
-      message: { messageId: asMessageId("review-request"), text: "Check the retry backoff." },
-      sideTurnId,
-      reviewInput: {
-        basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
-        diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+      session: {
+        threadId,
+        status: "error",
+        providerName: "codex",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError: "failed",
+        updatedAt: now,
       },
       createdAt: now,
     });
-    await waitFor(() =>
-      harness.sendTurn.mock.calls.some(
-        ([request]) => (request as { threadId: string }).threadId === sideKey,
-      ),
-    );
-
-    const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
-    expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
-    expect(started).not.toHaveProperty("forkFrom");
-    // It never reads the agent's own conversation.
-    expect(harness.readConversation).not.toHaveBeenCalled();
-    const sent = harness.sendTurn.mock.calls
-      .map(([request]) => request as { threadId: string; input?: string })
-      .find((request) => request.threadId === sideKey);
-    expect(sent?.input).toContain("independent review");
-    expect(sent?.input).toContain("Check the retry backoff.");
-    expect(sent?.input).toContain("+const backoff = 2;");
-    // No room conversation: not even the question the user queued for astra.
-    expect(sent?.input).not.toContain("review it");
+    await harness.drain();
+    const sends = harness.sendTurn.mock.calls.length;
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("remove-with-queue"),
+      threadId,
+      participantId: astraId,
+      queue: {
+        messageIds: [asMessageId("queue-for-astra")],
+        action: { type: "redirect", participantId: null },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn.mock.calls).toHaveLength(sends);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.queuedFollowUps).toMatchObject([
+      { messageId: "queue-for-astra", participantId: null },
+    ]);
   });
+
+  it.each(["agent", "user"])(
+    "runs an independent review fresh for a %s, with only its request and the captured changes",
+    async (source) => {
+      const { harness, threadId, astraId, dispatch, now } =
+        await startRoomWithMessageQueuedForAstra();
+      harness.readConversation.mockClear();
+      const sideTurnId = SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71");
+      const sideKey = sideSessionKey(threadId, sideTurnId, astraId);
+      const shared = {
+        commandId: CommandId.make("cmd-review"),
+        threadId,
+        reviewInput: {
+          basis: { kind: "uncommitted" as const, files: 1, truncated: false, capturedAt: now },
+          diff: "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;",
+        },
+        createdAt: now,
+      };
+      const messageId = asMessageId("review-request");
+      const request = "Check the retry backoff.";
+      await dispatch(
+        source === "agent"
+          ? {
+              ...shared,
+              type: "thread.agent-request.submit",
+              requestId: RoomAgentRequestId.make("request-review"),
+              kind: "review",
+              from: { participantId: null },
+              to: { participantId: astraId },
+              callerTurnId: asTurnId("turn-1"),
+              chainEpoch: 0,
+              message: { messageId, text: request },
+              sideTurnId,
+            }
+          : {
+              ...shared,
+              type: "thread.review.start",
+              checkoutCwd: PROJECT_ROOT,
+              request,
+              reviewers: [
+                {
+                  participantId: astraId,
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6-astra",
+                  },
+                  messageId,
+                  sideTurnId,
+                },
+              ],
+            },
+      );
+      await waitFor(() =>
+        harness.sendTurn.mock.calls.some(
+          ([request]) => (request as { threadId: string }).threadId === sideKey,
+        ),
+      );
+
+      const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
+      expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
+      expect(started).not.toHaveProperty("forkFrom");
+      // It never reads the agent's own conversation.
+      expect(harness.readConversation).not.toHaveBeenCalled();
+      const sent = harness.sendTurn.mock.calls
+        .map(([request]) => request as { threadId: string; input?: string })
+        .find((request) => request.threadId === sideKey);
+      expect(sent?.input).toContain("independent review");
+      expect(sent?.input).toContain("Check the retry backoff.");
+      expect(sent?.input).toContain("+const backoff = 2;");
+      // No room conversation: not even the question the user queued for astra.
+      expect(sent?.input).not.toContain("review it");
+    },
+  );
 
   it("lets an answer that outran its call outlive the turn that asked for it", async () => {
     const { harness, threadId, astraId, dispatch, settle, now } =
@@ -4016,9 +6014,7 @@ describe("ProviderCommandReactor", () => {
       input: string;
     };
     expect(steered).toMatchObject({ threadId, expectedTurnId: "turn-1", messageId: replyId });
-    expect(steered.input).toContain(
-      "independent review, which you asked for. It came back after your call stopped waiting for it.",
-    );
+    expect(steered.input).toContain("independent review, which you asked for.");
     expect(steered.input.endsWith("The backoff never caps.")).toBe(true);
     await harness.drain();
     const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
@@ -4141,6 +6137,8 @@ describe("ProviderCommandReactor", () => {
       threadId,
       createdAt: now,
     });
+    // Stop must cancel the Codex launch while the gate is still closed.
+    await waitFor(() => stoppedTurnStartDone);
     await dispatch({
       type: "thread.follow-up.submit",
       commandId: CommandId.make("cmd-after-stop"),
@@ -4179,6 +6177,7 @@ describe("ProviderCommandReactor", () => {
     await Effect.runPromise(Effect.sleep("200 millis"));
     // The turn that was stopped is never sent, whatever came after.
     expect(stoppedTurnSent()).toBe(false);
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
   });
 
   it("after a restart, answers a hand-off only from its own finished turn, and sends that answer on", async () => {
@@ -4927,11 +6926,19 @@ describe("ProviderCommandReactor", () => {
   });
 
   it("starts an agent outside work reached fresh for a person's next message, then clears its mark", async () => {
-    const harness = await createHarness();
+    const { harness, send, source, createdAt, dispatch } = await createPeerMessagingHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = ThreadId.make("thread-1");
-    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
-      Effect.runPromise(harness.engine.dispatch(command));
+    const quietNote = "Only for the independent session.";
+    await send(quietNote, "quiet");
+    await dispatch({
+      type: "thread.peer-message.respond",
+      commandId: CommandId.make("allow-private-note"),
+      threadId: source,
+      requestId: quietNote,
+      decision: "allowOnce",
+      createdAt,
+    });
     const turn = (id: string, from: "outside" | "person" | "agent") =>
       dispatch({
         type: "thread.turn.start",
@@ -4991,6 +6998,9 @@ describe("ProviderCommandReactor", () => {
     await waitFor(() => harness.sendTurn.mock.calls.length === 3);
     expect(harness.startSession.mock.calls.length).toBe(1);
     expect(await marks()).toHaveLength(1);
+    for (const [call] of harness.sendTurn.mock.calls.slice(0, 3)) {
+      expect(call).toMatchObject({ input: expect.not.stringContaining(quietNote) });
+    }
     await settle("3");
 
     // Once it's quiet: a fresh runtime, resumed, that nothing queued may wake.
@@ -5002,6 +7012,9 @@ describe("ProviderCommandReactor", () => {
       resumeCursor: { opaque: "resume-1" },
     });
     await waitFor(async () => (await marks()).length === 0);
+    expect(harness.sendTurn.mock.calls[3]?.[0]).toMatchObject({
+      input: expect.stringContaining(quietNote),
+    });
     // Only a person's messages ask the agent to suggest their next one.
     expect(
       harness.sendTurn.mock.calls.map(
@@ -7805,6 +9818,38 @@ describe("ProviderCommandReactor", () => {
             },
             createdAt: now,
           });
+          // A child can outlive its turn. A spawn without an assigned id
+          // must be settled by its call id. Old results must survive.
+          for (const [threadId, status] of [
+            [staleThreadId, "starting"],
+            [staleThreadId, "running"],
+            [staleThreadId, "waiting"],
+            [staleThreadId, "completed"],
+            [staleThreadId, "failed"],
+            [staleThreadId, "interrupted"],
+            [waitingThreadId, "running"],
+            [archivedThreadId, "waiting"],
+          ] as const) {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(`cmd-stale-${threadId}-${status}`),
+              threadId,
+              activity: {
+                id: EventId.make(`stale-${threadId}-${status}`),
+                kind: "subagent.metadata",
+                tone: "info",
+                summary: "Agent state before restart",
+                payload: {
+                  ...(status === "starting" ? {} : { agentThreadId: `agent-${status}` }),
+                  callId: `spawn-${status}`,
+                  status,
+                },
+                turnId: threadId === staleThreadId ? staleTurnId : null,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
+          }
           yield* engine.dispatch({
             type: "thread.archive",
             commandId: CommandId.make("cmd-thread-archive"),
@@ -7832,6 +9877,20 @@ describe("ProviderCommandReactor", () => {
       awaitedBackgroundTaskCount: 0,
     });
     expect(thread?.latestTurn).toMatchObject({ turnId: staleTurnId, state: "interrupted" });
+    expect(
+      Object.fromEntries(
+        (thread?.subagents ?? []).map((agent) => [agent.spawnCallId, agent.status]),
+      ),
+    ).toEqual({
+      "spawn-starting": "interrupted",
+      "spawn-running": "interrupted",
+      "spawn-waiting": "interrupted",
+      "spawn-completed": "completed",
+      "spawn-failed": "failed",
+      "spawn-interrupted": "interrupted",
+    });
+    // Only three of the six helpers needed a new lifecycle event.
+    expect(thread?.activities.filter((a) => a.kind === "subagent.metadata")).toHaveLength(9);
     await waitFor(async () => {
       const waiting = (await harness.readModel()).threads.find(
         (entry) => entry.id === waitingThreadId,
@@ -7842,6 +9901,9 @@ describe("ProviderCommandReactor", () => {
       (entry) => entry.id === waitingThreadId,
     );
     expect(waiting?.session).toMatchObject({ status: "ready", pendingBackgroundTaskCount: 0 });
+    expect(waiting?.subagents).toMatchObject([
+      { agentThreadId: "agent-running", status: "interrupted" },
+    ]);
     // Launches the old process never finished say nothing now.
     expect(thread?.session?.startup ?? null).toBeNull();
     expect(waiting?.session?.startup ?? null).toBeNull();
@@ -7857,6 +9919,9 @@ describe("ProviderCommandReactor", () => {
     );
     expect(archived?.archivedAt).not.toBeNull();
     expect(archived?.session?.startup ?? null).toBeNull();
+    expect(archived?.subagents).toMatchObject([
+      { agentThreadId: "agent-waiting", status: "interrupted" },
+    ]);
     expect(
       archived?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
     ).toBe(true);
@@ -7868,101 +9933,186 @@ describe("ProviderCommandReactor", () => {
     expect(freshThread?.session ?? null).toBeNull();
   });
 
+  function choiceCard(turnId: TurnId, createdAt: string) {
+    return {
+      id: EventId.make("ask-choice:layout"),
+      kind: "user-input.requested",
+      tone: "info" as const,
+      summary: "User input requested",
+      turnId,
+      createdAt,
+      payload: {
+        requestId: "layout",
+        responseMode: "message",
+        isBlocking: false,
+        canLeaveUnanswered: true,
+        questions: [
+          {
+            id: "choice-1",
+            header: "Layout",
+            question: "Which layout?",
+            multiSelect: false,
+            options: ["Portrait", "Landscape"].map((label) => ({ label, description: label })),
+          },
+        ],
+      },
+    };
+  }
+
+  async function restartHarness({
+    settingOn,
+    waitingOnApproval,
+    choice,
+    usageSwitchAccounts,
+    getProviders,
+    beforeRestart,
+    restartClock,
+    beforeThreadRead,
+  }: {
+    settingOn: boolean;
+    waitingOnApproval?: boolean;
+    choice?: boolean | undefined;
+    usageSwitchAccounts?: ServerSettingsPatch["usageSwitchAccounts"];
+    getProviders?: () => readonly ServerProvider[];
+    beforeRestart?: () => void;
+    restartClock?: Clock.Clock;
+    beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
+  }) {
+    const now = new Date().toISOString();
+    const threadId = ThreadId.make("thread-cut-by-restart");
+    const turnId = asTurnId("turn-cut-by-restart");
+    const harness = await createHarness({
+      serverSettings: {
+        continueAfterRestart: settingOn,
+        ...(usageSwitchAccounts ? { usageSwitchAccounts } : {}),
+      },
+      ...(getProviders ? { getProviders } : {}),
+      ...(restartClock ? { restartClock } : {}),
+      ...(beforeThreadRead ? { beforeThreadRead } : {}),
+      beforeStart: (engine) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "project.create",
+            commandId: CommandId.make("cmd-project-create-cut"),
+            projectId: asProjectId("project-cut"),
+            title: "Cut Project",
+            workspaceRoot: PROJECT_ROOT,
+            defaultModelSelection: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd-thread-create-cut"),
+            threadId,
+            projectId: asProjectId("project-cut"),
+            title: "Cut Thread",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5-codex",
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            branch: null,
+            worktreePath: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-turn-start-cut"),
+            threadId,
+            message: {
+              messageId: asMessageId("user-message-cut"),
+              role: "user",
+              text: "Refactor the parser.",
+              attachments: [],
+            },
+            composer: "typed",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-session-set-cut"),
+            threadId,
+            // The process stops before the reactor names the message: the
+            // turn is judged by the start still pending (round 4, finding 7).
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "approval-required",
+              activeTurnId: turnId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-helper-cut"),
+            threadId,
+            activity: {
+              id: EventId.make("helper-cut"),
+              kind: "subagent.metadata",
+              tone: "info",
+              summary: "Agent started",
+              payload: { agentThreadId: "cut-helper", status: "waiting" },
+              turnId,
+              createdAt: now,
+            },
+            createdAt: now,
+          });
+          if (choice) {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-choice-cut"),
+              threadId,
+              activity: choiceCard(turnId, now),
+              createdAt: now,
+            });
+          }
+          if (waitingOnApproval) {
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("cmd-approval-cut"),
+              threadId,
+              activity: {
+                id: EventId.make("activity-approval-cut"),
+                tone: "approval",
+                kind: APPROVAL_ACTIVITY_KINDS.requested,
+                summary: "Run command?",
+                payload: { requestId: "approval-cut" },
+                turnId,
+                createdAt: now,
+              },
+              createdAt: now,
+            });
+          }
+          beforeRestart?.();
+        }),
+    });
+    return { harness, threadId, turnId };
+  }
+
   // An update or quit while the agent works on what the user asked for: the
   // agent picks it back up on start, unless the setting is off or the turn
   // waited on the user (startup expires that question before the continue).
   it.each([
     { settingOn: true, waitingOnApproval: false, continued: true },
+    { settingOn: true, waitingOnApproval: false, continued: true, choice: true },
+    { settingOn: false, waitingOnApproval: false, continued: false, choice: true },
     { settingOn: false, waitingOnApproval: false, continued: false },
     { settingOn: true, waitingOnApproval: true, continued: false },
   ])(
-    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval)",
-    async ({ settingOn, waitingOnApproval, continued }) => {
-      const now = new Date().toISOString();
-      const threadId = ThreadId.make("thread-cut-by-restart");
-      const turnId = asTurnId("turn-cut-by-restart");
-      const harness = await createHarness({
-        serverSettings: { continueAfterRestart: settingOn },
-        beforeStart: (engine) =>
-          Effect.gen(function* () {
-            yield* engine.dispatch({
-              type: "project.create",
-              commandId: CommandId.make("cmd-project-create-cut"),
-              projectId: asProjectId("project-cut"),
-              title: "Cut Project",
-              workspaceRoot: PROJECT_ROOT,
-              defaultModelSelection: null,
-              createdAt: now,
-            });
-            yield* engine.dispatch({
-              type: "thread.create",
-              commandId: CommandId.make("cmd-thread-create-cut"),
-              threadId,
-              projectId: asProjectId("project-cut"),
-              title: "Cut Thread",
-              modelSelection: {
-                instanceId: ProviderInstanceId.make("codex"),
-                model: "gpt-5-codex",
-              },
-              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-              runtimeMode: "approval-required",
-              branch: null,
-              worktreePath: null,
-              createdAt: now,
-            });
-            yield* engine.dispatch({
-              type: "thread.turn.start",
-              commandId: CommandId.make("cmd-turn-start-cut"),
-              threadId,
-              message: {
-                messageId: asMessageId("user-message-cut"),
-                role: "user",
-                text: "Refactor the parser.",
-                attachments: [],
-              },
-              composer: "typed",
-              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-              runtimeMode: "approval-required",
-              createdAt: now,
-            });
-            yield* engine.dispatch({
-              type: "thread.session.set",
-              commandId: CommandId.make("cmd-session-set-cut"),
-              threadId,
-              // The process stops before the reactor names the message: the
-              // turn is judged by the start still pending (round 4, finding 7).
-              session: {
-                threadId,
-                status: "running",
-                providerName: "codex",
-                providerInstanceId: ProviderInstanceId.make("codex"),
-                runtimeMode: "approval-required",
-                activeTurnId: turnId,
-                lastError: null,
-                updatedAt: now,
-              },
-              createdAt: now,
-            });
-            if (waitingOnApproval) {
-              yield* engine.dispatch({
-                type: "thread.activity.append",
-                commandId: CommandId.make("cmd-approval-cut"),
-                threadId,
-                activity: {
-                  id: EventId.make("activity-approval-cut"),
-                  tone: "approval",
-                  kind: APPROVAL_ACTIVITY_KINDS.requested,
-                  summary: "Run command?",
-                  payload: { requestId: "approval-cut" },
-                  turnId,
-                  createdAt: now,
-                },
-                createdAt: now,
-              });
-            }
-          }),
+    "continues a turn the user asked for that a restart cut off (setting on: $settingOn, waiting: $waitingOnApproval, choice: $choice)",
+    async ({ settingOn, waitingOnApproval, continued, choice }) => {
+      const { harness, threadId, turnId } = await restartHarness({
+        settingOn,
+        waitingOnApproval,
+        choice,
       });
-
       const readThread = async () =>
         (await harness.readModel()).threads.find((entry) => entry.id === threadId);
       if (continued) {
@@ -7990,8 +10140,298 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).not.toHaveBeenCalled();
         expect((await readThread())?.session?.status).toBe("interrupted");
       }
+      if (choice) {
+        await harness.drain();
+        expect(
+          (await readThread())?.activities
+            .filter((a) => a.kind.startsWith("user-input."))
+            .map((a) => a.kind),
+        ).toEqual(["user-input.requested"]);
+      }
+      expect((await readThread())?.subagents).toMatchObject([
+        { agentThreadId: "cut-helper", turnId, status: "interrupted" },
+      ]);
     },
   );
+
+  it("continues a settled room hand-off reply cut off by a restart for the receiving participant", async () => {
+    const threadId = ThreadId.make("thread-cut-room-reply");
+    const projectId = asProjectId("project-cut-room-reply");
+    const geminiId = ThreadParticipantId.make("00000000-0000-4000-8000-000000000001");
+    const requestId = RoomAgentRequestId.make("req-cut-room-reply");
+    const replyMessageId = asMessageId(`hand-off-reply:${requestId}`);
+    const now = "2026-01-01T00:00:00.000Z";
+
+    const harness = await createHarness({
+      beforeStart: (engine) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "project.create",
+            commandId: CommandId.make("cmd-project-cut-room-reply"),
+            projectId,
+            title: "Cut Room Reply",
+            workspaceRoot: PROJECT_ROOT,
+            defaultModelSelection: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd-thread-create-cut-room-reply"),
+            threadId,
+            projectId,
+            title: "Audit Computer Use Support",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5-codex",
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.participant.add",
+            commandId: CommandId.make("cmd-add-gemini-cut-room-reply"),
+            threadId,
+            participant: {
+              id: geminiId,
+              handle: "gemini",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5-codex",
+              },
+            },
+            createdAt: now,
+          });
+          // User asks Gemini; Gemini hands off to the primary agent.
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-user-ask-gemini"),
+            threadId,
+            participantId: geminiId,
+            message: {
+              messageId: asMessageId("msg-user-ask-gemini"),
+              role: "user",
+              text: "Coordinate Milestone 2.",
+              attachments: [],
+            },
+            composer: "typed",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-turn-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-1"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.submit",
+            commandId: CommandId.make("cmd-gemini-handoff"),
+            threadId,
+            requestId,
+            kind: "hand_off",
+            from: { participantId: geminiId },
+            to: { participantId: null },
+            callerTurnId: asTurnId("turn-gemini-1"),
+            chainEpoch: 0,
+            message: {
+              messageId: asMessageId("msg-handoff-to-primary"),
+              text: "Build Milestone 2.",
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-turn-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.queue",
+            commandId: CommandId.make("cmd-queue-handoff"),
+            threadId,
+            requestId,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-handoff"),
+            threadId,
+            messageId: asMessageId("msg-handoff-to-primary"),
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-primary-handoff-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-primary-handoff"),
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          // While primary works, the user queues a question for Gemini.
+          yield* engine.dispatch({
+            type: "thread.follow-up.submit",
+            commandId: CommandId.make("cmd-user-queued-question"),
+            threadId,
+            turnId: asTurnId("turn-primary-handoff"),
+            participantId: geminiId,
+            message: {
+              messageId: asMessageId("msg-user-queued-question"),
+              role: "user",
+              text: "Can we merge 1398 now?",
+              attachments: [],
+            },
+            delivery: "queue",
+            composer: "typed",
+            createdAt: now,
+          });
+          // Primary finishes and settles the hand-off, queueing hand-off-reply behind the user's question.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-primary-handoff-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.settle",
+            commandId: CommandId.make("cmd-settle-handoff"),
+            threadId,
+            requestId,
+            outcome: "answered",
+            reply: {
+              messageId: replyMessageId,
+              text: "Milestone 2 is ready for Gemini's review.",
+            },
+            createdAt: now,
+          });
+          // Gemini answers the user's queued question first, then starts the hand-off reply turn.
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-user-question"),
+            threadId,
+            messageId: asMessageId("msg-user-queued-question"),
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-question-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-question"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-question-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-handoff-reply"),
+            threadId,
+            messageId: replyMessageId,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-reply-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-reply-cut"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+        }),
+    });
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: `${threadId}__agent__${geminiId}`,
+      input: expect.stringContaining(RESTART_CONTINUE_MESSAGE),
+    });
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.messages.at(-1)).toMatchObject({
+      role: "user",
+      participantId: geminiId,
+      text: RESTART_CONTINUE_MESSAGE,
+      trigger: "serverRestart",
+    });
+    expect(
+      thread?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
+    ).toBe(false);
+  });
 
   it("sends a steer that missed its turn as the next turn", async () => {
     const harness = await createHarness();
@@ -8445,12 +10885,53 @@ describe("ProviderCommandReactor", () => {
       });
     });
 
+    it("checks for follow-ups queued while the provider was replying", async () => {
+      const harness = await createHarness();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-suggestion-ready"),
+          threadId,
+          message: {
+            messageId: asMessageId("turn-for-suggestion"),
+            role: "user",
+            text: "fix the tests",
+            attachments: [],
+          },
+          composer: "typed",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      const request = harness.sendTurn.mock.calls[0]![0] as Parameters<
+        ProviderServiceShape["sendTurn"]
+      >[0];
+      expect(request.suggestNextMessage).toBe(true);
+      expect(await Effect.runPromise(request.suggestionReady!)).toBe(true);
+      await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+      await submit(harness, {
+        messageId: asMessageId("queued-during-turn"),
+        text: "review the changes",
+        delivery: "queue",
+        composer: "typed",
+      });
+      await waitFor(async () => (await readThread(harness))?.queuedFollowUps?.length === 1);
+      expect(await Effect.runPromise(request.suggestionReady!)).toBe(false);
+    });
+
     it("sends a queued message as the next turn once the running turn completes", async () => {
       const harness = await createHarness();
       const first = asMessageId("queued-first");
       const second = asMessageId("queued-second");
       await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
-      await submit(harness, { messageId: first, text: "then write tests", delivery: "queue" });
+      await submit(harness, {
+        messageId: first,
+        text: "then write tests",
+        delivery: "queue",
+        composer: "typed",
+      });
       await submit(harness, { messageId: second, text: "then open a PR", delivery: "queue" });
 
       await waitFor(async () => (await readThread(harness))?.queuedFollowUps?.length === 2);
@@ -8467,6 +10948,7 @@ describe("ProviderCommandReactor", () => {
         input: "then write tests",
         interactionMode: "plan",
       });
+      expect(harness.sendTurn.mock.calls[0]?.[0]).not.toMatchObject({ suggestNextMessage: true });
       const thread = await readThread(harness);
       expect(thread?.interactionMode).toBe("plan");
       expect(thread?.queuedFollowUps?.map((queued) => queued.messageId)).toEqual([second]);
@@ -9222,7 +11704,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  it("generates a thread title on the first turn", async () => {
+  it("generates a thread title on the first turn without exposing a recipient address", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const seededTitle = "Please investigate reconnect failures after restar...";
@@ -9245,7 +11727,7 @@ describe("ProviderCommandReactor", () => {
         message: {
           messageId: asMessageId("user-message-title"),
           role: "user",
-          text: "Please investigate reconnect failures after restarting the session.",
+          text: "Please investigate reconnect failures after restarting the session. Notify @thread_peer_send(targetProjectId=proj,threadId=chat).",
           attachments: [],
         },
         titleSeed: seededTitle,
@@ -9257,7 +11739,8 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.generateThreadTitle.mock.calls.length === 1);
     expect(harness.generateThreadTitle.mock.calls[0]?.[0]).toMatchObject({
-      message: "Please investigate reconnect failures after restarting the session.",
+      message:
+        "Please investigate reconnect failures after restarting the session. Notify another chat.",
     });
 
     await waitFor(async () => {
@@ -9485,7 +11968,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  it("disables provider prompt suggestions when starting an automated attached-child thread", async () => {
+  it("disables suggestions on automated turns without locking out a later human takeover", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const childId = ThreadId.make("thread-child-auto");
@@ -9529,7 +12012,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.startSession.mock.calls.some(([key]) => key === childId));
     const started = harness.startSession.mock.calls.find(([key]) => key === childId)?.[1];
-    expect(started).toMatchObject({ promptSuggestions: false });
+    expect(started).not.toMatchObject({ promptSuggestions: false });
+    await waitFor(() => harness.sendTurn.mock.calls.length > 0);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).not.toMatchObject({ suggestNextMessage: true });
   });
 
   it("never renames the branch of a worktree another thread lent", async () => {
@@ -9826,6 +12311,7 @@ describe("ProviderCommandReactor", () => {
     harness: Awaited<ReturnType<typeof createHarness>>,
     options?: {
       readonly stopSourceSessionFirst?: boolean;
+      readonly beforeFork?: () => void;
       /** Where the source's question and the fork's instruction were sent from. */
       readonly sentFrom?: { readonly source: MessageSentFrom; readonly fork: MessageSentFrom };
       /** False: the fork's summary may still be owed when this returns. */
@@ -9914,6 +12400,7 @@ describe("ProviderCommandReactor", () => {
       });
     }
 
+    options?.beforeFork?.();
     await Effect.runPromise(
       harness.engine.dispatch({
         type: "thread.fork",
@@ -11616,6 +14103,56 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.session?.startup ?? null).toBeNull();
   });
 
+  it("prevents an automatic switch if the live accounts no longer share history", async () => {
+    const harness = await createHarness({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      },
+    });
+    const threadId = ThreadId.make("thread-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const first = {
+      type: "thread.turn.start",
+      commandId: CommandId.make("start-before-switch"),
+      threadId,
+      message: {
+        messageId: asMessageId("before-switch"),
+        role: "user",
+        text: "first",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+      createdAt,
+    } as const;
+    await Effect.runPromise(harness.engine.dispatch(first));
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    // The standby instance now has a separate history in the live registry.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        ...first,
+        commandId: CommandId.make("automatic-switch"),
+        trigger: "usageLimitReset",
+        message: {
+          ...first.message,
+          messageId: asMessageId("automatic"),
+          text: "Continue where you left off.",
+        },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent_work"),
+          model: "claude-opus-4-6",
+        },
+      }),
+    );
+    await harness.drain();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.lastError).toContain("no longer share this conversation");
+    expect(harness.seedBuildInputs).toHaveLength(0);
+    expect(harness.sendTurn.mock.calls).toHaveLength(1);
+    expect(harness.startSession.mock.calls).toHaveLength(1);
+  });
+
   it("hands off with a seed to a same-driver instance that has its own history", async () => {
     const harness = await createHarness({
       threadModelSelection: {
@@ -12595,8 +15132,10 @@ describe("ProviderCommandReactor", () => {
     );
   });
 
-  it("queues an answer for the room agent that asked while another agent works", async () => {
-    const harness = await createHarness();
+  it.each(["asker", "other"])("queues the answer for the asker (holder: %s)", async (holder) => {
+    const harness = await createHarness({
+      activeTurnSteering: holder === "asker" ? "unsupported" : "supported",
+    });
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = ThreadId.make("thread-1");
     const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
@@ -12614,12 +15153,17 @@ describe("ProviderCommandReactor", () => {
       },
       createdAt: now,
     });
-    // The thread's own agent is working when Astra's earlier question is answered.
     await dispatch({
       type: "thread.turn.start",
       commandId: CommandId.make("cmd-holder-turn"),
       threadId,
-      message: { messageId: asMessageId("holder-1"), role: "user", text: "work", attachments: [] },
+      ...(holder === "asker" ? { participantId: astraId } : {}),
+      message: {
+        messageId: asMessageId("holder-1"),
+        role: "user",
+        text: "work",
+        attachments: [],
+      },
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       runtimeMode: "full-access",
       createdAt: now,
@@ -12629,6 +15173,7 @@ describe("ProviderCommandReactor", () => {
       return thread?.session?.status === "running" && thread.session.activeTurnId != null;
     });
     const running = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(running?.session?.participantId ?? null).toBe(holder === "asker" ? astraId : null);
     await dispatch({
       type: "thread.activity.append",
       commandId: CommandId.make("cmd-astra-question"),
@@ -12668,6 +15213,9 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => [entry.messageId, entry.participantId])).toEqual(
       [[`question-answer:${requestId}`, astraId]],
     );
+    expect(
+      thread?.activities.find((entry) => entry.kind === "user-input.resolved")?.participantId,
+    ).toBe(astraId);
   });
 
   it("hands off with a seed when an added room agent switches to an incompatible same-driver instance", async () => {
@@ -12933,12 +15481,14 @@ describe("ProviderCommandReactor", () => {
     const answerText =
       "Are both providers signed in?\nBoth are signed in\n\nWhich page should I check?\nClone picker";
 
-    async function prepareQuestion(status: "running" | "ready" | "stopped" = "running") {
-      const harness = await createHarness();
+    async function setQuestionSession(
+      harness: Awaited<ReturnType<typeof createHarness>>,
+      status: "running" | "ready" | "stopped",
+    ) {
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
-          commandId: CommandId.make("cmd-async-question-session"),
+          commandId: CommandId.make(`cmd-async-question-session-${status}`),
           threadId: ThreadId.make("thread-1"),
           session: {
             threadId: ThreadId.make("thread-1"),
@@ -12953,6 +15503,14 @@ describe("ProviderCommandReactor", () => {
           createdAt: now,
         }),
       );
+    }
+
+    async function prepareQuestion(
+      status: "running" | "ready" | "stopped" = "running",
+      activeTurnSteering: "supported" | "unsupported" = "supported",
+    ) {
+      const harness = await createHarness({ activeTurnSteering });
+      await setQuestionSession(harness, status);
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.activity.append",
@@ -12974,7 +15532,16 @@ describe("ProviderCommandReactor", () => {
                   question: "Are both providers signed in?",
                   options: [],
                 },
-                { id: "page", header: "Page", question: "Which page should I check?", options: [] },
+                {
+                  id: "page",
+                  header: "Page",
+                  question: "Which page should I check?",
+                  multiSelect: true,
+                  options: [
+                    { label: "Clone picker", description: "Clone picker" },
+                    { label: "Settings, Advanced", description: "Settings, Advanced" },
+                  ],
+                },
               ],
             },
             turnId: asTurnId("turn-1"),
@@ -12990,7 +15557,10 @@ describe("ProviderCommandReactor", () => {
     async function answerQuestion(
       harness: Awaited<ReturnType<typeof createHarness>>,
       commandId = "cmd-answer-async-question",
-      answers: Record<string, string> = { signed_in: "Both are signed in", page: "Clone picker" },
+      answers: Record<string, string | string[]> = {
+        signed_in: "Both are signed in",
+        page: "Clone picker",
+      },
     ) {
       await Effect.runPromise(
         harness.engine.dispatch({
@@ -13044,9 +15614,29 @@ describe("ProviderCommandReactor", () => {
       ]);
       expect(answeredBy(steered)).toEqual(["Answered by Grok Bot"]);
 
+      // Queuing an outside answer as a local follow-up would lose its origin.
+      const unsupported = await prepareQuestion("running", "unsupported");
+      await answerFromOutside(unsupported);
+      expect(unsupported.steerTurn).not.toHaveBeenCalled();
+      const pending = (await unsupported.readModel()).threads[0];
+      expect(pending?.queuedFollowUps ?? []).toEqual([]);
+      expect(pending?.activities.map((entry) => entry.kind)).toContain(
+        "provider.user-input.respond.failed",
+      );
+      expect(pending?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
+      expect(answeredBy(pending)).toEqual([]);
+
       const ready = await prepareQuestion("ready");
+      const dispatch = vi.spyOn(ready.engine, "dispatch");
       await answerFromOutside(ready);
       await waitFor(() => ready.sendTurn.mock.calls.length === 1);
+      expect(dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "thread.turn.start",
+          answering: requestId,
+          fromOutside: grok,
+        }),
+      );
       const turned = (await ready.readModel()).threads[0];
       expect(turned?.messages.filter((message) => message.role === "user")).toEqual([
         expect.objectContaining({
@@ -13090,12 +15680,161 @@ describe("ProviderCommandReactor", () => {
       ]);
     });
 
+    it("delivers only the first Choice answer when two devices submit during one steer", async () => {
+      const harness = await createHarness();
+      await setQuestionSession(harness, "running");
+      const threadId = ThreadId.make("thread-1");
+      const activity = choiceCard(asTurnId("turn-1"), now);
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-post-choice"),
+        threadId,
+        activity,
+        createdAt: now,
+      });
+      const submit = (kind: "phone" | "computer", label: string) =>
+        dispatch({
+          type: "thread.user-input.respond",
+          commandId: CommandId.make(`cmd-answer-${kind}-${label}`),
+          threadId,
+          requestId: asApprovalRequestId(activity.payload.requestId),
+          answers: { "choice-1": [label] },
+          sentFrom: { kind },
+          createdAt: now,
+        });
+      const release = Effect.runSync(Deferred.make<void>());
+      const steer = harness.steerTurn.getMockImplementation()!;
+      harness.steerTurn.mockImplementationOnce((input) =>
+        Deferred.await(release).pipe(Effect.andThen(steer(input))),
+      );
+
+      await submit("phone", "Portrait");
+      try {
+        await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+        await submit("computer", "Landscape");
+      } finally {
+        Effect.runSync(Deferred.succeed(release, undefined));
+      }
+      await harness.drain();
+
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.respondToUserInput).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.messages).toMatchObject([
+        { text: "Which layout?\nPortrait", sentFrom: { kind: "phone" } },
+      ]);
+      expect(
+        thread?.activities.filter((item) => item.kind === "user-input.resolved"),
+      ).toMatchObject([{ payload: { answers: { "choice-1": ["Portrait"] } } }]);
+
+      // A device can submit again after both prompt activities have fallen
+      // out of the recent window. This still belongs to the closed Choice.
+      await Effect.runPromise(harness.sql`
+        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM steps WHERE n < ${MAX_THREAD_ACTIVITIES})
+        INSERT INTO projection_thread_activities
+          (activity_id, thread_id, event_sequence, tone, kind, summary, payload_json, created_at)
+        SELECT 'after-choice-' || n, ${threadId},
+          (SELECT MAX(event_sequence) FROM projection_thread_activities WHERE thread_id = ${threadId}) + n,
+          'tool', 'tool.completed', 'Step', '{}', ${now}
+        FROM steps
+      `);
+      const recent = (await harness.readModel()).threads[0]!.activities;
+      expect(recent).toHaveLength(MAX_THREAD_ACTIVITIES);
+      expect(recent.every((item) => item.kind === "tool.completed")).toBe(true);
+      await submit("phone", "Landscape");
+      await harness.drain();
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.respondToUserInput).not.toHaveBeenCalled();
+    });
+
+    it.each(["unsupported", "turn-finishing"] as const)(
+      "delivers a local answer once when steering is %s and the original turn ends",
+      async (reason) => {
+        const harness = await prepareQuestion(
+          "running",
+          reason === "unsupported" ? "unsupported" : "supported",
+        );
+        if (reason === "turn-finishing") {
+          harness.steerTurn.mockImplementationOnce(() =>
+            Effect.fail(steerRejectedError("codex", "Codex", "turn-finishing")),
+          );
+        }
+        const answers = {
+          signed_in: "Both are signed in",
+          page: ["Clone picker", "Settings, Advanced"],
+        };
+        const text =
+          "Are both providers signed in?\nBoth are signed in\n\nWhich page should I check?\n- Clone picker\n- Settings, Advanced";
+        await answerQuestion(harness, "cmd-queue-answer", answers);
+        await answerQuestion(harness, "cmd-replay-queued-answer", answers);
+
+        expect(harness.steerTurn).toHaveBeenCalledTimes(reason === "unsupported" ? 0 : 1);
+        expect(harness.sendTurn).not.toHaveBeenCalled();
+        const waiting = (await harness.readModel()).threads[0];
+        expect(waiting?.session).toMatchObject({
+          status: "running",
+          activeTurnId: asTurnId("turn-1"),
+        });
+        const messageId = asMessageId(`question-answer:${requestId}`);
+        expect(waiting?.queuedFollowUps).toMatchObject([
+          {
+            messageId,
+            text,
+            sentFrom: { kind: "phone", os: "iOS" },
+          },
+        ]);
+        expect(
+          waiting?.activities.filter((entry) => entry.kind === "user-input.resolved"),
+        ).toHaveLength(1);
+        await setQuestionSession(harness, "ready");
+        await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+        await harness.drain();
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+          messageId,
+          input: text,
+          deviceNote: expect.stringContaining("from their phone (iOS)"),
+        });
+        const sent = (await harness.readModel()).threads[0];
+        expect(sent?.queuedFollowUps ?? []).toEqual([]);
+        expect(sent?.messages.filter((entry) => entry.id === messageId)).toHaveLength(1);
+      },
+    );
+
+    it("keeps the question open after an ambiguous steer failure without resending", async () => {
+      const harness = await prepareQuestion();
+      harness.steerTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "codex",
+            method: "turn/steer",
+            detail: "Connection lost after sending the answer.",
+          }),
+        ),
+      );
+      await answerQuestion(harness);
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.queuedFollowUps ?? []).toEqual([]);
+      expect(thread?.activities.map((entry) => entry.kind)).toContain(
+        "provider.user-input.respond.failed",
+      );
+      expect(thread?.activities.map((entry) => entry.kind)).not.toContain("user-input.resolved");
+    });
+
     for (const status of ["ready", "stopped"] as const) {
       it(`starts a normal turn when an open question is answered with the provider ${status}`, async () => {
         const harness = await prepareQuestion(status);
+        const dispatch = vi.spyOn(harness.engine, "dispatch");
         await answerQuestion(harness);
         await answerQuestion(harness, "cmd-answer-finished-question-again");
 
+        expect(dispatch).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "thread.turn.start", answering: requestId }),
+        );
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
           input: answerText,
@@ -13165,6 +15904,37 @@ describe("ProviderCommandReactor", () => {
         thread?.activities.filter((activity) => activity.kind === "user-input.resolved"),
       ).toHaveLength(1);
     });
+
+    it.each(["thread.turn.interrupt", "thread.session.stop"] as const)(
+      "keeps an earlier choice card open after %s",
+      async (type) => {
+        const harness = await prepareQuestion();
+        const threadId = ThreadId.make("thread-1");
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("cmd-post-choice-before-stop"),
+            threadId,
+            activity: choiceCard(asTurnId("previous-turn"), now),
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type,
+            commandId: CommandId.make("cmd-stop-after-choice"),
+            threadId,
+            createdAt: now,
+          }),
+        );
+        await harness.drain();
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.activities.filter((a) => a.kind === "user-input.resolved").map((a) => a.payload),
+        ).toEqual([expect.objectContaining({ requestId })]);
+      },
+    );
 
     it("closes open and delayed questions after an explicit Stop", async () => {
       const harness = await prepareQuestion();
@@ -13693,6 +16463,8 @@ describe("ProviderCommandReactor", () => {
     );
 
     await waitFor(() => harness.dispatchManagedGoalTurn.mock.calls.length === 1);
+    // The provider accepted the goal, but no goal state event has arrived yet.
+    expect((await harness.readModel()).threads[0]?.goal).toBeNull();
     expect(harness.dispatchManagedGoalTurn).toHaveBeenCalledWith(
       expect.objectContaining({
         threadId: ThreadId.make("thread-1"),

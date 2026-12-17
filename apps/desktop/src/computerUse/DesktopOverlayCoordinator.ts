@@ -3,6 +3,7 @@
  * teardown coordinator shared across BOTH native Mac computer-use grants and
  * real Chrome tab grants.
  */
+import type { WindowsStopMode } from "./WindowsBrowserStop.ts";
 import type { ComputerGrantRecord, ComputerGrantRegistry } from "./computerUsePolicy.ts";
 import type { HelperPillEvent, MacosComputerUseHelper } from "./MacosComputerUseHelper.ts";
 
@@ -30,6 +31,7 @@ export interface OverlayUpdatePayload {
 }
 
 export interface OverlayHostHooks {
+  readonly setWindowsStop?: (mode: WindowsStopMode | null, allowOpen: boolean) => void;
   readonly registerGlobalShortcut?: (accelerator: string, onTrigger: () => void) => void;
   readonly unregisterGlobalShortcut?: (accelerator: string) => void;
   readonly subscribePowerSuspend?: (onSuspend: () => void) => () => void;
@@ -48,6 +50,7 @@ export class DesktopOverlayCoordinator {
   private transportActive = false;
   private disposed = false;
   private unsubscribePower: (() => void) | null = null;
+  private readonly visibleWindowsGrants = new Map<string, string>();
   private displayedThreadId: string | null = null;
   private displayedGrantId: string | null = null;
 
@@ -103,12 +106,27 @@ export class DesktopOverlayCoordinator {
     }
   }
 
+  private syncWindowsStop(allowOpen = false): void {
+    if (!this.hooks.setWindowsStop) return;
+    let mode: WindowsStopMode | null = this.visibleWindowsGrants.size ? "control" : null;
+    for (const id of this.visibleWindowsGrants.keys()) {
+      const operation = this.registry.getGrant(id)?.inspection?.operation;
+      if (operation === "foreground") {
+        mode = "foreground";
+        break;
+      }
+      if (operation === "interact") mode = "interaction";
+    }
+    this.hooks.setWindowsStop(mode, allowOpen);
+  }
+
   /**
    * Hides the floating overlay immediately when the currently displayed grant is
    * revoked (for example after an `allow_once` action finishes while another
    * thread still keeps an idle `allow_thread` grant).
    */
   onGrantRevoked(grantId: string): void {
+    if (this.visibleWindowsGrants.delete(grantId)) this.syncWindowsStop();
     if (this.displayedGrantId !== grantId) {
       return;
     }
@@ -130,6 +148,11 @@ export class DesktopOverlayCoordinator {
    * keeping `allow_thread` permissions intact for follow-up turns.
    */
   async hideOverlayForIdleThread(threadId: string): Promise<void> {
+    for (const [id, thread] of this.visibleWindowsGrants) {
+      if (thread === threadId && !this.registry.getGrant(id)?.inspection)
+        this.visibleWindowsGrants.delete(id);
+    }
+    this.syncWindowsStop();
     if (this.displayedThreadId !== threadId) {
       return;
     }
@@ -155,6 +178,26 @@ export class DesktopOverlayCoordinator {
 
   /** Reflects a grant on the floating Stop pill, preserving/refreshing target window border when targetWindowId is known. */
   async showGrantOnPill(
+    grant: ComputerGrantRecord,
+    actionLabel?: string,
+    modeOverride?: string,
+    targetWindowId?: number,
+  ): Promise<void> {
+    if (
+      this.hooks.setWindowsStop &&
+      (grant.kind === "chrome_tab" || grant.inspection !== undefined) &&
+      grant.status !== "revoked" &&
+      !this.disposed
+    ) {
+      this.visibleWindowsGrants.set(grant.grantId, grant.caller.threadId);
+      this.syncWindowsStop(true);
+    }
+    await this.refreshGrantOnPill(grant, actionLabel, modeOverride, targetWindowId);
+  }
+
+  // Resume and popup events can change the Mac label while the agent is idle.
+  // Neither event should reopen the Windows Stop window.
+  async refreshGrantOnPill(
     grant: ComputerGrantRecord,
     actionLabel?: string,
     modeOverride?: string,

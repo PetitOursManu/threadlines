@@ -18,6 +18,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import {
+  PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
   GitActionProgressEvent,
   GitActionProgressPhase,
   GitCommandError,
@@ -66,6 +67,7 @@ import {
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 
 import { GitManagerError } from "@threadlines/contracts";
+import { checkoutPresence } from "../vcs/CheckoutPresence.ts";
 import { makeCheckoutProjectResolver } from "../vcs/resolveProjectForCheckout.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import type { TextGenerationPolicy } from "../textGeneration/TextGenerationPolicy.ts";
@@ -155,6 +157,12 @@ export interface GitManagerShape {
 }
 
 export interface RemoteStatusReadOptions extends GitRemoteStatusOptions {
+  /**
+   * When true, skips pull request provider lookups and reuses the last known
+   * pull request for the same branch (or null if none was recorded). Used for
+   * unattended background fetch monitors with no interactive UI subscribers.
+   */
+  readonly skipPullRequestLookup?: boolean;
   /**
    * A screen refreshing on its own may reuse the pull request looked up in
    * the last minute for the same branch and pushed commit, instead of asking
@@ -1280,6 +1288,13 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   const readBranchOnlyStatus = Effect.fn("readBranchOnlyStatus")(function* (
     cwd: string,
   ): Effect.fn.Return<GitStatusDetails, GitCommandError> {
+    if (
+      (yield* checkoutPresence(cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )) === "missing"
+    ) {
+      return nonRepositoryStatusDetails;
+    }
     const vcs = yield* resolveVcsCore(cwd);
     if (vcs.kind === "jj") {
       const local = yield* vcs.core.statusDetailsLocal(cwd);
@@ -1372,25 +1387,32 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
 
     const branch = details.branch;
     const pr =
-      branch !== null
-        ? yield* sourceControlProviders.resolveHandle({ cwd }).pipe(
-            // An unknown host has no PR integration. That is a successful
-            // absence, unlike a configured provider that temporarily fails.
-            Effect.flatMap(({ provider, context }) =>
-              provider.kind === "unknown"
-                ? Effect.succeed(null)
-                : readBranchPullRequest(cwd, details, branch, context, options),
-            ),
-            Effect.catch(() =>
-              Ref.get(lastKnownPrByCwdRef).pipe(
-                Effect.map((lastKnownByCwd) => {
-                  const lastKnown = lastKnownByCwd.get(cwd);
-                  return lastKnown?.branch === branch ? lastKnown.pr : null;
-                }),
+      branch === null
+        ? null
+        : options?.skipPullRequestLookup === true
+          ? yield* Ref.get(lastKnownPrByCwdRef).pipe(
+              Effect.map((lastKnownByCwd) => {
+                const lastKnown = lastKnownByCwd.get(cwd);
+                return lastKnown?.branch === branch ? lastKnown.pr : null;
+              }),
+            )
+          : yield* sourceControlProviders.resolveHandle({ cwd }).pipe(
+              // An unknown host has no PR integration. That is a successful
+              // absence, unlike a configured provider that temporarily fails.
+              Effect.flatMap(({ provider, context }) =>
+                provider.kind === "unknown"
+                  ? Effect.succeed(null)
+                  : readBranchPullRequest(cwd, details, branch, provider, context, options),
               ),
-            ),
-          )
-        : null;
+              Effect.catch(() =>
+                Ref.get(lastKnownPrByCwdRef).pipe(
+                  Effect.map((lastKnownByCwd) => {
+                    const lastKnown = lastKnownByCwd.get(cwd);
+                    return lastKnown?.branch === branch ? lastKnown.pr : null;
+                  }),
+                ),
+              ),
+            );
 
     return {
       hasUpstream: details.hasUpstream,
@@ -1895,6 +1917,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       readonly configSnapshot?: GitConfigSnapshot;
     },
     branch: string,
+    provider: SourceControlProviderShape,
     hostContext: SourceControlProviderContext | null,
     options: RemoteStatusReadOptions | undefined,
   ) {
@@ -1928,8 +1951,52 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       hostContext?.remoteUrl ?? null,
     ]);
     const nowMs = yield* Clock.currentTimeMillis;
-    if (options?.allowRecentPullRequest === true) {
+    const remember = (pr: VcsStatusRemoteResult["pr"], lookedUpAtMs: number) =>
+      Ref.update(lastKnownPrByCwdRef, (lastKnownByCwd) => {
+        const next = new Map(lastKnownByCwd);
+        next.delete(cwd);
+        next.set(cwd, { branch, lookupKey, lookedUpAtMs, pr });
+        if (next.size > STATUS_RESULT_CACHE_CAPACITY) {
+          const oldestCwd = next.keys().next().value;
+          if (oldestCwd !== undefined) next.delete(oldestCwd);
+        }
+        return next;
+      });
+    if (options?.allowRecentPullRequest === true && !options.forceRefresh) {
       const recent = (yield* Ref.get(lastKnownPrByCwdRef)).get(cwd);
+      const headSha = details.pushRef ? details.pushHeadSha : details.upstreamHeadSha;
+      if (
+        provider.kind === "github" &&
+        headSha &&
+        !headContext.isTriangular &&
+        !headContext.isCrossRepository &&
+        headContext.remoteName === "origin" &&
+        hostContext?.remoteName === "origin" &&
+        hostContext.remoteUrl === config.get("remote.origin.url")
+      ) {
+        const remote = parseGitHubRemoteSpecFromRemoteUrl(hostContext.remoteUrl, {
+          allowAnyHost: true,
+        });
+        if (
+          remote &&
+          remote.repository.toLowerCase() === headContext.headRepositoryNameWithOwner?.toLowerCase()
+        ) {
+          const listed = yield* pullRequestObservations.listedPullRequest({
+            repositoryKey: `${remote.host}/${remote.repository.toLowerCase()}`,
+            branch: headContext.headBranch,
+            headSha,
+            sinceMs: Math.max(
+              nowMs - PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
+              recent?.lookedUpAtMs ?? -Infinity,
+            ),
+          });
+          if (listed) {
+            // Retain it for offline fallback only. The list owns its expiry.
+            yield* remember(listed, Number.NEGATIVE_INFINITY);
+            return listed;
+          }
+        }
+      }
       if (
         recent?.lookupKey === lookupKey &&
         nowMs - recent.lookedUpAtMs < Duration.toMillis(RECENT_PULL_REQUEST_TTL)
@@ -1938,32 +2005,30 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       }
     }
 
-    const latest = yield* findLatestPr(cwd, headContext);
+    const latest = yield* findLatestPr(cwd, headContext, provider, {
+      state: details.isDefaultBranch ? "open" : "all",
+    });
     // On the default branch, only surface open PRs. Merged/closed matches
     // are usually reverse-merge history, not the thread's PR context.
     const pr =
       latest === null || (details.isDefaultBranch && latest.state !== "open")
         ? null
         : toStatusPr(latest);
-    yield* Ref.update(lastKnownPrByCwdRef, (lastKnownByCwd) => {
-      const next = new Map(lastKnownByCwd);
-      next.delete(cwd);
-      next.set(cwd, { branch, lookupKey, lookedUpAtMs: nowMs, pr });
-      if (next.size > STATUS_RESULT_CACHE_CAPACITY) {
-        const oldestCwd = next.keys().next().value;
-        if (oldestCwd !== undefined) next.delete(oldestCwd);
-      }
-      return next;
-    });
+    yield* remember(pr, nowMs);
     return pr;
   });
 
   const findLatestPr = Effect.fn("findLatestPr")(function* (
     cwd: string,
     headContext: BranchHeadContext,
+    resolvedProvider: SourceControlProviderShape,
+    options?: { readonly state?: "open" | "all" },
   ) {
     const parsedByNumber = new Map<number, PullRequestInfo>();
-    const provider = yield* sourceControlProviderForContext(cwd, headContext.targetContext);
+    const provider = headContext.targetContext
+      ? yield* sourceControlProviderForContext(cwd, headContext.targetContext)
+      : resolvedProvider;
+    const state = options?.state ?? "all";
 
     for (const headSelector of headContext.headSelectors) {
       const source =
@@ -1976,7 +2041,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
             cwd,
             headSelector,
             ...(source ? { source } : {}),
-            state: "all",
+            state,
             limit: 20,
             ...(headContext.targetContext ? { context: headContext.targetContext } : {}),
           }),
@@ -3080,9 +3145,15 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
         yield* Cache.invalidate(remoteStatusResultCache, cacheKey);
         return yield* readRemoteStatus(cacheKey, options);
       }
-      // A result that may carry a reused pull request answer is never shared
-      // through the result cache, where automation would pick it up.
-      if (options?.allowRecentPullRequest === true) {
+      // Results with caller-specific read options (reused PR, skipped fetch,
+      // skipped PR lookup, or custom fetch age) bypass the ordinary result
+      // cache so automation and interactive reads never pick up a partial read.
+      if (
+        options?.allowRecentPullRequest === true ||
+        options?.skipUpstreamFetch === true ||
+        options?.skipPullRequestLookup === true ||
+        options?.upstreamMaxAgeMs !== undefined
+      ) {
         return yield* readRemoteStatus(cacheKey, options);
       }
       return yield* Cache.get(remoteStatusResultCache, cacheKey);
@@ -3108,6 +3179,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     function* (cwd) {
       yield* invalidateLocalStatusResultCache(cwd);
       yield* invalidateRemoteStatusResultCache(cwd);
+      pullRequestObservations.discardOpenLists();
       // A git action can open or change a pull request without moving
       // anything the reuse key covers. The answer stays as a failure fallback.
       const cacheKey = yield* normalizeStatusCacheKey(cwd);

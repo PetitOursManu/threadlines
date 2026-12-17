@@ -11,6 +11,19 @@ import {
 } from "./AcpRuntimeModel.ts";
 
 describe("AcpRuntimeModel", () => {
+  it("distinguishes a cleared title from an omitted one and preserves opaque cursors", () => {
+    const events = (update: EffectAcpSchema.SessionUpdate) =>
+      parseSessionUpdateEvent({ sessionId: "s", update }).events;
+    expect(events({ sessionUpdate: "session_info_update" })).toEqual([]);
+    expect(events({ sessionUpdate: "session_info_update", title: null })).toEqual([
+      { _tag: "SessionTitle", title: null },
+    ]);
+    const cursor = { sessionUpdate: "cursor_update", cursorId: " c ", capabilities: null } as const;
+    expect(events(cursor)).toEqual([{ _tag: "CursorUpdated", cursor }]);
+    expect(events({ sessionUpdate: "session_rewound", cursorId: " c " })).toEqual([
+      { _tag: "SessionRewound", cursorId: " c " },
+    ]);
+  });
   it("parses session mode state from typed ACP session setup responses", () => {
     const modeState = parseSessionModeState({
       sessionId: "session-1",
@@ -38,6 +51,7 @@ describe("AcpRuntimeModel", () => {
       sessionId: "session-1",
       update: {
         sessionUpdate: "session_info_update",
+        title: " Updated title ",
         _meta: {
           fx: {
             modelResponseRecovery: {
@@ -52,6 +66,7 @@ describe("AcpRuntimeModel", () => {
     } as unknown as EffectAcpSchema.SessionNotification);
 
     expect(parsed.events).toEqual([
+      { _tag: "SessionTitle", title: "Updated title" },
       { _tag: "SessionStatus", message: "⚠ Rate limited · retrying (attempt 2/10)" },
     ]);
   });
@@ -527,11 +542,38 @@ describe("AcpRuntimeModel", () => {
       }),
     ]);
 
-    // Empty suggestions list withdraws any active suggestion.
+    // Empty suggestions list is an explicit withdrawal.
     expect(parseSuggestions([])).toEqual([
       expect.objectContaining({
         _tag: "PromptSuggestionsUpdated",
         suggestion: null,
+        explicitWithdrawal: true,
+      }),
+    ]);
+
+    // Non-empty list whose candidates are all unusable is NOT an explicit withdrawal
+    // and preserves the first filter reason for tracing.
+    expect(
+      parseSuggestions([
+        { prompt: [{ type: "text", text: "Thanks!" }] },
+        { prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "evaluative-filler",
+      }),
+    ]);
+    expect(
+      parseSuggestions([{ prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] }]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "unsupported-block",
       }),
     ]);
   });

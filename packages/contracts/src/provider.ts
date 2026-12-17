@@ -69,6 +69,8 @@ export const ProviderSession = Schema.Struct({
    * resume at its next turn.
    */
   roomTools: Schema.optional(Schema.Boolean),
+  /** The reviewer receives only the request and captured diff. */
+  snapshotReviewOnly: Schema.optional(Schema.Boolean),
   /**
    * Extensions (MCP connections, plugins, or skills) changed after this
    * runtime started, and this driver reloads them by restarting the process
@@ -285,10 +287,8 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   computerTools: Schema.optional(Schema.Boolean),
   /**
-   * Whether provider-native prompt suggestions may run in this session.
-   * Defaults to true when omitted; set to false for automated or
-   * non-interactive threads (attached children, scheduled runs, outside-agent
-   * threads) where no person is waiting in the composer.
+   * Whether the session supports prompt suggestions. ACP negotiates native
+   * updates at startup. Other providers can decide on each turn.
    */
   promptSuggestions: Schema.optional(Schema.Boolean),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
@@ -405,6 +405,8 @@ export type ProviderTurnHandoffSteps = typeof ProviderTurnHandoffSteps.Type;
 
 export const ProviderSendTurnInput = Schema.Struct({
   threadId: ThreadId,
+  /** Usage-checked sends may only use the account and live session prepared for this send. */
+  requireSharedHistory: Schema.optional(Schema.Literal(true)),
   messageId: Schema.optional(MessageId),
   input: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),
@@ -443,9 +445,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
   /**
-   * A person sent this from the app and reads the reply: a driver that makes
-   * its own suggestion of their next message (Codex) does so after this turn.
-   * Absent for agents', threads', tasks' and Threadlines' own turns.
+   * A person is waiting for this reply and can use a suggestion afterwards.
+   * Omit for unattended turns, plans and messages with a queued follow-up.
    */
   suggestNextMessage: Schema.optional(Schema.Boolean),
   /** See ProviderTurnResend. */
@@ -485,6 +486,11 @@ export const ProviderSteerTurnInput = Schema.Struct({
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
+  /**
+   * A person steered this turn and can use a suggestion once it finishes.
+   * Omit for automated steers, plans and messages with a queued follow-up.
+   */
+  suggestNextMessage: Schema.optional(Schema.Boolean),
 });
 export type ProviderSteerTurnInput = typeof ProviderSteerTurnInput.Type;
 

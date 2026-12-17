@@ -1,12 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { statSync } from "node:fs";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Scheduler from "effect/Scheduler";
 import { TestClock } from "effect/testing";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -838,5 +845,300 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         const nestedIdentity = yield* resolver.resolve(nestedJj);
         expect(nestedIdentity?.canonicalKey).toBe("github.com/inner/child");
       }).pipe(Effect.provide(RepositoryIdentityResolverLive)),
+  );
+
+  it.effect(
+    "reuses cached Git identity past positive TTL when git config is unchanged and invalidates on remote change",
+    () => {
+      const runs: Array<ReadonlyArray<string>> = [];
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-config-fp-",
+        });
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+
+        const configPath = NodePath.join(cwd, ".git", "config");
+        const oldTime = new Date(Date.now() - 60_000);
+        yield* Effect.promise(() => NodeFs.utimes(configPath, oldTime, oldTime));
+
+        const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+        const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+        process.env.GIT_CONFIG_GLOBAL = NodePath.join(cwd, "missing-global.gitconfig");
+        process.env.GIT_CONFIG_NOSYSTEM = "1";
+
+        try {
+          const resolver = yield* RepositoryIdentityResolver;
+          const first = yield* resolver.resolve(cwd);
+          expect(first?.canonicalKey).toBe("github.com/t3tools/t3code");
+          expect(countGit(runs, "remote")).toBe(1);
+
+          // Advance past the 1-minute positive TTL: unchanged `.git/config` avoids `git remote -v`.
+          yield* TestClock.adjust(Duration.minutes(2));
+          const second = yield* resolver.resolve(cwd);
+          expect(second?.canonicalKey).toBe("github.com/t3tools/t3code");
+          expect(countGit(runs, "remote")).toBe(1);
+
+          // Changing the remote updates `.git/config` and refreshes past positive TTL.
+          yield* git(cwd, [
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:T3Tools/t3code-renamed.git",
+          ]);
+          yield* TestClock.adjust(Duration.minutes(2));
+          const third = yield* resolver.resolve(cwd);
+          expect(third?.canonicalKey).toBe("github.com/t3tools/t3code-renamed");
+          expect(countGit(runs, "remote")).toBe(2);
+        } finally {
+          if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+          else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+          if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+          else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            TestClock.layer(),
+            makeCountingResolverLayer(runs, {
+              positiveCacheTtl: Duration.minutes(1),
+              rootRecheckInterval: Duration.minutes(10),
+            }),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect(
+    "coalesces concurrent root-validity checks for the same cached folder while still detecting subsequent removals",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const cwd = yield* realFs.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-coalesce-root-",
+        });
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+        const subDir = NodePath.join(cwd, "nested");
+        yield* realFs.makeDirectory(subDir, { recursive: true });
+
+        let realPathCalls = 0;
+        let gate: Deferred.Deferred<void> | null = null;
+        let entered: Deferred.Deferred<void> | null = null;
+        const wrappedFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          realPath: (target) =>
+            Effect.gen(function* () {
+              if (target === subDir) {
+                realPathCalls += 1;
+                if (entered !== null) {
+                  yield* Deferred.succeed(entered, undefined);
+                }
+                if (gate !== null) {
+                  yield* Deferred.await(gate);
+                }
+              }
+              return yield* realFs.realPath(target);
+            }),
+        });
+
+        const resolverLayer = Layer.effect(
+          RepositoryIdentityResolver,
+          makeRepositoryIdentityResolver({
+            positiveCacheTtl: Duration.minutes(5),
+            rootRecheckInterval: Duration.minutes(10),
+          }),
+        ).pipe(
+          Layer.provide(wrappedFsLayer),
+          Layer.provide(ProcessRunner.layer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const resolver = yield* RepositoryIdentityResolver;
+          // Warm the root cache first.
+          const initial = yield* resolver.resolve(subDir);
+          expect(initial?.canonicalKey).toBe("github.com/t3tools/t3code");
+
+          // Reset counter and hold `realPath` open so 5 concurrent callers overlap.
+          realPathCalls = 0;
+          gate = yield* Deferred.make<void>();
+          entered = yield* Deferred.make<void>();
+
+          const concurrentFiber = yield* Effect.all(
+            Array.from({ length: 5 }, () => resolver.resolve(subDir)),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.forkChild);
+
+          yield* Deferred.await(entered);
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(gate, undefined);
+          const results = yield* Fiber.join(concurrentFiber);
+
+          expect(results).toHaveLength(5);
+          for (const result of results) {
+            expect(result?.canonicalKey).toBe("github.com/t3tools/t3code");
+          }
+          expect(realPathCalls).toBe(1);
+
+          // Sequential disk mutation after completion must still be observed immediately.
+          gate = null;
+          entered = null;
+          yield* realFs.remove(NodePath.join(cwd, ".git"), { recursive: true });
+          const afterRemove = yield* resolver.resolve(subDir);
+          expect(afterRemove).toBeNull();
+        }).pipe(Effect.provide(resolverLayer));
+      }),
+  );
+
+  it.effect(
+    "does not spawn duplicate root checks or leak work on cancellation under aggressive cooperative yielding",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const cwd = yield* realFs.makeTempDirectoryScoped({
+          prefix: "repo-identity-yield-race-",
+        });
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["remote", "add", "origin", "git@github.com:T3Tools/t3code.git"]);
+        const subDir = NodePath.join(cwd, "nested");
+        yield* realFs.makeDirectory(subDir, { recursive: true });
+
+        let realPathCalls = 0;
+        let interruptedWorkers = 0;
+        let gate: Deferred.Deferred<void> | null = null;
+        let entered: Deferred.Deferred<void> | null = null;
+        const interrupted = yield* Deferred.make<void>();
+        const wrappedFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          realPath: (target) =>
+            Effect.gen(function* () {
+              if (target === subDir) {
+                realPathCalls += 1;
+                if (entered !== null) {
+                  yield* Deferred.succeed(entered, undefined);
+                }
+                if (gate !== null) {
+                  yield* Deferred.await(gate).pipe(
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        interruptedWorkers += 1;
+                      }).pipe(Effect.andThen(Deferred.succeed(interrupted, undefined))),
+                    ),
+                  );
+                }
+              }
+              return yield* realFs.realPath(target);
+            }),
+        });
+
+        const resolverLayer = Layer.effect(
+          RepositoryIdentityResolver,
+          makeRepositoryIdentityResolver({
+            positiveCacheTtl: Duration.minutes(5),
+            rootRecheckInterval: Duration.minutes(10),
+          }),
+        ).pipe(
+          Layer.provide(wrappedFsLayer),
+          Layer.provide(ProcessRunner.layer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const resolver = yield* RepositoryIdentityResolver;
+          const initial = yield* resolver.resolve(subDir);
+          expect(initial?.canonicalKey).toBe("github.com/t3tools/t3code");
+
+          realPathCalls = 0;
+          gate = yield* Deferred.make<void>();
+          entered = yield* Deferred.make<void>();
+
+          const first = yield* resolver.resolve(subDir).pipe(Effect.forkChild);
+          const second = yield* resolver.resolve(subDir).pipe(Effect.forkChild);
+          yield* Deferred.await(entered);
+          yield* Effect.yieldNow;
+
+          // Interrupting both waiters must interrupt the single shared check with no leaked worker.
+          yield* Fiber.interrupt(first);
+          yield* Fiber.interrupt(second);
+          yield* Deferred.await(interrupted);
+
+          expect(realPathCalls).toBe(1);
+          expect(interruptedWorkers).toBe(1);
+        }).pipe(
+          Effect.provide(resolverLayer),
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, 3),
+        );
+      }),
+  );
+
+  it.effect(
+    "returns null with zero Git subprocesses when a checkout disappears between outer and inner presence checks",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const targetDir = yield* realFs.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-vanished-",
+        });
+        let statCount = 0;
+        let spawnedCommands = 0;
+
+        const flakyFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          stat: (target) => {
+            if (target === targetDir) {
+              statCount += 1;
+              if (statCount >= 2) {
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "stat",
+                    pathOrDescriptor: target,
+                    description: "ENOENT: no such file or directory",
+                    cause: Object.assign(new Error("ENOENT: no such file or directory"), {
+                      code: "ENOENT",
+                    }),
+                  }),
+                );
+              }
+            }
+            return realFs.stat(target);
+          },
+        });
+        const countingRunnerLayer = Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: () => {
+            spawnedCommands += 1;
+            return Effect.succeed({
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(1),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          },
+        });
+
+        const resolverLayer = Layer.effect(
+          RepositoryIdentityResolver,
+          makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+        ).pipe(
+          Layer.provide(flakyFsLayer),
+          Layer.provide(countingRunnerLayer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        const resolved = yield* Effect.gen(function* () {
+          const resolver = yield* RepositoryIdentityResolver;
+          return yield* resolver.resolve(targetDir);
+        }).pipe(Effect.provide(resolverLayer));
+
+        expect(resolved).toBeNull();
+        expect(statCount).toBeGreaterThanOrEqual(2);
+        expect(spawnedCommands).toBe(0);
+      }),
   );
 });

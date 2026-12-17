@@ -38,6 +38,7 @@ import {
   antigravityTurnBehavior,
   antigravityTurnUsageTotals,
   antigravityWorkAfterPrompt,
+  isAntigravityErrorText,
 } from "./AntigravityTurns.ts";
 import { normalizeAntigravityToolCall } from "./AntigravityToolCalls.ts";
 
@@ -97,6 +98,11 @@ const startAgy = (
     /** The thread's workspace, in place of the server's folder: `"mock"` is the mock's own folder, which holds the profile. */
     readonly cwd?: "mock";
     readonly agentVersion?: string;
+    readonly promptSuggestions?: Parameters<typeof makeAcpAdapter>[2] extends infer O
+      ? O extends { readonly promptSuggestions?: infer P }
+        ? P
+        : never
+      : never;
   },
 ) =>
   Effect.gen(function* () {
@@ -154,6 +160,9 @@ const startAgy = (
             Effect.sync(() => void commandReports.push(commands?.map((command) => command.name))),
           // The status lists one skill.
           skillNames: Effect.succeed(new Set(["review"])),
+          ...(startOverrides?.promptSuggestions !== undefined
+            ? { promptSuggestions: startOverrides.promptSuggestions }
+            : {}),
           ...(turnMachineSeams !== undefined ? { turnMachineSeams } : {}),
         },
       );
@@ -1511,25 +1520,30 @@ describe("Antigravity turn driver, the orderings", () => {
       }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
-  it.live("returns a send undelivered when the agent stopped reading its stdin", () =>
-    Effect.gen(function* () {
-      const agy = yield* startAgy("deaf", undefined, "full-access", undefined, {
-        version: 1,
-        fromProvider: ProviderDriverKind.make("claudeAgent"),
-        entries: [{ kind: "message", role: "user", text: "the earlier conversation" }],
-      });
-      yield* Effect.sleep("300 millis");
-      // The prompt can be queued, but never written: the send says so, and
-      // doesn't wait on an answer that can't come.
-      const sent = yield* agy.adapter.sendTurn({
-        threadId: agy.threadId,
-        input: "hello",
-        attachments: [],
-      });
-      expect(sent.undelivered).toBe(true);
-      const frames = yield* agy.frames();
-      expect(frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(0);
-    }).pipe(Effect.scoped, Effect.provide(testServices)),
+  // On Windows, libuv's uv_fs_close intentionally no-ops fd <= 2, so the mock child cannot
+  // break its inherited stdin pipe via closeSync(0); protocol-level undelivered behavior on
+  // EPIPE is covered cross-platform by packages/effect-acp/src/protocol.test.ts.
+  it.live.skipIf(process.platform === "win32")(
+    "returns a send undelivered when the agent stopped reading its stdin",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* startAgy("deaf", undefined, "full-access", undefined, {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("claudeAgent"),
+          entries: [{ kind: "message", role: "user", text: "the earlier conversation" }],
+        });
+        yield* Effect.sleep("300 millis");
+        // The prompt can be queued, but never written: the send says so, and
+        // doesn't wait on an answer that can't come.
+        const sent = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "hello",
+          attachments: [],
+        });
+        expect(sent.undelivered).toBe(true);
+        const frames = yield* agy.frames();
+        expect(frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(0);
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 
   it.live("lets go of each prompt's record once its answer is in, a steered one's too", () =>
@@ -1892,6 +1906,41 @@ describe("Antigravity turn reading", () => {
       failureCategory: "rate_limit",
       usageLimit: { resetsAt: "2026-11-23T12:00:45.200Z" },
     });
+    // 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED surfaces as quota exhaustion (Go map, JSON, or bare token).
+    expect(
+      antigravityFailure({
+        errorText:
+          "Details: [map[metadata:map[quotaResetDelay:30m0s] reason:NON_RETRYABLE_QUOTA_EXCEEDED]]",
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage: "You've reached your Antigravity quota for now.",
+      failureCategory: "rate_limit",
+      usageLimit: { resetsAt: "2026-11-23T12:30:00.000Z" },
+    });
+    expect(
+      antigravityFailure({
+        errorText:
+          'RESOURCE_EXHAUSTED (code 429): Quota exceeded. {"details":[{"reason":"NON_RETRYABLE_QUOTA_EXCEEDED"}]}',
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage: "You've reached your Antigravity quota for now.",
+      failureCategory: "rate_limit",
+      usageLimit: {},
+    });
+    // Prepaid balance still takes precedence over NON_RETRYABLE_QUOTA_EXCEEDED.
+    expect(
+      antigravityFailure({
+        errorText:
+          'RESOURCE_EXHAUSTED (code 429): Your organization\'s prepaid balance is insufficient. {"reason":"NON_RETRYABLE_QUOTA_EXCEEDED"}',
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage:
+        "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+      failureCategory: "refusal",
+    });
     expect(
       antigravityFailure({
         errorText: "PRESOURCE_EXHAUSTED (code 429): Too many requests.",
@@ -1972,6 +2021,28 @@ describe("Antigravity turn reading", () => {
         };
         expect((yield* check({ error: timed }))?.usageLimit?.window).toBeUndefined();
         expect(asked).toHaveLength(1);
+
+        // 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED is also recognized and filled from the plan meter.
+        const nonRetryable = {
+          _tag: "AcpRequestError",
+          errorMessage: "RESOURCE_EXHAUSTED: NON_RETRYABLE_QUOTA_EXCEEDED",
+        };
+        expect(yield* check({ error: nonRetryable })).toMatchObject({
+          failureCategory: "rate_limit",
+          usageLimit: { window: "weekly", resetsAt: "2026-11-24T00:00:00.000Z" },
+        });
+        expect(asked).toHaveLength(2);
+
+        // ACP -32004 overloaded keeps failureCategory="overloaded" even when carrying a recognized API error code.
+        const overloadedWithApiStatus = {
+          _tag: "AcpRequestError",
+          code: -32004,
+          errorMessage: "UNAVAILABLE (code 500): Service busy.",
+        };
+        expect(yield* check({ error: overloadedWithApiStatus })).toEqual({
+          errorMessage: "Antigravity: Service busy. (500 UNAVAILABLE)",
+          failureCategory: "overloaded",
+        });
       }),
   );
 
@@ -2358,7 +2429,11 @@ describe("Antigravity tool rows and attachments", () => {
         });
         yield* agy.waitFor((events) => opened(events).length === 6);
         const planCard = opened(agy.events)[5]!;
-        expect(planCard.payload.detail).toBe("gh pr view 103 --json state");
+        expect(planCard.payload.detail).toBe(
+          process.platform === "win32"
+            ? "gh pr view 101 --json state"
+            : "gh pr view 103 --json state",
+        );
         expect(planCard.payload.availableDecisions).toEqual(["cancel", "decline", "accept"]);
         yield* agy.adapter.respondToRequest(
           agy.threadId,
@@ -2403,7 +2478,10 @@ describe("Antigravity tool rows and attachments", () => {
         yield* agy.waitFor((events) => opened(events).length === 2);
         const hookCard = opened(agy.events)[1]!;
         expect(hookCard.payload).toMatchObject({
-          detail: "gh pr view 203 --json state",
+          detail:
+            process.platform === "win32"
+              ? "gh pr view 201 --json state"
+              : "gh pr view 203 --json state",
           reason: "Required by a force_ask hook: confirm-sensitive-pr.",
           defaultToNo: true,
           availableDecisions: ["cancel", "decline", "accept"],
@@ -3082,5 +3160,180 @@ describe("Antigravity tool rows and attachments", () => {
           yield* Effect.promise(() => rm(dir, { recursive: true, force: true }));
         }
       }),
+  );
+
+  it.live("recognizes rendered Antigravity error banners via isAntigravityErrorText", () =>
+    Effect.sync(() => {
+      expect(
+        isAntigravityErrorText("⚠ NOT_FOUND (code 404): Requested entity was not found."),
+      ).toBe(true);
+      expect(
+        isAntigravityErrorText("Error 429, Message: Quota exceeded, Status: RESOURCE_EXHAUSTED"),
+      ).toBe(true);
+      expect(isAntigravityErrorText("Your organization's prepaid balance is insufficient.")).toBe(
+        true,
+      );
+      expect(isAntigravityErrorText("API error: the request failed.")).toBe(true);
+      expect(isAntigravityErrorText("⚠ Backend temporarily unavailable")).toBe(true);
+      expect(isAntigravityErrorText("Commit and open a PR")).toBe(false);
+    }),
+  );
+
+  it.live(
+    "suggests next message when an agent-started wake-up turn completes after a failed user turn",
+    () =>
+      Effect.gen(function* () {
+        let sampledMessages: ReadonlyArray<{ readonly role: string; readonly text: string }> = [];
+        const agy = yield* startAgy(
+          "wake-after-error",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          {
+            promptSuggestions: {
+              shouldSuggest: () => Effect.succeed(true),
+              sample: ({ messages }) =>
+                Effect.sync(() => {
+                  sampledMessages = messages;
+                  return "Commit and open a PR";
+                }),
+            },
+          },
+        );
+        const { turnId: firstTurnId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "implement the five fixes",
+          attachments: [],
+          suggestNextMessage: true,
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+        const [firstCompleted, wakeCompleted] = completedTurns(agy.events);
+        expect(firstCompleted?.turnId).toBe(firstTurnId);
+        expect(firstCompleted?.payload.state).toBe("failed");
+        expect(wakeCompleted?.turnId).not.toBe(firstTurnId);
+        expect(wakeCompleted?.payload).toMatchObject({ state: "completed", stopReason: null });
+
+        yield* agy.waitFor((events) =>
+          events.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" &&
+              event.turnId === wakeCompleted?.turnId,
+          ),
+        );
+        const suggestionEvent = agy.events.find(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" &&
+            event.turnId === wakeCompleted?.turnId,
+        );
+        expect(suggestionEvent).toMatchObject({
+          type: "turn.prompt-suggestion.updated",
+          turnId: wakeCompleted?.turnId,
+          payload: { suggestion: "Commit and open a PR" },
+        });
+        expect(sampledMessages.at(-1)?.text).toContain("All steps are complete");
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live(
+    "does not suggest on an agent-started wake-up turn after a plan turn, unless steered by a person",
+    () =>
+      Effect.gen(function* () {
+        let sampleCount = 0;
+        const agy = yield* startAgy(
+          "wake-steerable",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          {
+            promptSuggestions: {
+              shouldSuggest: () => Effect.succeed(true),
+              sample: () =>
+                Effect.sync(() => {
+                  sampleCount += 1;
+                  return "Run the full test suite";
+                }),
+            },
+          },
+        );
+        // First turn is ineligible (suggestNextMessage: false).
+        const { turnId: firstTurnId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "automated step",
+          attachments: [],
+          suggestNextMessage: false,
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+        expect(completedTurns(agy.events)[0]?.turnId).toBe(firstTurnId);
+
+        // Wait for the agent-started wake-up turn to open.
+        yield* agy.waitFor(
+          (events) => events.filter((event) => event.type === "turn.started").length === 2,
+        );
+        const wakeTurnId = agy.events.filter((event) => event.type === "turn.started")[1]?.turnId;
+        expect(wakeTurnId).toBeDefined();
+
+        // A human steer restores suggestion eligibility for the running wake-up turn.
+        yield* agy.adapter.steerTurn!({
+          threadId: agy.threadId,
+          expectedTurnId: wakeTurnId!,
+          input: "also run lint",
+          suggestNextMessage: true,
+          suggestionReady: Effect.succeed(true),
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+        yield* agy.waitFor((events) =>
+          events.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === wakeTurnId,
+          ),
+        );
+        expect(sampleCount).toBe(1);
+        expect(
+          agy.events.find(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === wakeTurnId,
+          ),
+        ).toMatchObject({
+          payload: { suggestion: "Run the full test suite" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live("does not suggest on an agent-started wake-up turn after a plan-mode turn", () =>
+    Effect.gen(function* () {
+      let sampleCount = 0;
+      const agy = yield* startAgy(
+        "wake-after-error",
+        undefined,
+        "full-access",
+        undefined,
+        undefined,
+        {
+          promptSuggestions: {
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.sync(() => {
+                sampleCount += 1;
+                return "Should not run";
+              }),
+          },
+        },
+      );
+      yield* agy.adapter.sendTurn({
+        threadId: agy.threadId,
+        input: "draft a plan",
+        attachments: [],
+        interactionMode: "plan",
+        suggestNextMessage: true,
+      });
+      yield* agy.waitFor((events) => completedTurns(events).length === 2);
+      yield* Effect.sleep("250 millis");
+      expect(sampleCount).toBe(0);
+      expect(agy.events.some((event) => event.type === "turn.prompt-suggestion.updated")).toBe(
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 });

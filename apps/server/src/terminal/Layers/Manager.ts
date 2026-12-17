@@ -25,6 +25,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -5129,13 +5130,17 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
 
           let runCandidates: ShellCandidate[] | undefined;
           if (input.mode === "run") {
+            const shells = resolveShellCandidates(shellResolver, platform, baseEnv);
             const plan = planCommandRunCandidates(
-              resolveShellCandidates(shellResolver, platform, baseEnv),
+              input.requirePreferredShell ? shells.slice(0, 1) : shells,
               input,
               platform,
             );
             if ("error" in plan) {
-              return yield* new TerminalCommandRunError({ message: plan.error });
+              return yield* new TerminalCommandRunError({
+                message: plan.error,
+                unsupportedShell: true,
+              });
             }
             runCandidates = plan.candidates;
           } else {
@@ -5413,16 +5418,119 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         }),
       );
 
+    // A tab can be claimed before it appears in the session list. Refuse an
+    // approval if any input is in flight, and refuse new input (including
+    // writes, which do not take the thread lock) until cleanup finishes.
+    const inputs = new Map<string, number>();
+    const reservations = new Map<string, { deletedBy?: string }>();
+    const reserveForThreadAction: TerminalManagerShape["reserveForThreadAction"] = (
+      ids,
+      deletion,
+    ) =>
+      Effect.acquireRelease(
+        Effect.map(readManagerState, (state) => {
+          for (const id of ids) {
+            if (inputs.has(id) || reservations.has(id)) return false;
+          }
+          for (const tab of state.sessions.values()) {
+            if (!ids.has(tab.threadId)) continue;
+            if (
+              tab.status === "starting" ||
+              (tab.status === "running" &&
+                (tab.hasRunningSubprocess ||
+                  tab.commandPendingPublished ||
+                  tab.commandRun !== null ||
+                  tab.followedInsert !== null ||
+                  tab.scriptPending ||
+                  // A shell builtin can wait for input without a subprocess.
+                  // After an Enter, wait for a prompt or a completion marker.
+                  tab.lineEditorActive === false ||
+                  (!tab.commandCompletionMarkersEnabled &&
+                    tab.commandGeneration > 0 &&
+                    tab.lineEditorPromptGeneration !== tab.commandGeneration) ||
+                  !hasCleanPromptLine(tab)))
+            )
+              return false;
+          }
+          for (const id of ids) {
+            reservations.set(
+              id,
+              deletion?.threadId === id ? { deletedBy: deletion.commandId } : {},
+            );
+          }
+          return true;
+        }),
+        (reserved, exit) =>
+          Effect.sync(() => {
+            if (!reserved) return;
+            for (const id of ids) {
+              if (id === deletion?.threadId && Exit.isSuccess(exit)) continue;
+              reservations.delete(id);
+            }
+          }),
+      );
+    const admit = <A, E, F>(id: string, work: Effect.Effect<A, E>, refused: () => F) =>
+      restartAdmission.admit(
+        Effect.acquireUseRelease(
+          Effect.suspend(() => {
+            if (reservations.has(id)) return Effect.fail(refused());
+            inputs.set(id, (inputs.get(id) ?? 0) + 1);
+            return Effect.void;
+          }),
+          () => work,
+          () =>
+            Effect.sync(() => {
+              const left = inputs.get(id)! - 1;
+              if (left) inputs.set(id, left);
+              else inputs.delete(id);
+            }),
+        ),
+      );
+    const guardInput =
+      <
+        Input extends Pick<TerminalOpenInput, "threadId" | "terminalId">,
+        Args extends unknown[],
+        A,
+        E,
+      >(
+        operation: (input: Input, ...args: Args) => Effect.Effect<A, E>,
+      ) =>
+      (input: Input, ...args: Args) =>
+        admit(
+          input.threadId,
+          operation(input, ...args),
+          () =>
+            new TerminalNotRunningError({
+              threadId: input.threadId,
+              terminalId: input.terminalId ?? DEFAULT_TERMINAL_ID,
+            }),
+        );
+
     return {
-      open,
-      write,
+      reserveForThreadAction,
+      open: guardInput(open),
+      write: guardInput(write),
       resize,
       clear,
-      restart,
-      close,
-      resolveInterrupted,
-      resolvePortInUse,
-      startCommandRun,
+      restart: guardInput(restart),
+      close: (input, deletedBy) =>
+        close(input).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (deletedBy && reservations.get(input.threadId)?.deletedBy === deletedBy) {
+                reservations.delete(input.threadId);
+              }
+            }),
+          ),
+        ),
+      resolveInterrupted: guardInput(resolveInterrupted),
+      resolvePortInUse: restartAdmission.guard(resolvePortInUse),
+      startCommandRun: (input, onTabChosen) =>
+        admit(
+          input.threadId,
+          startCommandRun(input, onTabChosen),
+          () => new TerminalCommandRunError({ message: "This thread is closing." }),
+        ),
       readCommandRunOutput,
       listShells: readManagerState.pipe(
         Effect.map((state) =>
@@ -5433,6 +5541,30 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           ),
         ),
       ),
+      restartBlockerCount: Effect.gen(function* () {
+        const active = [...(yield* readManagerState).sessions.values()].filter(
+          (session) => session.status === "starting" || session.status === "running",
+        );
+        if (!active.length) return 0;
+        const rows = yield* freshProcessRowsReader(platform).pipe(Effect.orElseSucceed(() => []));
+        return active.filter((session) => {
+          if (
+            session.status !== "running" ||
+            session.pid === null ||
+            session.hasRunningSubprocess ||
+            session.commandRun ||
+            session.followedInsert ||
+            session.processEventDrainRunning ||
+            session.lineEditorActive !== true ||
+            session.lineEditorPromptGeneration !== session.commandGeneration
+          )
+            return true;
+          return (
+            !rows.some((row) => row.pid === session.pid && row.status.includes("+")) ||
+            rows.some((row) => row.ppid === session.pid)
+          );
+        }).length;
+      }),
       listActiveSessions: readManagerState.pipe(
         Effect.map((state) =>
           [...state.sessions.values()].flatMap((session) =>

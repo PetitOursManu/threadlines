@@ -10,11 +10,15 @@ import type {
   CheckpointRef,
   IsoDateTime,
   MessageId,
+  OrchestrationAgentPage,
+  OrchestrationCommandRequest,
+  OrchestrationCommandRun,
   OrchestrationMessage,
   OrchestrationCheckpointSummary,
   OrchestrationProject,
   OrchestrationProjectCatalogSnapshot,
   OrchestrationProjectShell,
+  OrchestrationProposedPlan,
   OrchestrationReadModel,
   OrchestrationSession,
   OrchestrationShellSnapshot,
@@ -118,6 +122,18 @@ export interface ProjectionThreadMoveSummary {
 }
 
 /**
+ * Heavy per-thread collections deferred by `getCommandReadModelShell` and
+ * hydrated lazily when an orchestration command inspects a thread.
+ */
+export interface CommandThreadDetails {
+  readonly messages: ReadonlyArray<OrchestrationMessage>;
+  readonly proposedPlans: ReadonlyArray<OrchestrationProposedPlan>;
+  readonly pages: ReadonlyArray<OrchestrationAgentPage>;
+  readonly commandRequests: ReadonlyArray<OrchestrationCommandRequest>;
+  readonly commandRuns: ReadonlyArray<OrchestrationCommandRun>;
+}
+
+/**
  * ProjectionSnapshotQueryShape - Service API for read-model snapshots.
  */
 export interface ProjectionSnapshotQueryShape {
@@ -135,13 +151,65 @@ export interface ProjectionSnapshotQueryShape {
    * Read the lightweight command snapshot used to bootstrap the in-memory
    * orchestration engine. Thread messages are hydrated (capped to the same
    * per-thread tail the projector keeps in memory) because decider invariants
-   * consult message history (turn retry, fork source lookup); activity and
-   * checkpoint bodies are not hydrated.
+   * consult message history (turn retry, fork source lookup). Keep open user
+   * questions, current session action reviews and active helpers available
+   * to the decider after a restart. Omit checkpoint bodies.
    */
   readonly getCommandReadModel: () => Effect.Effect<
     OrchestrationReadModel,
     ProjectionRepositoryError
   >;
+
+  /**
+   * Read the startup shell of the command read model: all projects, thread
+   * headers, sessions, latest turns, open user questions, current action
+   * reviews, live subagents, and running workflows, while leaving the five
+   * heavy per-thread detail tables (`messages`, `proposedPlans`, `pages`,
+   * `commandRequests`, `commandRuns`) empty until hydrated on demand.
+   */
+  readonly getCommandReadModelShell?: () => Effect.Effect<
+    OrchestrationReadModel,
+    ProjectionRepositoryError
+  >;
+
+  /**
+   * Hydrate the five deferred per-thread collections (`messages`, capped to
+   * `MAX_THREAD_MESSAGES`, `proposedPlans`, `pages`, `commandRequests`,
+   * `commandRuns`) for a specific set of threads in one read transaction.
+   */
+  readonly getCommandThreadDetails?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyMap<ThreadId, CommandThreadDetails>, ProjectionRepositoryError>;
+
+  /**
+   * Look up which threads own any of `messageIds` via the primary key on
+   * `projection_thread_messages`. Used to detect cross-thread message ID
+   * collisions during `thread.import` without loading all thread histories.
+   */
+  readonly findThreadIdsByMessageIds?: (
+    messageIds: ReadonlyArray<MessageId>,
+    options?: { readonly excludeThreadId?: ThreadId },
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /**
+   * Return the subset of `threadIds` that currently hold an open proposed plan
+   * (`implemented_at IS NULL AND dismissed_at IS NULL`) or an unsettled command
+   * run. Used by move checks to avoid hydrating idle historical threads sharing
+   * the same checkout.
+   */
+  readonly findThreadIdsWithOpenPlansOrLiveCommandRuns?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /**
+   * Read lightweight move-check neighbor threads (shell state, session, latest
+   * turn, open approval/question prompts, running workflows, open proposed
+   * plans, and live command runs; no messages, checkpoints, pages, or tool
+   * activities).
+   */
+  readonly getMoveNeighborThreads?: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationThread>, ProjectionRepositoryError>;
 
   /**
    * Read the latest orchestration projection snapshot.
@@ -167,6 +235,32 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
+   * Narrow startup read for settling sessions, side turns, and active managed
+   * goals left over from a previous server process. Reads only the required
+   * thread/session columns and skips project repository identity resolution,
+   * latest turns, and diff stats. Preserves the archived inclusion predicate
+   * (only archived threads that have a session or live side turn).
+   */
+  readonly listStartupSessionSettlementState?: () => Effect.Effect<
+    {
+      readonly activeThreads: ReadonlyArray<{
+        readonly id: ThreadId;
+        readonly session: OrchestrationSession | null;
+        readonly sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+        readonly goal: OrchestrationThreadShell["goal"];
+        readonly participants: OrchestrationThreadShell["participants"];
+        readonly modelSelection: OrchestrationThreadShell["modelSelection"];
+      }>;
+      readonly archivedThreads: ReadonlyArray<{
+        readonly threadId: ThreadId;
+        readonly session: OrchestrationSession | null;
+        readonly sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+      }>;
+    },
+    ProjectionRepositoryError
+  >;
+
+  /**
    * Archived threads' sessions and side answers, for settling what a
    * previous process left running. Used once at startup; it builds none of
    * the archive page's shell (no repositories, no diff stats).
@@ -180,10 +274,9 @@ export interface ProjectionSnapshotQueryShape {
     ProjectionRepositoryError
   >;
 
-  readonly getShellSnapshot: () => Effect.Effect<
-    OrchestrationShellSnapshot,
-    ProjectionRepositoryError
-  >;
+  readonly getShellSnapshot: (options?: {
+    readonly includeRepositoryIdentities?: boolean;
+  }) => Effect.Effect<OrchestrationShellSnapshot, ProjectionRepositoryError>;
 
   /**
    * Read archived thread shell summaries for the archive page.
@@ -191,10 +284,9 @@ export interface ProjectionSnapshotQueryShape {
    * This query is separate from the main shell snapshot so archived threads
    * are never bootstrapped into normal navigation state.
    */
-  readonly getArchivedShellSnapshot: () => Effect.Effect<
-    OrchestrationShellSnapshot,
-    ProjectionRepositoryError
-  >;
+  readonly getArchivedShellSnapshot: (options?: {
+    readonly includeRepositoryIdentities?: boolean;
+  }) => Effect.Effect<OrchestrationShellSnapshot, ProjectionRepositoryError>;
 
   /**
    * Read the latest projection snapshot sequence without hydrating read-model
@@ -216,6 +308,12 @@ export interface ProjectionSnapshotQueryShape {
   readonly getActiveProjectByWorkspaceRoot: (
     workspaceRoot: string,
   ) => Effect.Effect<Option.Option<OrchestrationProject>, ProjectionRepositoryError>;
+
+  /** Resolve active workspace projects without loading any threads. */
+  readonly listProjectShells: () => Effect.Effect<
+    ReadonlyArray<OrchestrationProjectShell>,
+    ProjectionRepositoryError
+  >;
 
   /**
    * Read a single active project shell row by id.
@@ -321,7 +419,8 @@ export interface ProjectionSnapshotQueryShape {
    * alone: no other thread, no repository identities and no diff rollups
    * (`cumulativeDiffStat` reads null). For callers that must not rebuild
    * the sidebar's whole snapshot to answer one question. Newest activity
-   * first; archived threads only with `includeArchived`.
+   * first by default. Recovery uses the full snapshot order (project, creation
+   * time, id). Archived threads only with `includeArchived`.
    */
   readonly listThreadShells: (input: {
     readonly threadIds?: ReadonlyArray<ThreadId>;
@@ -329,6 +428,8 @@ export interface ProjectionSnapshotQueryShape {
     readonly parentThreadId?: ThreadId;
     readonly outsideConnectionId?: OutsideAgentConnectionId;
     readonly includeArchived?: boolean;
+    readonly with?: "openChildRequests" | "queuedFollowUps" | "goal";
+    readonly order?: "snapshot" | "activity";
   }) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
   /**
@@ -373,6 +474,13 @@ export interface ProjectionSnapshotQueryShape {
     path: string,
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
+  /** Only replay setup for checkouts where the thread previously started it. */
+  readonly hasStartedWorktreeSetup?: (
+    threadId: string,
+    worktreePath: string,
+    scriptId: string,
+  ) => Effect.Effect<boolean, ProjectionRepositoryError>;
+
   /**
    * Distinct non-null worktree and effective working directory paths referenced
    * by non-deleted threads (including archived ones), for symlink-aware
@@ -384,13 +492,12 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
-   * Read a single active thread detail snapshot by id; with
-   * `includeArchived`, an archived one too (a move packs a thread archived
-   * while it moves).
+   * Read a single active thread detail snapshot by id. A move can include
+   * an archived thread. Goal checks can skip history when no goal is stored.
    */
   readonly getThreadDetailById: (
     threadId: ThreadId,
-    options?: { readonly includeArchived?: boolean },
+    options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
 
   /**

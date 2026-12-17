@@ -105,10 +105,11 @@ import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { buildGuideInstructions } from "../../mcp/guideTools.ts";
-import { roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
+import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAccess.ts";
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { confirmOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 import {
   ProviderAdapterProcessError,
@@ -164,6 +165,9 @@ import {
   type OpenCodeToolIdentity,
   openCodeCommandOutput,
   openCodeSubagentReport,
+  openCodeMcpAppCall,
+  openCodeMcpAppResult,
+  openCodeMcpIdentity,
   openCodeToolData,
   openCodeToolDetail,
   openCodeToolOutputText,
@@ -243,6 +247,7 @@ interface ActiveTurn {
   readonly plan: boolean;
   /** True when the turn's reply finishes back to the user and qualifies for a next-message suggestion. */
   readonly suggestNextMessage: boolean;
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   /** The prompt that opened a user turn; also its fork and rollback boundary. */
   readonly promptId: string | undefined;
   /** Prompts and steers of ours OpenCode has not delivered yet. */
@@ -282,6 +287,8 @@ interface ToolCall {
   readonly identity: OpenCodeToolIdentity;
   readonly turnId: TurnId | undefined;
   input: unknown;
+  /** Only the root's live start/called events can identify a staged message. History is for display. */
+  livePeerCall?: { input?: unknown };
   done: boolean;
 }
 
@@ -346,6 +353,7 @@ interface SessionContext {
   /** Per-session FIFO queue so one thread's HTTP work never blocks another thread's SSE stream. */
   readonly eventQueue: Queue.Queue<SessionSignalItem>;
   readonly toolKey: string;
+  roomCredentialGeneration?: number;
   /** Whether Threadlines' local loopback MCP servers are attached for this session. */
   localToolServers: boolean;
   /** The room endpoint is attached: every room tool, or the app guide alone (roomEndpointGrant). */
@@ -1299,6 +1307,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       Effect.gen(function* () {
         if (tool.done) return;
         tool.done = true;
+        delete tool.livePeerCall;
         if (
           !outcome.failed &&
           tool.sessionId === ctx.rootSessionId &&
@@ -1321,16 +1330,21 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             });
           }
         }
-        const detail = openCodeToolDetail(tool.identity, tool.input);
+        const mcpApp = outcome.failed
+          ? undefined
+          : openCodeMcpAppCall(tool.name, tool.input, outcome.metadata);
+        const identity = mcpApp ? openCodeMcpIdentity(mcpApp) : tool.identity;
+        const detail = openCodeToolDetail(identity, tool.input);
         const resultText = openCodeToolOutputText(outcome.content);
         yield* emit({
           type: "item.completed",
           ...(yield* eventBase(ctx, tool.sessionId, tool.turnId)),
           itemId: RuntimeItemId.make(tool.callId),
           payload: {
-            itemType: tool.identity.itemType,
+            itemType: identity.itemType,
+            ...(mcpApp ? { mcpApp } : {}),
             status: outcome.declined ? "declined" : outcome.failed ? "failed" : "completed",
-            title: tool.identity.title,
+            title: identity.title,
             ...(detail ? { detail } : {}),
             data:
               tool.identity.kind === "subagent"
@@ -1343,7 +1357,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : {
                     ...openCodeToolData({
                       name: tool.name,
-                      identity: tool.identity,
+                      identity,
                       directory: ctx.directory,
                       toolInput: tool.input,
                       metadata: outcome.metadata,
@@ -1677,6 +1691,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly model: string | undefined;
+        readonly ready: Effect.Effect<boolean>;
         readonly completedEventId: EventId;
       },
     ) =>
@@ -1693,7 +1708,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         const generation = ctx.suggestionGeneration;
         ctx.suggestionTurnId = input.turnId;
         const fiber = yield* Effect.gen(function* () {
-          if (!(yield* promptSuggestions.shouldSuggest(input.model))) return;
+          if (!(yield* promptSuggestions.shouldSuggest(input.model)) || !(yield* input.ready))
+            return;
           if (
             ctx.stopped ||
             ctx.suggestionGeneration !== generation ||
@@ -1711,6 +1727,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             { timeoutMs: OPENCODE_SUGGESTION_TIMEOUT_MS },
           );
           const suggestion = openCodeSuggestionFromGenerate(generated?.text);
+          yield* Effect.annotateCurrentSpan({
+            "opencode.suggestion.kept": suggestion !== undefined,
+            "opencode.suggestion.input_tokens": generated?.tokens?.input ?? -1,
+            "opencode.suggestion.cached_input_tokens": generated?.tokens?.cache?.read ?? -1,
+            "opencode.suggestion.cache_write_tokens": generated?.tokens?.cache?.write ?? -1,
+            "opencode.suggestion.output_tokens": generated?.tokens?.output ?? -1,
+            "opencode.suggestion.reasoning_tokens": generated?.tokens?.reasoning ?? -1,
+            "opencode.suggestion.cost_usd": generated?.cost ?? -1,
+          });
           if (
             suggestion === undefined ||
             ctx.stopped ||
@@ -1916,12 +1941,14 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         if (
           terminal.kind === "succeeded" &&
           turn.suggestNextMessage &&
+          !turn.plan &&
           ctx.promptSuggestionsSupported &&
           options.promptSuggestions !== undefined
         ) {
           yield* startSuggestion(ctx, options.promptSuggestions, {
             turnId: turn.turnId,
             model: ctx.model ? openCodeModelSlug(ctx.model) : undefined,
+            ready: turn.suggestionReady ?? Effect.succeed(true),
             completedEventId: completedBase.eventId,
           });
         }
@@ -1936,6 +1963,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         readonly promptId?: string;
         readonly plan?: boolean;
         readonly suggestNextMessage?: boolean;
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
       },
     ) =>
       Effect.gen(function* () {
@@ -1946,6 +1974,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           origin: input.origin,
           plan: input.plan ?? false,
           suggestNextMessage: input.suggestNextMessage === true,
+          suggestionReady: input.suggestionReady,
           promptId: input.promptId,
           undelivered: new Set(input.promptId ? [input.promptId] : []),
           startedAt: Date.now(),
@@ -2419,13 +2448,29 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             yield* completeBlock(ctx, block, event.data.text);
             return;
           }
-          case "session.tool.input.started":
-            yield* toolStarted(ctx, event.data.sessionID, event.data.id, event.data.name);
+          case "session.tool.input.started": {
+            const tool = yield* toolStarted(
+              ctx,
+              event.data.sessionID,
+              event.data.id,
+              event.data.name,
+            );
+            if (
+              isRoot &&
+              tool.sessionId === ctx.rootSessionId &&
+              tool.name === event.data.name &&
+              tool.name === `${openCodeRoomServerName(ctx.toolKey)}_thread_peer_send` &&
+              !tool.done
+            ) {
+              tool.livePeerCall ??= {};
+            }
             return;
+          }
           case "session.tool.called": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
             tool.input = event.data.input;
+            if (isRoot && tool.livePeerCall) tool.livePeerCall.input = event.data.input;
             yield* toolUpdated(ctx, tool);
             return;
           }
@@ -2443,7 +2488,37 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.tool.success": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
+            if (
+              tool.identity.mcp?.server === ROOM_MCP_SERVER_NAME &&
+              tool.identity.mcp.tool === "thread_peer_send"
+            ) {
+              const roomServer = openCodeRoomServerName(ctx.toolKey);
+              const result =
+                isRoot &&
+                tool.name === `${roomServer}_thread_peer_send` &&
+                toolServerOwners.get(roomServer) === ctx &&
+                ctx.roomCredentialGeneration !== undefined &&
+                !ctx.stopped &&
+                tool.turnId !== undefined &&
+                tool.turnId === ctx.activeTurn?.turnId
+                  ? yield* confirmOpenCodePeerSend(
+                      ctx.threadId,
+                      ctx.roomCredentialGeneration,
+                      tool.turnId,
+                      tool.livePeerCall?.input,
+                      event.data.content,
+                    )
+                  : {
+                      outcome: "refused",
+                      detail: "Only this session's active agent can confirm its own peer send.",
+                    };
+              yield* toolFinished(ctx, tool, {
+                failed: ["refused", "not_allowed", "failed", "off"].includes(result.outcome),
+                content: [{ type: "text", text: JSON.stringify(result) }],
+              });
+              return;
+            }
             const metadata = isRecord(event.data.metadata) ? event.data.metadata : {};
             // A shell moved to the background reports success right away and
             // keeps running; it is a background task until its shell exits.
@@ -2492,7 +2567,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.tool.failed": {
             const tool = ctx.tools.get(event.data.id);
-            if (!tool) return;
+            if (!tool || tool.sessionId !== event.data.sessionID || tool.done) return;
             ctx.approvalPreviews.delete(tool.callId);
             const type = event.data.error?.type;
             yield* toolFinished(ctx, tool, {
@@ -4022,6 +4097,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               // `directory` can call these, so a limit on one limits all.
               toolDirectory: directory,
             });
+            ctx.roomCredentialGeneration = credential.generation;
             yield* Scope.addFinalizer(
               scope,
               mcpSessionRegistry.revoke(input.threadId, credential.generation),
@@ -4445,6 +4521,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 origin: "user",
                 plan: ctx.agent === PLAN_AGENT,
                 suggestNextMessage: input.suggestNextMessage === true,
+                suggestionReady: input.suggestionReady,
               });
               const sent = yield* runOpenCode("session.command", (signal) =>
                 ctx.client.session.command(
@@ -4487,6 +4564,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               promptId,
               plan: ctx.agent === PLAN_AGENT,
               suggestNextMessage: input.suggestNextMessage === true,
+              suggestionReady: input.suggestionReady,
             });
             const text = ctx.pendingSeed
               ? withContextSeedPreamble(ctx.pendingSeed, content.text)
@@ -4794,6 +4872,67 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           );
         }
         yield* resolveQuestion(ctx, requestId, answers);
+      });
+
+    const appRequest = <A>(method: string, request: (signal: AbortSignal) => Promise<A>) =>
+      runOpenCode(method, request, { timeoutMs: null }).pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.seconds(30),
+          orElse: () => Effect.fail(new OpenCodeError({ operation: method, detail: "Timed out." })),
+        }),
+        Effect.mapError(toRequestError(method)),
+      );
+
+    const readMcpResource: NonNullable<OpenCodeAdapterShape["readMcpResource"]> = (
+      threadId,
+      input,
+    ) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(threadId);
+        return yield* appRequest("mcp.app.resource", async (signal) => {
+          const { data } = await ctx.client.experimental.mcp.app.resource(
+            {
+              sessionID: ctx.rootSessionId,
+              location: { directory: ctx.directory },
+              server: input.server,
+              uri: input.uri,
+            },
+            { signal },
+          );
+          if (
+            !Array.isArray(data?.contents) ||
+            !data.contents.every(
+              (part) =>
+                isRecord(part) &&
+                typeof part.uri === "string" &&
+                (part.mimeType === undefined || typeof part.mimeType === "string") &&
+                (part.type === "text"
+                  ? typeof part.text === "string"
+                  : part.type === "blob" && typeof part.blob === "string"),
+            )
+          )
+            throw new Error("Invalid MCP resource response.");
+          return data.contents;
+        });
+      });
+
+    const callMcpTool: NonNullable<OpenCodeAdapterShape["callMcpTool"]> = (threadId, input) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(threadId);
+        return yield* appRequest("mcp.app.call", async (signal) => {
+          const { data } = await ctx.client.experimental.mcp.app.call(
+            {
+              sessionID: ctx.rootSessionId,
+              location: { directory: ctx.directory },
+              server: input.server,
+              name: input.tool,
+              arguments: input.arguments,
+            },
+            { signal },
+          );
+          if (!Array.isArray(data?.content)) throw new Error("Invalid MCP tool response.");
+          return openCodeMcpAppResult(data);
+        });
       });
 
     const compactContext: NonNullable<OpenCodeAdapterShape["compactContext"]> = (threadId) =>
@@ -5766,6 +5905,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       steerTurn,
       interruptTurn,
       compactContext,
+      readMcpResource,
+      callMcpTool,
       releaseBackgroundCommands,
       noteExtensionsChanged,
       respondToRequest,

@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  BROWSER_CLIP_CHUNK_BYTES,
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
   type AuthAccessStreamEvent,
   AuthSessionId,
@@ -25,9 +26,12 @@ import {
   CommandId,
   type OrchestrationCommand,
   type GitActionProgressEvent,
+  type PullRequestListProgress,
+  type PullRequestServiceError,
   type GitManagerServiceError,
   OrchestrationDispatchCommandError,
   OrchestrationEstimateThreadStorageError,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   type OrchestrationEvent,
   type OrchestrationShellStreamEvent,
   type ServerConfigStreamEvent,
@@ -70,6 +74,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsPresenceRpcGroup,
   WsIssuesRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
@@ -95,9 +100,20 @@ import { resolveAttachmentPathById } from "./attachmentStore.ts";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery.ts";
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
+import {
+  windowsForegroundAvailable,
+  windowsInteractionAvailable,
+  windowsInspectionAvailable,
+} from "./computerUse/platform.ts";
 import { ServerConfig } from "./config.ts";
+import { suggestionRetryPresence } from "./provider/suggestionRetryPresence.ts";
+import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
+import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
 import { fileAttachmentMimeTypeForExtension } from "@threadlines/shared/fileAttachments";
-import { IMAGE_MIME_TYPE_BY_EXTENSION } from "./imageMime.ts";
+import {
+  IMAGE_MIME_TYPE_BY_EXTENSION,
+  PLAYABLE_MEDIA_MIME_TYPE_BY_EXTENSION,
+} from "./imageMime.ts";
 import { Keybindings } from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import { normalizeDispatchCommand, toDispatchCommandError } from "./orchestration/Normalizer.ts";
@@ -113,9 +129,13 @@ import {
 import { RealtimeVoiceDevices } from "./orchestration/Services/RealtimeVoiceDevices.ts";
 import { coalesceLatestAggregateEvents } from "./orchestration/shellStreamCoalescing.ts";
 import { threadsArchivedWith } from "./orchestration/archivedWithParent.ts";
-import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationDispatchResult,
+} from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
+import { makeChoiceDrafts, type ChoiceDrafts } from "./orchestration/choiceDrafts.ts";
 import { ComputerLinkClient } from "./links/ComputerLinkClient.ts";
 import { makeLinkedThreadRead } from "./links/linkedThreadRead.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
@@ -250,9 +270,14 @@ import * as GitHubAuth from "./sourceControl/GitHubAuth.ts";
 import * as GitLabAuth from "./sourceControl/GitLabAuth.ts";
 import { SourceControlAuthEvents } from "./sourceControl/SourceControlAuthEvents.ts";
 import * as ProblemReports from "./sourceControl/ProblemReports.ts";
+import { AnalyticsService } from "./telemetry/Services/AnalyticsService.ts";
+import { recordSetupEvent } from "./telemetry/SetupTelemetry.ts";
 import * as RepositoryStars from "./sourceControl/RepositoryStars.ts";
 import { refreshWindowsPath } from "@threadlines/shared/shell";
 import { sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
+import { agentThreadsMode } from "@threadlines/shared/serverSettings";
+import { isAutoArchiveProtectedThread } from "@threadlines/shared/threadAutoArchive";
+import { pendingThreadActionRequest } from "@threadlines/shared/threadActionRequest";
 import { SourceControlRepositoryService } from "./sourceControl/SourceControlRepositoryService.ts";
 import * as AzureDevOpsCli from "./sourceControl/AzureDevOpsCli.ts";
 import * as BitbucketApi from "./sourceControl/BitbucketApi.ts";
@@ -277,7 +302,7 @@ import {
 import { respondToAuthError } from "./auth/http.ts";
 import { shareRepeatedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
-import { isInternalClientSession } from "./auth/utils.ts";
+import { isInternalClientSession, isLoopbackAddress, requestRemoteAddress } from "./auth/utils.ts";
 
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
@@ -349,6 +374,10 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.settings-change-settled"
       | "thread.settings-change-device-reported"
       | "thread.settings-change-notes-delivered"
+      | "thread.peer-message-proposed"
+      | "thread.peer-message-resolved"
+      | "thread.peer-message-received"
+      | "thread.peer-message-notes-delivered"
       | "thread.secret-request-created"
       | "thread.secret-request-claimed"
       | "thread.secret-request-settled"
@@ -397,6 +426,10 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     event.type === "thread.settings-change-settled" ||
     event.type === "thread.settings-change-device-reported" ||
     event.type === "thread.settings-change-notes-delivered" ||
+    event.type === "thread.peer-message-proposed" ||
+    event.type === "thread.peer-message-resolved" ||
+    event.type === "thread.peer-message-received" ||
+    event.type === "thread.peer-message-notes-delivered" ||
     // Keys agents asked for: the card and the saved rows (its shell only
     // carries pendingSecretRequest).
     event.type === "thread.secret-request-created" ||
@@ -1026,6 +1059,7 @@ const makeDeviceRpcLayer = (viewerId: string) =>
  * browser tab on this computer cannot self-approve control.
  */
 const makeComputerRpcLayer = (currentSession: {
+  readonly localDesktopRenderer: boolean;
   readonly sessionId: AuthSessionId;
   readonly role: "owner" | "client";
   readonly subject: string;
@@ -1491,6 +1525,34 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
         observeRpcEffect(WS_METHODS.pullRequestsList, pullRequests.list(input), {
           "rpc.aggregate": "pullRequests",
         }),
+      [WS_METHODS.pullRequestsStreamList]: (input) =>
+        observeRpcStream(
+          WS_METHODS.pullRequestsStreamList,
+          Stream.callback<PullRequestListProgress, PullRequestServiceError>((queue) => {
+            let sentProjects = false;
+            return pullRequests
+              .list(input, (project) => {
+                sentProjects = true;
+                Queue.offerUnsafe(queue, project);
+              })
+              .pipe(
+                Effect.matchCauseEffect({
+                  onFailure: (cause) => Queue.failCause(queue, cause),
+                  onSuccess: (result) =>
+                    Queue.offer(queue, {
+                      kind: "complete",
+                      result: sentProjects
+                        ? {
+                            ...result,
+                            entries: result.entries.filter((entry) => entry.origin !== "workspace"),
+                          }
+                        : result,
+                    }).pipe(Effect.andThen(Queue.end(queue)), Effect.asVoid),
+                }),
+              );
+          }),
+          { "rpc.aggregate": "pullRequests" },
+        ),
       [WS_METHODS.pullRequestsLookup]: (input) =>
         observeRpcEffect(WS_METHODS.pullRequestsLookup, pullRequests.lookup(input), {
           "rpc.aggregate": "pullRequests",
@@ -1644,6 +1706,7 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
+    readonly localDesktopRenderer: boolean;
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
     readonly subject: string;
@@ -1653,9 +1716,19 @@ const makeWsRpcLayer = (
   sentFromRef: Ref.Ref<MessageSentFrom | undefined>,
   devicePlace: MessageSentFrom["place"],
   subscribeShell: SharedShellSubscribe,
+  choiceDrafts: ChoiceDrafts,
+  idleUpdates: IdleUpdates,
 ) =>
   Layer.mergeAll(
-    makeCoreRpcLayer(currentSession, viewerId, sentFromRef, devicePlace, subscribeShell),
+    makeCoreRpcLayer(
+      currentSession,
+      viewerId,
+      sentFromRef,
+      devicePlace,
+      subscribeShell,
+      choiceDrafts,
+      idleUpdates,
+    ),
     ProviderExtensionsRpcLayer,
     makeOutsideAgentsRpcLayer(currentSession.role),
     ThemesRpcLayer,
@@ -1663,11 +1736,29 @@ const makeWsRpcLayer = (
     MovesRpcLayer,
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
+    makePresenceRpcLayer(viewerId, sessionIsComputer(currentSession)),
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
+  );
+
+const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>
+  WsPresenceRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      const pushAlerts = yield* PushAlerts;
+      return WsPresenceRpcGroup.of({
+        [WS_METHODS.presenceSuggestionRetry]: (input) =>
+          suggestionRetryPresence(config).subscribe(input.threadId, input.turnId),
+        [WS_METHODS.presenceSetViewing]: (input) =>
+          pushAlerts.setViewing(viewerId, input.threadId, computer),
+        // Only a computer's use says the user is at one, whatever a client asks.
+        [WS_METHODS.presenceNoteActive]: (input) =>
+          computer ? pushAlerts.noteComputerActive(input.idleMs) : Effect.void,
+      });
+    }),
   );
 
 const makeCoreRpcLayer = (
@@ -1685,10 +1776,13 @@ const makeCoreRpcLayer = (
   devicePlace: MessageSentFrom["place"],
   /** Server-shared coalesced shell stream fanout. */
   subscribeShell: SharedShellSubscribe,
+  choiceDrafts: ChoiceDrafts,
+  idleUpdates: IdleUpdates,
 ) =>
   WsCoreRpcGroup.toLayer(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const fleetUpdates = yield* makeFleetUpdates(currentSession, idleUpdates);
       const realtimeVoiceDevices = yield* Effect.serviceOption(RealtimeVoiceDevices);
       // Access management is owner-only. Everything else stays open to client
       // sessions: a paired device is meant to use projects, turns, terminals.
@@ -1789,6 +1883,7 @@ const makeCoreRpcLayer = (
         }
       }).pipe(Effect.ignore);
       const problemReports = yield* ProblemReports.ProblemReports;
+      const analytics = yield* AnalyticsService;
       const repositoryStars = yield* RepositoryStars.RepositoryStars;
       const automaticGitFetchInterval = serverSettings.getSettings.pipe(
         Effect.map((settings) => settings.automaticGitFetchInterval),
@@ -1925,7 +2020,7 @@ const makeCoreRpcLayer = (
       // cuts its worktree and launches its setup script (see ThreadBootstrap).
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
-      ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
+      ): Effect.Effect<OrchestrationDispatchResult, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? threadBootstrap.runTurnStart(normalizedCommand)
@@ -1969,6 +2064,9 @@ const makeCoreRpcLayer = (
         return {
           environment,
           auth,
+          fleetIdleUpdates: true,
+          fleetBatchUpdates: true,
+          ...(fleetUpdates.supported ? { fleetUpdateProtocol: 1 as const } : {}),
           cwd: config.cwd,
           keybindingsConfigPath: config.keybindingsConfigPath,
           keybindings: keybindingsConfig.keybindings,
@@ -2138,6 +2236,105 @@ const makeCoreRpcLayer = (
         );
 
       /**
+       * Recheck work that lives outside command state (for example a busy
+       * terminal or an unanswered schedule). The queued decision separately
+       * binds the answer to the saved turn, target and exact family.
+       */
+      const checkThreadActionReview = Effect.fn("checkThreadActionReview")(function* (
+        input: Extract<OrchestrationCommand, { type: "thread.action.respond" }>,
+      ) {
+        if (input.action === "dismiss") return;
+        if (agentThreadsMode(yield* serverSettings.getSettings) === "off") {
+          return yield* new OrchestrationDispatchCommandError({
+            message: "Agent thread tools are off.",
+          });
+        }
+        const source = Option.getOrNull(
+          yield* projectionSnapshotQuery.getThreadShellById(input.sourceThreadId),
+        );
+        const changed = new OrchestrationDispatchCommandError({
+          message: "This request is no longer current. Check the thread and ask again.",
+        });
+        if (!source?.latestTurn || source.latestTurn.state !== "completed") return yield* changed;
+        const activities = yield* projectionSnapshotQuery.getTurnActivities({
+          threadId: source.id,
+          turnId: source.latestTurn.turnId,
+        });
+        const request = pendingThreadActionRequest(activities, source.latestTurn);
+        if (
+          !request ||
+          request.activityId !== input.activityId ||
+          request.action !== input.action ||
+          request.targetThreadId !== input.threadId
+        )
+          return yield* changed;
+        const ids = new Set([source.id]);
+        if (input.action !== "unarchive") {
+          ids.add(request.targetThreadId);
+          for (const child of request.children) ids.add(child.threadId);
+        }
+        const busy = new OrchestrationDispatchCommandError({
+          message: "Work or a question is still pending. Review the thread before continuing.",
+        });
+        // Archiving a parent also detaches children archived independently.
+        // Only allow archived peers shown as such in this exact request.
+        const archivedIds = new Set(
+          request.children.filter((child) => child.archived).map((child) => child.threadId),
+        );
+        if (request.targetArchivedAt !== undefined) archivedIds.add(request.targetThreadId);
+        const peers = [...ids].filter((id) => id !== source.id);
+        const shells = peers.length
+          ? yield* projectionSnapshotQuery.listThreadShells({
+              threadIds: peers,
+              projectIds: [source.projectId],
+              includeArchived: archivedIds.size > 0,
+            })
+          : [];
+        const byId = new Map([source, ...shells].map((shell) => [shell.id, shell]));
+        for (const id of ids) {
+          const shell = byId.get(id);
+          if (!shell || (shell.archivedAt !== null) !== archivedIds.has(id)) return yield* changed;
+          if (
+            input.action === "delete" &&
+            id === input.threadId &&
+            shell.archivedAt !== (request.targetArchivedAt ?? null)
+          ) {
+            return yield* changed;
+          }
+          if (
+            isAutoArchiveProtectedThread({
+              ...shell,
+              archivedAt: null,
+              pinnedAt: id === source.id && id !== input.threadId ? null : shell.pinnedAt,
+            })
+          )
+            return yield* busy;
+        }
+        const { requests } = yield* scheduledTasks.snapshot;
+        if (requests.some((request) => ids.has(request.threadId))) return yield* busy;
+        if (input.action !== "unarchive") {
+          const terminalIds = new Set([
+            request.targetThreadId,
+            ...(input.action === "archive"
+              ? request.children.filter((child) => !child.archived).map((child) => child.threadId)
+              : []),
+          ]);
+          const held = yield* terminalManager.reserveForThreadAction(
+            terminalIds,
+            input.action === "delete"
+              ? { threadId: input.threadId, commandId: input.commandId }
+              : undefined,
+          );
+          if (!held) {
+            return yield* new OrchestrationDispatchCommandError({
+              message:
+                "Finish or close running terminals in the affected thread before continuing.",
+            });
+          }
+        }
+      });
+
+      /**
        * A command as a client sends it, with what an archive brings along
        * (its session stopped, its terminals closed, the children it took with
        * it cleaned up). Scheduled tasks' "Also archive its run threads"
@@ -2145,6 +2342,17 @@ const makeCoreRpcLayer = (
        */
       const dispatchClientCommand = (command: ClientOrchestrationCommand) =>
         Effect.gen(function* () {
+          // A request can be declined anywhere. Approval needs a trusted
+          // user surface so a locally controlled browser cannot accept it.
+          if (
+            ((command.type === "thread.peer-message.respond" && command.decision !== "deny") ||
+              (command.type === "thread.action.respond" && command.action !== "dismiss")) &&
+            !isTrustedComputerApprovalClient(currentSession)
+          ) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
+            });
+          }
           const dispatched = yield* normalizeDispatchCommand(command);
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)
@@ -2152,31 +2360,43 @@ const makeCoreRpcLayer = (
           if (writesUserMessage(normalizedCommand)) {
             yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
           }
+          const archiving =
+            normalizedCommand.type === "thread.archive" ||
+            (normalizedCommand.type === "thread.action.respond" &&
+              normalizedCommand.action === "archive");
           // Where the event log stood before an archive, so the threads
           // that archive took with it (a parent's settled children) can
           // be read back from what it wrote.
-          const archiveCursor =
-            normalizedCommand.type === "thread.archive"
-              ? yield* projectionSnapshotQuery.getSnapshotSequence().pipe(
-                  Effect.map(({ snapshotSequence }) => snapshotSequence),
-                  Effect.catch(() => Effect.succeed(null)),
-                )
-              : null;
-          const shouldStopSessionAfterArchive =
-            normalizedCommand.type === "thread.archive"
-              ? yield* projectionSnapshotQuery.getThreadShellById(normalizedCommand.threadId).pipe(
-                  Effect.map(
-                    Option.match({
-                      onNone: () => false,
-                      onSome: (thread) =>
-                        thread.session !== null && thread.session.status !== "stopped",
-                    }),
-                  ),
-                  Effect.catch(() => Effect.succeed(false)),
-                )
-              : false;
+          const archiveCursor = archiving
+            ? yield* projectionSnapshotQuery.getSnapshotSequence().pipe(
+                Effect.map(({ snapshotSequence }) => snapshotSequence),
+                Effect.catch(() => Effect.succeed(null)),
+              )
+            : null;
+          const shouldStopSessionAfterArchive = archiving
+            ? yield* projectionSnapshotQuery.getThreadShellById(normalizedCommand.threadId).pipe(
+                Effect.map(
+                  Option.match({
+                    onNone: () => false,
+                    onSome: (thread) =>
+                      thread.session !== null && thread.session.status !== "stopped",
+                  }),
+                ),
+                Effect.catch(() => Effect.succeed(false)),
+              )
+            : false;
+          if (normalizedCommand.type === "thread.action.respond") {
+            yield* checkThreadActionReview(normalizedCommand);
+          }
           const result = yield* dispatchNormalizedCommand(normalizedCommand);
-          if (normalizedCommand.type === "thread.archive") {
+          // Catch duplicates in the serialized command queue. A replay writes
+          // no new events, so it must release the hold without stopping a tab.
+          if (result.replayed) {
+            return yield* new OrchestrationDispatchCommandError({
+              message: "This request is no longer current. Check the thread and ask again.",
+            });
+          }
+          if (archiving) {
             if (shouldStopSessionAfterArchive) {
               yield* Effect.gen(function* () {
                 const stopCommand = yield* normalizeDispatchCommand({
@@ -2224,6 +2444,14 @@ const makeCoreRpcLayer = (
           }
           return result;
         }).pipe(
+          Effect.scoped,
+          // A disconnect cannot take a queued command back. Keep the hold
+          // until its outcome and the associated cleanup are known.
+          (work) =>
+            command.type === "thread.action.respond" &&
+            (command.action === "archive" || command.action === "delete")
+              ? Effect.uninterruptible(work)
+              : work,
           Effect.mapError((cause) =>
             isOrchestrationDispatchCommandError(cause)
               ? cause
@@ -2235,6 +2463,16 @@ const makeCoreRpcLayer = (
         );
 
       return WsCoreRpcGroup.of({
+        [ORCHESTRATION_WS_METHODS.setChoiceDraft]: (input) =>
+          observeRpcEffect(ORCHESTRATION_WS_METHODS.setChoiceDraft, choiceDrafts.set(input), {
+            "rpc.aggregate": "orchestration",
+          }),
+        [ORCHESTRATION_WS_METHODS.subscribeChoiceDraft]: (input) =>
+          observeRpcStream(
+            ORCHESTRATION_WS_METHODS.subscribeChoiceDraft,
+            choiceDrafts.subscribe(input),
+            { "rpc.aggregate": "orchestration" },
+          ),
         // A hint while the user types; open to paired devices, like sending.
         [ORCHESTRATION_WS_METHODS.warmUpTurn]: (input) =>
           observeRpcEffect(
@@ -2344,6 +2582,31 @@ const makeCoreRpcLayer = (
                   }),
               ),
             ),
+            { "rpc.aggregate": "orchestration" },
+          ),
+        [ORCHESTRATION_WS_METHODS.readArchivedThread]: ({ threadId }) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.readArchivedThread,
+            Effect.gen(function* () {
+              const detail = yield* projectionSnapshotQuery
+                .getThreadDetailById(threadId, { includeArchived: true })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestrationGetSnapshotError({
+                        message: "Failed to read archived thread",
+                        cause,
+                      }),
+                  ),
+                );
+              if (Option.isNone(detail) || detail.value.archivedAt === null) {
+                return yield* new OrchestrationGetSnapshotError({
+                  message: "This thread is no longer in the archive.",
+                  cause: threadId,
+                });
+              }
+              return { messages: detail.value.messages };
+            }),
             { "rpc.aggregate": "orchestration" },
           ),
         [ORCHESTRATION_WS_METHODS.searchThreads]: (input) =>
@@ -2756,6 +3019,10 @@ const makeCoreRpcLayer = (
             providerRegistry.setDataSharing(input),
             { "rpc.aggregate": "server" },
           ),
+        [WS_METHODS.serverFleetUpdate]: (input) =>
+          observeRpcEffect(WS_METHODS.serverFleetUpdate, fleetUpdates.run(input), {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverUpdateProvider]: (input) =>
           // Through the community agents service: it sends everything but a
           // community agent straight on, and gives a community agent only
@@ -2811,6 +3078,32 @@ const makeCoreRpcLayer = (
                     settingsPath: "<policy>",
                     detail:
                       "Computer and Chrome control settings can only be changed from the Threadlines desktop app or a paired remote device.",
+                  });
+                }
+                if (
+                  (process.platform !== "darwin" && patch.enableComputerUse === true) ||
+                  (patch.enableWindowsAppInspection === true &&
+                    !windowsInspectionAvailable(config)) ||
+                  (patch.enableWindowsForegroundControl === true &&
+                    (!windowsForegroundAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      ) ||
+                      !(
+                        patch.enableWindowsAppInteraction ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInteraction
+                      ))) ||
+                  (patch.enableWindowsAppInteraction === true &&
+                    (!windowsInteractionAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      )))
+                ) {
+                  return yield* new ServerSettingsError({
+                    settingsPath: "<policy>",
+                    detail: "This desktop does not support the requested native app access.",
                   });
                 }
                 if (patch.computerAlwaysAllowedApps !== undefined) {
@@ -2971,6 +3264,12 @@ const makeCoreRpcLayer = (
             requireOwner(WS_METHODS.serverStarRepository).pipe(
               Effect.andThen(repositoryStars.star(input)),
             ),
+            { "rpc.aggregate": "server" },
+          ),
+        [WS_METHODS.serverRecordSetupEvent]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverRecordSetupEvent,
+            currentSession.role === "owner" ? recordSetupEvent(analytics, input) : Effect.void,
             { "rpc.aggregate": "server" },
           ),
         [WS_METHODS.serverRecordGitHubStarEvent]: (input) =>
@@ -3375,7 +3674,24 @@ const makeCoreRpcLayer = (
                   message: `Attachment ${input.attachmentId} was not found.`,
                 });
               }
-              const bytes = yield* fileSystem.readFile(filePath).pipe(
+              const offset = input.offset;
+              const { bytes, sizeBytes } = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  if (offset === undefined) {
+                    const bytes = yield* fileSystem.readFile(filePath);
+                    return { bytes, sizeBytes: bytes.byteLength };
+                  }
+                  const file = yield* fileSystem.open(filePath);
+                  const stat = yield* file.stat;
+                  const chunk = yield* file.readAlloc(BROWSER_CLIP_CHUNK_BYTES, {
+                    position: BigInt(offset),
+                  });
+                  return {
+                    bytes: Option.getOrElse(chunk, () => new Uint8Array()),
+                    sizeBytes: Number(stat.size),
+                  };
+                }),
+              ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ChatAttachmentReadError({
@@ -3388,11 +3704,12 @@ const makeCoreRpcLayer = (
               return {
                 attachmentId: input.attachmentId,
                 mimeType:
+                  PLAYABLE_MEDIA_MIME_TYPE_BY_EXTENSION[extension] ??
                   IMAGE_MIME_TYPE_BY_EXTENSION[extension] ??
                   fileAttachmentMimeTypeForExtension(extension) ??
                   "application/octet-stream",
                 base64: Buffer.from(bytes).toString("base64"),
-                sizeBytes: bytes.byteLength,
+                sizeBytes,
               };
             }),
             { "rpc.aggregate": "workspace" },
@@ -4394,13 +4711,6 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pushSendTest, pushAlerts.sendTest(currentSessionId), {
             "rpc.aggregate": "push",
           }),
-        [WS_METHODS.presenceSetViewing]: (input) =>
-          pushAlerts.setViewing(viewerId, input.threadId, sessionIsComputer(currentSession)),
-        // Only a computer's use says the user is at one, whatever a client asks.
-        [WS_METHODS.presenceNoteActive]: (input) =>
-          sessionIsComputer(currentSession)
-            ? pushAlerts.noteComputerActive(input.idleMs)
-            : Effect.void,
         [WS_METHODS.relayDirectRoutes]: (_input) =>
           observeRpcEffect(
             WS_METHODS.relayDirectRoutes,
@@ -4672,12 +4982,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const maintenance = yield* SourceControlToolMaintenance.SourceControlToolMaintenance;
     const providerMaintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
+    const idleUpdates = yield* makeIdleUpdates;
     const githubSignIn = yield* GitHubAuth.GitHubAuth;
     const gitlabSignIn = yield* GitLabAuth.GitLabAuth;
     const azureDevOpsSignIn = yield* AzureDevOpsAuth.AzureDevOpsAuth;
     const sourceControlAuthEventsOption = yield* Effect.serviceOption(SourceControlAuthEvents);
     const secretStoreOption = yield* Effect.serviceOption(ServerSecretStore);
     const problemReports = yield* ProblemReports.ProblemReports;
+    const analytics = yield* AnalyticsService;
     const repositoryStars = yield* RepositoryStars.RepositoryStars;
     const threadBootstrap = yield* ThreadBootstrap;
     const terminalManager = yield* TerminalManager;
@@ -4686,6 +4998,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const deviceChannels = yield* DeviceChannels;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+    const choiceDrafts = yield* makeChoiceDrafts;
 
     // One server-wide coalesced shell producer feeds every connected client's
     // bounded queue: shell projection queries run once per coalesced window
@@ -4830,7 +5143,22 @@ export const websocketRpcRouteLayer = Layer.unwrap(
           disableTracing: true,
         }).pipe(
           Effect.provide(
-            makeWsRpcLayer(session, viewerId, sentFromRef, devicePlace, subscribeShell).pipe(
+            makeWsRpcLayer(
+              {
+                ...session,
+                // The renderer uses a cookie. Internal relay bridges also have
+                // the desktop subject, but use bearer credentials.
+                localDesktopRenderer:
+                  session.method === "browser-session-cookie" &&
+                  isLoopbackAddress(requestRemoteAddress(request) ?? ""),
+              },
+              viewerId,
+              sentFromRef,
+              devicePlace,
+              subscribeShell,
+              choiceDrafts,
+              idleUpdates,
+            ).pipe(
               Layer.provide(
                 Layer.succeed(
                   SourceControlToolMaintenance.SourceControlToolMaintenance,
@@ -4852,6 +5180,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
                   : Layer.empty,
               ),
               Layer.provide(Layer.succeed(ProblemReports.ProblemReports, problemReports)),
+              Layer.provide(Layer.succeed(AnalyticsService, analytics)),
               Layer.provide(Layer.succeed(RepositoryStars.RepositoryStars, repositoryStars)),
               Layer.provide(Layer.succeed(ThreadBootstrap, threadBootstrap)),
               Layer.provideMerge(RpcSerialization.layerJson),

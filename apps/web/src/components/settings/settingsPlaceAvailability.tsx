@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 
+import { controlPlatform } from "../computer/controlPlatform";
 import { useDictationStatus } from "../../dictation/dictationStatusStore";
 import {
   usePrimaryEnvironmentDescriptor,
@@ -29,6 +30,7 @@ import {
   useDesktopBackgroundOptions,
 } from "./desktopBackgroundOptions";
 import { isRemotelyReachable } from "./connections/serverReach";
+import { SUGGESTION_SETTINGS, isSuggestionDriverKind } from "../../lib/promptSuggestions";
 import { deriveMaintainedProviderRows, isProviderRowEnabled } from "./providerEnablement";
 import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
@@ -89,6 +91,7 @@ export interface PlaceSignals {
   /** This computer's server supports configuring a custom worktrees directory. */
   readonly customWorktreesDirectory: boolean;
   /** This computer's server supports opt-in automatic cleanup of safe unused worktrees. */
+  readonly worktreeStorage?: boolean;
   readonly automaticWorktreeCleanup: boolean;
   /** This computer's server supports scoped Agent Git rules. */
   readonly sourceControlAgentGitRules: boolean;
@@ -96,16 +99,11 @@ export interface PlaceSignals {
   readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
-  /** This computer is a Mac whose server offers Mac app and Chrome control (capability `computerControl`). */
-  readonly computerControl: boolean;
-  /** At least one Claude Code instance is turned on. */
-  readonly claudeEnabled: boolean;
-  /** At least one Codex instance is turned on. */
-  readonly codexEnabled: boolean;
-  /** At least one Antigravity instance is turned on. */
-  readonly antigravityEnabled: boolean;
-  /** At least one OpenCode instance is turned on. */
-  readonly opencodeEnabled: boolean;
+  readonly windowsAppInspection?: boolean;
+  readonly windowsAppInteraction?: boolean;
+  readonly windowsForegroundControl?: boolean;
+  readonly computerControl: ReturnType<typeof controlPlatform>;
+  readonly suggestionProviders: ReadonlySet<string>;
 }
 
 /**
@@ -126,6 +124,8 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "sourceControl.openPanelByDefault": (s) => !s.phone,
   "sourceControl.jjBinaryPath": (s) => s.vcsJujutsu,
   "sourceControl.worktreesDirectory": (s) => s.customWorktreesDirectory,
+  "sourceControl.worktreeStorage": (s) => s.worktreeStorage === true,
+  "sourceControl.rebuildDependencies": (s) => s.worktreeStorage === true,
   "sourceControl.autoCleanupWorktrees": (s) => s.automaticWorktreeCleanup,
   "sourceControl.autoCleanupWorktreesDeleteBranch": (s) => s.automaticWorktreeCleanup,
   "sourceControl.agentGitRules": (s) => s.sourceControlAgentGitRules,
@@ -168,28 +168,43 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
-  // Only a Mac whose server offers computer control has this page. The phone
-  // app has no Computer & Chrome page, so the phone rule in placeShown keeps
-  // it out of phone search.
-  "settings.computer": (s) => s.computerControl,
-  "computer.mac": (s) => s.computerControl,
-  "computer.enableMac": (s) => s.computerControl,
-  "computer.chrome": (s) => s.computerControl,
-  "computer.enableChrome": (s) => s.computerControl,
-  "computer.apps": (s) => s.computerControl,
-  "computer.alwaysAllowed": (s) => s.computerControl,
-  "computer.blocked": (s) => s.computerControl,
+  // Both desktops offer Chrome. Only Macs offer native app control.
+  "settings.computer": (s) => s.computerControl !== null,
+  "computer.windows": (s) => s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.enableWindowsInteraction": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppInteraction === true,
+  "computer.enableWindowsForeground": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppInteraction === true &&
+    s.windowsForegroundControl === true,
+  "computer.enableWindows": (s) =>
+    s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.mac": (s) => s.computerControl === "darwin",
+  "computer.enableMac": (s) => s.computerControl === "darwin",
+  "computer.chrome": (s) => s.computerControl !== null,
+  "computer.enableChrome": (s) => s.computerControl !== null,
+  "computer.apps": (s) => s.computerControl === "darwin",
+  "computer.alwaysAllowed": (s) => s.computerControl === "darwin",
+  "computer.blocked": (s) => s.computerControl === "darwin",
   // Providers › Suggestions: only providers the user currently has turned on.
-  "providers.suggestions": (s) =>
-    s.claudeEnabled || s.codexEnabled || s.antigravityEnabled || s.opencodeEnabled,
-  "providers.claudeSuggestions": (s) => s.claudeEnabled,
-  "providers.codexSuggestions": (s) => s.codexEnabled,
-  "providers.antigravitySuggestions": (s) => s.antigravityEnabled,
-  "providers.opencodeSuggestions": (s) => s.opencodeEnabled,
+  "providers.suggestions": (s) => s.suggestionProviders.size > 0,
+  "providers.claudeSuggestions": (s) => s.suggestionProviders.has("claudeAgent"),
+  "providers.codexSuggestions": (s) => s.suggestionProviders.has("codex"),
+  "providers.antigravitySuggestions": (s) => s.suggestionProviders.has("antigravity"),
+  "providers.piSuggestions": (s) => s.suggestionProviders.has("pi"),
+  "providers.museSuggestions": (s) => s.suggestionProviders.has("muse"),
+  "providers.fxSuggestions": (s) => s.suggestionProviders.has("fx"),
+  "providers.acpRegistrySuggestions": (s) => s.suggestionProviders.has("acpRegistry"),
+  "providers.codexMeteredSuggestions": (s) => s.suggestionProviders.has("codex"),
+  "providers.opencodeMeteredSuggestions": (s) => s.suggestionProviders.has("opencode"),
+  "providers.opencodeSuggestions": (s) => s.suggestionProviders.has("opencode"),
   // Providers › Claude: settings in the Claude card, shown while Claude is on.
-  "providers.claude": (s) => s.claudeEnabled,
-  "threads.claudeWorkflowSize": (s) => s.claudeEnabled,
-  "threads.claudeCodeMode": (s) => s.claudeEnabled,
+  "providers.claude": (s) => s.suggestionProviders.has("claudeAgent"),
+  "threads.claudeWorkflowSize": (s) => s.suggestionProviders.has("claudeAgent"),
+  "threads.claudeCodeMode": (s) => s.suggestionProviders.has("claudeAgent"),
 };
 
 /**
@@ -211,15 +226,13 @@ export const STATIC_SIGNALS: PlaceSignals = {
   remotelyReachable: true,
   projectContext: true,
   customWorktreesDirectory: true,
+  worktreeStorage: true,
   automaticWorktreeCleanup: true,
   sourceControlAgentGitRules: true,
   vcsJujutsu: true,
   devices: true,
-  computerControl: true,
-  claudeEnabled: true,
-  codexEnabled: true,
-  antigravityEnabled: true,
-  opencodeEnabled: true,
+  computerControl: "darwin",
+  suggestionProviders: new Set(Object.keys(SUGGESTION_SETTINGS)),
 };
 
 const PlaceSignalsContext = createContext<PlaceSignals | null>(null);
@@ -271,19 +284,24 @@ function useEnabledSuggestionProviders() {
   const providerInstances = useSettings((settings) => settings.providerInstances);
   return useMemo(() => {
     const rows = deriveMaintainedProviderRows({ providers, providerInstances });
-    let claudeEnabled = false;
-    let codexEnabled = false;
-    let antigravityEnabled = false;
-    let opencodeEnabled = false;
+    const enabled = new Set<string>();
     for (const row of rows) {
-      if (!isProviderRowEnabled(row)) continue;
-      if (row.driver === "claudeAgent") claudeEnabled = true;
-      else if (row.driver === "codex") codexEnabled = true;
-      else if (row.driver === "antigravity") antigravityEnabled = true;
-      else if (row.driver === "opencode") opencodeEnabled = true;
+      if (isProviderRowEnabled(row) && isSuggestionDriverKind(row.driver)) enabled.add(row.driver);
     }
-    return { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled };
+    return enabled;
   }, [providerInstances, providers]);
+}
+
+// Keep search, the panel and its writes on the same PC when a Windows thread is active.
+export function useComputerSettingsDescriptor() {
+  const primary = usePrimaryEnvironmentDescriptor();
+  const active = useStore((state) => state.activeEnvironmentId);
+  const linked = useSavedEnvironmentRuntimeStore((state) => {
+    if (!active || active === primary?.environmentId) return null;
+    const runtime = state.byId[active];
+    return runtime?.descriptor ?? runtime?.serverConfig?.environment ?? null;
+  });
+  return linked?.platform.os === "windows" ? linked : primary;
 }
 
 function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals {
@@ -320,17 +338,20 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const outsideAgents = capabilities?.outsideAgents === true;
   const projectContext = capabilities?.projectContext === true;
   const customWorktreesDirectory = capabilities?.customWorktreesDirectory === true;
+  const worktreeStorage = capabilities?.worktreeStorage === true;
   const automaticWorktreeCleanup = capabilities?.automaticWorktreeCleanup === true;
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
-  const computerControl =
-    capabilities?.computerControl === true && effectiveDescriptor?.platform.os === "darwin";
+  const computer = useComputerSettingsDescriptor();
+  const computerControl = controlPlatform(computer);
+  const windowsForegroundControl = computer?.capabilities.windowsForegroundControl === true;
+  const windowsAppInteraction = computer?.capabilities.windowsAppInteraction === true;
+  const windowsAppInspection = computer?.capabilities.windowsAppInspection === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
-  const { claudeEnabled, codexEnabled, antigravityEnabled, opencodeEnabled } =
-    useEnabledSuggestionProviders();
+  const suggestionProviders = useEnabledSuggestionProviders();
   return useMemo(
     () => ({
       phone,
@@ -350,34 +371,36 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       remotelyReachable: isElectron ? desktopReach : authPolicy === "remote-reachable",
       projectContext,
       customWorktreesDirectory,
+      worktreeStorage,
       automaticWorktreeCleanup,
       sourceControlAgentGitRules,
       vcsJujutsu,
       devices,
       computerControl,
-      claudeEnabled,
-      codexEnabled,
-      antigravityEnabled,
-      opencodeEnabled,
+      windowsAppInspection,
+      windowsAppInteraction,
+      windowsForegroundControl,
+      suggestionProviders,
     }),
     [
       alertsEnabled,
       alertsPermission,
       alertsShown,
       alertsSupport,
-      antigravityEnabled,
       authPolicy,
+      worktreeStorage,
       automaticWorktreeCleanup,
       background,
       canSetBackground,
-      claudeEnabled,
-      codexEnabled,
+      suggestionProviders,
       computerControl,
+      windowsAppInspection,
+      windowsAppInteraction,
+      windowsForegroundControl,
       customWorktreesDirectory,
       desktopReach,
       devices,
       dictation,
-      opencodeEnabled,
       outsideAgents,
       phone,
       projectContext,
@@ -452,7 +475,8 @@ export function useSettingsPlaceShown(): (id: SettingsPlaceSearchId) => boolean 
   const phone = useSettingsSurface() === "phone";
   const signals = useMemo(() => {
     const base =
-      fromProvider ?? ({ ...STATIC_SIGNALS, ...fallbackProviders } satisfies PlaceSignals);
+      fromProvider ??
+      ({ ...STATIC_SIGNALS, suggestionProviders: fallbackProviders } satisfies PlaceSignals);
     return base.phone === phone ? base : { ...base, phone };
   }, [fallbackProviders, fromProvider, phone]);
   return useCallback((id) => placeShown(signals, id), [signals]);

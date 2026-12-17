@@ -17,6 +17,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@threadlines/contracts";
+import { isAccountUsageNearLimit } from "@threadlines/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -29,6 +30,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { makeMuseTextGeneration } from "../../textGeneration/MuseTextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -46,7 +48,13 @@ import {
   museMaintenanceCapabilities,
   resolveMuseBinary,
 } from "../muse/MuseBinary.ts";
-import { museHostEnvironment, refreshMuseHostEnvironment } from "../muse/MuseLaunch.ts";
+import { museSignIn } from "../muse/MuseSignIn.ts";
+import { startMuseHost } from "../muse/MuseHost.ts";
+import {
+  museHostProfile,
+  museHostEnvironment,
+  refreshMuseHostEnvironment,
+} from "../muse/MuseLaunch.ts";
 import {
   museSessionsDir,
   museSettingsPath,
@@ -81,6 +89,7 @@ export type MuseDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 function museAccountIdentityKey(auth: ServerProvider["auth"]): string | undefined {
@@ -237,6 +246,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const serverSettings = yield* ServerSettingsService;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
@@ -287,6 +297,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
 
       // What the last live host reported, for the adapter.
       let sandboxAvailable: boolean | undefined;
+      let completionModel: string | undefined;
       let liveModels: ReadonlyArray<ServerProviderModel> = [];
       let lastKnownTierName: string | undefined;
       let lastSubscriptionActive: boolean | undefined;
@@ -382,6 +393,15 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
         });
 
       const adapter = yield* makeMuseAdapter({
+        promptSuggestions: Effect.gen(function* () {
+          if (!(yield* serverSettings.readStored).museSuggestions || !snapshotShape) return false;
+          const current = yield* snapshotShape.getSnapshot;
+          return !isAccountUsageNearLimit(
+            current.accountUsage,
+            yield* Clock.currentTimeMillis,
+            100,
+          );
+        }).pipe(Effect.orElseSucceed(() => false)),
         instanceId,
         settings,
         binaryPath: currentBinary,
@@ -397,6 +417,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
       const textGeneration = yield* makeMuseTextGeneration({
+        completionModel: () => completionModel,
         binaryPath: currentBinary,
         environment: processEnv,
         instanceEnvironment: environment,
@@ -478,6 +499,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
           onFacts: (facts) =>
             Effect.sync(() => {
               sandboxAvailable = facts.sandboxAvailable;
+              completionModel = facts.completionModel;
               liveModels = facts.models;
               probeTierName = facts.tierName;
               probeSubscriptionActive = facts.subscriptionActive;
@@ -645,6 +667,30 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
         snapshot,
         adapter,
         textGeneration,
+        authFlows: museSignIn({
+          allowApiKeyBilling: settings.allowApiKeyBilling,
+          binaryPath: currentBinary,
+          environment: processEnv,
+          version: snapshot.getSnapshot.pipe(
+            Effect.map((current) => current.version),
+            Effect.orElseSucceed(() => undefined),
+          ),
+          start: Effect.suspend(() =>
+            startMuseHost({
+              binaryPath: currentBinary(),
+              environment: processEnv,
+              cwd: serverConfig.cwd,
+              experimentalApi: true,
+              args: museHostProfile({
+                purpose: "utility",
+                runtimeMode: "approval-required",
+                contributorMode: undefined,
+                sandboxAvailable: undefined,
+              }).args,
+            }),
+          ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+          refresh: snapshot.refresh.pipe(Effect.ignore),
+        }),
         dataSharing: {
           set: (next: boolean) =>
             writeMuseDataSharing(processEnv, next).pipe(

@@ -9,6 +9,8 @@ import {
   type VcsStatusResult,
   type VcsStatusStreamEvent,
   type LocalApi,
+  type EnvironmentApi,
+  type PullRequestListResult,
   ORCHESTRATION_WS_METHODS,
   type ProviderStartReviewInput,
   type ProviderExternalThreadImportInput,
@@ -257,6 +259,7 @@ export interface WsRpcClient {
    */
   readonly pullRequests: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.pullRequestsList>;
+    readonly streamList: NonNullable<EnvironmentApi["pullRequests"]["streamList"]>;
     readonly lookup: RpcUnaryMethod<typeof WS_METHODS.pullRequestsLookup>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDetail>;
     readonly activity: RpcUnaryMethod<typeof WS_METHODS.pullRequestsActivity>;
@@ -334,6 +337,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverConsumeProviderRateLimitResetCredit
     >;
     readonly setProviderDataSharing: RpcUnaryMethod<typeof WS_METHODS.serverSetProviderDataSharing>;
+    readonly fleetUpdate: RpcUnaryMethod<typeof WS_METHODS.serverFleetUpdate>;
     readonly updateProvider: RpcUnaryMethod<typeof WS_METHODS.serverUpdateProvider>;
     readonly addProviderAccount: RpcUnaryMethod<typeof WS_METHODS.serverAddProviderAccount>;
     readonly removeProviderAccount: RpcUnaryMethod<typeof WS_METHODS.serverRemoveProviderAccount>;
@@ -393,6 +397,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverGetRepositoryStarStatus
     >;
     readonly starRepository: RpcUnaryMethod<typeof WS_METHODS.serverStarRepository>;
+    readonly recordSetupEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordSetupEvent>;
     readonly recordGitHubStarEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordGitHubStarEvent>;
     readonly getTraceDiagnostics: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetTraceDiagnostics>;
     readonly getProcessDiagnostics: RpcUnaryNoArgMethod<
@@ -507,6 +512,7 @@ export interface WsRpcClient {
   };
   /** The thread this connection shows, so the computer keeps it quiet. */
   readonly presence: {
+    readonly suggestionRetry: RpcInputStreamMethod<typeof WS_METHODS.presenceSuggestionRetry>;
     readonly setViewing: RpcUnaryMethod<typeof WS_METHODS.presenceSetViewing>;
     readonly noteActive: RpcUnaryMethod<typeof WS_METHODS.presenceNoteActive>;
   };
@@ -713,6 +719,10 @@ export interface WsRpcClient {
   readonly orchestration: {
     readonly dispatchCommand: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.dispatchCommand>;
     readonly warmUpTurn: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpTurn>;
+    readonly setChoiceDraft: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.setChoiceDraft>;
+    readonly subscribeChoiceDraft: RpcInputStreamMethod<
+      typeof ORCHESTRATION_WS_METHODS.subscribeChoiceDraft
+    >;
     readonly warmUpStandby: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpStandby>;
     readonly getTurnDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnDiff>;
     readonly getFullThreadDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getFullThreadDiff>;
@@ -720,6 +730,7 @@ export interface WsRpcClient {
     readonly listProjectMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.listProjectMedia>;
     readonly readChatMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readChatMedia>;
     readonly getRevertPlan: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getRevertPlan>;
+    readonly readArchivedThread: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readArchivedThread>;
     readonly searchThreads: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.searchThreads>;
     readonly getTurnActivities: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnActivities>;
     readonly getArchivedShellSnapshot: RpcUnaryNoArgMethod<
@@ -1105,6 +1116,29 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
     },
     pullRequests: {
       list: (input) => transport.request((client) => client[WS_METHODS.pullRequestsList](input)),
+      streamList: async (input, onProgress) => {
+        const projects: Array<PullRequestListResult["entries"]> = [];
+        let result: PullRequestListResult | undefined;
+        await transport.requestStream(
+          (client) => client[WS_METHODS.pullRequestsStreamList](input),
+          (event) => {
+            if (event.kind === "project") {
+              projects[event.index] = event.entries;
+              onProgress({ viewer: event.viewer, entries: projects.flat(), errors: [] });
+            } else {
+              result =
+                projects.length === 0
+                  ? event.result
+                  : {
+                      ...event.result,
+                      entries: [...projects.flat(), ...event.result.entries],
+                    };
+            }
+          },
+        );
+        if (!result) throw new Error("Pull request stream ended without a final result.");
+        return result;
+      },
       lookup: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsLookup](input)),
       subscribeObservations: (listener, options) =>
@@ -1211,6 +1245,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         ),
       setProviderDataSharing: (input) =>
         transport.request((client) => client[WS_METHODS.serverSetProviderDataSharing](input)),
+      fleetUpdate: (input) =>
+        transport.request((client) => client[WS_METHODS.serverFleetUpdate](input)),
       updateProvider: (input) =>
         transport.request((client) => client[WS_METHODS.serverUpdateProvider](input)),
       addProviderAccount: (input) =>
@@ -1274,6 +1310,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverGetRepositoryStarStatus]({})),
       starRepository: (input) =>
         transport.request((client) => client[WS_METHODS.serverStarRepository](input)),
+      recordSetupEvent: (input) =>
+        transport.request((client) => client[WS_METHODS.serverRecordSetupEvent](input)),
       recordGitHubStarEvent: (input) =>
         transport.request((client) => client[WS_METHODS.serverRecordGitHubStarEvent](input)),
       getTraceDiagnostics: () =>
@@ -1535,6 +1573,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       sendTest: () => transport.request((client) => client[WS_METHODS.pushSendTest]({})),
     },
     presence: {
+      suggestionRetry: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[WS_METHODS.presenceSuggestionRetry](input),
+          listener,
+          { ...options, tag: WS_METHODS.presenceSuggestionRetry },
+        ),
       setViewing: (input) =>
         transport.request((client) => client[WS_METHODS.presenceSetViewing](input)),
       noteActive: (input) =>
@@ -1852,6 +1896,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       // one would only start an agent nobody is typing to anymore.
       warmUpTurn: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpTurn](input)),
+      setChoiceDraft: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.setChoiceDraft](input)),
+      subscribeChoiceDraft: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[ORCHESTRATION_WS_METHODS.subscribeChoiceDraft](input),
+          listener,
+          { ...options, tag: ORCHESTRATION_WS_METHODS.subscribeChoiceDraft },
+        ),
       warmUpStandby: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpStandby](input)),
       getTurnDiff: (input) =>
@@ -1866,6 +1918,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.readChatMedia](input)),
       getRevertPlan: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getRevertPlan](input)),
+      readArchivedThread: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.readArchivedThread](input)),
       searchThreads: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.searchThreads](input)),
       getTurnActivities: (input) =>

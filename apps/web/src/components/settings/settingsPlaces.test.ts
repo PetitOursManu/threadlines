@@ -27,6 +27,12 @@ const UNPLACED: ReadonlyArray<readonly [file: string, title: string, why: string
   ["components/settings/ConnectionsSettings.tsx", "Connect your phone again", "one-time notice"],
   ["components/settings/ConnectionsSettings.tsx", "Owner only", "status for non-owners"],
   ["components/fleet/FleetComputerView.tsx", "Not connected to this app", "Fleet status row"],
+  ["components/fleet/FleetSoftwareGroup.tsx", "Waiting for versions", "computers still syncing"],
+  [
+    "components/fleet/FleetSoftwareGroup.tsx",
+    "Software unavailable",
+    "computer has no live version",
+  ],
   [
     "components/outsideAgents/AssistantsSection.tsx",
     "This code expired.",
@@ -96,13 +102,6 @@ describe("settings places", () => {
   });
 
   it("mounts every exported settings row component in a panel, not only in settings search", () => {
-    // Search-only wrappers whose live surface is rendered by a shared provider section.
-    const SEARCH_ONLY_ROWS = new Set([
-      "ClaudeSuggestionsRow",
-      "CodexSuggestionsRow",
-      "AntigravitySuggestionsRow",
-      "OpenCodeSuggestionsRow",
-    ]);
     const panelSources = sources.filter(
       ({ file }) =>
         file.startsWith("components/settings/") &&
@@ -114,7 +113,6 @@ describe("settings places", () => {
       if (file === "components/settings/settingsLayout.tsx") continue;
       for (const match of source.matchAll(/export function ([A-Z]\w+Row)\b/g)) {
         const name = match[1]!;
-        if (SEARCH_ONLY_ROWS.has(name)) continue;
         const jsxTag = new RegExp(`<${name}\\b`);
         const mountedInPanel = panelSources.some((candidate) => jsxTag.test(candidate.source));
         if (!mountedInPanel) {

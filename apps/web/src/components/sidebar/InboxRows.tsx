@@ -5,6 +5,8 @@ import {
   ChevronRightIcon,
   Clock3Icon,
   CloudIcon,
+  CloudOffIcon,
+  CloudSyncIcon,
   CornerDownRightIcon,
   CrownIcon,
   LinkIcon,
@@ -41,6 +43,7 @@ import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
 import { isThreadSessionStarting } from "../../lib/threadSort";
 import { isSidebarThreadRunning, selectProjectByRef, useStore } from "../../store";
 import { useWatchPullRequestsWhileShown } from "../../lib/pullRequestWatch";
+import { savedComputerConnection, savedComputerStatusLabels } from "../fleet/fleet.logic";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import {
   useSavedEnvironmentRegistryStore,
@@ -68,6 +71,8 @@ import {
   formatChildThreadCount,
   formatChildThreadsHighlight,
   inboxStatusWord,
+  isWaitingOnUserStatus,
+  NEEDS_USER_STATUS_TONE,
   remoteChildStatusText,
   THREAD_STATUS_DOT_CLASSES,
   WAITING_STATUS_TONE,
@@ -362,23 +367,30 @@ function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: st
  */
 export function ThreadEnvironmentBadge(props: { thread: SidebarThreadSummary }) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const runtimeLabel = useSavedEnvironmentRuntimeStore(
-    (state) => state.byId[props.thread.environmentId]?.descriptor?.label ?? null,
-  );
-  const savedLabel = useSavedEnvironmentRegistryStore(
-    (state) => state.byId[props.thread.environmentId]?.label ?? null,
+  const environmentId = props.thread.environmentId;
+  const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId]);
+  const { runtimeLabel, connection } = useSavedEnvironmentRuntimeStore(
+    useShallow((state) => ({
+      runtimeLabel: state.byId[environmentId]?.descriptor?.label,
+      connection: record
+        ? savedComputerConnection(record, state.byId[environmentId])
+        : ("connected" as const),
+    })),
   );
   if (primaryEnvironmentId === null || props.thread.environmentId === primaryEnvironmentId) {
     return null;
   }
 
-  const label = runtimeLabel ?? savedLabel ?? "Remote";
+  const name = runtimeLabel ?? record?.label ?? "Remote";
+  const status = savedComputerStatusLabels[connection];
+  const label = status ? `${name} · ${status}` : name;
+  const Icon = connection === "reconnecting" ? CloudSyncIcon : status ? CloudOffIcon : CloudIcon;
   return (
     <Tooltip>
       <TooltipTrigger
         render={<span aria-label={label} className="inline-flex items-center justify-center" />}
       >
-        <CloudIcon className="block size-3 text-muted-foreground/50" />
+        <Icon className="block size-3 text-muted-foreground/50" />
       </TooltipTrigger>
       <TooltipPopup side="top">{label}</TooltipPopup>
     </Tooltip>
@@ -529,6 +541,25 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   };
 }
 
+/**
+ * When the thread's working clock started, if its status slot would read
+ * "working · 4m" and nothing else: the slot a surface can shorten to the clock
+ * alone. Null while it says anything more (a word of its own, a check-back,
+ * starting, answering, waiting, or input it asks for).
+ */
+export function threadWorkingClockStartedAt(
+  thread: SidebarThreadSummary,
+  status: ThreadStatusPill | null,
+): string | null {
+  if (status?.label !== "Working" || status.hasPendingInput === true) {
+    return null;
+  }
+  const parts = resolveRowStatusParts(thread, status);
+  return parts.statusWord === null && parts.checkBackAt === null && parts.liveWord === "working"
+    ? parts.liveClockStartedAt
+    : null;
+}
+
 /** The jump shortcut a row shows in its status slot while the modifier is held. */
 function ThreadJumpLabel({ label }: { label: string }) {
   return (
@@ -559,10 +590,12 @@ function RowLiveStatus({
   word,
   clockStartedAt,
   namesAgent = false,
+  hasPendingInput = false,
 }: {
   word: string;
   clockStartedAt: string | null;
   namesAgent?: boolean;
+  hasPendingInput?: boolean | undefined;
 }) {
   const showsWord = !(namesAgent && word === "working" && clockStartedAt !== null);
   return (
@@ -574,6 +607,12 @@ function RowLiveStatus({
           <span className="shrink-0">
             <ThreadElapsedLabel startedAt={clockStartedAt} />
           </span>
+        </>
+      ) : null}
+      {hasPendingInput ? (
+        <>
+          <MetaSeparator />
+          <span className={cn("shrink-0", NEEDS_USER_STATUS_TONE)}>input</span>
         </>
       ) : null}
     </>
@@ -621,7 +660,11 @@ export function ThreadStatusText({
       ) : checkBackAt !== null ? (
         <RowCheckBackStatus at={checkBackAt} />
       ) : isLive ? (
-        <RowLiveStatus word={liveWord} clockStartedAt={liveClockStartedAt} />
+        <RowLiveStatus
+          word={liveWord}
+          clockStartedAt={liveClockStartedAt}
+          hasPendingInput={status?.hasPendingInput}
+        />
       ) : (
         (resting ?? (
           <RelativeTimeLabel
@@ -638,7 +681,7 @@ const CHILD_SUMMARY_HIGHLIGHT_TONES: Record<
   NonNullable<ChildThreadsSummary["highlight"]>["kind"],
   string | undefined
 > = {
-  "needs-you": "text-amber-600 dark:text-amber-300/90",
+  "needs-you": NEEDS_USER_STATUS_TONE,
   failed: "text-red-600 dark:text-red-400/90",
   working: undefined,
 };
@@ -1234,6 +1277,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                           word={liveWord}
                           clockStartedAt={liveClockStartedAt}
                           namesAgent={namesRoomAgent}
+                          hasPendingInput={status?.hasPendingInput}
                         />
                       </>
                     ) : (
@@ -1476,8 +1520,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
   const wrappedCheckBackAt = isDone
     ? (nextCheckBack(thread.checkBacks)?.scheduledFor ?? null)
     : null;
-  const needsYou =
-    shownStatus?.label === "Pending Approval" || shownStatus?.label === "Awaiting Input";
+  const needsYou = isWaitingOnUserStatus(shownStatus);
 
   const handleRowClick = useCallback(
     (event: React.MouseEvent) => {

@@ -24,10 +24,8 @@ import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type TimelineWorkEntry = Extract<MessagesTimelineRow, { kind: "work" }>["groupedEntries"][number];
 
-/** What a side answer's name says when its steps carry it: the review it
- *  answers, or the question it links back to. */
+/** What a side answer's name says when its steps carry it: the question it links back to. */
 export interface SideAnswerContext {
-  readonly review?: ChatMessage;
   readonly replyTo?: ChatMessage;
 }
 
@@ -125,12 +123,7 @@ function collectSideAnswerContext(
   const context = new Map<SideTurnId, SideAnswerContext>();
   for (const row of rows) {
     if (row.kind === "message" && row.message.sideTurnId !== undefined) {
-      if (row.sideReview !== undefined || row.sideReplyTo !== undefined) {
-        context.set(row.message.sideTurnId, {
-          ...(row.sideReview !== undefined ? { review: row.sideReview } : {}),
-          ...(row.sideReplyTo !== undefined ? { replyTo: row.sideReplyTo } : {}),
-        });
-      }
+      if (row.sideReplyTo) context.set(row.message.sideTurnId, { replyTo: row.sideReplyTo });
     }
   }
   return context;
@@ -141,6 +134,11 @@ function collectSideAnswerRequests(
 ): Map<RoomAgentRequestId, ChatMessage> {
   const requests = new Map<RoomAgentRequestId, ChatMessage>();
   for (const row of rows) {
+    if (row.kind === "review-group") {
+      for (const { view } of row.members) {
+        if (view.question.requestId) requests.set(view.question.requestId, view.question);
+      }
+    }
     if (
       row.kind === "message" &&
       (row.message.requestKind === "invite" ||

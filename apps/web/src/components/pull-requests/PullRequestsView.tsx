@@ -94,7 +94,7 @@ import {
   pullRequestAutoMergeLabel,
   pullRequestBlockedLabel,
   pullRequestConflictLabel,
-  pullRequestNeedsBranchUpdateLabel,
+  pullRequestMergeAlert,
   pullRequestEntryHost,
   pullRequestEntryKey,
   pullRequestEntryRepository,
@@ -247,6 +247,7 @@ export function PullRequestsView({
 
   const snapshot = usePullRequestLists({
     state,
+    showProgress: true,
     refetchIntervalMs: PULL_REQUEST_PAGE_REFETCH_INTERVAL_MS,
   });
 
@@ -662,7 +663,7 @@ export function PullRequestsView({
     if (snapshot.environments.length === 0) {
       return <PullRequestsEmpty description="Pull requests need a newer Threadlines server." />;
     }
-    if (snapshot.isPending) {
+    if (snapshot.isPending && visibleEntries.length === 0) {
       return <PullRequestsLoadingSkeleton />;
     }
     // Every computer failed, so the page itself says so and the notice above
@@ -1226,12 +1227,12 @@ function PullRequestRow({
   // Armed to land on its own is worth a word on an open row: it is the one that
   // needs nobody to come back for it.
   const autoMergeLabel = pullRequestAutoMergeLabel(entry);
-  const needsBranchUpdateLabel = pullRequestNeedsBranchUpdateLabel(entry);
+  const mergeAlert = pullRequestMergeAlert(entry);
   const blockedLabel = pullRequestBlockedLabel(entry);
   const rowLabel = `${[
     `${glyphLabel} pull request #${entry.number}`,
     ...(conflictLabel ? [lowerFirst(conflictLabel)] : []),
-    ...(needsBranchUpdateLabel ? [lowerFirst(needsBranchUpdateLabel)] : []),
+    ...(mergeAlert ? [lowerFirst(mergeAlert)] : []),
     ...(blockedLabel ? [lowerFirst(blockedLabel)] : []),
     ...(checksLabel ? [lowerFirst(checksLabel)] : []),
   ].join(", ")}: ${entry.title}`;
@@ -1351,17 +1352,25 @@ function PullRequestRow({
             ),
           },
         ]),
-    ...(needsBranchUpdateLabel === null
+    ...(mergeAlert === null
       ? []
       : [
           {
-            key: "update-branch",
+            key: "merge-alert",
             fit: "whole" as const,
             className: "font-mono text-warning-foreground",
             content: (
-              <TooltipWrapper tooltip={`Behind ${entry.baseBranch}, update branch before merging`}>
-                <span className="pointer-events-auto" data-testid="pull-request-row-update-branch">
-                  {needsBranchUpdateLabel.toLowerCase()}
+              <TooltipWrapper
+                tooltip={
+                  mergeAlert === "Queue failed"
+                    ? "GitHub removed this pull request after checks failed in the merge queue"
+                    : mergeAlert === "Missing checks"
+                      ? "Required checks have not reported a result"
+                      : `Behind ${entry.baseBranch}, update branch before merging`
+                }
+              >
+                <span className="pointer-events-auto" data-testid="pull-request-row-merge-alert">
+                  {mergeAlert.toLowerCase()}
                 </span>
               </TooltipWrapper>
             ),

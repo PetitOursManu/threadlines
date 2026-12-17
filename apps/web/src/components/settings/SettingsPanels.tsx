@@ -72,6 +72,7 @@ import {
   resolveTextGenerationBackupModelSelectionState,
 } from "../../modelSelection";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { compareNames } from "../../lib/nameSort";
 import { useShallow } from "zustand/react/shallow";
 import {
   selectBootstrapCompleteForActiveEnvironment,
@@ -135,6 +136,7 @@ import {
 } from "../ui/alert-dialog";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
+import { browserStorageQueryKey } from "./BrowserStorage";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
 import {
   BROWSER_PAGE_SIZE_PRESETS,
@@ -909,6 +911,7 @@ export function UsageAnalyticsRow() {
  * browser itself. The desktop reloads open tabs, so none stays signed in.
  */
 export function ClearBrowserDataRow() {
+  const queryClient = useQueryClient();
   const [isClearing, setIsClearing] = useState(false);
 
   const clearBrowserData = useCallback(async () => {
@@ -928,6 +931,7 @@ export function ClearBrowserDataRow() {
     setIsClearing(true);
     try {
       await clearAll();
+      void queryClient.invalidateQueries({ queryKey: browserStorageQueryKey });
       toastManager.add({ type: "success", title: "Browser data cleared" });
     } catch {
       toastManager.add(
@@ -939,7 +943,7 @@ export function ClearBrowserDataRow() {
     } finally {
       setIsClearing(false);
     }
-  }, [isClearing]);
+  }, [isClearing, queryClient]);
 
   return (
     <SettingsRow
@@ -1838,12 +1842,12 @@ export function ProviderSettingsPanel({
       : arrivalPlace !== null && CLAUDE_CONFIGURATION_PLACES.has(arrivalPlace)
         ? "claudeAgent"
         : arrivalPlace === SUGGESTIONS_SECTION_PLACE.place
-          ? ((["claudeAgent", "codex", "antigravity"] as const).find((driver) => {
+          ? ([...suggestionAnchorByDriver.keys()].find((driver) => {
               const anchorId = suggestionAnchorByDriver.get(driver);
               const anchorRow = rows.find((row) => row.instanceId === anchorId);
               return anchorRow !== undefined && isProviderRowEnabled(anchorRow);
             }) ??
-            (["claudeAgent", "codex", "antigravity"] as const).find((driver) =>
+            [...suggestionAnchorByDriver.keys()].find((driver) =>
               suggestionAnchorByDriver.has(driver),
             ) ??
             null)
@@ -2445,7 +2449,10 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
       });
     }
 
-    return { groups: [...groupsByProjectKey.values()], threads };
+    const groups = [...groupsByProjectKey.values()].toSorted((left, right) =>
+      compareNames(left.projectName, right.projectName),
+    );
+    return { groups, threads };
   }, [archivedThreads, archivedThreadDeleteAgeDays]);
 
   const archivedDeleteSelectionByEnvironment = useMemo(() => {

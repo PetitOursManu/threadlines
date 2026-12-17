@@ -1,3 +1,6 @@
+import { PeerDestinationChip, PeerDraftEnvironment } from "./chat/PeerDestination";
+import { parsePeerDestination, type PeerDestination } from "@threadlines/shared/peerDestination";
+import { PlugIcon } from "lucide-react";
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -9,6 +12,7 @@ import { type ServerProviderSkill } from "@threadlines/contracts";
 import { serializeComposerMentionPath } from "~/composerMentionPath";
 import {
   $applyNodeReplacement,
+  $getNodeByKey,
   $createRangeSelection,
   $getSelection,
   $setSelection,
@@ -148,6 +152,7 @@ const ComposerTerminalContextActionsContext = createContext<{
  */
 export type ComposerSkillAvailability = {
   knownSkillNames: ReadonlySet<string>;
+  pluginLabels?: ReadonlyMap<string, string>;
   authoritative: boolean;
   /** Tooltip for chips this provider cannot resolve. */
   staleReason: string;
@@ -162,22 +167,61 @@ const EMPTY_SKILL_AVAILABILITY: ComposerSkillAvailability = {
 const ComposerSkillAvailabilityContext =
   createContext<ComposerSkillAvailability>(EMPTY_SKILL_AVAILABILITY);
 
+function ComposerDestination({
+  destination,
+  nodeKey,
+}: {
+  destination: PeerDestination;
+  nodeKey: NodeKey;
+}) {
+  const environmentId = use(PeerDraftEnvironment);
+  const [editor] = useLexicalComposerContext();
+  return (
+    <PeerDestinationChip
+      environmentId={environmentId}
+      destination={destination}
+      onRemove={() => {
+        editor.update(() => {
+          const node = $getNodeByKey(nodeKey);
+          if (node instanceof ComposerMentionNode) {
+            node.selectPrevious();
+            node.remove();
+          }
+        });
+        editor.focus();
+      }}
+    />
+  );
+}
+
 function ComposerMentionDecorator(props: { path: string }) {
   const theme = resolvedThemeFromDocument();
+  const availability = use(ComposerSkillAvailabilityContext);
+  const pluginId = props.path.startsWith("plugin://") ? props.path.slice("plugin://".length) : null;
+  const label = pluginId && availability.pluginLabels?.get(pluginId);
+  const stale = pluginId && availability.authoritative && !label;
   const chip = (
     <span
-      className={COMPOSER_INLINE_CHIP_CLASS_NAME}
+      className={
+        stale ? COMPOSER_INLINE_STALE_SKILL_CHIP_CLASS_NAME : COMPOSER_INLINE_CHIP_CLASS_NAME
+      }
       contentEditable={false}
       spellCheck={false}
       data-composer-mention-chip="true"
     >
-      <VscodeEntryIcon
-        pathValue={props.path}
-        kind={inferEntryKindFromPath(props.path)}
-        theme={theme}
-        className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME}
-      />
-      <span className={COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME}>{basenameOfPath(props.path)}</span>
+      {pluginId ? (
+        <PlugIcon className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME} />
+      ) : (
+        <VscodeEntryIcon
+          pathValue={props.path}
+          kind={inferEntryKindFromPath(props.path)}
+          theme={theme}
+          className={COMPOSER_INLINE_CHIP_ICON_CLASS_NAME}
+        />
+      )}
+      <span className={COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME}>
+        {pluginId ? label || pluginId.split("@")[0] : basenameOfPath(props.path)}
+      </span>
     </span>
   );
 
@@ -185,7 +229,9 @@ function ComposerMentionDecorator(props: { path: string }) {
     <Tooltip>
       <TooltipTrigger render={chip} />
       <TooltipPopup side="top" className="max-w-120 whitespace-normal leading-tight wrap-anywhere">
-        {props.path}
+        {stale
+          ? "Plugin unavailable. This mention will send as plain text."
+          : (pluginId ?? props.path)}
       </TooltipPopup>
     </Tooltip>
   );
@@ -240,7 +286,12 @@ class ComposerMentionNode extends DecoratorNode<React.ReactElement> {
   }
 
   override decorate(): React.ReactElement {
-    return <ComposerMentionDecorator path={this.__path} />;
+    const destination = parsePeerDestination(`@${this.__path}`);
+    return destination ? (
+      <ComposerDestination destination={destination} nodeKey={this.__key} />
+    ) : (
+      <ComposerMentionDecorator path={this.__path} />
+    );
   }
 }
 
@@ -1201,7 +1252,13 @@ export interface ComposerPromptEditorHandle {
 }
 
 /** Keys the composer may claim before the editor acts on them. */
-export type ComposerCommandKey = "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Escape";
+export type ComposerCommandKey =
+  | "ArrowDown"
+  | "ArrowUp"
+  | "ArrowRight"
+  | "Enter"
+  | "Tab"
+  | "Escape";
 
 interface ComposerPromptEditorProps {
   value: string;
@@ -1268,6 +1325,11 @@ function ComposerCommandKeyPlugin(props: {
       (event) => handleCommand("ArrowUp", event),
       COMMAND_PRIORITY_HIGH,
     );
+    const unregisterArrowRight = editor.registerCommand(
+      KEY_ARROW_RIGHT_COMMAND,
+      (event) => handleCommand("ArrowRight", event),
+      COMMAND_PRIORITY_HIGH,
+    );
     const unregisterEnter = editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event) => handleCommand("Enter", event),
@@ -1287,6 +1349,7 @@ function ComposerCommandKeyPlugin(props: {
     return () => {
       unregisterArrowDown();
       unregisterArrowUp();
+      unregisterArrowRight();
       unregisterEnter();
       unregisterTab();
       unregisterEscape();

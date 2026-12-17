@@ -4,11 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { WorkingAnchorDots } from "../components/chat/WorkingAnchorDots";
+import { WorkingShimmer } from "../components/chat/WorkingShimmer";
 import { readAfterEachPaint } from "./frameProbe.browser-harness";
-import { installSteppedLoops, UNATTENDED_LOOP_FPS } from "./steppedLoops";
+import { installSteppedLoops } from "./steppedLoops";
 
 // Boxes sliding 300px a second, forever. At 30 poses a second one only ever
-// sits on a multiple of 10px; at 10 a second, on a multiple of 30px.
+// sits on a multiple of 10px.
 const SCENE = (
   <div style={{ position: "relative", width: 400, height: 60 }}>
     <style>{`
@@ -86,32 +87,24 @@ const offGrid = (positions: ReadonlyArray<number>, grid: number) =>
   positions.filter((x) => Math.abs(x - Math.round(x / grid) * grid) > 0.01);
 
 /** How far the moment a loop's first pose begins is from the grid stepped loops share, in ms. */
-function msOffSharedGrid(animation: Animation): number {
+function msOffSharedGrid(animation: Animation, poseMs = POSE_MS): number {
   const begins = Number(animation.startTime) + (animation.effect?.getComputedTiming().delay ?? 0);
-  const past = ((begins % POSE_MS) + POSE_MS) % POSE_MS;
-  return Math.min(past, POSE_MS - past);
+  const past = ((begins % poseMs) + poseMs) % poseMs;
+  return Math.min(past, poseMs - past);
+}
+
+/** Step interval (`duration / steps`) for a stepped animation, in ms. */
+function stepIntervalMs(animation: Animation): number {
+  const timing = animation.effect?.getComputedTiming();
+  const match = /^steps\((\d+)/.exec(String(timing?.easing ?? ""));
+  if (!timing || !match) return Number.NaN;
+  return Number(timing.duration) / Number(match[1]);
 }
 
 describe("installSteppedLoops", () => {
   let uninstall: (() => void) | undefined;
-  let inFront = true;
-  let attentionChanged: (() => void) | undefined;
-  /** Puts this window in front of every other app, or behind one. */
-  const setInFront = (next: boolean) => {
-    inFront = next;
-    attentionChanged?.();
-  };
   const install = () => {
-    inFront = true;
-    uninstall = installSteppedLoops({
-      isAttended: () => inFront,
-      onChange: (listener) => {
-        attentionChanged = listener;
-        return () => {
-          attentionChanged = undefined;
-        };
-      },
-    });
+    uninstall = installSteppedLoops();
   };
   const hasBegun = (name: string) => typeof loopOf(name).animation.startTime === "number";
   afterEach(() => {
@@ -153,7 +146,7 @@ describe("installSteppedLoops", () => {
     }
   });
 
-  it("slows stepped loops while another app is in front, and brings them back", async () => {
+  it("keeps stepped loops at 30 fps across window blur and loops started while blurred", async () => {
     install();
     const screen = await render(SCENE);
     try {
@@ -161,32 +154,31 @@ describe("installSteppedLoops", () => {
         timeout: 5_000,
       });
 
-      setInFront(false);
-      const { stepped: behind } = await positionsUntil(
+      window.dispatchEvent(new Event("blur"));
+      // A loop that starts after blur is still stepped at 30 fps, never dropped to 4 fps.
+      loopOf("held").element.style.animationPlayState = "running";
+      await vi.waitFor(() => expect(isStepped(loopOf("held").animation)).toBe(true), {
+        timeout: 5_000,
+      });
+      expect(Math.abs(stepIntervalMs(loopOf("stepped").animation) - POSE_MS)).toBeLessThan(0.05);
+      expect(Math.abs(stepIntervalMs(loopOf("held").animation) - POSE_MS)).toBeLessThan(0.05);
+      const { stepped } = await positionsUntil(
         ["stepped"],
-        (seen) => new Set(seen.stepped).size > 1,
+        (seen) => new Set(seen.stepped).size > 2,
       );
-      expect(new Set(behind).size).toBeGreaterThan(1);
-      expect(offGrid(behind, 300 / UNATTENDED_LOOP_FPS)).toEqual([]);
-
-      setInFront(true);
-      const { stepped: inFront } = await positionsUntil(
-        ["stepped"],
-        (seen) => offGrid(seen.stepped, 300 / UNATTENDED_LOOP_FPS).length > 0,
-      );
-      expect(offGrid(inFront, 10)).toEqual([]);
-      expect(offGrid(inFront, 300 / UNATTENDED_LOOP_FPS).length).toBeGreaterThan(0);
+      expect(offGrid(stepped, 10)).toEqual([]);
     } finally {
+      window.dispatchEvent(new Event("focus"));
       await screen.unmount();
     }
   });
 
-  it("steps the working dots' loops and the status word's sheen", async () => {
+  it("steps the working dots' loops and the status word's sheen onto the shared 30 fps grid", async () => {
     install();
     const screen = await render(
       <>
         <WorkingAnchorDots state="thinking" />
-        <span className="working-shimmer">Thinking</span>
+        <WorkingShimmer text="Thinking" />
       </>,
     );
     try {
@@ -194,19 +186,34 @@ describe("installSteppedLoops", () => {
         document
           .getAnimations()
           .filter((animation) => animation.effect?.getTiming().iterations === Infinity);
-      // Three dots turning, each pulled to the center in its own loop, and the sheen.
+      // Three dots turning, each pulled to the center in its own loop, and the
+      // compositor shimmer's mask + counter-translated glint (8 total).
       // The dots' loops start .6s in.
       await vi.waitFor(
         () => {
-          expect(loops().length).toBe(7);
+          expect(loops().length).toBe(8);
           expect(loops().filter((animation) => !isStepped(animation))).toEqual([]);
         },
         { timeout: 5_000 },
       );
       for (const animation of loops()) {
-        expect(msOffSharedGrid(animation)).toBeLessThan(0.05);
+        expect(msOffSharedGrid(animation, POSE_MS)).toBeLessThan(0.05);
+        expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
       }
+
+      // Window blur leaves all 8 loops on the 30 fps grid with their original durations.
+      window.dispatchEvent(new Event("blur"));
+      for (const animation of loops()) {
+        expect(msOffSharedGrid(animation, POSE_MS)).toBeLessThan(0.05);
+        expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
+      }
+      expect(
+        loops()
+          .map((animation) => Number(animation.effect?.getComputedTiming().duration))
+          .toSorted((a, b) => a - b),
+      ).toEqual([2600, 2600, 3600, 3600, 3600, 8000, 8000, 8000]);
     } finally {
+      window.dispatchEvent(new Event("focus"));
       await screen.unmount();
     }
   });

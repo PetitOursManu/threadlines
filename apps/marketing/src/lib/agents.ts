@@ -78,9 +78,9 @@ export const AGENTS: readonly Agent[] = [
     slug: "codex",
     name: "Codex",
     maker: "OpenAI",
-    title: "Codex GUI for Mac, Windows and Linux | Threadlines",
+    title: "Open-Source Codex GUI for Linux, Windows and Mac | Threadlines",
     description:
-      "Run OpenAI's Codex in a free, open-source desktop app with your ChatGPT sign-in. Goals, subagents, forks and usage meters, plus Claude Code in the same thread.",
+      "Download a free, open-source desktop GUI for OpenAI Codex on Linux, Windows and Mac. Uses your ChatGPT sign-in, with subagents, diffs and Claude Code.",
     headline: "A desktop GUI for Codex",
     intro:
       "Threadlines runs OpenAI's Codex with your ChatGPT sign-in on macOS, Windows and Linux. Each thread keeps your plan, subagents, diffs and pull request in view, and you can add Claude Code to the same thread for a second opinion.",
@@ -257,6 +257,11 @@ export const AGENTS: readonly Agent[] = [
         question: "Can I use Claude Code and Codex together?",
         answer:
           "Yes. Add Codex to a Claude thread and ask it to review Claude's work, or switch the thread to Codex and it gets a recap plus your working tree.",
+      },
+      {
+        question: "Can I check on threads from Claude?",
+        answer:
+          "Yes. Add Threadlines from Claude's connector directory to check your inbox, read threads, see which files changed, or start new threads on your computer from Claude on the web, desktop or mobile.",
       },
       {
         question: "Does my code go anywhere new?",

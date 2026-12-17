@@ -29,24 +29,19 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
 
-/**
- * Whether a computer's server offers Mac app and Chrome control: it reports
- * `computerControl` and runs on macOS. Read from the primary computer's
- * descriptor or a saved computer's, again whenever one changes.
- */
+import { controlPlatform } from "./controlPlatform";
+
 export function useComputerControlSupported(environmentId: EnvironmentId | null): boolean {
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
   const linked = useSavedEnvironmentRuntimeStore((state) => {
     if (environmentId === null) return false;
-    const descriptor = state.byId[environmentId]?.descriptor;
-    return descriptor?.capabilities.computerControl === true && descriptor.platform.os === "darwin";
+    const runtime = state.byId[environmentId];
+    const descriptor = runtime?.descriptor ?? runtime?.serverConfig?.environment;
+    return controlPlatform(descriptor) !== null;
   });
   if (environmentId === null) return false;
   if (primaryDescriptor?.environmentId === environmentId) {
-    return (
-      primaryDescriptor.capabilities.computerControl === true &&
-      primaryDescriptor.platform.os === "darwin"
-    );
+    return controlPlatform(primaryDescriptor) !== null;
   }
   return linked;
 }
@@ -172,7 +167,7 @@ export interface ThreadComputerControl {
   readonly otherGrants: ReadonlyArray<ComputerActiveGrantSummary>;
   /** Requests waiting in other threads on this computer, oldest first. */
   readonly otherApprovals: ReadonlyArray<ComputerApprovalRequest>;
-  /** This connection may answer approvals and resume grants. */
+  /** Foreground approval also requires state.localDesktopClient. */
   readonly trusted: boolean;
 }
 

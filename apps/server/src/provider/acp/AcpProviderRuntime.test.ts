@@ -1,3 +1,6 @@
+import * as Schema from "effect/Schema";
+import { ServerProviderAccountUsage, type ServerProvider } from "@threadlines/contracts";
+import { acpQuotaUsage, withAcpQuota } from "./AcpProvider.ts";
 import * as Effect from "effect/Effect";
 import type * as EffectAcpSchema from "effect-acp/schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -135,31 +138,48 @@ describe("applyAcpModelSelection", () => {
     ]);
   });
 
-  it("applies options the agent lists before the model (fx provider) ahead of it", async () => {
-    // fx remembered the Codex catalog from its own terminal UI; the session is
-    // switched back to Gateway before the Gateway model is picked.
-    const { calls, runtime } = makeRecordingRuntime(
-      fxConfigOptions.map((option) =>
-        option.id === "provider" && option.type === "select"
-          ? { ...option, currentValue: "codex" }
-          : option,
-      ),
-    );
-
+  it("applies a selected option that precedes the model before setting the model", async () => {
+    const { calls, runtime } = makeRecordingRuntime(fxConfigOptions);
     await Effect.runPromise(
       applyAcpModelSelection({
-        descriptor: FX_ACP_DESCRIPTOR,
+        descriptor: {},
         runtime,
-        model: "moonshotai/kimi-k3",
+        model: "gpt-5.6-sol",
         selections: [{ id: "provider", value: "codex" }],
         mapError,
       }),
     );
 
     expect(calls).toEqual([
-      { type: "config", configId: "provider", value: "gateway" },
-      { type: "model", value: "moonshotai/kimi-k3" },
+      { type: "config", configId: "provider", value: "codex" },
+      { type: "model", value: "gpt-5.6-sol" },
     ]);
+  });
+
+  it("keeps the active fx provider when a saved selection names Gateway", async () => {
+    const { calls, runtime } = makeRecordingRuntime(
+      fxConfigOptions.map((option) =>
+        option.id === "provider" && option.type === "select"
+          ? { ...option, currentValue: "codex" }
+          : option.id === "model" && option.type === "select"
+            ? {
+                ...option,
+                currentValue: "gpt-5.6-sol",
+                options: [{ value: "gpt-5.6-sol", name: "gpt-5.6-sol" }],
+              }
+            : option,
+      ),
+    );
+    await Effect.runPromise(
+      applyAcpModelSelection({
+        descriptor: FX_ACP_DESCRIPTOR,
+        runtime,
+        model: "gpt-5.6-sol",
+        selections: [{ id: "provider", value: "gateway" }],
+        mapError,
+      }),
+    );
+    expect(calls).toEqual([{ type: "model", value: "gpt-5.6-sol" }]);
   });
 
   it("skips the model call when no model is selected", async () => {
@@ -282,5 +302,62 @@ describe("applyAcpModelSelection", () => {
       }),
     );
     expect(calls).toEqual([{ type: "config", configId: "permission", value: "code" }]);
+  });
+});
+
+const isAccountUsage = Schema.is(ServerProviderAccountUsage);
+describe("ACP quota snapshots", () => {
+  const checkedAt = "2026-01-01T00:00:00.000Z";
+  it("maps multiple pools, reset timestamps, balances and safe management links", () => {
+    const usage = acpQuotaUsage(
+      {
+        pools: [
+          {
+            poolId: "a",
+            label: "Plan",
+            url: "https://example.org/billing",
+            meters: [
+              { meterId: "day", label: "Daily", limit: 40, remaining: 10, resetsAt: checkedAt },
+              { meterId: "week", window: "P7D", usedPercent: 102.3 },
+            ],
+          },
+          {
+            poolId: "b",
+            url: "javascript:alert(1)",
+            meters: [{ meterId: "funds", remaining: 8, unit: "USD" }],
+          },
+          { poolId: "c", url: "https://example.org/upgrade", meters: [] },
+        ],
+      },
+      checkedAt,
+    );
+    expect(isAccountUsage(usage)).toBe(true);
+    expect(usage.limits).toMatchObject([
+      {
+        limitName: "Plan",
+        url: "https://example.org/billing",
+        primary: { usedPercent: 75, remainingPercent: 25, resetsAt: 1767225600 },
+        secondary: { usedPercent: 102, remainingPercent: 0, windowDurationMins: 10080 },
+      },
+      { credits: { balance: "8 USD" } },
+      { url: "https://example.org/upgrade" },
+    ]);
+    expect(usage.limits[1]?.url).toBeUndefined();
+    const base = {} as ServerProvider;
+    const updated = withAcpQuota(base, usage);
+    expect(updated.planUpgradeUrl).toBe("https://example.org/billing");
+    const empty = withAcpQuota(updated, acpQuotaUsage({ pools: [] }, checkedAt));
+    expect(empty.accountUsage?.limits).toEqual([]);
+    expect(empty.planUpgradeUrl).toBeUndefined();
+    expect(withAcpQuota(empty, usage)).toEqual(updated);
+    const probed = {
+      ...base,
+      accountUsage: {
+        source: "grok-billing" as const,
+        checkedAt,
+        limits: [{ limitName: "Descriptor" }],
+      },
+    };
+    expect(withAcpQuota(probed, usage)).toBe(probed);
   });
 });

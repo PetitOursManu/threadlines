@@ -53,6 +53,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -80,6 +81,7 @@ import {
   holdsFamily,
   fencedMoveRefusal,
   moveWaitsOf,
+  peerMessageMoveRefusal,
   remoteOriginElsewhereWords,
   threadMoveRefusal,
   threadMoveRefusals,
@@ -297,6 +299,7 @@ export function takesOf(peer: PeerDescriptor): ThreadMoveTakes {
     ...(peer.moveOutsideWork === true ? { outsideWork: true as const } : {}),
     ...(peer.moveFamilies === true ? { families: true as const } : {}),
     ...(peer.moveLinkLineage === true ? { linkLineage: true as const } : {}),
+    ...(peer.movePeerMessageHistory === true ? { peerMessageHistory: true as const } : {}),
     ...(peer.moveAdoptsChildren === true ? { adoptsChildren: true as const } : {}),
   };
 }
@@ -752,9 +755,11 @@ const make = Effect.gen(function* () {
         })),
       ),
     );
-  const readModel = snapshots
-    .getCommandReadModel()
-    .pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
+  const readModel = (
+    snapshots.getCommandReadModelShell
+      ? snapshots.getCommandReadModelShell()
+      : snapshots.getCommandReadModel()
+  ).pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
 
   /** Where the thread's code lives and how its project is known everywhere. */
   const whereFrom = (thread: OrchestrationThread, workspaceRoot: string) =>
@@ -1957,7 +1962,35 @@ const make = Effect.gen(function* () {
         peer["peer.move.status"]({ transferId }),
       );
       let state: PeerMoveState | null = known;
-      if (known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined) {
+      const unoffered =
+        known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined;
+      // A previous version could have frozen and packed this thread without checking
+      // its peer messages. Check before offering or resuming any cancellable transfer.
+      if (
+        move.targetTakes?.peerMessageHistory !== true &&
+        (unoffered ||
+          known.status === "receiving" ||
+          known.status === "awaiting_approval" ||
+          known.status === "staged_awaiting_approval")
+      ) {
+        const detail = yield* snapshots
+          .getThreadDetailById(threadId, { includeArchived: true })
+          .pipe(Effect.mapError(() => moveError("This thread couldn't be read.")));
+        if (Option.isNone(detail)) return;
+        const refusal = peerMessageMoveRefusal(detail.value, move.targetTakes);
+        if (refusal !== null) {
+          if (unoffered) {
+            yield* settle(threadId, transferId, known, refusal);
+            return;
+          }
+          if (yield* drop(environmentId, refusal)) return;
+          // Import may have won the race with cancellation. Use the receiver's current state.
+          state = yield* peerCall(threadId, transferId, environmentId, (peer) =>
+            peer["peer.move.status"]({ transferId }),
+          );
+        }
+      }
+      if (unoffered) {
         // Never offered (or the offer never arrived): pack it and offer it.
         if (move.cancelRequested) {
           yield* dispatchStep(threadId, transferId, {
@@ -2175,10 +2208,10 @@ const make = Effect.gen(function* () {
     preview,
     previewMany,
     describeTargets,
-    start,
+    start: restartAdmission.guard(start),
     checkQueue,
     checkCarry,
-    startQueued,
+    startQueued: restartAdmission.guard(startQueued),
     cancel,
     startReactor,
   });

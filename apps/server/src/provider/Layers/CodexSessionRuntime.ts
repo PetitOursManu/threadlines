@@ -86,7 +86,7 @@ import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { buildCodexInitializeParams } from "./CodexProvider.ts";
+import { buildCodexInitializeParams, requestCodexModelCatalog } from "./CodexProvider.ts";
 import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import { withoutCodexSqliteHome } from "../Drivers/CodexHomeLayout.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
@@ -96,6 +96,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
+import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
@@ -182,7 +183,6 @@ const CODEX_STDERR_LOG_REGEX =
 const BENIGN_ERROR_LOG_SNIPPETS = [
   "state db missing rollout path for thread",
   "state db record_discrepancy: find_thread_path_by_id_str_in_subdir, falling_back",
-  "codex_models_manager::manager: failed to refresh available models: timeout",
   "mcp-transport-worker: worker quit with fatal: Transport channel closed",
 ];
 const ACTIONABLE_SUPPRESSED_TOOL_FAILURE_STDERR_SNIPPETS = ["failed to connect to websocket"];
@@ -233,6 +233,9 @@ type CodexServiceTierOverride = CodexServiceTier | null;
 type CodexThreadTurn =
   | EffectCodexSchema.V2ThreadReadResponse["thread"]["turns"][number]
   | EffectCodexSchema.V2ThreadTurnsListResponse["data"][number];
+export type CodexStoredThread = Omit<EffectCodexSchema.V2ThreadReadResponse["thread"], "turns"> & {
+  readonly turns: ReadonlyArray<CodexThreadTurn>;
+};
 type CodexThreadItem = CodexThreadTurn["items"][number];
 
 export interface CodexSessionRuntimeOptions {
@@ -322,11 +325,11 @@ const SIDE_ANSWER_THREAD_CONFIG = {
   readonly sandbox: EffectCodexSchema.V2ThreadStartParams__SandboxMode;
 };
 
-/** Attachment input items appended after the prompt text. Codex app-server
- *  has no document input type, so non-image attachments arrive as extra
- *  text items referencing their staged local path. */
+/** Codex reads supported audio files from disk. Other files it cannot
+ *  accept directly arrive as text pointing to the staged path. */
 export type CodexTurnAttachmentInput =
   | { readonly type: "image"; readonly url: string }
+  | { readonly type: "localAudio"; readonly path: string }
   | { readonly type: "text"; readonly text: string };
 
 export interface CodexTurnSkillInput {
@@ -386,6 +389,7 @@ export interface CodexSessionRuntimeShape {
     overrides?: CodexSessionRuntimeStartOverrides,
   ) => Effect.Effect<ProviderSession, CodexSessionRuntimeError>;
   readonly getSession: Effect.Effect<ProviderSession>;
+  readonly supportsAudio: (model?: string) => Effect.Effect<boolean>;
   readonly sendTurn: (
     input: CodexSessionRuntimeSendTurnInput,
   ) => Effect.Effect<ProviderTurnStartResult, CodexSessionRuntimeError>;
@@ -474,7 +478,7 @@ export interface CodexSessionRuntimeShape {
    * must authorize the provider thread before exposing its contents. */
   readonly readStoredThread: (
     providerThreadId: string,
-  ) => Effect.Effect<EffectCodexSchema.V2ThreadReadResponse["thread"], CodexSessionRuntimeError>;
+  ) => Effect.Effect<CodexStoredThread, CodexSessionRuntimeError>;
   /** Read thread identity and ancestry without materializing its turns. */
   readonly readStoredThreadMetadata: (
     providerThreadId: string,
@@ -674,14 +678,17 @@ function runtimeModeToThreadConfig(input: RuntimeMode): {
   readonly approvalsReviewer?: EffectCodexSchema.V2ThreadStartParams__ApprovalsReviewer;
 } {
   switch (input) {
+    // Both manual modes must override a reviewer selected in config.toml.
     case "approval-required":
       return {
         approvalPolicy: "untrusted",
+        approvalsReviewer: "user",
         sandbox: "read-only",
       };
     case "auto-accept-edits":
       return {
         approvalPolicy: "on-request",
+        approvalsReviewer: "user",
         sandbox: "workspace-write",
       };
     // Codex auto-review: same sandbox/approval surface as auto-accept-edits,
@@ -809,8 +816,6 @@ function buildCodexCollaborationMode(input: {
   readonly commandRequests?: boolean;
   /** The session has the device tools. */
   readonly deviceTools?: boolean;
-  /** The session has the computer-use and real Chrome tools. */
-  readonly computerTools?: boolean;
   /** The thread's own runtime has the room tools, schedule tools among them. */
   readonly scheduleTools?: boolean;
   /** The thread's own runtime has the room endpoint, so the app guide. */
@@ -827,9 +832,6 @@ function buildCodexCollaborationMode(input: {
     settings: {
       model,
       ...(input.effort ? { reasoning_effort: input.effort } : {}),
-      // Appended rather than replacing the mode block: which browser the user
-      // means, and how to cite a file, are orthogonal to how the model is
-      // collaborating.
       developer_instructions: [
         input.interactionMode === "plan"
           ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
@@ -837,7 +839,6 @@ function buildCodexCollaborationMode(input: {
         ...(input.lockdown
           ? []
           : [
-              CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
               ...(input.agentPageAssetsDir !== undefined
                 ? [
                     buildAgentPageInstructions({
@@ -848,7 +849,6 @@ function buildCodexCollaborationMode(input: {
                 : []),
               ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
               ...(input.deviceTools ? [buildDeviceInstructions()] : []),
-              ...(input.computerTools ? [buildComputerInstructions()] : []),
               ...(input.scheduleTools
                 ? [buildScheduleInstructions({ toolPrefix: `mcp__${ROOM_MCP_SERVER_NAME}__` })]
                 : []),
@@ -921,7 +921,6 @@ export function buildTurnStartParams(input: {
       : {}),
     ...(input.commandRequests && !input.lockdown ? { commandRequests: true } : {}),
     ...(input.deviceTools && !input.lockdown ? { deviceTools: true } : {}),
-    ...(input.computerTools && !input.lockdown ? { computerTools: true } : {}),
     ...(input.scheduleTools && !input.lockdown ? { scheduleTools: true } : {}),
     ...(input.guide && !input.lockdown ? { guide: true } : {}),
     ...(input.lockdown ? { lockdown: true } : {}),
@@ -930,6 +929,28 @@ export function buildTurnStartParams(input: {
   return decodeCodexTurnStartParams({
     threadId: input.threadId,
     input: turnInput,
+    // Codex 0.177.3 can store collaboration instructions without delivering
+    // them to the model. Application context reaches the agent on resumed turns too.
+    // A side answer can resume a copy of the parent. Clear inherited fragments.
+    additionalContext: input.lockdown
+      ? {}
+      : {
+          threadlines_controls: {
+            kind: "application",
+            value: [
+              CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+              ...(input.computerTools ? [buildComputerInstructions()] : []),
+            ].join("\n\n"),
+          },
+          ...(input.interactionMode === "default"
+            ? {
+                threadlines_browser_demos: {
+                  kind: "application",
+                  value: browserDemoInstructions(),
+                },
+              }
+            : {}),
+        },
     ...(input.clientUserMessageId ? { clientUserMessageId: input.clientUserMessageId } : {}),
     approvalPolicy: config.approvalPolicy,
     ...(config.approvalsReviewer ? { approvalsReviewer: config.approvalsReviewer } : {}),
@@ -993,6 +1014,33 @@ export function buildPermissionsApprovalResponse(
     permissions: payload.permissions,
     scope: decision === "acceptForSession" ? "session" : "turn",
   };
+}
+
+const decodeModelCache = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ models: Schema.Array(Schema.Struct({ slug: Schema.String })) }),
+  ),
+);
+
+export function canIgnoreModelRefreshFailure<E>(
+  line: string,
+  readCache: Effect.Effect<string, E>,
+): Effect.Effect<boolean> {
+  const match = line.match(CODEX_STDERR_LOG_REGEX);
+  if (
+    match?.[2] !== "codex_models_manager::manager" ||
+    !/^failed to refresh available models: (?:timeout\b.*|request timed out|Connection failed: error sending request|stream disconnected before completion: .+)$/.test(
+      match[3] ?? "",
+    ) ||
+    isProviderAuthErrorMessage(line)
+  ) {
+    return Effect.succeed(false);
+  }
+  return readCache.pipe(
+    Effect.flatMap(decodeModelCache),
+    Effect.map(({ models }) => models.some(({ slug }) => slug.trim().length > 0)),
+    Effect.orElseSucceed(() => false),
+  );
 }
 
 export function classifyCodexStderrLine(rawLine: string): { readonly message: string } | null {
@@ -1121,9 +1169,10 @@ function isCodexRequestTimeoutError(error: unknown): boolean {
 function withCodexRequestTimeout<A, R>(
   operation: string,
   effect: Effect.Effect<A, CodexErrors.CodexAppServerError, R>,
+  timeout = CODEX_APP_SERVER_REQUEST_TIMEOUT,
 ): Effect.Effect<A, CodexErrors.CodexAppServerError, R> {
   return effect.pipe(
-    Effect.timeoutOption(CODEX_APP_SERVER_REQUEST_TIMEOUT),
+    Effect.timeoutOption(timeout),
     Effect.flatMap((result) =>
       Option.isSome(result)
         ? Effect.succeed(result.value)
@@ -1157,6 +1206,12 @@ export const openCodexThread = (input: {
    *  instead of silently continuing without history. */
   readonly onResumeFallback?: (cause: string) => Effect.Effect<void>;
 }): Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError> => {
+  // Codex 0.177 can spend five minutes reading project instructions during
+  // session initialization. Leave room for its own error to arrive.
+  const open = (
+    operation: string,
+    request: Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError>,
+  ) => withCodexRequestTimeout(operation, request, Duration.seconds(310));
   const resumeThreadId = input.resumeThreadId;
   const startParams = buildThreadStartParams({
     cwd: input.cwd,
@@ -1235,18 +1290,15 @@ export const openCodexThread = (input: {
                 ),
               )
           : stableFork();
-      return withCodexRequestTimeout("fork a Codex thread", forkRequest);
+      return open("fork a Codex thread", forkRequest);
     }
-    return withCodexRequestTimeout(
-      "start a Codex thread",
-      input.client.request("thread/start", startParams),
-    );
+    return open("start a Codex thread", input.client.request("thread/start", startParams));
   }
 
   // `threadSource` classifies newly created/forked threads. Resume does not
   // accept that field and retains the source already stored by Codex.
   const { threadSource: _threadSource, ...resumeParams } = startParams;
-  const resume = withCodexRequestTimeout(
+  const resume = open(
     "resume a Codex thread",
     input.client.request("thread/resume", {
       threadId: resumeThreadId,
@@ -1257,16 +1309,24 @@ export const openCodexThread = (input: {
   );
 
   if (input.resumeRequired === true) {
-    return resume;
+    return resume.pipe(
+      Effect.filterOrFail(
+        (opened) => opened.thread.id === resumeThreadId,
+        () =>
+          CodexErrors.CodexAppServerRequestError.internalError(
+            "Codex returned a different conversation than the one requested for resume.",
+          ),
+      ),
+    );
   }
 
-  // A rollout carried from another computer (resumed by path) may be one this
-  // Codex can't read at all, a newer format say: any failure to open it falls
-  // back to a fresh thread, and the reactor gives it the summary instead.
+  // A carried rollout may be unreadable here. A timeout tells us nothing
+  // about readability, and Codex may still be opening the original thread.
   const carried = input.resumePath !== undefined;
   return resume.pipe(
     Effect.catchIf(
-      (error) => carried || isRecoverableThreadResumeError(error),
+      (error) =>
+        !isCodexRequestTimeoutError(error) && (carried || isRecoverableThreadResumeError(error)),
       (error) =>
         Effect.logWarning("codex app-server thread resume fell back to fresh start", {
           threadId: input.threadId,
@@ -1277,10 +1337,7 @@ export const openCodexThread = (input: {
         }).pipe(
           Effect.andThen(input.onResumeFallback?.(error.message) ?? Effect.void),
           Effect.andThen(
-            withCodexRequestTimeout(
-              "start a Codex thread",
-              input.client.request("thread/start", startParams),
-            ),
+            open("start a Codex thread", input.client.request("thread/start", startParams)),
           ),
         ),
     ),
@@ -2331,21 +2388,27 @@ const makeCodexSessionRuntimeIn = (
       });
 
     const stderrClassifier = makeCodexStderrLineClassifier();
+    const home = env.CODEX_HOME || expandHomePath("~/.codex");
+    const readModelCache = fileSystem.readFileString(`${home}/models_cache.json`);
     const clientContext = yield* CodexClient.layerChildProcess(child, {
       bufferNotifications: false,
       bufferRequests: false,
-      onStderrLine: (line) => {
-        const classified = stderrClassifier.classify(line);
-        if (!classified) {
-          return Effect.void;
-        }
-        return emitEvent({
-          kind: "notification",
-          threadId: options.threadId,
-          method: "process/stderr",
-          message: classified.message,
-        });
-      },
+      onStderrLine: (line) =>
+        Effect.gen(function* () {
+          const classified = stderrClassifier.classify(line);
+          if (
+            !classified ||
+            (yield* canIgnoreModelRefreshFailure(classified.message, readModelCache))
+          ) {
+            return;
+          }
+          yield* emitEvent({
+            kind: "notification",
+            threadId: options.threadId,
+            method: "process/stderr",
+            message: classified.message,
+          });
+        }),
     }).pipe(Layer.build, Effect.provideService(Scope.Scope, runtimeScope));
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
@@ -3316,6 +3379,20 @@ const makeCodexSessionRuntimeIn = (
       hasExited: Effect.sync(() => childExited),
       start,
       getSession: Ref.get(sessionRef),
+      // Only consult the active process for audio attachments. Custom models
+      // in the picker can inherit another model's capabilities.
+      supportsAudio: (model) =>
+        Effect.gen(function* () {
+          const slug = normalizeCodexModelSlug(model ?? (yield* Ref.get(sessionRef)).model);
+          if (!slug) return false;
+          const catalog = yield* requestCodexModelCatalog(client);
+          return catalog.some(
+            (entry) => entry.model === slug && entry.inputModalities?.includes("audio"),
+          );
+        }).pipe(
+          Effect.timeout(Duration.seconds(3)),
+          Effect.orElseSucceed(() => false),
+        ),
       sendTurn: (input) =>
         Effect.gen(function* () {
           const providerThreadId = yield* readProviderThreadId;
@@ -3743,7 +3820,7 @@ const makeCodexSessionRuntimeIn = (
       }),
       readStoredThread: (providerThreadId) =>
         readCodexThreadTurns({ client, threadId: providerThreadId, itemsView: "full" }).pipe(
-          Effect.map(({ thread, turns }) => ({ ...thread, turns: [...turns] })),
+          Effect.map(({ thread, turns }) => ({ ...thread, turns })),
         ),
       readStoredThreadMetadata: (providerThreadId) =>
         client

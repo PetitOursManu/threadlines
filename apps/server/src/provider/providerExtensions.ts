@@ -151,6 +151,7 @@ import {
   antigravityInstancePaths,
   stripAntigravityAmbientEnv,
 } from "./antigravity/AntigravityProfile.ts";
+import { antigravityUserHome } from "./antigravity/AntigravityUserConfig.ts";
 import { mergeProviderInstanceEnvironment } from "./ProviderInstanceEnvironment.ts";
 import { spawnAndCollect } from "./providerSnapshot.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
@@ -1051,9 +1052,30 @@ function codexMcpAuthStatusLabel(
 }
 
 function codexMcpServerStatusLabel(
-  authStatus: CodexSchema.V2ListMcpServerStatusResponse__McpAuthStatus,
+  server: CodexSchema.V2ListMcpServerStatusResponse__McpServerStatus,
 ): string {
-  return authStatus === "notLoggedIn" ? "Needs auth" : "Ready";
+  // A separate inventory process can report a startup error without a thread status.
+  if (
+    server.runtimeStatus === "authenticationRequired" ||
+    server.authStatus === "notLoggedIn" ||
+    /OAuth authorization required/i.test(server.toolsError ?? "")
+  ) {
+    return "Needs auth";
+  }
+  switch (server.runtimeStatus) {
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    case "disabled":
+      return "Disabled";
+    case "starting":
+      return "Starting";
+    case "notStarted":
+      return "Not started";
+    default:
+      return server.toolsError ? "Failed" : "Ready";
+  }
 }
 
 export function mapCodexMcpServers(
@@ -1150,7 +1172,7 @@ export function mapCodexMcpServers(
           name,
           ...(origin ? { origin } : {}),
           authStatus: codexMcpAuthStatusLabel(server.authStatus),
-          status: codexMcpServerStatusLabel(server.authStatus),
+          status: codexMcpServerStatusLabel(server),
           ...(tools.length > 0 ? { tools } : {}),
           ...(toolDefinitions.length > 0 ? { toolDefinitions } : {}),
           ...(resources.length > 0 ? { resources } : {}),
@@ -4629,6 +4651,7 @@ const resolveAntigravityActionContext = Effect.fn(
     readonly stateDir: string;
     readonly binaryPath?: string | undefined;
     readonly env: NodeJS.ProcessEnv;
+    readonly userHome: string;
     readonly projectCwd?: string | undefined;
     readonly projectBoundary?: string | undefined;
   },
@@ -4668,12 +4691,14 @@ const resolveAntigravityActionContext = Effect.fn(
       .realPath(repoRoot)
       .pipe(Effect.catch(() => Effect.succeed(repoRoot)));
   }
+  const env = mergeProviderInstanceEnvironment(providerConfig.environment ?? []);
   return {
     profileDir: paths.profileDir,
     tempRoot: paths.tempRoot,
     stateDir: input.stateDir,
     ...(optionalText(decoded.binaryPath) ? { binaryPath: optionalText(decoded.binaryPath) } : {}),
-    env: mergeProviderInstanceEnvironment(providerConfig.environment ?? []),
+    env,
+    userHome: antigravityUserHome(process.platform, env, homedir()),
     ...(projectCwd ? { projectCwd } : {}),
     ...(projectBoundary ? { projectBoundary } : {}),
   };
@@ -6158,6 +6183,7 @@ export const readProviderExtensionPlugin = Effect.fn(
       try: () =>
         readAntigravityPluginDetail({
           profileDir: context.profileDir,
+          userHome: context.userHome,
           ...(context.projectCwd ? { projectCwd: context.projectCwd } : {}),
           ...(context.projectBoundary ? { projectBoundary: context.projectBoundary } : {}),
           pluginName: input.request.pluginName,
@@ -6439,6 +6465,8 @@ export const setProviderExtensionPluginEnabled = Effect.fn(
           pluginId: input.request.pluginId,
           enabled: input.request.enabled,
           projectCwd: optionalText(input.request.cwd),
+          ...(context.projectBoundary ? { projectBoundary: context.projectBoundary } : {}),
+          userHome: context.userHome,
           overrideMode: input.request.overrideMode,
         }),
       catch: toProviderExtensionsError,

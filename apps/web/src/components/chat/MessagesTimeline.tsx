@@ -1,3 +1,4 @@
+import { visiblePluginMentions } from "~/composerMentionPath";
 import {
   type EnvironmentId,
   type MessageAgentModel,
@@ -7,6 +8,7 @@ import {
   type OrchestrationAgentRequest,
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationCheckBack,
+  type OrchestrationLatestTurnState,
   type ProjectNoteSuggestion,
   type ProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
@@ -20,7 +22,7 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
-import { TickingText } from "../ui/TickingText";
+import { SideRow, WorkingTimer, RoomAgentIcon, formatWorkingDuration } from "./SideBox";
 import {
   createContext,
   Fragment,
@@ -58,6 +60,15 @@ import {
 } from "../../session-logic";
 import { AgentFace } from "./AgentFace";
 import {
+  AgentLineClock,
+  AgentLineFace,
+  AgentLineGoArrow,
+  LiveAgentLines,
+  RAIL_HEAD_ICON_VIEWBOX,
+  TurnAgentCount,
+  useAgentLineEntrances,
+} from "./AgentLines";
+import {
   formatLiveAgentStatusRows,
   formatSubagentReceiptOutcome,
   formatSubagentReceiptSummary,
@@ -67,6 +78,7 @@ import {
   resolveSubagentProvider,
   selectTurnAgents,
   summarizeTurnAgents,
+  type AgentBranchStatus,
   type LiveAgentStatusRoster,
   type TurnAgentSummary,
 } from "./agentsPanel.logic";
@@ -106,7 +118,6 @@ import { ScheduledRunIcon } from "../scheduled/ScheduledRunIcon";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
-  BotIcon,
   CheckIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -130,6 +141,7 @@ import {
   Undo2Icon,
 } from "lucide-react";
 import { Button } from "../ui/button";
+import { StickyGroupHeader } from "../ui/StickyGroupHeader";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { buildExpandedImagePreview, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { usePinchToExpand } from "./usePinchToExpand";
@@ -172,10 +184,12 @@ import {
   remoteChildStanding,
   remoteChildStatusText,
   resolveThreadStatusPill,
+  type ThreadStatusPill,
 } from "../Sidebar.logic";
 import { useComputerLabel } from "../sidebar/linkedComputers";
 import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
-import { ThreadProviderGlyph, ThreadStatusText } from "../sidebar/InboxRows";
+import { ThreadStatusText, threadWorkingClockStartedAt } from "../sidebar/InboxRows";
+import { resolveSessionProviderRef } from "./providerIconUtils";
 import {
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
@@ -236,13 +250,17 @@ import { type TimestampFormat } from "@threadlines/contracts/settings";
 import { formatDateAndTime, formatTimestamp } from "../../timestampFormat";
 import { useSettings } from "../../hooks/useSettings";
 import { useStreamingHeightFloor } from "../../hooks/useStreamingHeightFloor";
-import { useStreamingTextReveal } from "../../hooks/useStreamingTextReveal";
+import {
+  StreamingRevealSyncContext,
+  useStreamingTextReveal,
+} from "../../hooks/useStreamingTextReveal";
 import { findSearchTextHighlightSpans } from "../../lib/searchTextHighlight";
 
 import {
   buildInlineTerminalContextText,
   splitUserMessageText,
 } from "./userMessageTerminalContexts";
+import { renderPeerDestinations } from "./PeerDestination";
 import { SkillInlineText } from "./SkillInlineText";
 import {
   finiteScrollMetric,
@@ -254,6 +272,7 @@ import {
   isWaitingOnUserState,
   workingDotsStateForLabel,
 } from "./WorkingAnchorDots";
+import { WorkingShimmer } from "./WorkingShimmer";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { useLocalImagePreview } from "~/hooks/useLocalImagePreview";
@@ -266,7 +285,7 @@ import {
   formatTranscriptHighlightContextPreview,
   transcriptHighlightRoleWord,
 } from "~/lib/transcriptHighlightContext";
-import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+
 import {
   type AgentModelLabeler,
   describeRoomAgentMessage,
@@ -282,7 +301,7 @@ import {
 import { useKept, useStableHandlers } from "../../hooks/useStableIdentity";
 import { shallow } from "zustand/vanilla/shallow";
 import { RoomReviewTag } from "./RoomReviewTag";
-import { foldedAnsweringSideTurnIds, type SideAnswerView } from "./sideAnswers";
+import { foldedReviews, sideResult, type SideAnswerView } from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
@@ -295,7 +314,6 @@ import {
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
-import { providerInstanceShowsBadge } from "../../providerInstances";
 
 // ---------------------------------------------------------------------------
 // Context — shared state consumed by every row component via Context.
@@ -325,6 +343,7 @@ interface TimelineRowSharedState {
   sideAnswerContext: ReadonlyMap<SideTurnId, SideAnswerContext>;
   /** Room requests still open, by their request message. */
   openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest>;
+  queuedFollowUpIds: ReadonlySet<string>;
   /**
    * Request messages of requests answered on the side (invites, and asks and
    * reviews), by request: a reply to one reads as one line.
@@ -357,7 +376,7 @@ interface TimelineRowSharedState {
   onAddTranscriptHighlightContext?:
     | ((selection: TranscriptHighlightContextSelection) => void)
     | undefined;
-  /** Opens or closes a side answer's one-line status to watch it written. */
+  /** Opens or closes a landed review. */
   onToggleSideAnswer: (sideTurnId: SideTurnId) => void;
   /** Scrolls to a message: a side answer posted below, or its question. */
   onRevealMessage: (messageId: MessageId) => void;
@@ -629,6 +648,28 @@ interface SearchHighlightConstructor {
   new (...ranges: Range[]): object;
 }
 
+// Search and links name stored messages. A group draws its shared request
+// once, and the review header can carry its delivery receipt.
+function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
+  const message = rows.findIndex((row) =>
+    row.kind === "review-group"
+      ? row.members.some(({ view }) => view.question.id === id)
+      : row.kind === "message" && row.message.id === id,
+  );
+  if (message >= 0) return message;
+  return rows.findIndex(
+    (row) =>
+      row.kind === "review-arrival" &&
+      (row.view.question.id === id || row.delivery?.id === id || row.view.answer?.id === id),
+  );
+}
+
+function renderedMessageId(row: TimelineRow | undefined) {
+  if (row?.kind === "review-arrival") return row.id as MessageId;
+  if (row?.kind === "review-group") return row.members[0]!.view.question.id;
+  return row?.kind === "message" ? row.message.id : undefined;
+}
+
 function findRenderedTimelineMessageRow(
   container: HTMLElement,
   messageId: MessageId,
@@ -862,6 +903,7 @@ const SCROLL_KEYS: ReadonlySet<string> = new Set([
   "End",
   " ",
 ]);
+const EMPTY_QUEUED_IDS: ReadonlySet<string> = new Set();
 const EMPTY_AGENT_REQUESTS: ReadonlyArray<OrchestrationAgentRequest> = [];
 /** Rows past either edge of the screen whose turns count as in view, so an
  *  older turn's steps are on their way before the reader reaches it. */
@@ -908,6 +950,8 @@ interface MessagesTimelineProps {
   timelineEntries: ReturnType<typeof deriveTimelineEntries>;
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
+  pendingSideTurnIds?: ReadonlySet<SideTurnId>;
+  onSideFollowingChange?: (value: boolean) => void;
   onStopSideAnswer?: (sideTurnId: SideTurnId) => void;
   /** Interrupts the active turn (wired to the foreground shell stall nudge). */
   onInterrupt?: () => void;
@@ -927,6 +971,7 @@ interface MessagesTimelineProps {
   workingParticipantId?: ThreadParticipantId | null;
   /** Requests room agents made of each other that are not over yet. */
   openAgentRequests?: ReadonlyArray<OrchestrationAgentRequest>;
+  queuedFollowUpIds?: ReadonlySet<string>;
   onRevertUserMessage: (messageId: MessageId) => void;
   onContinueInNewThread?: (messageId: MessageId) => void;
   onRevealPickedElement?: ((context: PickedElementContextDraft) => void) | undefined;
@@ -1033,6 +1078,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   stickToBottomRequestKey = 0,
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
+  pendingSideTurnIds,
+  onSideFollowingChange,
   onStopSideAnswer: onStopSideAnswerProp,
   onInterrupt: onInterruptProp,
   turnDiffSummaryByAssistantMessageId: turnDiffSummaryByAssistantMessageIdProp,
@@ -1044,6 +1091,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   ownAgentLabels = null,
   workingParticipantId = null,
   openAgentRequests = EMPTY_AGENT_REQUESTS,
+  queuedFollowUpIds = EMPTY_QUEUED_IDS,
   onRevertUserMessage: onRevertUserMessageProp,
   onContinueInNewThread: onContinueInNewThreadProp,
   onRevealPickedElement: onRevealPickedElementProp,
@@ -1183,6 +1231,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       turnDiffSummaryByAssistantMessageId,
       revertTurnCountByUserMessageId,
       sideAnswers,
+      pendingSideTurnIds,
       expandedSideTurnIds,
       openAgentRequestByMessageId,
       workingParticipantId,
@@ -1194,6 +1243,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       workingParticipantId,
       roomAgentNames,
       sideAnswers,
+      pendingSideTurnIds,
       openAgentRequestByMessageId,
       expandedSideTurnIds,
       timelineEntries,
@@ -1226,11 +1276,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Find in chat searches the rows as drawn, plus answers still being written
-  // under a folded side question: they open where they already sit.
+  // Index the full text of folded reviews once they land.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
-    const folded = findOpen ? foldedAnsweringSideTurnIds(sideAnswers, expandedSideTurnIds) : [];
+    const folded = findOpen ? foldedReviews(sideAnswers, expandedSideTurnIds) : [];
     return folded.length === 0
       ? rows
       : deriveMessagesTimelineRows({
@@ -1296,14 +1345,24 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return next;
   }, [turnDiffSummaryByAssistantMessageId]);
   const searchTargetRowIndex = useMemo(
-    () =>
-      searchTarget
-        ? rows.findIndex(
-            (row) => row.kind === "message" && row.message.id === searchTarget.messageId,
-          )
-        : -1,
+    () => (searchTarget ? timelineMessageIndex(rows, searchTarget.messageId) : -1),
     [rows, searchTarget],
   );
+  const searchRow = rows[searchTargetRowIndex];
+  // Resolve each jump once, before committing the list. Folding the review
+  // later changes the matched row without creating another jump.
+  const [openedReviewJump, setOpenedReviewJump] = useState<string | null>(null);
+  if (!searchTarget && openedReviewJump !== null) setOpenedReviewJump(null);
+  if (searchTarget && searchRow && searchTarget.requestKey !== openedReviewJump) {
+    setOpenedReviewJump(searchTarget.requestKey);
+    if (searchRow.kind === "review-arrival") onFindOpenSideExchange(searchRow.view.sideTurnId);
+  }
+  // Wait for the answer body before scrolling. If the reader folds it again
+  // the header must not become a second scroll target for the same jump.
+  const searchMessageId =
+    searchRow?.kind === "review-arrival" && searchRow.view.answer?.id === searchTarget?.messageId
+      ? undefined
+      : renderedMessageId(searchRow);
   // Where this chat opens (threadScrollMemory), decided as it mounts, before
   // opening it marks the thread seen. Something new to show drops the place.
   const [opensAtRememberedPlace] = useState(() => {
@@ -1504,7 +1563,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   useEffect(() => {
     setActiveSearchTargetMessageId(null);
-    if (!searchTarget || searchTargetRowIndex < 0) {
+    if (!searchTarget || !searchMessageId || searchTargetRowIndex < 0) {
       return;
     }
 
@@ -1514,16 +1573,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!legendListReady) {
       return;
     }
-    setActiveSearchTargetMessageId(searchTarget.messageId);
+    setActiveSearchTargetMessageId(searchMessageId);
 
     let highlightCleanup: (() => void) | null = null;
     let highlightTimerId: number | null = null;
     const stopHighlight = () => {
       highlightCleanup?.();
       highlightCleanup = null;
-      setActiveSearchTargetMessageId((current) =>
-        current === searchTarget.messageId ? null : current,
-      );
+      setActiveSearchTargetMessageId((current) => (current === searchMessageId ? null : current));
     };
     const scheduleStopHighlight = () => {
       if (highlightTimerId === null) {
@@ -1536,7 +1593,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resolveIndex: () => searchTargetRowIndex,
       findRow: () => {
         const container = timelineContainerRef.current;
-        return container ? findRenderedTimelineMessageRow(container, searchTarget.messageId) : null;
+        return container ? findRenderedTimelineMessageRow(container, searchMessageId) : null;
       },
       viewPosition: 0.35,
       animated: () => !prefersReducedMotion,
@@ -1565,6 +1622,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     onIsAtEndChange,
     searchTarget,
     searchTargetRowIndex,
+    searchMessageId,
     setAutoStickToBottomState,
   ]);
 
@@ -1705,15 +1763,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // steps loading on the way can move the row: once there, the row is put
       // where it was meant to go, or found again and aimed at anew.
       cancelMessageRevealRef.current?.();
+      const arrival =
+        rowsForRevealRef.current[timelineMessageIndex(rowsForRevealRef.current, messageId)];
+      if (arrival?.kind === "review-arrival") onFindOpenSideExchange(arrival.view.sideTurnId);
+      let targetId = messageId;
       cancelMessageRevealRef.current = revealTimelineRow({
         getList: () => listRef.current,
-        resolveIndex: () =>
-          rowsForRevealRef.current.findIndex(
-            (row) => row.kind === "message" && row.message.id === messageId,
-          ),
+        resolveIndex: () => {
+          const rows = rowsForRevealRef.current;
+          const index = timelineMessageIndex(rows, messageId);
+          targetId = renderedMessageId(rows[index]) ?? messageId;
+          return index;
+        },
         findRow: () => {
           const container = timelineContainerRef.current;
-          return container ? findRenderedTimelineMessageRow(container, messageId) : null;
+          return container ? findRenderedTimelineMessageRow(container, targetId) : null;
         },
         viewPosition: REVEAL_VIEW_POSITION,
         animated: (attemptsLeft) => !prefersReducedMotion && attemptsLeft === REVEAL_ATTEMPTS,
@@ -1728,7 +1792,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         },
       });
     },
-    [listRef, markUserScrollIntent],
+    [listRef, markUserScrollIntent, onFindOpenSideExchange],
   );
 
   // A message jump still on its way ends when the reader takes the list
@@ -1830,6 +1894,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // was on, so catch up in this render: the scroll lands where the reader
   // already is, or brings in what streamed during a hold.
   const followsEnd = autoStickToBottom && !listHeld;
+  useLayoutEffect(() => {
+    onSideFollowingChange?.(followsEnd && !findHoldsPositionRef.current);
+  });
   const followedEndRef = useRef(followsEnd);
   useLayoutEffect(() => {
     const turnedOn = followsEnd && !followedEndRef.current;
@@ -2293,6 +2360,33 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     };
   }, [legendListReady, stickToBottomUnlessHeld]);
 
+  // A sideways swipe with a little vertical drift can interrupt LegendList
+  // while the reader is still within our bottom tolerance. Resume on the
+  // next update if the reader stayed there. Listening avoids a layout read
+  // on every chunk and lets the scroll handler process the gesture first.
+  const interruptedFollowThreadKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!legendListReady) {
+      return;
+    }
+    const state = listRef.current?.getState?.();
+    interruptedFollowThreadKeyRef.current = state?.isFollowingEnd === false ? routeThreadKey : null;
+    return state?.listen?.("isFollowingEnd", (following) => {
+      interruptedFollowThreadKeyRef.current = following ? null : routeThreadKey;
+    });
+  }, [legendListReady, listRef, routeThreadKey]);
+
+  useEffect(() => {
+    if (
+      rows.length > 0 &&
+      interruptedFollowThreadKeyRef.current === routeThreadKey &&
+      autoStickToBottomRef.current
+    ) {
+      stickToBottomUnlessHeld();
+    }
+  }, [routeThreadKey, rows, stickToBottomUnlessHeld]);
+
+  const lastRowId = rows.at(-1)?.id;
   useEffect(() => {
     // Following never moves the list while the reader holds it (a finger and
     // its glide, or a mouse button): the scroll would fight the gesture.
@@ -2304,17 +2398,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    // Rows above the visual tail can change height both while a turn is live
-    // and just after it settles (completion metadata, receipts, late measured
-    // markdown). LegendList settles those measurements across a few frames, so
-    // keep the pinned tail aligned throughout that window.
+    // Give new rows and turn transitions a few frames to settle. LegendList
+    // already follows size changes within a row. Restarting these frames for
+    // each chunk forces a scroll and a layout even when no line wrapped.
     return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
       if (!shouldFollow()) {
         return;
       }
       void listRef.current?.scrollToEnd?.({ animated: false });
     });
-  }, [hasRows, listRef, rows, stickToBottomRequestPending]);
+  }, [activeTurnInProgress, hasRows, lastRowId, listRef, rows.length, stickToBottomRequestPending]);
 
   // While following, pin the bottom in the same frame the list moves its rows.
   // A row that grows measures after layout; the list then moves the rows below
@@ -2329,8 +2422,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!legendListReady || !content || searchTargetRowIndex >= 0) {
       return;
     }
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
       if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
+        return;
+      }
+      // The list sizes its container and positions the rows directly inside
+      // it. Styles deeper in a row (such as revealing text) can wait for the
+      // list to measure it. Even getState reads scrollTop and forces layout.
+      if (
+        !records.some(
+          ({ target }) =>
+            target.parentNode === content || target.parentNode?.parentNode === content,
+        )
+      ) {
         return;
       }
       // Like the list's own follow, only while its last scroll left it at the
@@ -2379,6 +2483,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       authorLineMessageIds,
       sideAnswerContext,
       openAgentRequestByMessageId,
+      queuedFollowUpIds,
       sideAnswerRequests,
       routeThreadKey,
       markdownCwd,
@@ -2427,6 +2532,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       authorLineMessageIds,
       sideAnswerContext,
       openAgentRequestByMessageId,
+      queuedFollowUpIds,
       sideAnswerRequests,
       routeThreadKey,
       markdownCwd,
@@ -2496,10 +2602,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
     if (emptyState) {
       return (
-        // In the new-thread hero the chat column scrolls as one, so this stops
-        // filling and scrolling on its own and takes the height of its content.
+        // DraftEmptyState (`data-draft-stacked`) owns its inner scroll area so
+        // its project question stays pinned directly above the composer on
+        // short viewports. Keeping outer `overflow-y-auto` lets the pane still
+        // scroll if the viewport shrinks shorter than the pinned footer.
         <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain">
-          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:pt-4 has-[[data-draft-stacked]]:pb-3 has-[[data-draft-stacked]]:[--side-gutter:--spacing(3)] sm:has-[[data-draft-stacked]]:[--side-gutter:--spacing(5)]">
+          <div className="flex min-h-full flex-col items-center justify-center not-has-[[data-draft-stacked]]:page-gutters not-has-[[data-draft-stacked]]:py-8 not-has-[[data-draft-stacked]]:[--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:h-full has-[[data-draft-stacked]]:min-h-0 has-[[data-draft-stacked]]:justify-start">
             {emptyState}
           </div>
         </div>
@@ -2692,6 +2800,7 @@ type TimelineImagePreviewItem = {
  * adds the other half. Your messages and plans keep a full gap.
  */
 function rowBottomPadding(row: TimelineRow): string {
+  if (row.kind === "review-arrival") return "";
   switch (row.kind) {
     case "message":
       if (row.message.role !== "assistant") {
@@ -2752,8 +2861,8 @@ function agentLineOffsets(row: TimelineRow): CSSProperties {
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
   const ctx = use(TimelineRowCtx);
-  const isActiveSearchTarget =
-    row.kind === "message" && row.message.id === ctx.activeSearchTargetMessageId;
+  const messageId = renderedMessageId(row);
+  const isActiveSearchTarget = messageId === ctx.activeSearchTargetMessageId;
   const agentLine = row.agentLine;
   return (
     <div
@@ -2765,16 +2874,23 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       className={cn(
         rowBottomPadding(row),
         row.padTop && "pt-2",
-        agentLine?.nested ? "pl-10" : "pl-5",
+        agentLine?.nested
+          ? (row.kind === "work" || row.kind === "message") && row.sideReview
+            ? "pl-14"
+            : "pl-10"
+          : "pl-5",
         "[&:not(:has(*))]:p-0",
         isActiveSearchTarget && "thread-search-target-pulse",
       )}
+      data-review-detail={
+        (row.kind === "work" || row.kind === "message") && row.sideReview ? "" : undefined
+      }
       data-agent-line={agentLine?.placement}
       data-agent-nested-line={agentLine?.nested ?? undefined}
       style={agentLine ? agentLineOffsets(row) : undefined}
       data-timeline-row-id={row.id}
       data-timeline-row-kind={row.kind}
-      data-message-id={row.kind === "message" ? row.message.id : undefined}
+      data-message-id={messageId}
       data-message-role={row.kind === "message" ? row.message.role : undefined}
       data-thread-search-target={isActiveSearchTarget ? "true" : undefined}
     >
@@ -2791,6 +2907,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "check-back" ? <CheckBackTimelineRow row={row} /> : null}
       {row.kind === "note-suggestion" ? <NoteSuggestionTimelineRow row={row} /> : null}
+      {row.kind === "review-arrival" ? <ReviewArrival row={row} /> : null}
+      {row.kind === "review-group" ? <ReviewGroupTimelineRow row={row} /> : null}
       {row.kind === "side-status" ? <SideStatusTimelineRow row={row} /> : null}
     </div>
   );
@@ -3219,15 +3337,24 @@ const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
   serverRestart: "Sent after a restart",
 };
 
-function MessageTriggerLabel({
-  trigger,
-  notSent,
-}: {
-  trigger: MessageTrigger | undefined;
-  notSent: true | undefined;
-}) {
+function MessageTriggerLabel({ message }: { message: ChatMessage }) {
+  const { trigger, notSent } = message;
+  if (notSent) {
+    if (trigger === undefined) return null;
+    // A switch with a reset fallback may have failed during preparation.
+    const skipped = message.agentModels?.primary?.resetAfterSwitch !== undefined;
+    return <span>{skipped ? "Automatic switch skipped" : "Not sent: you wrote first"} ·</span>;
+  }
+  if (message.agentModels?.primary?.automaticSwitchFrom !== undefined) {
+    // Preparation can still fail. Report the account choice without claiming the turn ran.
+    const label =
+      trigger === "serverRestart"
+        ? "Automatic account switch after restart"
+        : "Automatic account switch";
+    return <span>{label} ·</span>;
+  }
   if (trigger === undefined) return null;
-  return <span>{notSent ? "Not sent: you wrote first" : MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
+  return <span>{MESSAGE_TRIGGER_LABELS[trigger]} ·</span>;
 }
 
 function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
@@ -3322,7 +3449,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
             imageClassName="max-h-[220px] object-cover"
           />
           <CollapsibleUserMessageBody
-            text={displayedUserMessage.visibleText}
+            text={visiblePluginMentions(displayedUserMessage.visibleText)}
             terminalContexts={terminalContexts}
             transcriptHighlights={transcriptHighlights}
             pickedElements={pickedElements}
@@ -3356,10 +3483,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                   {canRetryFailedTurn && <RetryUserMessageButton />}
                 </div>
                 <p className={USER_MESSAGE_TIME_CLASS}>
-                  <MessageTriggerLabel
-                    trigger={row.message.trigger}
-                    notSent={row.message.notSent}
-                  />
+                  <MessageTriggerLabel message={row.message} />
                   <MessageSentFromGlyph sentFrom={row.message.sentFrom} />
                   {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
                 </p>
@@ -3644,7 +3768,10 @@ function ThreadMessageTimelineRow({
   const source = useThreadMessageSource(ctx.activeThreadEnvironmentId, ctx.activeThreadId, origin);
   const computerLabel = useComputerLabel();
   const isReport = origin.kind === "report";
-  const author = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const threadTitle = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  const author = origin.crossProject
+    ? `${origin.crossProject.senderProjectTitle} / ${threadTitle}`
+    : threadTitle;
   const computer = source.computer
     ? computerLabel(source.computer.environmentId, source.computer.lastKnown)
     : "";
@@ -3937,11 +4064,13 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
       data-room-agent-message="side-answer-reply"
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      {message.requestOutcome === "cancelled"
+      {message.requestOutcome === "cancelled" || message.notSent
         ? `${from}'s ${what} was not sent to ${to}: stopped first`
-        : request?.requestOutcome === "failed"
-          ? `Told ${to} that no ${what} came`
-          : `Sent ${from}'s ${what} to ${to}`}
+        : ctx.queuedFollowUpIds.has(message.id)
+          ? `Reply queued for ${to}`
+          : request?.requestOutcome === "failed"
+            ? `Told ${to} that no ${what} came`
+            : `Sent ${from}'s ${what} to ${to}`}
     </p>
   );
 }
@@ -4186,7 +4315,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   const { isWorking } = use(TimelineRowActivityCtx);
   const streaming = Boolean(row.message.streaming);
   const revealRef = useRef<HTMLDivElement>(null);
-  const { revealing } = useStreamingTextReveal(revealRef, streaming);
+  const { revealing, sync: syncReveal } = useStreamingTextReveal(revealRef, streaming);
   // Still being written, or its last characters still landing. A main-turn
   // message left marked streaming by an agent that stopped mid-reply is not
   // being written; a side answer settles its own message when it ends.
@@ -4246,10 +4375,13 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 null
               }
               onTheSide={row.message.sideTurnId !== undefined}
-              review={row.sideReview}
+
               replyTo={row.sideReplyTo}
             />
           ) : null}
+          {row.sideReview && (
+            <RoomReviewTag request={row.sideReview} timestampFormat={ctx.timestampFormat} />
+          )}
           <FallbackAssistantResponseContainer row={row}>
             <div
               ref={revealRef}
@@ -4262,19 +4394,21 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               data-chat-find-body=""
             >
               <CodeBlockRunScopeContext value={runScope}>
-                <ChatMarkdown
-                  text={messageText}
-                  cwd={ctx.markdownCwd}
-                  environmentId={ctx.activeThreadEnvironmentId}
-                  threadId={ctx.activeThreadId ?? undefined}
-                  isStreaming={Boolean(row.message.streaming)}
-                  skills={ctx.skills}
-                  searchHighlightQuery={
-                    ctx.activeSearchTargetMessageId === row.message.id
-                      ? ctx.searchTargetQuery
-                      : undefined
-                  }
-                />
+                <StreamingRevealSyncContext value={streaming || revealing ? syncReveal : null}>
+                  <ChatMarkdown
+                    text={messageText}
+                    cwd={ctx.markdownCwd}
+                    environmentId={ctx.activeThreadEnvironmentId}
+                    threadId={ctx.activeThreadId ?? undefined}
+                    isStreaming={Boolean(row.message.streaming)}
+                    skills={ctx.skills}
+                    searchHighlightQuery={
+                      ctx.activeSearchTargetMessageId === row.message.id
+                        ? ctx.searchTargetQuery
+                        : undefined
+                    }
+                  />
+                </StreamingRevealSyncContext>
               </CodeBlockRunScopeContext>
             </div>
           </FallbackAssistantResponseContainer>
@@ -4343,7 +4477,11 @@ function AssistantTurnFooter({
     parts.push({
       key: "agents",
       node: (
-        <TurnAgentTrackerButton summary={tracker.summary} onOpen={() => onOpenAgentsPanel(null)} />
+        <TurnAgentCount
+          summary={tracker.summary}
+          onOpen={() => onOpenAgentsPanel(null)}
+          className="hover:text-foreground/75"
+        />
       ),
     });
   }
@@ -4691,7 +4829,16 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
       takenAgents,
     ),
   );
-  const liveAgentRoster = formatLiveAgentStatusRows(liveSubagents);
+  // Every live agent: the lines cap themselves after holding their order.
+  const liveAgentRoster = formatLiveAgentStatusRows(liveSubagents, Number.POSITIVE_INFINITY);
+  // With live lines the count heads them on its own line; without, it stays
+  // on this row.
+  const countHeadsLines = onOpenAgentsPanel !== null && liveAgentRoster.rows.length > 0;
+  const spawner = use(TimelineAgentLabelCtx)(
+    row.agentLine?.agent ?? null,
+    row.agentLine?.turnId ?? null,
+    row.agentLine?.asWritten ?? null,
+  )?.entry;
   const liveAgentCount = liveSubagents.filter((item) => isActiveSubagentStatus(item.status)).length;
   const dotsState = workingDotsStateForLabel(row.label, liveAgentCount);
   const waitingOnUser = isWaitingOnUserState(dotsState);
@@ -4734,13 +4881,12 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
               {/* -top-px: the 12px box centers half a pixel low against the
                   type's caps, and dots read best a hair above middle. */}
               <WorkingAnchorDots state={dotsState} className="relative -top-px -mr-0.5 shrink-0" />
-              <span
-                className="working-shimmer min-w-0 truncate"
+              <WorkingShimmer
+                text={row.createdAt ? row.label : `${row.label}...`}
+                className="min-w-0 truncate"
                 data-tone={waitingOnUser ? "warning" : undefined}
                 data-turn-working-label="true"
-              >
-                {row.createdAt ? row.label : `${row.label}...`}
-              </span>
+              />
             </span>
             {row.createdAt ? (
               <>
@@ -4751,12 +4897,13 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
               </>
             ) : null}
           </span>
-          {agentSummary && onOpenAgentsPanel ? (
+          {agentSummary && onOpenAgentsPanel && !countHeadsLines ? (
             <>
               <span className="shrink-0 text-muted-foreground/35">·</span>
-              <TurnAgentTrackerButton
+              <TurnAgentCount
                 summary={agentSummary}
                 onOpen={() => onOpenAgentsPanel(null)}
+                className="hover:text-foreground/75"
               />
             </>
           ) : null}
@@ -4822,11 +4969,19 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
             ) : null}
           </p>
         ) : null}
-        {/* Each live agent keeps its own row, so concurrent updates change the
-            action text in place instead of replacing another agent's status. */}
-        <div className={agentSummary ? "min-h-4" : undefined}>
-          <LiveAgentRoster roster={liveAgentRoster} />
-        </div>
+        {/* Each live agent keeps its own line, so concurrent updates change the
+            step in place instead of replacing another agent's status. The
+            count heads them, on a line of its own. */}
+        {onOpenAgentsPanel ? (
+          <LiveAgentLines
+            roster={liveAgentRoster}
+            summary={agentSummary}
+            headingClassName="mt-1"
+            threadInstanceId={spawner?.instanceId}
+            threadDriverKind={spawner?.driverKind}
+            onOpenAgentsPanel={onOpenAgentsPanel}
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -4994,49 +5149,93 @@ function CheckBackTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "chec
   );
 }
 
-/**
- * Where a side answer stands when it is not simply answered: still going
- * (with its own Stop, which leaves the working agent alone), stopping,
- * stopped, or failed.
- */
+type ReviewGroupRow = Extract<TimelineRow, { kind: "review-group" }>;
+
+function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
+  const { timestampFormat, roomAgents, agentModelLabeler, routeThreadKey } = use(TimelineRowCtx);
+  const open = useAgentMessageOpened(routeThreadKey, row.id);
+  const question = row.members[0]!.view.question;
+  const names = row.members.map(
+    ({ view }) =>
+      messageAgentLabels(roomAgents, view.question, agentModelLabeler)?.get(
+        roomAgentKey(view.participantId),
+      )?.name ?? "Former agent",
+  );
+  return (
+    <div
+      data-review-group=""
+      className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
+    >
+      <div
+        className={cn(
+          "flex items-center gap-2 font-mono text-[11px] leading-5",
+          !question.fromAgent && "justify-end",
+        )}
+      >
+        <span className="truncate">to {new Intl.ListFormat("en-GB").format(names)}</span>
+        <RoomReviewTag
+          request={question}
+          timestampFormat={timestampFormat}
+          label="independent review"
+        />
+      </div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setAgentMessageOpened(routeThreadKey, row.id, !open)}
+        className={cn(
+          "block w-full cursor-pointer text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground",
+          question.fromAgent ? "text-left" : "text-right",
+          !open && "line-clamp-2",
+        )}
+        data-chat-find-body=""
+        data-transcript-message-body="true"
+      >
+        {question.text}
+      </button>
+      {!open && <span hidden data-chat-find-folded="" />}
+    </div>
+  );
+}
+
+function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arrival" }> }) {
+  const ctx = use(TimelineRowCtx);
+  const view = row.view;
+  const agents = messageAgentLabels(ctx.roomAgents, view.question, ctx.agentModelLabeler);
+  return (
+    <div className={row.agentLine ? "pl-4" : "-ml-5"}>
+      {row.expanded && (view.answer || view.steps.length > 0) && (
+        <span data-review-stem="" className={row.agentLine ? "left-[43px]" : "left-[7px]"} />
+      )}
+      {row.agentLine && <span data-side-branch="" aria-hidden />}
+      <SideRow
+        view={view}
+        agents={agents ?? null}
+        names={ctx.roomAgentNames}
+        open={row.expanded}
+        queued={!!row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)}
+        toggle={() => ctx.onToggleSideAnswer(view.sideTurnId)}
+      />
+      {row.expanded && !view.answer && (
+        <p className="pb-2 pl-6 text-xs wrap-anywhere">{sideResult(view)}</p>
+      )}
+    </div>
+  );
+}
+
 function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "side-status" }> }) {
   const {
     roomAgents,
     agentModelLabeler,
     openAgentRequestByMessageId,
     onStopSideAnswer,
-    onToggleSideAnswer,
     onRevealMessage,
-    timestampFormat,
   } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
-  const name = labels?.get(roomAgentKey(row.participantId))?.name ?? "The agent";
-  // The line under your side question sits under it, at the right: the
-  // working agent's line runs on at the left.
+  const agent = labels?.get(roomAgentKey(row.participantId));
+  const name = agent?.name ?? "The agent";
   const underYourQuestion = row.question.fromAgent === undefined;
-  if (row.state === "answered") {
-    // Opened to watch it, the answer stayed under its question; folding it
-    // posts it where it was done instead.
-    return (
-      <div
-        className={cn("py-1", underYourQuestion && "flex justify-end")}
-        data-side-answer-status={row.state}
-      >
-        <button
-          type="button"
-          aria-expanded
-          className="inline-flex max-w-full cursor-pointer items-center gap-1 pl-1 text-xs leading-4 text-muted-foreground/70 transition-colors hover:text-foreground"
-          onClick={() => onToggleSideAnswer(row.sideTurnId)}
-        >
-          <span className="min-w-0 truncate">
-            {name} {row.review ? "reviewed" : "answered"}
-          </span>
-          <ChevronRightIcon aria-hidden className="size-3 shrink-0 rotate-90" />
-        </button>
-      </div>
-    );
-  }
   if (row.state === "answered-below") {
     // The working agent went on while this was answered: the answer was
     // posted where the chat had got to, and this line leads to it.
@@ -5055,83 +5254,48 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
           }}
         >
           <ArrowDownIcon aria-hidden className="size-3 shrink-0" />
-          <span className="min-w-0 truncate">
-            {name}&rsquo;s {row.review ? "review" : "answer"} is below
-          </span>
+
+          <span className="min-w-0 truncate">{name}&rsquo;s answer is below</span>
         </button>
       </div>
     );
   }
   if (row.state === "answering" || row.state === "stopping") {
     const stopping = row.state === "stopping";
-    // The step it is on, unless the working row already says it.
-    const doing = stopping
-      ? "stopping"
-      : (row.liveStep ?? (row.review ? "reviewing independently" : "answering"));
-    // Its caller stopped waiting: the answer goes to it as a message.
-    const goesTo =
-      !stopping && openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage === true
-        ? (labels?.get(roomAgentKey(row.question.fromAgent?.participantId))?.name ?? null)
-        : null;
-    return (
-      <div className="py-1" data-side-answer-status={row.state}>
-        <div
-          className={cn(
-            "flex min-w-0 items-center gap-x-1.5 gap-y-0.5 pl-1 text-xs leading-4 text-muted-foreground/70",
-            // One line that names the step the answer is on: a long step
-            // truncates rather than wrapping Stop onto a line of its own.
-            row.compact ? "flex-nowrap" : "flex-wrap",
-            underYourQuestion && "justify-end",
-          )}
+    if (row.compact)
+      return (
+        <p
+          data-side-answer-status={row.state}
+          className="py-1 text-right text-xs leading-4 text-muted-foreground"
         >
-          <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
-          {row.compact ? (
-            // The working agent goes on meanwhile: one line, which opens to
-            // show the answer being written. It sits at the right, so as the
-            // step changes the words grow to the left and Stop stays put.
+          {name} is {stopping ? "stopping" : "answering"}
+        </p>
+      );
+    return (
+      <div
+        className="flex flex-wrap items-center gap-1.5 py-1 pl-1 text-xs leading-4 text-muted-foreground/70"
+        data-side-answer-status={row.state}
+      >
+        <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
+        <span className="min-w-0 truncate">
+          {name} · {stopping ? "stopping" : (row.liveStep ?? "answering")}
+          {!stopping &&
+            openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage &&
+            labels?.get(roomAgentKey(row.question.fromAgent?.participantId)) &&
+            ` · goes to ${labels.get(roomAgentKey(row.question.fromAgent?.participantId))!.name} when done`}
+        </span>
+        {!stopping && onStopSideAnswer && (
+          <>
+            <span className="text-muted-foreground/35">·</span>
             <button
               type="button"
-              aria-expanded={row.expanded}
-              className="inline-flex min-w-0 cursor-pointer items-center gap-1 transition-colors hover:text-foreground"
-              onClick={() => onToggleSideAnswer(row.sideTurnId)}
+              className="hover:text-foreground"
+              onClick={() => onStopSideAnswer(row.sideTurnId)}
             >
-              <span className="min-w-0 truncate">
-                {name} · {doing}
-                {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
-              </span>
-              <span className="shrink-0">
-                · <WorkingTimer createdAt={row.question.createdAt} />
-              </span>
-              <ChevronRightIcon
-                aria-hidden
-                className={cn("size-3 shrink-0", row.expanded && "rotate-90")}
-              />
+              Stop
             </button>
-          ) : (
-            <span className="min-w-0 truncate">
-              {name} · {doing}
-              {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
-            </span>
-          )}
-          {row.review ? (
-            <>
-              <span className="shrink-0 text-muted-foreground/35">·</span>
-              <RoomReviewTag request={row.question} timestampFormat={timestampFormat} />
-            </>
-          ) : null}
-          {!stopping && onStopSideAnswer ? (
-            <>
-              {row.compact ? null : <span className="shrink-0 text-muted-foreground/35">·</span>}
-              <button
-                type="button"
-                className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
-                onClick={() => onStopSideAnswer(row.sideTurnId)}
-              >
-                Stop
-              </button>
-            </>
-          ) : null}
-        </div>
+          </>
+        )}
       </div>
     );
   }
@@ -5163,16 +5327,6 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
   );
 }
 
-// ---------------------------------------------------------------------------
-// Self-ticking labels — update their own text nodes so elapsed-time display
-// does not create a React commit every second while a response is streaming.
-// ---------------------------------------------------------------------------
-
-/** Live elapsed label for the active turn. */
-function WorkingTimer({ createdAt }: { createdAt: string }) {
-  return <TickingText active compute={() => formatWorkingTimerNow(createdAt)} />;
-}
-
 /**
  * One stretch of the agent's steps between two things it said: the looking
  * around folded into one grey line, the steps worth noticing on lines of their
@@ -5188,6 +5342,7 @@ const WorkGroupSection = memo(function WorkGroupSection({
 }) {
   const {
     activeThreadEnvironmentId,
+    activeThreadId,
     workspaceRoot,
     roomAgentNames,
     turnDiffSummaryByTurnId,
@@ -5243,6 +5398,10 @@ const WorkGroupSection = memo(function WorkGroupSection({
       groupedEntries.flatMap((entry) => {
         if (threadStartEntries.includes(entry) || scheduleCallEntries.includes(entry)) return [];
         const step = activityStepFromWorkLogEntry(entry, {
+          threadRef:
+            activeThreadEnvironmentId && activeThreadId
+              ? { environmentId: activeThreadEnvironmentId, threadId: activeThreadId }
+              : null,
           workspaceRoot,
           roomAgentNames,
           ...(isFileChangeWorkEntry(entry)
@@ -5253,6 +5412,8 @@ const WorkGroupSection = memo(function WorkGroupSection({
       }),
     [
       groupedEntries,
+      activeThreadId,
+      activeThreadEnvironmentId,
       roomAgentNames,
       scheduleCallEntries,
       threadStartEntries,
@@ -5272,6 +5433,11 @@ const WorkGroupSection = memo(function WorkGroupSection({
     [entriesById],
   );
   const turnAgentTracker = useTurnAgentTracker(row.trackerTurnIds, row.trackerAgentSpawnIds);
+  const groupSpawner = use(TimelineAgentLabelCtx)(
+    row.agentLine?.agent ?? null,
+    row.agentLine?.turnId ?? null,
+    row.agentLine?.asWritten ?? null,
+  )?.entry;
   // While the turn is live, the working row at the tail carries its agents.
   const showTracker =
     turnAgentTracker.summary !== null &&
@@ -5297,9 +5463,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
           turnId={row.agentLine.turnId}
           asWritten={row.agentLine.asWritten}
           onTheSide={row.sideTurnId !== undefined}
-          review={
-            row.sideTurnId !== undefined ? sideAnswerContext.get(row.sideTurnId)?.review : undefined
-          }
           replyTo={
             row.sideTurnId !== undefined
               ? sideAnswerContext.get(row.sideTurnId)?.replyTo
@@ -5307,20 +5470,15 @@ const WorkGroupSection = memo(function WorkGroupSection({
           }
         />
       ) : null}
-      {showTracker && turnAgentTracker.summary ? (
-        <div
-          className="flex min-w-0 items-center gap-[7px] text-xs leading-5 text-muted-foreground/60"
-          data-turn-agents-line="true"
-        >
-          <BotIcon className="size-3 shrink-0 text-muted-foreground/45" aria-hidden="true" />
-          <TurnAgentTrackerButton
-            summary={turnAgentTracker.summary}
-            onOpen={() => onOpenAgentsPanel?.(null)}
-          />
-        </div>
-      ) : null}
-      {showTracker && !anchorOwnsLiveAgents ? (
-        <LiveAgentRoster roster={turnAgentTracker.liveRoster} />
+      {showTracker && onOpenAgentsPanel ? (
+        <LiveAgentLines
+          roster={anchorOwnsLiveAgents ? NO_LIVE_AGENT_LINES : turnAgentTracker.liveRoster}
+          summary={turnAgentTracker.summary}
+          headingWithoutLines
+          threadInstanceId={groupSpawner?.instanceId}
+          threadDriverKind={groupSpawner?.driverKind}
+          onOpenAgentsPanel={onOpenAgentsPanel}
+        />
       ) : null}
       {hasSettledSteps ? (
         <ActivityGroup
@@ -5378,6 +5536,7 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
   const requests = useChildRequestState(ctx.activeThreadEnvironmentId, ctx.activeThreadId);
   const remoteChildren = useRemoteChildren(ctx.activeThreadEnvironmentId, ctx.activeThreadId);
   const computerLabel = useComputerLabel();
+  const listRef = useRef<HTMLUListElement>(null);
   const record = useMemo(() => {
     const turnCalls = ctx.threadStartCallsByTurn.get(threadStartTurnKey(entry)) ?? [];
     const call = turnCalls.find((candidate) => candidate.id === entry.id) ?? {
@@ -5402,14 +5561,28 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
     startedInTurn,
     turnId,
   ]);
+  // A thread started after the record is on screen draws in; the rest don't.
+  useAgentLineEntrances(listRef, [
+    ...(record?.threads.map((thread) => thread.id) ?? []),
+    ...(record?.remoteThreads.map((child) => child.threadId) ?? []),
+  ]);
   if (record === null) {
     return null;
   }
   const { heading, outcome, threads, remoteThreads } = record;
+  const lineCount = threads.length + remoteThreads.length;
   return (
-    <div className="min-w-0" data-started-threads={entry.id}>
-      <div className="flex min-w-0 items-center gap-[7px] text-xs leading-5 text-foreground/80">
-        <GitForkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground/60" />
+    // A container, so a narrow record drops each line's "on {computer}".
+    <div className="@container/started-threads min-w-0" data-started-threads={entry.id}>
+      <div
+        className="flex h-5 min-w-0 items-center gap-[7px] text-xs leading-5 text-foreground/80"
+        data-agent-rail-head={lineCount > 0 ? "true" : undefined}
+      >
+        <GitForkIcon
+          aria-hidden
+          viewBox={RAIL_HEAD_ICON_VIEWBOX}
+          className="size-3 shrink-0 text-muted-foreground/60"
+        />
         <span className="min-w-0 truncate" data-started-threads-heading>
           {heading}
         </span>
@@ -5422,20 +5595,98 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
           </>
         ) : null}
       </div>
-      {threads.length > 0 || remoteThreads.length > 0 ? (
-        <ul className="ml-[19px]">
-          {threads.map((thread) => (
-            <StartedThreadLine key={thread.id} thread={thread} />
+      {lineCount > 0 ? (
+        <ul ref={listRef}>
+          {threads.map((thread, index) => (
+            <StartedThreadLine key={thread.id} thread={thread} last={index === lineCount - 1} />
           ))}
-          {remoteThreads.map((child) => (
+          {remoteThreads.map((child, index) => (
             <RemoteStartedThreadLine
               key={`${child.environmentId}:${child.threadId}`}
               child={child}
+              last={threads.length + index === lineCount - 1}
             />
           ))}
         </ul>
       ) : null}
     </div>
+  );
+}
+
+/** A started thread's line, local or on a linked computer. */
+const STARTED_THREAD_LINE_CLASS =
+  "group/started-thread flex h-[22px] w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-[22px] text-foreground/85 outline-none transition-colors duration-150 hover:text-foreground focus-ring disabled:cursor-default disabled:hover:text-foreground/85";
+
+/** A started thread's face ring: how the thread stands, in the colors a
+ *  subagent's face uses. */
+function startedThreadFaceStatus(
+  status: ThreadStatusPill | null,
+  latestTurnState: OrchestrationLatestTurnState | undefined,
+): AgentBranchStatus {
+  switch (status?.label) {
+    case "Working":
+    case "Starting":
+    case "Answering":
+    case "Switching accounts":
+    case "Waiting":
+      return "running";
+    case "Pending Approval":
+    case "Awaiting Input":
+    case "Plan Ready":
+    case "Goal Blocked":
+    case "Goal Budget":
+      return "waiting";
+    case "Failed":
+      return "failed";
+    case "Checking back":
+    case "Continues at reset":
+      return "stopped";
+    default:
+      // At rest: how its last turn ended. One that has not run a turn yet
+      // rests in the muted ring rather than claiming a finish.
+      return latestTurnState === "completed"
+        ? "completed"
+        : latestTurnState === "error"
+          ? "failed"
+          : "stopped";
+  }
+}
+
+/** A remote child's face ring, from the status word its parent last heard. */
+function remoteChildFaceStatus(phase: string): AgentBranchStatus {
+  switch (phase) {
+    case "working":
+    case "waiting":
+    case "sending":
+    case "accepted":
+    case "setting_up":
+      return "running";
+    case "needs the user":
+    case "awaiting_approval":
+      return "waiting";
+    case "failed":
+      return "failed";
+    default:
+      return "completed";
+  }
+}
+
+/** What a started thread's face shows, in words for a screen reader. */
+function StartedThreadStatusLabel({ label }: { label: string | undefined }) {
+  return (
+    <span className="sr-only" data-started-thread-status-label="true">
+      {label ?? "Finished"}
+    </span>
+  );
+}
+
+/** "on Studio PC": which computer a started thread runs on, dropped when the
+ *  record is too narrow to give it room. */
+function StartedThreadComputer({ computer }: { computer: string }) {
+  return (
+    <span className="min-w-0 shrink-[2] truncate text-muted-foreground transition-colors duration-150 group-hover/started-thread:text-foreground @max-[340px]/started-threads:hidden">
+      on {computer}
+    </span>
   );
 }
 
@@ -5446,7 +5697,7 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
  * thread's computer does that (LinkedThreadView). Either way it says which
  * computer.
  */
-function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
+function RemoteStartedThreadLine({ child, last }: { child: RemoteChildThread; last: boolean }) {
   const { activeThreadEnvironmentId, onOpenThread } = use(TimelineRowCtx);
   const computerLabel = useComputerLabel();
   const readsLinked = useConnectedComputerCapability(activeThreadEnvironmentId, "linkedThreadRead");
@@ -5456,29 +5707,32 @@ function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
   );
   const computer = computerLabel(child.environmentId, child.label);
   if (thread !== undefined) {
-    return <StartedThreadLine thread={thread} computer={computer} />;
+    return <StartedThreadLine thread={thread} computer={computer} last={last} />;
   }
   const entry = { ...remoteChildStanding(child), computerLabel: computer };
   return (
     <li>
       <button
         type="button"
-        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-5 text-foreground/85 transition-colors hover:text-foreground disabled:cursor-default disabled:hover:text-foreground/85"
+        className={STARTED_THREAD_LINE_CLASS}
         disabled={!readsLinked || onOpenThread === null}
         data-started-thread={child.threadId}
+        data-agent-line-id={child.threadId}
+        data-agent-rail-line={last ? "end" : "through"}
         onClick={() => onOpenThread?.(child.threadId, child.environmentId, "linked")}
       >
-        <span
-          aria-label={entry.status?.label ?? "Finished"}
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            entry.status ? entry.status.dotClass : "bg-muted-foreground/45",
-          )}
+        <AgentLineFace
+          status={entry.status ? remoteChildFaceStatus(entry.phase) : "completed"}
+          provider={null}
+          threadInstanceId={null}
+          threadDriverKind={null}
         />
-        <span className="min-w-0 truncate">{child.title}</span>
-        <span className="min-w-0 shrink-[2] truncate text-muted-foreground">on {computer}</span>
+        <StartedThreadStatusLabel label={entry.status?.label} />
+        <span className="min-w-0 truncate font-medium">{child.title}</span>
+        <StartedThreadComputer computer={computer} />
+        <AgentLineGoArrow groupClassName="group-hover/started-thread:opacity-100 group-disabled/started-thread:hidden" />
         {entry.status ? (
-          <span className="ms-auto shrink-0 text-muted-foreground">
+          <span className="ms-auto shrink-0 ps-1.5 text-muted-foreground transition-colors duration-150 group-hover/started-thread:text-foreground">
             {remoteChildStatusText(entry)}
           </span>
         ) : null}
@@ -5488,34 +5742,40 @@ function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
 }
 
 /**
- * One thread the agent started: its live dot, title and status, opening its
- * chat. `computer` names the linked computer it runs on, when it does.
+ * One thread the agent started: its face, title and status, opening its
+ * chat. `computer` names the linked computer it runs on, when it does. A
+ * thread at work shows its clock alone; the face already says it works.
  */
 function StartedThreadLine({
   thread,
   computer,
+  last,
 }: {
   thread: SidebarThreadSummary;
   computer?: string;
+  last: boolean;
 }) {
   const { onOpenThread, activeThreadEnvironmentId } = use(TimelineRowCtx);
   const status = resolveThreadStatusPill({
     thread: { ...thread, ...(thread.lastSeenAt ? { lastVisitedAt: thread.lastSeenAt } : {}) },
   });
-  const finished = status === null || status.label === "Completed";
   const resting =
     thread.latestTurn?.state === "completed"
       ? "finished"
       : thread.latestTurn?.state === "interrupted"
         ? "stopped"
         : undefined;
+  const clockStartedAt = threadWorkingClockStartedAt(thread, status);
+  const provider = resolveSessionProviderRef(thread.session);
   return (
     <li>
       <button
         type="button"
-        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-5 text-foreground/85 transition-colors hover:text-foreground disabled:cursor-default"
+        className={STARTED_THREAD_LINE_CLASS}
         disabled={onOpenThread === null}
         data-started-thread={thread.id}
+        data-agent-line-id={thread.id}
+        data-agent-rail-line={last ? "end" : "through"}
         onClick={() =>
           onOpenThread?.(
             thread.id,
@@ -5523,24 +5783,34 @@ function StartedThreadLine({
           )
         }
       >
-        <span
-          aria-label={status?.label ?? "Finished"}
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            finished ? "bg-muted-foreground/45" : status.dotClass,
-          )}
+        <AgentLineFace
+          status={startedThreadFaceStatus(status, thread.latestTurn?.state)}
+          provider={null}
+          threadInstanceId={provider.instanceId}
+          threadDriverKind={provider.driverKind}
+          environmentId={thread.environmentId}
         />
-        <span className="min-w-0 truncate">{thread.title}</span>
-        {computer !== undefined ? (
-          <span className="min-w-0 shrink-[2] truncate text-muted-foreground">on {computer}</span>
-        ) : null}
-        <span className="ms-auto flex shrink-0 items-center gap-1.5">
-          <ThreadStatusText
-            thread={thread}
-            status={status?.label === "Completed" ? null : status}
-            resting={resting}
-          />
-          <ThreadProviderGlyph thread={thread} />
+        <StartedThreadStatusLabel label={status?.label} />
+        <span className="min-w-0 truncate font-medium">{thread.title}</span>
+        {computer !== undefined ? <StartedThreadComputer computer={computer} /> : null}
+        <AgentLineGoArrow groupClassName="group-hover/started-thread:opacity-100 group-disabled/started-thread:hidden" />
+        <span
+          className="ms-auto flex shrink-0 items-center ps-1.5"
+          data-started-thread-status="true"
+        >
+          {clockStartedAt !== null ? (
+            <AgentLineClock
+              startedAt={clockStartedAt}
+              className="group-hover/started-thread:text-foreground"
+            />
+          ) : (
+            <ThreadStatusText
+              thread={thread}
+              status={status?.label === "Completed" ? null : status}
+              resting={resting}
+              restingClassName="text-muted-foreground/50 transition-colors duration-150 group-hover/started-thread:text-foreground"
+            />
+          )}
         </span>
       </button>
     </li>
@@ -5588,68 +5858,8 @@ function WorkEntryExtras({ entry }: { entry: TimelineWorkEntry }) {
   );
 }
 
-/** A flat, stable mini-roster for the live agents on this turn. Accent stays on
- *  the status dot; the neutral name and quieter action remain easy to separate.
- *  The rows share one grid, so the name column fits the longest name (often a
- *  task, formatSubagentListName) up to a cap and the steps line up beside it. */
-function LiveAgentRoster({ roster }: { roster: LiveAgentStatusRoster }) {
-  const { onOpenAgentsPanel } = use(TimelineRowCtx);
-  if (roster.rows.length === 0 || !onOpenAgentsPanel) {
-    return null;
-  }
-
-  return (
-    <div
-      ref={detailEntranceRef}
-      className="ml-1 grid min-w-0 grid-cols-[0.375rem_fit-content(min(16rem,45%))_minmax(0,1fr)] gap-x-1.5"
-      data-turn-live-agent-roster="true"
-    >
-      {roster.rows.map((row) => (
-        <button
-          key={row.id}
-          type="button"
-          className="group/live-agent col-span-full grid min-w-0 cursor-pointer grid-cols-subgrid items-center gap-x-1.5 text-left text-[11px] leading-4 outline-none focus-ring"
-          data-turn-live-agent-status="true"
-          data-turn-live-agent-state={row.status}
-          title={`${row.name}: ${row.step}`}
-          aria-label={`Open ${row.name}: ${row.step}`}
-          onClick={() => onOpenAgentsPanel(row.agentThreadId)}
-        >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 rounded-full",
-              row.status === "waiting" ? "bg-amber-500" : "bg-primary-graph",
-            )}
-          />
-          <span
-            className="truncate font-medium text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
-            data-turn-live-agent-name="true"
-          >
-            {row.name}
-          </span>
-          <span
-            className="truncate text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
-            data-turn-live-agent-action="true"
-          >
-            {row.step}
-          </span>
-        </button>
-      ))}
-      {roster.hiddenCount > 0 ? (
-        <button
-          type="button"
-          className="col-span-full ml-3 cursor-pointer text-left text-[10px] leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground focus-ring"
-          data-turn-live-agent-overflow="true"
-          aria-label={`Open ${roster.hiddenCount.toLocaleString()} more active ${roster.hiddenCount === 1 ? "subagent" : "subagents"}`}
-          onClick={() => onOpenAgentsPanel(null)}
-        >
-          +{roster.hiddenCount.toLocaleString()} more active
-        </button>
-      ) : null}
-    </div>
-  );
-}
+/** No live lines: a group whose turn's working row draws them. */
+const NO_LIVE_AGENT_LINES: LiveAgentStatusRoster = { rows: [], hiddenCount: 0 };
 
 interface TurnAgentTracker {
   readonly summary: TurnAgentSummary | null;
@@ -5670,7 +5880,7 @@ function useTurnAgentTracker(
     // An empty selection summarizes to null on its own, so a turn that ran no
     // agents has no tracker whether or not the thread has agent state at all.
     summary: summarizeTurnAgents(turnSubagents),
-    liveRoster: formatLiveAgentStatusRows(turnSubagents),
+    liveRoster: formatLiveAgentStatusRows(turnSubagents, Number.POSITIVE_INFINITY),
   };
 }
 
@@ -5694,45 +5904,6 @@ function useTurnAgents(
           })
         : [],
     [turnAgents, turnIds, spawnCallIds],
-  );
-}
-
-/** The clickable turn-agents chip: one status dot per agent plus the count,
- *  shared by the settled receipt and the live working row so the tracker looks
- *  the same wherever it renders. The dots are the live roster's, so the chip
- *  and the agents' live lines read as the same agents. */
-function TurnAgentTrackerButton({
-  summary,
-  onOpen,
-}: {
-  summary: TurnAgentSummary;
-  onOpen: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      className="inline-flex min-w-0 items-center gap-1.5 transition-colors duration-150 hover:text-foreground/75"
-      aria-label={`${summary.text}. Open the agents panel.`}
-      data-turn-agents-summary="true"
-      onClick={onOpen}
-    >
-      <span aria-hidden="true" className="inline-flex shrink-0 items-center gap-[3px]">
-        {summary.segments.map((segment) => (
-          <span
-            key={segment.id}
-            className={cn(
-              "block size-1.5 rounded-full",
-              segment.status === "running" && "bg-primary-graph",
-              segment.status === "waiting" && "bg-amber-500",
-              segment.status === "failed" && "bg-destructive",
-              segment.status === "stopped" && "bg-muted-foreground/35",
-              segment.status === "completed" && "bg-muted-foreground/35",
-            )}
-          />
-        ))}
-      </span>
-      <span className="truncate">{summary.text}</span>
-    </button>
   );
 }
 
@@ -5989,21 +6160,9 @@ function AssistantChangedFilesSectionInner({
     <div className="mt-2 surface-group p-2.5">
       {/* Wraps rather than overflowing. With the browser and source control
           both open the chat column gets narrow, and a row that cannot wrap
-          pushes its buttons out of the card instead of under the label.
-          It pins while a long tree scrolls under it, so a layer behind it
-          carries the group's fill as a solid color, the strip above it
-          too. Under glass that layer shows only while it's pinned
-          (index.css, data-sticky-group-header). */}
-      <div
-        data-sticky-group-header=""
-        className="sticky top-2 z-10 mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5"
-      >
-        <div
-          aria-hidden
-          data-sticky-group-fill=""
-          className="pointer-events-none absolute inset-x-0 -top-2 bottom-0 -z-10 surface-group-solid"
-        />
-        <p className="min-w-0 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/55">
+          pushes its buttons out of the card instead of under the label. */}
+      <StickyGroupHeader className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <p className="min-w-0 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
           <span>Turn changes ({changedFileCountLabel})</span>
           {hasNonZeroStat(summaryStat) && (
             <>
@@ -6044,7 +6203,7 @@ function AssistantChangedFilesSectionInner({
             View turn diff
           </Button>
         </div>
-      </div>
+      </StickyGroupHeader>
       <ChangedFilesTree
         key={`changed-files-tree:${turnSummary.turnId}`}
         turnId={turnSummary.turnId}
@@ -6368,6 +6527,14 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
   );
 }
 
+function UserMessageText(props: React.ComponentProps<typeof SkillInlineText>) {
+  if (!props.text.includes("@thread_peer_send(")) return <SkillInlineText {...props} />;
+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  return renderPeerDestinations(props.text, activeThreadEnvironmentId, (text, key) => (
+    <SkillInlineText key={key} {...props} text={text} />
+  ));
+}
+
 const UserMessageBody = memo(function UserMessageBody(props: {
   text: string;
   terminalContexts: ParsedTerminalContextEntry[];
@@ -6404,7 +6571,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       piece.kind === "text"
         ? [
             <span key={`user-message-text:${piece.start}`}>
-              <SkillInlineText
+              <UserMessageText
                 text={piece.text}
                 skills={props.skills}
                 searchHighlightQuery={props.searchHighlightQuery}
@@ -6445,7 +6612,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       {transcriptHighlightNodes}
       {props.text.length > 0 ? (
         <div className={textClassName}>
-          <SkillInlineText
+          <UserMessageText
             text={props.text}
             skills={props.skills}
             searchHighlightQuery={props.searchHighlightQuery}
@@ -6479,28 +6646,6 @@ function useStableRows(rows: MessagesTimelineRow[]): StableMessagesTimelineRowsS
 // ---------------------------------------------------------------------------
 
 /** "45s", "3m 35s", "1h 12m". */
-function formatWorkingDuration(elapsedMs: number): string {
-  const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
-  if (elapsedSeconds < 60) {
-    return `${elapsedSeconds}s`;
-  }
-
-  const hours = Math.floor(elapsedSeconds / 3600);
-  const minutes = Math.floor((elapsedSeconds % 3600) / 60);
-  const seconds = elapsedSeconds % 60;
-
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}
-
-function formatWorkingTimerNow(startIso: string): string {
-  const startedAtMs = Date.parse(startIso);
-  return Number.isFinite(startedAtMs) ? formatWorkingDuration(Date.now() - startedAtMs) : "0s";
-}
-
 function normalizeDiffMatchPath(filePath: string): string {
   return filePath
     .replaceAll("\\", "/")
@@ -6753,7 +6898,7 @@ function AgentAuthorLine({
   turnId,
   asWritten,
   onTheSide = false,
-  review,
+
   replyTo,
   children,
 }: {
@@ -6767,13 +6912,11 @@ function AgentAuthorLine({
   children?: ReactNode;
   /** A read-only answer given while another agent worked. */
   onTheSide?: boolean;
-  /** An independent review's answer: the request, for its tag. */
-  review?: ChatMessage | undefined;
   /** A side answer posted below the work that went on after its question:
    *  the question, to go back to. */
   replyTo?: ChatMessage | undefined;
 }) {
-  const { timestampFormat, onRevealMessage } = use(TimelineRowCtx);
+  const { onRevealMessage } = use(TimelineRowCtx);
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
@@ -6785,20 +6928,7 @@ function AgentAuthorLine({
   return (
     <div className="relative mb-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
       {label.entry ? (
-        <ProviderInstanceIcon
-          instanceId={label.entry.instanceId}
-          driverKind={label.entry.driverKind}
-          displayName={label.entry.displayName}
-          accentColor={label.entry.accentColor}
-          // An extra account wears its colored letter, so a reply says which
-          // account wrote it even when two accounts run the same model.
-          showBadge={providerInstanceShowsBadge(label.entry)}
-          badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
-          // Centered on the line, 24px left of the text (the lane's 20px and
-          // the section's 4px), 1px down to center on the name.
-          className="absolute top-px -left-6 size-3.5"
-          iconClassName="size-3.5"
-        />
+        <RoomAgentIcon entry={label.entry} className="absolute top-px -left-6" />
       ) : null}
       <span className="font-medium text-foreground">{label.name}</span>
       {label.reasoning ? (
@@ -6810,14 +6940,8 @@ function AgentAuthorLine({
         </>
       ) : null}
       {children}
-      {(review || onTheSide) && label.reasoning ? (
-        <span className="text-muted-foreground/50">·</span>
-      ) : null}
-      {review ? (
-        <RoomReviewTag request={review} timestampFormat={timestampFormat} />
-      ) : onTheSide ? (
-        <span className="text-muted-foreground">on the side</span>
-      ) : null}
+      {onTheSide && label.reasoning ? <span className="text-muted-foreground/50">·</span> : null}
+      {onTheSide ? <span className="text-muted-foreground">on the side</span> : null}
       {replyTo ? (
         <button
           type="button"
@@ -6825,9 +6949,7 @@ function AgentAuthorLine({
           onClick={() => onRevealMessage(replyTo.id)}
         >
           <ArrowUpIcon aria-hidden className="size-3 shrink-0" />
-          <span className="min-w-0 truncate">
-            {review ? "for the review asked above" : `answering “${questionSnippet(replyTo.text)}”`}
-          </span>
+          <span className="min-w-0 truncate">{`answering “${questionSnippet(replyTo.text)}”`}</span>
         </button>
       ) : null}
     </div>

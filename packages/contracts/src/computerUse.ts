@@ -69,6 +69,9 @@ export const EligibleChromeTabSummary = Schema.Struct({
 export type EligibleChromeTabSummary = typeof EligibleChromeTabSummary.Type;
 
 export const ComputerActiveGrantSummary = Schema.Struct({
+  inspection: Schema.optionalKey(
+    Schema.Literals(["snapshot", "screenshot", "interact", "foreground"]),
+  ),
   grantId: TrimmedNonEmptyString,
   kind: ComputerGrantKind,
   threadId: ThreadId,
@@ -91,12 +94,24 @@ export type ComputerActiveGrantSummary = typeof ComputerActiveGrantSummary.Type;
 export const ComputerApprovalDecision = Schema.Literals([
   "allow_once",
   "allow_thread",
+  "block",
   "always_allow",
   "deny",
 ]);
 export type ComputerApprovalDecision = typeof ComputerApprovalDecision.Type;
 
 export const ComputerAppApprovalRequest = Schema.Struct({
+  windows: Schema.optionalKey(
+    Schema.Struct({
+      computer: Schema.String,
+      publisher: Schema.String,
+      pid: Schema.Int,
+      operation: Schema.Literals(["snapshot", "screenshot", "interact", "foreground"]),
+      actionSummary: Schema.optionalKey(Schema.String),
+      overwriteWarning: Schema.optionalKey(Schema.Boolean),
+      candidates: Schema.Array(Schema.Struct({ windowId: Schema.Int, title: Schema.String })),
+    }),
+  ),
   kind: Schema.Literal("app"),
   requestId: TrimmedNonEmptyString,
   threadId: ThreadId,
@@ -187,6 +202,12 @@ export const ComputerApprovalRequest = Schema.Union([
 export type ComputerApprovalRequest = typeof ComputerApprovalRequest.Type;
 
 export const ComputerControlStatus = Schema.Struct({
+  enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
+  windowsInteractionReady: Schema.optionalKey(Schema.Boolean),
+  windowsForegroundReady: Schema.optionalKey(Schema.Boolean),
+  windowsHelperReady: Schema.optionalKey(Schema.Boolean),
   desktopBridgeAvailable: Schema.Boolean,
   enableComputerUse: Schema.Boolean,
   enableChromeControl: Schema.Boolean,
@@ -205,6 +226,7 @@ export const ComputerControlStatus = Schema.Struct({
    * `pendingApprovals` is always empty. Absent from older servers.
    */
   trustedClient: Schema.optionalKey(Schema.Boolean),
+  localDesktopClient: Schema.optionalKey(Schema.Boolean),
 });
 export type ComputerControlStatus = typeof ComputerControlStatus.Type;
 
@@ -214,6 +236,10 @@ export const ComputerGetStateInput = Schema.Struct({
 export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
+  /** Only clients that displayed the write permission can approve it. */
+  confirmInteraction: Schema.optionalKey(Schema.Boolean),
+  confirmForeground: Schema.optionalKey(Schema.Boolean),
+  windowId: Schema.optionalKey(Schema.Int),
   requestId: TrimmedNonEmptyString,
   decision: ComputerApprovalDecision,
   /** Required when approving a `chrome_tab` picker card. */
@@ -338,19 +364,22 @@ export const ComputerAppsToolInput = Schema.Struct({
 
 export const ComputerSnapshotToolInput = Schema.Struct({
   bundleId: TrimmedNonEmptyString.annotate({
-    description: "macOS bundle identifier of the target app (from computer_apps).",
+    description: "App identifier of the target app (from computer_apps).",
   }),
   pid: Schema.Int.annotate({ description: "Process ID of the target app (from computer_apps)." }),
-  windowId: Schema.Int.annotate({
-    description: "Target window ID (from computer_apps once approved).",
-  }),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  windowId: Schema.optionalKey(
+    Schema.Int.annotate({
+      description: "Target window ID (from computer_apps once approved).",
+    }),
+  ),
   ocr: Schema.optionalKey(
     Schema.Boolean.annotate({
-      description: "Run Apple Vision OCR on the window image for canvas/PDF apps.",
+      description: "Request OCR if supported on the window image for canvas/PDF apps.",
     }),
   ),
   maxNodes: Schema.optionalKey(
-    Schema.Int.annotate({ description: "Maximum AX tree nodes to return (default 250)." }),
+    Schema.Int.annotate({ description: "Maximum accessibility nodes to return." }),
   ),
   reason: Schema.optionalKey(
     Schema.String.annotate({
@@ -361,10 +390,13 @@ export const ComputerSnapshotToolInput = Schema.Struct({
 
 export const ComputerScreenshotToolInput = Schema.Struct({
   bundleId: TrimmedNonEmptyString.annotate({
-    description: "macOS bundle identifier of the target app.",
+    description: "App identifier of the target app.",
   }),
   pid: Schema.Int.annotate({ description: "Process ID of the target app." }),
-  windowId: Schema.Int.annotate({ description: "Approved window ID to capture." }),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  windowId: Schema.optionalKey(
+    Schema.Int.annotate({ description: "Approved window ID to capture." }),
+  ),
   crop: Schema.optionalKey(
     ComputerCropSchema.annotate({
       description: "Optional window-relative crop rectangle in logical points.",
@@ -382,6 +414,7 @@ const BoundedScrollDelta = Schema.Finite.check(
 );
 
 export const ComputerClickToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,
@@ -407,6 +440,7 @@ export const ComputerClickToolInput = Schema.Struct({
 });
 
 export const ComputerTypeToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,
@@ -448,6 +482,7 @@ export const ComputerDragToolInput = Schema.Struct({
 });
 
 export const ComputerScrollToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,
@@ -577,3 +612,118 @@ export const ChromeReleaseToolInput = Schema.Struct({
   grantId: TrimmedNonEmptyString,
   reason: Schema.optionalKey(Schema.String),
 });
+
+// Windows has a separate schema so Mac tools never advertise Windows-only modes.
+const windowsWindow = { bundleId: TrimmedNonEmptyString, pid: Schema.Int, windowId: Schema.Int };
+const windowsMode = Schema.optionalKey(Schema.Literals(["background", "foreground"]));
+const windowsForeground = { ...windowsWindow, mode: Schema.Literal("foreground") };
+const windowsRef = { snapshotId: TrimmedNonEmptyString, ref: TrimmedNonEmptyString };
+const windowsFrame = {
+  snapshotId: Schema.optionalKey(TrimmedNonEmptyString),
+  frameId: Schema.optionalKey(TrimmedNonEmptyString),
+};
+const windowsPointer = {
+  ...windowsWindow,
+  ...windowsFrame,
+  mode: windowsMode,
+  ref: Schema.optionalKey(TrimmedNonEmptyString),
+  point: Schema.optionalKey(ComputerPointSchema),
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+};
+export const WindowsActionInputs = {
+  click: Schema.Struct({
+    ...windowsPointer,
+    button: ComputerClickToolInput.fields.button,
+    doubleClick: Schema.optionalKey(Schema.Boolean),
+  }),
+  type: Schema.Struct({
+    ...windowsWindow,
+    ...windowsRef,
+    mode: windowsMode,
+    grantId: Schema.optionalKey(TrimmedNonEmptyString),
+    text: Schema.String,
+    clear: Schema.optionalKey(Schema.Boolean),
+  }),
+  scroll: Schema.Struct({
+    ...windowsPointer,
+    deltaX: Schema.optionalKey(BoundedScrollDelta),
+    deltaY: Schema.optionalKey(BoundedScrollDelta),
+  }),
+  press: Schema.Struct({ ...windowsForeground, ...windowsRef, key: TrimmedNonEmptyString }),
+  drag: Schema.Struct({
+    ...windowsForeground,
+    ...windowsFrame,
+    from: ComputerPointSchema,
+    to: ComputerPointSchema,
+  }),
+  app: Schema.Struct({ ...windowsForeground, action: Schema.Literals(["focus", "restore"]) }),
+};
+
+export function validWindowsAction(
+  action: string,
+  p: Record<string, unknown>,
+  foregroundEnabled: boolean,
+) {
+  const foreground = p.mode === "foreground";
+  if (p.mode !== undefined && p.mode !== "background" && !foreground) return false;
+  if (
+    !Number.isSafeInteger(p.pid) ||
+    !Number.isSafeInteger(p.windowId) ||
+    p.modifiers !== undefined ||
+    p.submit === true ||
+    p.x !== undefined ||
+    p.y !== undefined
+  )
+    return false;
+  const snapshot = typeof p.snapshotId === "string" && !!p.snapshotId;
+  const frame = typeof p.frameId === "string" && !!p.frameId;
+  const ref =
+    snapshot &&
+    typeof p.ref === "string" &&
+    !!p.ref &&
+    p.frameId === undefined &&
+    p.point === undefined;
+  const basic = action === "click" || action === "type" || action === "scroll";
+  if (!foreground)
+    return basic && ref && !p.doubleClick && (p.button === undefined || p.button === "left");
+  if (!foregroundEnabled || p.grantId !== undefined) return false;
+  if (action === "app") return p.action === "focus" || p.action === "restore";
+  if (action === "press")
+    return (
+      ref &&
+      typeof p.key === "string" &&
+      /^(enter|tab|shift\+tab|escape|space|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$/iu.test(
+        p.key,
+      )
+    );
+  if (action === "type") {
+    if (!ref || typeof p.text !== "string" || !p.text.length || p.text.length > 1024) return false;
+    for (const unit of p.text) {
+      const code = unit.codePointAt(0)!;
+      if (
+        code < 32 ||
+        (code >= 127 && code <= 159) ||
+        code === 0x2028 ||
+        code === 0x2029 ||
+        (code >= 0xd800 && code <= 0xdfff)
+      )
+        return false;
+    }
+    return true;
+  }
+  if (action === "scroll") {
+    const x = p.deltaX ?? 0,
+      y = p.deltaY ?? 0;
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isInteger(x) ||
+      !Number.isInteger(y) ||
+      (x === 0) === (y === 0) ||
+      Math.abs(x + y) > 1200
+    )
+      return false;
+  }
+  if (action === "drag") return snapshot !== frame && !!p.from && !!p.to && p.ref === undefined;
+  return basic && (ref || (p.ref === undefined && !!p.point && snapshot !== frame));
+}

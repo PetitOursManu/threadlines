@@ -1,3 +1,5 @@
+import { SetupTelemetryEvent } from "./setupTelemetry.ts";
+import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
@@ -28,7 +30,7 @@ import {
   JiraCredentialsClearInput,
   JiraCredentialsSaveInput,
 } from "./issue.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
   OutsideAgentApproveInput,
@@ -379,6 +381,7 @@ import {
   PullRequestDiffResult,
   PullRequestListInput,
   PullRequestListResult,
+  PullRequestListProgress,
   PullRequestLookupInput,
   PullRequestLookupResult,
   PullRequestObservation,
@@ -437,6 +440,9 @@ import {
   OrchestrationReplayEventsError,
   OrchestrationReplayEventsInput,
   OrchestrationWarmUpTurnInput,
+  ChoiceDraftKey,
+  ChoiceDraftSnapshot,
+  SetChoiceDraftInput,
   OrchestrationRpcSchemas,
 } from "./orchestration.ts";
 import {
@@ -744,6 +750,7 @@ export const WS_METHODS = {
 
   // Pull request methods
   pullRequestsList: "pullRequests.list",
+  pullRequestsStreamList: "pullRequests.streamList",
   pullRequestsLookup: "pullRequests.lookup",
   pullRequestsSubscribeObservations: "pullRequests.subscribeObservations",
   pullRequestsDetail: "pullRequests.detail",
@@ -818,6 +825,7 @@ export const WS_METHODS = {
   serverImportExternalProviderThread: "server.importExternalProviderThread",
   serverConsumeProviderRateLimitResetCredit: "server.consumeProviderRateLimitResetCredit",
   serverSetProviderDataSharing: "server.setProviderDataSharing",
+  serverFleetUpdate: "server.fleetUpdate",
   serverUpdateProvider: "server.updateProvider",
   serverResolveProviderUpdateBlockers: "server.resolveProviderUpdateBlockers",
   serverUpsertKeybinding: "server.upsertKeybinding",
@@ -847,6 +855,7 @@ export const WS_METHODS = {
   serverReportProblem: "server.reportProblem",
   serverGetRepositoryStarStatus: "server.getRepositoryStarStatus",
   serverStarRepository: "server.starRepository",
+  serverRecordSetupEvent: "server.recordSetupEvent",
   serverRecordGitHubStarEvent: "server.recordGitHubStarEvent",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
@@ -955,6 +964,7 @@ export const WS_METHODS = {
   pushSendTest: "push.sendTest",
   /** Every client: the thread on screen, so it gets no alerts meanwhile. */
   presenceSetViewing: "presence.setViewing",
+  presenceSuggestionRetry: "presence.suggestionRetry",
   /** Every client: this window is in use, so phones that asked to can stay quiet. */
   presenceNoteActive: "presence.noteActive",
 
@@ -1145,6 +1155,12 @@ export const WsServerSetProviderDataSharingRpc = Rpc.make(WS_METHODS.serverSetPr
   error: ServerProviderDataSharingError,
 });
 
+export const WsServerFleetUpdateRpc = Rpc.make(WS_METHODS.serverFleetUpdate, {
+  payload: FleetUpdateRequest,
+  success: Schema.NullOr(FleetUpdateStatus),
+  error: FleetUpdateError,
+});
+
 export const WsServerUpdateProviderRpc = Rpc.make(WS_METHODS.serverUpdateProvider, {
   payload: ServerProviderUpdateInput,
   success: ServerProviderUpdatedPayload,
@@ -1319,6 +1335,9 @@ export const WsServerStarRepositoryRpc = Rpc.make(WS_METHODS.serverStarRepositor
   payload: StarRepositoryInput,
   success: StarRepositoryResult,
   error: WsOwnerRequiredError,
+});
+export const WsServerRecordSetupEventRpc = Rpc.make(WS_METHODS.serverRecordSetupEvent, {
+  payload: SetupTelemetryEvent,
 });
 /** Records an anonymous GitHub star prompt or external support link click. */
 export const WsServerRecordGitHubStarEventRpc = Rpc.make(WS_METHODS.serverRecordGitHubStarEvent, {
@@ -1970,6 +1989,13 @@ export const WsPullRequestsListRpc = Rpc.make(WS_METHODS.pullRequestsList, {
   error: PullRequestServiceError,
 });
 
+export const WsPullRequestsStreamListRpc = Rpc.make(WS_METHODS.pullRequestsStreamList, {
+  payload: PullRequestListInput,
+  success: PullRequestListProgress,
+  stream: true,
+  error: PullRequestServiceError,
+});
+
 export const WsPullRequestsLookupRpc = Rpc.make(WS_METHODS.pullRequestsLookup, {
   payload: PullRequestLookupInput,
   success: PullRequestLookupResult,
@@ -2359,6 +2385,17 @@ export const WsOrchestrationDispatchCommandRpc = Rpc.make(
   },
 );
 
+export const WsSubscribeChoiceDraftRpc = Rpc.make(ORCHESTRATION_WS_METHODS.subscribeChoiceDraft, {
+  payload: ChoiceDraftKey,
+  success: ChoiceDraftSnapshot,
+  stream: true,
+});
+
+export const WsSetChoiceDraftRpc = Rpc.make(ORCHESTRATION_WS_METHODS.setChoiceDraft, {
+  payload: SetChoiceDraftInput,
+  success: Schema.NullOr(Schema.Int),
+});
+
 export const WsOrchestrationWarmUpTurnRpc = Rpc.make(ORCHESTRATION_WS_METHODS.warmUpTurn, {
   payload: OrchestrationWarmUpTurnInput,
   success: Schema.Void,
@@ -2410,6 +2447,15 @@ export const WsOrchestrationGetRevertPlanRpc = Rpc.make(ORCHESTRATION_WS_METHODS
   success: OrchestrationRpcSchemas.getRevertPlan.output,
   error: OrchestrationGetRevertPlanError,
 });
+
+export const WsOrchestrationReadArchivedThreadRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.readArchivedThread,
+  {
+    payload: OrchestrationRpcSchemas.readArchivedThread.input,
+    success: OrchestrationRpcSchemas.readArchivedThread.output,
+    error: OrchestrationGetSnapshotError,
+  },
+);
 
 export const WsOrchestrationSearchThreadsRpc = Rpc.make(ORCHESTRATION_WS_METHODS.searchThreads, {
   payload: OrchestrationThreadSearchInput,
@@ -2645,6 +2691,12 @@ export const WsPushSendTestRpc = Rpc.make(WS_METHODS.pushSendTest, {
 
 export const WsPresenceSetViewingRpc = Rpc.make(WS_METHODS.presenceSetViewing, {
   payload: PresenceSetViewingInput,
+});
+
+export const WsPresenceSuggestionRetryRpc = Rpc.make(WS_METHODS.presenceSuggestionRetry, {
+  payload: Schema.Struct({ threadId: ThreadId, turnId: TurnId }),
+  success: Schema.Void,
+  stream: true,
 });
 
 export const WsPresenceNoteActiveRpc = Rpc.make(WS_METHODS.presenceNoteActive, {
@@ -3425,6 +3477,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerImportExternalProviderThreadRpc,
   WsServerConsumeProviderRateLimitResetCreditRpc,
   WsServerSetProviderDataSharingRpc,
+  WsServerFleetUpdateRpc,
   WsServerUpdateProviderRpc,
   WsServerResolveProviderUpdateBlockersRpc,
   WsServerUpsertKeybindingRpc,
@@ -3454,6 +3507,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsServerReportProblemRpc,
   WsServerGetRepositoryStarStatusRpc,
   WsServerStarRepositoryRpc,
+  WsServerRecordSetupEventRpc,
   WsServerRecordGitHubStarEventRpc,
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
@@ -3579,8 +3633,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPushRegisterRpc,
   WsPushUnregisterRpc,
   WsPushSendTestRpc,
-  WsPresenceSetViewingRpc,
-  WsPresenceNoteActiveRpc,
   WsRelayDirectRoutesRpc,
   WsLinksListRpc,
   WsLinksSubscribeRpc,
@@ -3626,6 +3678,8 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
+  WsSubscribeChoiceDraftRpc,
+  WsSetChoiceDraftRpc,
   WsOrchestrationWarmUpStandbyRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
@@ -3634,6 +3688,7 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsOrchestrationReadChatMediaRpc,
   WsOrchestrationGetRevertPlanRpc,
   WsOrchestrationSearchThreadsRpc,
+  WsOrchestrationReadArchivedThreadRpc,
   WsOrchestrationGetTurnActivitiesRpc,
   WsOrchestrationReplayEventsRpc,
   WsOrchestrationGetArchivedShellSnapshotRpc,
@@ -3874,6 +3929,7 @@ export const WsSwarmRpcGroup = RpcGroup.make(
  */
 export const WsPullRequestsRpcGroup = RpcGroup.make(
   WsPullRequestsListRpc,
+  WsPullRequestsStreamListRpc,
   WsPullRequestsLookupRpc,
   WsPullRequestsSubscribeObservationsRpc,
   WsPullRequestsDetailRpc,
@@ -3910,7 +3966,14 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+export const WsPresenceRpcGroup = RpcGroup.make(
+  WsPresenceSetViewingRpc,
+  WsPresenceSuggestionRetryRpc,
+  WsPresenceNoteActiveRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
+  WsPresenceRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsThemesRpcGroup,

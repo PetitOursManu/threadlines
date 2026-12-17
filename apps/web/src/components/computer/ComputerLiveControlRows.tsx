@@ -112,7 +112,19 @@ export function ComputerLiveControlRows({
             dot={paused ? "paused" : "active"}
             divided={!last || hasElsewhereRow || hasWaitingRow}
             data-grant-id={grant.grantId}
-            lead={`${grant.agentLabel} controls ${grantTargetText(grant)}`}
+            lead={
+              grant.inspection
+                ? grant.agentLabel +
+                  (grant.inspection === "foreground"
+                    ? " is using the mouse and keyboard in "
+                    : grant.inspection === "interact"
+                      ? " can interact with "
+                      : grant.inspection === "screenshot"
+                        ? " can capture "
+                        : " can read ") +
+                  grant.targetLabel
+                : `${grant.agentLabel} controls ${grantTargetText(grant)}`
+            }
             detail={grant.lastAction}
             pill={
               <Badge variant={badgeVariant} size="sm">
@@ -227,11 +239,13 @@ function ControlRow({
       )}
     >
       <span aria-hidden="true" className={cn("size-[7px] shrink-0 rounded-full", DOT_CLASS[dot])} />
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-        <span className="truncate font-medium text-foreground">{lead}</span>
+      <span className="flex min-w-0 flex-1 items-baseline gap-1.5 max-sm:flex-col max-sm:gap-0">
+        <span className="truncate font-medium text-foreground max-sm:w-full max-sm:whitespace-normal max-sm:break-words">
+          {lead}
+        </span>
         {detail ? (
           <span
-            className="truncate text-muted-foreground"
+            className="max-w-full truncate text-muted-foreground"
             data-testid="computer-live-control-action"
           >
             · {detail}

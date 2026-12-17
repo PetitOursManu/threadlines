@@ -42,6 +42,7 @@ interface Probe {
   t: number;
   staleDropped: number;
   fading: boolean;
+  hasMask: boolean;
   state: "running" | "hold" | "paused";
 }
 
@@ -386,7 +387,7 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
       "grid",
       `let first = true;
       threadlines.backdrop({ mode: "grid", cell: { width: 10, height: 14 }, glyphs: " #",
-        setup(info) { first = info.t < 0.25; },
+        setup(info) { first = info.frame === 1; },
         draw(grid) {
           for (let i = 0; i < grid.glyph.length; i++) {
             grid.glyph[i] = -1;
@@ -772,8 +773,11 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     mounted.post({ type: "pointer", kind: "click", x: 100, y: 120 });
     mounted.post({ type: "pointer", kind: "click", x: 200, y: 220 });
     mounted.post({ type: "viewport", width: 760, height: 480, dpr: 1 });
-    await mounted.framesAbove(2);
 
+    // Count ticks already sent, including any draw still in flight. Wait for
+    // a frame that started after the clicks and resize before reading pixels.
+    const afterResize = await mounted.probe();
+    await mounted.framesAbove(afterResize.ticks);
     const measured = await mounted.probe(true);
     // 2 clicks * 60 = 120 / 255 ~= 0.47; setupClicks = 0; sawHover = 0.
     expect(measured.boxes.column?.maxR).toBeGreaterThan(0.4);
@@ -785,9 +789,10 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     mounted.post({ type: "pointer", kind: "click", x: 250, y: 250 });
     mounted.post({ type: "conditions", conditions: { ...LIVE, visible: false } });
     await waitForFrame(async () => expect((await mounted!.probe()).workerAlive).toBe(false));
+    const paused = await mounted.probe();
     mounted.post({ type: "pointer", kind: "click", x: 300, y: 300 });
     mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
-    await mounted.framesAbove(3);
+    await mounted.framesAbove(paused.drawnFrames);
     await waitForFrame(async () => expect((await mounted!.probe()).fading).toBe(false));
     const afterResume = await mounted.probe(true);
     expect(afterResume.boxes.column?.maxR).toBe(0);
@@ -1057,5 +1062,214 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     );
     await mounted.framesAbove(resumed.drawnFrames + 2);
     expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
+
+  it("freezes ticks while held unfocused, keeps the worker warm, and resumes immediately from the same scene", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [COLUMN]);
+    await mounted.framesAbove(3);
+
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("hold");
+      expect(p.ticks).toBe(p.drawnFrames);
+    });
+    const held = await mounted.probe();
+    expect(held.workerAlive).toBe(true);
+
+    // Resize, activity changes, and turn-done pulses while held must not wake ticks.
+    mounted.post({ type: "viewport", width: 760, height: 480, dpr: window.devicePixelRatio || 1 });
+    mounted.post({ type: "activity", activity: { working: 2, waiting: 0 } });
+    mounted.post({ type: "pulse", kind: "turn-done" });
+    await sleep(350);
+    const stillHeld = await mounted.probe();
+    expect(stillHeld.state).toBe("hold");
+    expect(stillHeld.workerAlive).toBe(true);
+    expect(stillHeld.generation).toBe(held.generation);
+    expect(stillHeld.ticks).toBe(held.ticks);
+    expect(stillHeld.drawnFrames).toBe(held.drawnFrames);
+
+    // Clearing hold resumes immediately without restarting the worker, fading, or jumping art time.
+    const resumedAt = performance.now();
+    mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
+    const resumed = await mounted.framesAbove(stillHeld.drawnFrames);
+    expect(resumed.generation).toBe(stillHeld.generation);
+    expect(resumed.fading).toBe(false);
+    expect(resumed.t).toBeGreaterThan(stillHeld.t);
+    expect(resumed.t - stillHeld.t).toBeLessThan((performance.now() - resumedAt) / 1000 + 0.25);
+  });
+
+  it("lets Motion: Still shut down its worker even when hold is set", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [COLUMN]);
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still", hold: true } });
+    await mounted.framesAbove(0);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.workerAlive).toBe(false);
+      expect(p.state).toBe("paused");
+    });
+  });
+
+  it("redraws one frame without fading when a context restores or a theme opens during hold", async () => {
+    mounted = await mountFrame();
+    const white = document.createElement("canvas");
+    white.width = 16;
+    white.height = 10;
+    const context = white.getContext("2d")!;
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, white.width, white.height);
+
+    // Opening while already held paints the first frame directly (no frozen fade), then holds.
+    mounted.post({ type: "test:fade-ms", ms: 60_000 });
+    mounted.start(
+      "grid",
+      `threadlines.backdrop({ mode: "grid", cell: { width: 10, height: 14 }, glyphs: " #",
+        draw(grid) {
+          for (let i = 0; i < grid.glyph.length; i++) {
+            grid.glyph[i] = -1;
+            grid.bg.fill(0, i * 4, i * 4 + 3);
+            grid.bg[i * 4 + 3] = 255;
+          }
+        } });`,
+      [COLUMN],
+      [],
+      white.toDataURL("image/png"),
+    );
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    const first = await mounted.framesAbove(0);
+    expect(first.fading).toBe(false);
+    expect((await mounted.shownNow()).column?.high).toBeLessThan(0.05);
+    await waitForFrame(async () => expect((await mounted!.probe()).state).toBe("hold"));
+
+    // Losing and restoring the WebGL context while held clears `shown`, repaints one frame, then holds again.
+    const beforeLoss = await mounted.probe();
+    mounted.post({ type: "test:lose-context" });
+    await waitForFrame(async () => expect((await mounted!.probe()).workerAlive).toBe(false));
+    mounted.post({ type: "test:restore-context" });
+    const restored = await mounted.framesAbove(beforeLoss.drawnFrames);
+    expect(restored.fading).toBe(false);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("hold");
+      expect(p.workerAlive).toBe(true);
+    });
+    expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
+
+  it("retains canvas artwork through a Motion: Still fade, captures downscaled stills, and resumes cleanly after hiding", async () => {
+    mounted = await mountFrame();
+    const black = document.createElement("canvas");
+    black.width = 16;
+    black.height = 10;
+    const context = black.getContext("2d")!;
+    context.fillStyle = "#000";
+    context.fillRect(0, 0, black.width, black.height);
+
+    // WebGL2 canvas paints bright white over a dark theme base; the still is black.
+    // Under Motion: Still, frame 1 triggers a fade from the still and immediately
+    // pauses the worker, so `gpu.source` must stay alive until the fade finishes.
+    mounted.post({ type: "test:fade-ms", ms: 200 });
+    mounted.start(
+      "canvas",
+      `threadlines.backdrop({ mode: "canvas", context: "webgl2",
+        draw(gl, info) {
+          gl.viewport(0, 0, info.cols, info.rows);
+          gl.clearColor(1.0, 1.0, 1.0, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        } });`,
+      [{ ...COLUMN, tint: 0 }],
+      [],
+      black.toDataURL("image/png"),
+    );
+    mounted.post({
+      type: "glass",
+      textColors: [],
+      textRatios: [],
+      clarity: 1,
+    });
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still" } });
+
+    await mounted.framesAbove(0);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.workerAlive).toBe(false);
+      expect(p.state).toBe("paused");
+      expect(p.fading).toBe(false);
+    });
+    // Final standing pixels must be the white canvas art, never the dark theme base.
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
+
+    // Capturing a downscaled still builds mipmaps on a temporary copy of single-level `gpu.art`.
+    const requestId = "still-mip-check";
+    mounted.post({ type: "capture-still", requestId, width: 160, height: 100 });
+    const stillReply = await waitForFrame(() => {
+      const found = mounted!.messages.find(
+        (message) => message.type === "still" && message.requestId === requestId,
+      );
+      if (!found) throw new Error("no still yet");
+      return found as Message & { dataUrl: string };
+    });
+    expect(stillReply.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+    const decoded = new Image();
+    decoded.src = stillReply.dataUrl;
+    await decoded.decode();
+    expect([decoded.width, decoded.height]).toEqual([160, 100]);
+    const checkCanvas = document.createElement("canvas");
+    checkCanvas.width = 160;
+    checkCanvas.height = 100;
+    const checkCtx = checkCanvas.getContext("2d")!;
+    checkCtx.drawImage(decoded, 0, 0);
+    const [r, g, b] = checkCtx.getImageData(80, 50, 1, 1).data;
+    expect([r, g, b]).toEqual([255, 255, 255]);
+
+    // Resizing while paused (e.g. idle or busy) must resample the retained canvas
+    // art target instead of wiping it to the dark theme base color.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, idle: true } });
+    await waitForFrame(async () => expect((await mounted!.probe()).state).toBe("paused"));
+    mounted.post({ type: "viewport", width: 720, height: 460, dpr: 1 });
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
+
+    // Hiding drops the zone mask and keeps it dropped across hidden zone/glass
+    // messages; becoming visible again rebuilds it cleanly.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, visible: false } });
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("paused");
+      expect(p.hasMask).toBe(false);
+    });
+    mounted.post({ type: "zones", zones: [{ ...COLUMN, id: "hidden-zone", tint: 0 }] });
+    mounted.post({ type: "glass", textColors: [], textRatios: [], clarity: 1 });
+    expect((await mounted.probe()).hasMask).toBe(false);
+    const hidden = await mounted.probe();
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still", visible: true } });
+    await waitForFrame(async () => expect((await mounted!.probe()).hasMask).toBe(true));
+    mounted.post({ type: "conditions", conditions: LIVE });
+    await mounted.framesAbove(hidden.drawnFrames + 1);
+    await waitForFrame(async () => expect((await mounted!.probe()).fading).toBe(false));
+    expect((await mounted.shownNow())["hidden-zone"]?.high).toBeGreaterThan(0.95);
+    expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
+
+  it("caps frame and canvas pixel ratio to 1 on high-DPI viewports", async () => {
+    mounted = await mountFrame();
+    mounted.start(
+      "canvas",
+      `threadlines.backdrop({ mode: "canvas", context: "webgl2",
+        draw(gl, info) {
+          gl.viewport(0, 0, info.cols, info.rows);
+          const ok = info.scale === 1 && info.cols === 800 && info.rows === 500;
+          gl.clearColor(ok ? 1.0 : 0.0, ok ? 1.0 : 0.0, ok ? 1.0 : 0.0, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        } });`,
+      [{ ...COLUMN, tint: 0 }],
+      [],
+    );
+    mounted.post({ type: "glass", textColors: [], textRatios: [], clarity: 1 });
+    mounted.post({ type: "viewport", width: 800, height: 500, dpr: 2 });
+    const afterResize = await mounted.probe();
+    await mounted.framesAbove(afterResize.ticks + 1);
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
   });
 });

@@ -10,14 +10,17 @@ import {
   resolveDoneTimestamp,
   getProjectSortTimestamp,
   hasUnseenCompletion,
+  inboxStatusWord,
   isContextMenuPointerDown,
   orderItemsByPreferredIds,
   THREAD_STATUS_DOT_CLASSES,
+  resolveInboxThreadStatus,
   resolveSeenThreadStatus,
   resolveThreadStatusPill,
   threadHasNewsForUser,
   shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
+  sortScopedProjectsByActivity,
   THREAD_JUMP_HINT_SHOW_DELAY_MS,
 } from "./Sidebar.logic";
 import {
@@ -484,16 +487,36 @@ describe("resolveThreadStatusPill", () => {
     });
   });
 
-  it("keeps working visible while a non-blocking question is open", () => {
-    expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          hasPendingUserInput: true,
-          hasBlockingUserInput: false,
-        },
-      }),
-    ).toMatchObject({ label: "Working", pulse: true });
+  it("flags an open question in the list while the agent keeps working", () => {
+    const thread = {
+      ...baseThread,
+      latestUserMessageAt: null,
+      hasPendingUserInput: true,
+      hasBlockingUserInput: false,
+    };
+    const sources = { seenThreadOverlays: {}, threadSeedVisitedAtById: {} };
+    const listStatus = (input: typeof thread) =>
+      resolveInboxThreadStatus(input, "key", sources).status;
+    expect(resolveThreadStatusPill({ thread })).toMatchObject({ label: "Working", pulse: true });
+    // Fleet uses activity to warn about running threads before unlinking.
+    const activity = resolveSeenThreadStatus(thread, "key", sources).status;
+    expect(resolveThreadAttention(thread, activity)).toBe("working");
+    const status = listStatus(thread);
+    expect(status).toMatchObject({
+      label: "Working",
+      hasPendingInput: true,
+      dotClass: THREAD_STATUS_DOT_CLASSES.amber,
+      pulse: true,
+    });
+    expect(threadHasNewsForUser(thread, null)).toBe(true);
+    expect(resolveThreadAttention(thread, status)).toBe("needs-you");
+    expect(listStatus({ ...thread, hasBlockingUserInput: true })?.label).toBe("Awaiting Input");
+    expect(listStatus({ ...thread, hasPendingApprovals: true })?.label).toBe("Pending Approval");
+    expect(listStatus({ ...thread, hasPendingUserInput: false })).toMatchObject({
+      label: "Working",
+      dotClass: THREAD_STATUS_DOT_CLASSES.blue,
+      pulse: true,
+    });
   });
 
   it("asks for a non-blocking question's answer once the agent stops, opened or not", () => {
@@ -680,6 +703,25 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toMatchObject({ label: "Continues at reset", checkBackAt: "2026-03-09T19:21:00.000Z" });
+    const switchingThread = {
+      ...limited,
+      latestUserMessageAt: "2026-03-09T10:00:00.000Z",
+      session: {
+        ...limited.session,
+        lastErrorAt: "2026-03-09T11:00:00.000Z",
+        lastErrorUsageLimit: {
+          window: "session",
+          resetsAt: "2026-03-09T19:20:00.000Z",
+          pendingSwitch: "only",
+        },
+      },
+    } as const;
+    const switching = resolveThreadStatusPill({ thread: switchingThread });
+    expect(switching?.label).toBe("Switching accounts");
+    expect(inboxStatusWord(switching)).toBe("switching");
+    expect(switching?.checkBackAt).toBeUndefined();
+    expect(resolveThreadAttention(switchingThread, switching)).toBe("working");
+    expect(canMarkThreadDone(switchingThread, { now: "2026-03-09T11:00:01.000Z" })).toBe(false);
   });
 
   it("does not keep working after the matching latest turn has completed", () => {
@@ -948,6 +990,41 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
     ...overrides,
   };
 }
+
+describe("sortScopedProjectsByActivity", () => {
+  it("shares the thread scan across pickers and refreshes it for new activity or sort order", () => {
+    const local = makeProject();
+    const remote = makeProject({ environmentId: EnvironmentId.make("remote") });
+    const projects = [local, remote];
+    const updatedAt = vi.fn(() => "2026-03-10T10:00:00.000Z");
+    const threads = [
+      {
+        ...makeThread(),
+        get updatedAt() {
+          return updatedAt();
+        },
+      },
+      makeThread({ environmentId: remote.environmentId, createdAt: "2026-03-09T11:00:00.000Z" }),
+      makeThread({
+        environmentId: remote.environmentId,
+        updatedAt: "2026-03-12T10:00:00.000Z",
+        archivedAt: "2026-03-12T11:00:00.000Z",
+      }),
+    ];
+    expect(sortScopedProjectsByActivity(projects, threads, "updated_at")).toEqual([local, remote]);
+    expect(sortScopedProjectsByActivity([...projects], threads, "updated_at")[0]).toBe(local);
+    expect(updatedAt).toHaveBeenCalledTimes(1);
+    expect(sortScopedProjectsByActivity(projects, threads, "created_at")).toEqual([remote, local]);
+    expect(sortScopedProjectsByActivity(projects, threads, "updated_at")).toEqual([local, remote]);
+    const newer = makeThread({
+      environmentId: remote.environmentId,
+      updatedAt: "2026-03-11T10:00:00.000Z",
+    });
+    expect(sortScopedProjectsByActivity(projects, [...threads, newer], "updated_at")[0]).toBe(
+      remote,
+    );
+  });
+});
 
 describe("sortProjectsForSidebar", () => {
   it("sorts projects by the most recent user message across their threads", () => {
@@ -1542,25 +1619,19 @@ describe("sortInboxThreads", () => {
 });
 
 describe("buildProjectScopeOptions", () => {
-  it("orders by recent activity and carries needs-you counts", () => {
+  it("orders by display name like Title A to Z and keeps needs-you counts with each project", () => {
     const options = buildProjectScopeOptions({
       projects: [
-        { key: "a", label: "alpha" },
-        { key: "b", label: "beta" },
+        { key: "a", label: "Studio 10" },
+        { key: "b", label: "studio 2" },
         { key: "c", label: "gamma" },
-        { key: "d", label: "delta" },
+        { key: "d", label: "Alpha" },
       ],
-      lastActivityMsByKey: new Map([
-        ["a", 400],
-        ["b", 300],
-        ["c", 200],
-      ]),
       needsYouCountByKey: new Map([["b", 2]]),
     });
 
-    // "d" has never been touched, so it sorts last rather than dropping out.
-    expect(options.map((option) => option.key)).toEqual(["a", "b", "c", "d"]);
-    expect(options[1]?.needsYouCount).toBe(2);
+    expect(options.map((option) => option.key)).toEqual(["d", "c", "b", "a"]);
+    expect(options[2]?.needsYouCount).toBe(2);
     expect(options[0]?.needsYouCount).toBe(0);
   });
 });
@@ -3044,6 +3115,9 @@ describe("child thread status and wrap-up", () => {
     const asking = { ...seenParent, pendingChildApproval: true };
     expect(resolveThreadStatusPill({ thread: asking })?.label).toBe("Pending Approval");
     expect(canMarkThreadDone(asking, { now: NOW })).toBe(false);
+    const sending = { ...seenParent, pendingPeerMessage: true };
+    expect(resolveThreadStatusPill({ thread: sending })?.label).toBe("Pending Approval");
+    expect(canMarkThreadDone(sending, { now: NOW })).toBe(false);
     // So does a scheduled task its agent asked to create or change, even
     // through a done its quiet scheduled run set.
     const scheduling = { ...seenParent, pendingScheduleApproval: true };

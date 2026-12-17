@@ -55,6 +55,7 @@ import {
   normalizeStatusToken,
 } from "@threadlines/shared/claudeSubagentActivity";
 import { isRootAgentPath } from "@threadlines/shared/subagentPath";
+import { isSubagentWaitPoll, reportedSubagentStatus } from "@threadlines/shared/subagentProjection";
 import {
   extensionMcpOAuthActionIntent,
   extensionMcpOAuthActionLabel,
@@ -137,7 +138,14 @@ export interface WorkLogMcpCall {
   readonly arguments?: unknown;
 }
 
+export interface WorkLogWebLink {
+  readonly url: string;
+  readonly title?: string;
+  readonly viewed?: boolean;
+}
+
 export interface WorkLogEntry {
+  webLinks?: ReadonlyArray<WorkLogWebLink>;
   id: string;
   /** The app a finished MCP tool call's tool ships: the chat shows it as a
    *  card under the step (docs/mcp-apps.md). */
@@ -151,6 +159,7 @@ export interface WorkLogEntry {
   detail?: string;
   command?: string;
   rawCommand?: string;
+  commandCwd?: string;
   /** The plain label the agent wrote for a shell command ("Check both PRs'
    *  branches on GitHub"). Claude writes one for nearly every command; Codex
    *  writes none, and the timeline reads its wording off the command. */
@@ -1813,7 +1822,9 @@ function collectSubagentActivityRecords(
     const reasoningEffort = asTrimmedString(item.reasoningEffort);
     const receiverThreadIds = stringArray(item.receiverThreadIds);
     const agentStates = extractCollabAgentStates(item.agentsStates);
-    const agentIds = uniqueStrings([...receiverThreadIds, ...agentStates.keys()]);
+    const agentIds = uniqueStrings([...receiverThreadIds, ...agentStates.keys()]).filter(
+      (id) => !isSubagentWaitPoll(tool, agentStates.get(id)?.status ?? null),
+    );
     const resolvedAgentIds =
       agentIds.length > 0 ? agentIds : isSpawnAgentTool(tool) ? [`pending:${toolCallId}`] : [];
     const itemStatus = asTrimmedString(item.status) ?? asTrimmedString(payload?.status);
@@ -2262,6 +2273,7 @@ function applySubagentReceipt(
 ): void {
   const stateStatus = input.state?.status ?? null;
   const stateMessage = input.state?.message ?? null;
+  if (isSubagentWaitPoll(input.tool, stateStatus)) return;
   const status = normalizeSubagentProgressStatus({
     tool: input.tool,
     itemStatus: input.itemStatus,
@@ -2540,28 +2552,15 @@ function normalizeSubagentProgressStatus(input: {
   itemStatus: string | null;
   stateStatus: string | null;
 }): SubagentProgressStatus {
-  const normalizedState = normalizeStatusToken(input.stateStatus);
-  if (normalizedState === "pendinginit" || normalizedState === "pending") return "starting";
-  if (normalizedState === "running") return "running";
-  if (normalizedState === "interrupted") return "interrupted";
-  if (
-    normalizedState === "errored" ||
-    normalizedState === "notfound" ||
-    normalizedState === "error"
-  ) {
-    return "failed";
-  }
-  if (normalizedState === "completed" || normalizedState === "shutdown") return "completed";
+  const reported = reportedSubagentStatus(input.stateStatus);
+  if (reported) return reported;
 
   const normalizedTool = input.tool?.trim().toLowerCase();
   const normalizedItem = normalizeStatusToken(input.itemStatus);
   if (normalizedTool === "spawnagent" && normalizedItem !== "completed") {
     return "starting";
   }
-  if (
-    (normalizedTool === "wait" || normalizedTool === "closeagent") &&
-    normalizedItem !== "completed"
-  ) {
+  if (normalizedTool === "closeagent" && normalizedItem !== "completed") {
     return "waiting";
   }
   if (normalizedItem === "failed" || normalizedItem === "errored" || normalizedItem === "error") {
@@ -3081,6 +3080,45 @@ function collectAgentTaskIndex(
   return { agentTaskIds, agentIdsByToolUseId };
 }
 
+// Codex sends both a raw search call and a typed item. Saved activity can
+// contain either. Only a page action tells us the agent actually opened it.
+function webSearchLinks(payload: Record<string, unknown> | null): WorkLogWebLink[] {
+  const item = asRecord(asRecord(payload?.data)?.item);
+  if (item?.type !== "webSearch" && item?.type !== "web_search_call") return [];
+  const action = asRecord(item.action);
+  const links = new Map<string, WorkLogWebLink>();
+  function add(value: unknown, title?: unknown, viewed = false) {
+    const raw = asTrimmedString(value);
+    if (!raw || !/^https?:\/\//iu.test(raw) || /\s/u.test(raw)) return;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return;
+    }
+    if (url.username || url.password || links.has(url.href)) return;
+    const label = asTrimmedString(title);
+    links.set(url.href, {
+      url: url.href,
+      ...(label ? { title: label } : {}),
+      ...(viewed ? { viewed } : {}),
+    });
+  }
+  if (
+    action &&
+    ["openPage", "findInPage", "open_page", "find_in_page"].includes(String(action.type))
+  ) {
+    add(action.url, undefined, true);
+  }
+  if (Array.isArray(item.results)) {
+    for (const result of item.results) {
+      const record = asRecord(result);
+      add(record?.url, record?.title);
+    }
+  }
+  return [...links.values()];
+}
+
 function toDerivedWorkLogEntry(
   activity: OrchestrationThreadActivity,
   agentTaskIndex: AgentTaskIndex,
@@ -3185,6 +3223,12 @@ function toDerivedWorkLogEntry(
   }
   if (commandPreview.command) {
     entry.command = commandPreview.command;
+    const data = asRecord(payload?.data);
+    const item = asRecord(data?.item);
+    const cwd = asTrimmedString(
+      item?.cwd ?? data?.cwd ?? payload?.cwd ?? asRecord(data?.input)?.cwd,
+    );
+    if (cwd) entry.commandCwd = cwd;
   }
   if (commandPreview.rawCommand) {
     entry.rawCommand = commandPreview.rawCommand;
@@ -3213,7 +3257,10 @@ function toDerivedWorkLogEntry(
         entry.exitCode = resolvedExitCode;
       }
     }
-  } else if (activity.kind === "tool.updated" && itemType === "command_execution") {
+  } else if (
+    (activity.kind === "tool.updated" || activity.kind === "tool.completed") &&
+    itemType === "command_execution"
+  ) {
     const itemAggregatedOutput = asTrimmedString(
       asRecord(asRecord(payload?.data)?.item)?.aggregatedOutput,
     );
@@ -3259,6 +3306,15 @@ function toDerivedWorkLogEntry(
   }
   if (itemType) {
     entry.itemType = itemType;
+  }
+  if (itemType === "web_search") {
+    const links = webSearchLinks(payload);
+    if (links.length) entry.webLinks = links;
+    const item = asRecord(asRecord(payload?.data)?.item);
+    if (!entry.detail && item?.type === "webSearch") {
+      const query = asTrimmedString(item.query);
+      if (query) entry.detail = query;
+    }
   }
   const subagentOperation = extractSubagentWorkOperation(payload, itemType);
   if (subagentOperation) {
@@ -4344,7 +4400,10 @@ function mcpContentText(content: unknown): string | null {
  */
 function extractMcpToolResultText(payload: Record<string, unknown> | null): string | null {
   const data = asRecord(payload?.data);
-  const result = asRecord(asRecord(data?.item)?.result) ?? asRecord(data?.result);
+  const item = asRecord(data?.item);
+  const error = asTrimmedString(asRecord(item?.error)?.message);
+  if (error) return error;
+  const result = asRecord(item?.result) ?? asRecord(data?.result);
   if (!result) {
     const rawOutput = data?.rawOutput;
     if (rawOutput !== undefined && rawOutput !== null) {

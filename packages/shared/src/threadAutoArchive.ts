@@ -1,10 +1,10 @@
+import { waitsForUsage, type UsageWaitFields } from "./usageLimits.ts";
 import { runtimeCheckBackOwed, type OwedCheckBackFields } from "./checkBacks.ts";
 
 export const AUTO_ARCHIVE_SUGGESTED_INACTIVE_DAYS = 30 as const;
 /**
  * Attached child threads that have been wrapped up (`doneOverride.state === "done"`)
- * and have no live work or pending parent requests are archived sooner so their
- * worktrees stop blocking Worktree Cleanup.
+ * and have no live work or pending parent requests are archived sooner.
  */
 export const WRAPPED_CHILD_AUTO_ARCHIVE_DAYS = 1 as const;
 
@@ -59,14 +59,14 @@ export interface AutoArchiveThreadFields {
   /** A live or reset-waiting goal still has work to do. */
   readonly goal?: { readonly status: string } | null | undefined;
   readonly goalStatus?: string | null | undefined;
-  readonly session: {
-    readonly status: string;
-    readonly orchestrationStatus?: string | undefined;
-    readonly activeTurnId?: unknown;
-    readonly pendingBackgroundTaskCount?: number | undefined;
-    /** Set while it waits to continue after a usage limit resets. */
-    readonly continueAtReset?: unknown;
-  } | null;
+  readonly session:
+    | (UsageWaitFields & {
+        readonly status: string;
+        readonly orchestrationStatus?: string | undefined;
+        readonly activeTurnId?: unknown;
+        readonly pendingBackgroundTaskCount?: number | undefined;
+      })
+    | null;
 }
 
 export function getAutoArchiveThreadInactiveSince(thread: AutoArchiveThreadFields): string {
@@ -190,8 +190,8 @@ export function isAutoArchiveProtectedThread(
     session.orchestrationStatus === "running" ||
     session.activeTurnId != null ||
     (session.pendingBackgroundTaskCount ?? 0) > 0 ||
-    // It continues by itself once its usage limit resets.
-    session.continueAtReset != null
+    // It may still switch accounts or resume after a reset.
+    waitsForUsage(session)
   );
 }
 

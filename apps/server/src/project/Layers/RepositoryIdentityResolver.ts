@@ -1,9 +1,12 @@
 import type { RepositoryIdentity, SourceControlProviderKind } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,6 +42,12 @@ import {
   parseGitLabAuthStatusHosts,
   type GitLabAuthStatusHost,
 } from "../../sourceControl/gitLabAuthStatus.ts";
+import {
+  captureGitConfigFingerprint,
+  gitConfigFingerprintStillHolds,
+  type GitConfigFingerprint,
+} from "../../vcs/gitConfigFingerprint.ts";
+import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { findNearestVcsMarker, resolveJjWorkspaceLayout } from "../../vcs/jjLayout.ts";
 import { parseJjRemoteList } from "../../vcs/jjParsers.ts";
 import {
@@ -301,6 +310,8 @@ interface RepositoryRootCheck {
 interface RepositoryRootLookup {
   readonly root: string;
   readonly check: RepositoryRootCheck | null;
+  /** True when `cwd` was confirmed missing on disk before probing VCS commands. */
+  readonly missing?: boolean;
 }
 
 const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function* () {
@@ -442,7 +453,14 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
 const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(function* (
   cwd: string,
   checks: Effect.Success<ReturnType<typeof makeRepositoryRootChecks>>,
-): Effect.fn.Return<RepositoryRootLookup, never, ProcessRunner.ProcessRunner> {
+): Effect.fn.Return<
+  RepositoryRootLookup,
+  never,
+  ProcessRunner.ProcessRunner | FileSystem.FileSystem
+> {
+  if ((yield* checkoutPresence(cwd)) === "missing") {
+    return { root: cwd, check: null, missing: true };
+  }
   // Check nearest on-disk VCS marker first so a pure `.jj` workspace nested
   // inside an outer Git checkout resolves to its own `.jj` root rather than
   // inheriting the enclosing Git repository's identity.
@@ -597,6 +615,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
 export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityResolver")(
   function* (options: RepositoryIdentityResolverOptions = {}) {
     const processRunner = yield* ProcessRunner.ProcessRunner;
+    const fileSystem = yield* FileSystem.FileSystem;
     const secretStore = yield* Effect.serviceOption(ServerSecretStore);
     const checks = yield* makeRepositoryRootChecks();
     const capacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
@@ -605,6 +624,7 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       (cwd) =>
         resolveRepositoryRoot(cwd, checks).pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
         ),
       {
         capacity,
@@ -629,23 +649,125 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       },
     );
 
-    const repositoryIdentityCache = yield* Cache.makeWith<string, RepositoryIdentity | null>(
+    interface CachedRepositoryIdentityEntry {
+      readonly identity: RepositoryIdentity | null;
+      readonly configFingerprint: GitConfigFingerprint | null;
+      verifiedAtMs: number;
+    }
+
+    const positiveTtl = Duration.fromInputUnsafe(
+      options.positiveCacheTtl ?? DEFAULT_POSITIVE_CACHE_TTL,
+    );
+    const negativeTtl = Duration.fromInputUnsafe(
+      options.negativeCacheTtl ?? DEFAULT_NEGATIVE_CACHE_TTL,
+    );
+    const rootRecheckInterval = Duration.fromInputUnsafe(
+      options.rootRecheckInterval ?? DEFAULT_ROOT_RECHECK_INTERVAL,
+    );
+    const validatedIdentityTtl = Duration.max(positiveTtl, rootRecheckInterval);
+
+    const repositoryIdentityCache = yield* Cache.makeWith<string, CachedRepositoryIdentityEntry>(
       (cacheKey) =>
-        resolveRepositoryIdentityFromCacheKey(
-          cacheKey,
-          Cache.get(authHostInventoryCache, "auth-hosts"),
-        ).pipe(Effect.provideService(ProcessRunner.ProcessRunner, processRunner)),
+        Effect.gen(function* () {
+          // Capture before reading remotes and running auth discovery so a remote
+          // edit during slow probes cannot bind the old identity to the new config.
+          const initialFingerprint = yield* captureGitConfigFingerprint(cacheKey);
+          const identity = yield* resolveRepositoryIdentityFromCacheKey(
+            cacheKey,
+            Cache.get(authHostInventoryCache, "auth-hosts"),
+          ).pipe(Effect.provideService(ProcessRunner.ProcessRunner, processRunner));
+          // Extend past `positiveTtl` up to `rootRecheckInterval` only when a
+          // concrete non-unknown Git identity was resolved and the pre-read
+          // fingerprint still holds afterward.
+          const configFingerprint =
+            initialFingerprint !== null &&
+            identity !== null &&
+            identity.provider !== "unknown" &&
+            (yield* gitConfigFingerprintStillHolds(initialFingerprint))
+              ? initialFingerprint
+              : null;
+          const verifiedAtMs = yield* Clock.currentTimeMillis;
+          return {
+            identity,
+            configFingerprint,
+            verifiedAtMs,
+          } satisfies CachedRepositoryIdentityEntry;
+        }),
       {
         capacity,
         timeToLive: Exit.match({
-          onSuccess: (value) =>
-            value === null
-              ? (options.negativeCacheTtl ?? DEFAULT_NEGATIVE_CACHE_TTL)
-              : (options.positiveCacheTtl ?? DEFAULT_POSITIVE_CACHE_TTL),
+          onSuccess: (entry) =>
+            entry.configFingerprint !== null
+              ? validatedIdentityTtl
+              : entry.identity === null
+                ? negativeTtl
+                : positiveTtl,
           onFailure: () => Duration.zero,
         }),
       },
     );
+
+    interface InFlightRootCheck {
+      readonly deferred: Deferred.Deferred<boolean>;
+      fiber: Fiber.Fiber<void, never> | null;
+      waiters: number;
+    }
+    const inFlightRootChecks = new Map<RepositoryRootLookup, InFlightRootCheck>();
+
+    const checkRootStillHoldsCoalesced = (
+      cwd: string,
+      remembered: RepositoryRootLookup,
+    ): Effect.Effect<boolean> => {
+      const check = remembered.check;
+      if (check === null) {
+        return Effect.succeed(true);
+      }
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let entry = inFlightRootChecks.get(remembered);
+          if (entry === undefined) {
+            // Allocate synchronously so Effect's cooperative scheduler cannot
+            // yield between the map lookup and insertion.
+            const deferred = Deferred.makeUnsafe<boolean>();
+            const created: InFlightRootCheck = { deferred, fiber: null, waiters: 1 };
+            inFlightRootChecks.set(remembered, created);
+            created.fiber = yield* Effect.exit(
+              Effect.interruptible(checks.stillHolds(cwd, check)),
+            ).pipe(
+              Effect.flatMap((exit) =>
+                Effect.sync(() => {
+                  if (inFlightRootChecks.get(remembered) === created) {
+                    inFlightRootChecks.delete(remembered);
+                  }
+                }).pipe(Effect.andThen(Deferred.done(deferred, exit)), Effect.asVoid),
+              ),
+              Effect.forkDetach,
+            );
+            entry = created;
+          } else {
+            entry.waiters += 1;
+          }
+          const activeEntry = entry;
+          return yield* restore(Deferred.await(activeEntry.deferred)).pipe(
+            Effect.onInterrupt(() =>
+              Effect.suspend(() => {
+                activeEntry.waiters -= 1;
+                if (
+                  activeEntry.waiters <= 0 &&
+                  inFlightRootChecks.get(remembered) === activeEntry
+                ) {
+                  inFlightRootChecks.delete(remembered);
+                  return activeEntry.fiber
+                    ? Fiber.interrupt(activeEntry.fiber).pipe(Effect.forkDetach, Effect.asVoid)
+                    : Effect.void;
+                }
+                return Effect.void;
+              }),
+            ),
+          );
+        }),
+      );
+    };
 
     const resolveRoot = Effect.fn("RepositoryIdentityResolver.resolveRoot")(function* (
       cwd: string,
@@ -653,8 +775,11 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       const normalizedKey =
         process.platform === "win32" ? normalizeFilesystemPathForComparison(cwd) : cwd;
       const remembered = yield* Cache.get(repositoryRootCache, normalizedKey);
-      if (remembered.check === null || (yield* checks.stillHolds(cwd, remembered.check))) {
-        return remembered.root;
+      if (remembered.missing === true) {
+        return remembered;
+      }
+      if (yield* checkRootStillHoldsCoalesced(cwd, remembered)) {
+        return remembered;
       }
       // Drops only the entry just checked, so callers that found the same
       // stale entry together share the one git run that replaces it.
@@ -663,14 +788,42 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
         normalizedKey,
         (current) => current === remembered,
       );
-      return (yield* Cache.get(repositoryRootCache, normalizedKey)).root;
+      return yield* Cache.get(repositoryRootCache, normalizedKey);
     });
 
     const resolve: RepositoryIdentityResolverShape["resolve"] = Effect.fn(
       "RepositoryIdentityResolver.resolve",
     )(function* (cwd) {
-      const root = yield* resolveRoot(cwd);
-      return yield* Cache.get(repositoryIdentityCache, root);
+      if (
+        (yield* checkoutPresence(cwd).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        )) === "missing"
+      ) {
+        return null;
+      }
+      const rootLookup = yield* resolveRoot(cwd);
+      if (rootLookup.missing === true) {
+        return null;
+      }
+      const root = rootLookup.root;
+      const remembered = yield* Cache.get(repositoryIdentityCache, root);
+      if (remembered.configFingerprint === null) {
+        return remembered.identity;
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs - remembered.verifiedAtMs < Duration.toMillis(positiveTtl)) {
+        return remembered.identity;
+      }
+      if (yield* gitConfigFingerprintStillHolds(remembered.configFingerprint)) {
+        remembered.verifiedAtMs = nowMs;
+        return remembered.identity;
+      }
+      yield* Cache.invalidateWhen(
+        repositoryIdentityCache,
+        root,
+        (current) => current === remembered,
+      );
+      return (yield* Cache.get(repositoryIdentityCache, root)).identity;
     });
 
     const invalidateAuthCache = Cache.invalidateAll(authHostInventoryCache).pipe(

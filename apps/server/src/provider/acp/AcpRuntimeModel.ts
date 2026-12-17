@@ -7,7 +7,10 @@ import type {
   UsageTokenTotals,
 } from "@threadlines/contracts";
 
-import { sanitizePromptSuggestion } from "../promptSuggestions.ts";
+import {
+  inspectPromptSuggestion,
+  type PromptSuggestionFilterReason,
+} from "../promptSuggestions.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -81,6 +84,10 @@ export interface AcpPermissionRequest {
 }
 
 export type AcpParsedSessionEvent =
+  | { readonly _tag: "SessionTitle"; readonly title: string | null }
+  | { readonly _tag: "UserMessage"; readonly messageId: string }
+  | { readonly _tag: "CursorUpdated"; readonly cursor: EffectAcpSchema.CursorUpdate }
+  | { readonly _tag: "SessionRewound"; readonly cursorId: string }
   | {
       readonly _tag: "ModeChanged";
       readonly modeId: string;
@@ -139,10 +146,15 @@ export type AcpParsedSessionEvent =
   | {
       /**
        * Predicted next user prompts from ACP `prompt_suggestions_update`.
-       * `null` withdraws any current suggestion (empty list or no usable text).
+       * `explicitWithdrawal` is true only when the agent sent an empty list
+       * (`[]`) to withdraw suggestions; a non-empty list whose candidates were
+       * all locally unsupported or rejected leaves `suggestion: null` with
+       * `explicitWithdrawal: false` so fallback sampling can still run.
        */
       readonly _tag: "PromptSuggestionsUpdated";
       readonly suggestion: string | null;
+      readonly explicitWithdrawal: boolean;
+      readonly filterReason?: PromptSuggestionFilterReason | "unsupported-block" | "empty-prompt";
       readonly rawPayload: unknown;
     };
 
@@ -754,9 +766,18 @@ function appendSuggestionSegment(
  * contain unadvertised block types (`image`, `audio`, `resource`) or carry no
  * text.
  */
-export function extractAcpPromptSuggestion(
+export type AcpPromptSuggestionFilterReason =
+  | PromptSuggestionFilterReason
+  | "unsupported-block"
+  | "empty-prompt";
+
+export function inspectAcpPromptSuggestions(
   suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>,
-): string | null {
+): {
+  readonly suggestion: string | null;
+  readonly filterReason?: AcpPromptSuggestionFilterReason;
+} {
+  let firstFilterReason: AcpPromptSuggestionFilterReason | undefined;
   for (const entry of suggestions) {
     let rendered = "";
     let hasText = false;
@@ -786,13 +807,30 @@ export function extractAcpPromptSuggestion(
       supported = false;
       break;
     }
-    if (!supported || !hasText) continue;
-    const sanitized = sanitizePromptSuggestion(rendered);
-    if (sanitized !== undefined) {
-      return sanitized;
+    if (!supported) {
+      firstFilterReason ??= "unsupported-block";
+      continue;
     }
+    if (!hasText) {
+      firstFilterReason ??= "empty-prompt";
+      continue;
+    }
+    const inspected = inspectPromptSuggestion(rendered);
+    if (inspected.accepted) {
+      return { suggestion: inspected.suggestion };
+    }
+    firstFilterReason ??= inspected.reason;
   }
-  return null;
+  return {
+    suggestion: null,
+    ...(firstFilterReason !== undefined ? { filterReason: firstFilterReason } : {}),
+  };
+}
+
+export function extractAcpPromptSuggestion(
+  suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>,
+): string | null {
+  return inspectAcpPromptSuggestions(suggestions).suggestion;
 }
 
 export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
@@ -874,7 +912,18 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       }
       break;
     }
+    case "user_message_chunk":
+      if (upd.messageId != null) events.push({ _tag: "UserMessage", messageId: upd.messageId });
+      break;
+    case "cursor_update":
+      events.push({ _tag: "CursorUpdated", cursor: upd });
+      break;
+    case "session_rewound":
+      events.push({ _tag: "SessionRewound", cursorId: upd.cursorId });
+      break;
     case "session_info_update": {
+      if (upd.title !== undefined)
+        events.push({ _tag: "SessionTitle", title: upd.title?.trim() || null });
       // fx reports mid-turn model recovery (rate limits, retries) through
       // vendor metadata here; without it a retried turn looks like a hang
       // and an exhausted retry looks like a model refusal.
@@ -913,9 +962,12 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
     }
     case "prompt_suggestions_update": {
+      const inspected = inspectAcpPromptSuggestions(upd.suggestions);
       events.push({
         _tag: "PromptSuggestionsUpdated",
-        suggestion: extractAcpPromptSuggestion(upd.suggestions),
+        suggestion: inspected.suggestion,
+        explicitWithdrawal: upd.suggestions.length === 0,
+        ...(inspected.filterReason !== undefined ? { filterReason: inspected.filterReason } : {}),
         rawPayload: params,
       });
       break;

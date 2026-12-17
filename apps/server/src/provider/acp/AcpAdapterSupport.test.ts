@@ -5,11 +5,24 @@ import { ProviderDriverKind } from "@threadlines/contracts";
 import {
   acpAvailableDecisions,
   acpPermissionOptionId,
+  isAcpOverloadedError,
+  isAcpRequestCancelledError,
   isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
 
 describe("AcpAdapterSupport", () => {
+  it("recognizes request cancellation by code alone on ACP errors", () => {
+    expect(
+      isAcpRequestCancelledError(EffectAcpErrors.AcpRequestError.requestCancelled("Stopped")),
+    ).toBe(true);
+    expect(
+      isAcpRequestCancelledError(
+        EffectAcpErrors.AcpRequestError.invalidParams("Request cancelled"),
+      ),
+    ).toBe(false);
+    expect(isAcpRequestCancelledError({ code: -32800 })).toBe(false);
+  });
   it("answers a permission request with the option the agent offered", () => {
     // Antigravity's command approval, as recorded.
     const options = [
@@ -59,5 +72,12 @@ describe("AcpAdapterSupport", () => {
     expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.quotaExceeded())).toBe(true);
     expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.authRequired())).toBe(false);
     expect(isAcpQuotaExceededError(new Error("Quota exceeded"))).toBe(false);
+  });
+
+  it("recognizes ACP -32004 overloaded errors", () => {
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.overloaded())).toBe(true);
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.quotaExceeded())).toBe(false);
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.authRequired())).toBe(false);
+    expect(isAcpOverloadedError(new Error("Overloaded"))).toBe(false);
   });
 });

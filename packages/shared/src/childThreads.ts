@@ -5,6 +5,7 @@
  * so a refused call gets a precise outcome instead of a bare rejection, and
  * the projections and the web store fold events through one reducer.
  */
+import { waitsForUsage, type UsageWaitFields } from "./usageLimits.ts";
 import {
   CHILD_REQUEST_NOTE_LIMIT,
   CHILD_THREADS_PER_CALL,
@@ -480,14 +481,18 @@ export function requestCeilingRefusal(
 export function passCeilingRefusal(
   message: {
     readonly fromThread?:
-      | { readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined }
+      | {
+          readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined;
+          readonly peer?: boolean | undefined;
+        }
       | undefined;
   },
   thread: Parameters<typeof withinModeCeiling>[0],
 ): string | null {
   const ceiling = message.fromThread?.ceiling;
-  return ceiling === undefined || withinModeCeiling(thread, ceiling)
-    ? null
+  if (ceiling === undefined || withinModeCeiling(thread, ceiling)) return null;
+  return message.fromThread?.peer === true
+    ? "Not run: this thread now has more access than the sender was approved to use."
     : "Not run: this thread has more access than the lead chat.";
 }
 
@@ -692,7 +697,14 @@ export const childRequestStateOn = {
           ...state,
           open: state.open.map((entry) => {
             if (!changes(entry)) return entry;
-            const { candidateTurnId: _previous, ...rest } = entry;
+            // On a usage continuation the previous provider's failure can
+            // arrive after this update but before the new turn starts. That
+            // old turn no longer answers the request for the new message.
+            const { candidateTurnId: _previous, answeringTurnId: previousTurn, ...rest } = entry;
+            const changedMessage =
+              update.childMessageId !== undefined && update.childMessageId !== entry.childMessageId;
+            const answeringTurnId =
+              update.answeringTurnId ?? (changedMessage ? undefined : previousTurn);
             return {
               ...rest,
               status: update.status,
@@ -703,9 +715,7 @@ export const childRequestStateOn = {
               ...(update.childMessageId !== undefined
                 ? { childMessageId: update.childMessageId }
                 : {}),
-              ...(update.answeringTurnId !== undefined
-                ? { answeringTurnId: update.answeringTurnId }
-                : {}),
+              ...(answeringTurnId !== undefined ? { answeringTurnId } : {}),
             };
           }),
         }
@@ -1069,12 +1079,13 @@ export function isStillGoing(thread: StillGoingInput): boolean {
  */
 export function stillGoingInputOfShell(
   shell: SideTurnFields & {
-    readonly session: {
-      readonly status: string;
-      readonly pendingBackgroundTaskCount?: number | undefined;
-      readonly awaitedBackgroundTaskCount?: number | undefined;
-      readonly continueAtReset?: unknown;
-    } | null;
+    readonly session:
+      | (UsageWaitFields & {
+          readonly status: string;
+          readonly pendingBackgroundTaskCount?: number | undefined;
+          readonly awaitedBackgroundTaskCount?: number | undefined;
+        })
+      | null;
     readonly latestTurn: { readonly state: string } | null;
     readonly queuedFollowUps?: ReadonlyArray<unknown> | undefined;
     readonly hasPendingApprovals: boolean;
@@ -1098,7 +1109,7 @@ export function stillGoingInputOfShell(
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
       (session?.awaitedBackgroundTaskCount ?? 0) > 0,
     openRequestCount: (shell.awaitedChildThreadCount ?? 0) + (shell.pendingChildApproval ? 1 : 0),
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(shell),
     checkBacks: shell.checkBacks,
   };

@@ -34,6 +34,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ThreadId,
   type TurnId,
+  type UserInputQuestion,
   WS_METHODS,
   ChildRequestId,
   type ComputerLinkInvite,
@@ -93,6 +94,7 @@ import {
 import { resetBrowserLiveStoreForTests, useBrowserLiveStore } from "../browserLiveStore";
 import { __resetEnvironmentApiOverridesForTests } from "../environmentApi";
 import {
+  type SavedEnvironmentRecord,
   resetSavedEnvironmentRegistryStoreForTests,
   resetSavedEnvironmentRuntimeStoreForTests,
   useSavedEnvironmentRegistryStore,
@@ -435,6 +437,8 @@ export function createMockEnvironmentApi(input: {
     orchestration: {
       dispatchCommand: input.dispatchCommand,
       warmUpTurn: input.warmUpTurn ?? (async () => undefined),
+      setChoiceDraft: async () => null,
+      subscribeChoiceDraft: () => () => undefined,
       warmUpStandby: input.warmUpStandby ?? (async () => undefined),
       getTurnDiff: (() => {
         throw new Error("Not implemented in browser test.");
@@ -463,6 +467,7 @@ export function createMockEnvironmentApi(input: {
           Promise.reject(
             new Error("Not implemented in browser test."),
           )) as EnvironmentApi["orchestration"]["getRevertPlan"]),
+      readArchivedThread: async () => ({ messages: [] }),
       searchThreads: (async () => ({
         matches: [],
         truncated: false,
@@ -1074,6 +1079,7 @@ export async function saveFleetComputers(
     readonly os: "darwin" | "windows" | "linux";
     readonly state: "connected" | "connecting" | "disconnected";
     readonly lastConnectedAt?: string;
+    readonly relay?: SavedEnvironmentRecord["relay"];
   }>,
 ): Promise<void> {
   for (const computer of computers) {
@@ -1083,6 +1089,7 @@ export async function saveFleetComputers(
       httpBaseUrl: `https://${computer.environmentId}.example.test`,
       wsBaseUrl: `wss://${computer.environmentId}.example.test/ws`,
       createdAt: NOW_ISO,
+      ...(computer.relay ? { relay: computer.relay } : {}),
       lastConnectedAt: computer.lastConnectedAt ?? NOW_ISO,
     });
   }
@@ -2044,9 +2051,12 @@ export function createSnapshotWithSecondaryProject(options?: {
 }
 
 export function createSnapshotWithPendingUserInput(options?: {
+  choice?: boolean;
   isBlocking?: boolean;
   running?: boolean;
   signIn?: boolean;
+  /** Extra groups after the standard scope and risk questions. */
+  additionalQuestions?: ReadonlyArray<UserInputQuestion>;
   /** The agent can be told a question went unanswered (Skip, Close, Reply in chat). */
   canLeaveUnanswered?: boolean;
 }): OrchestrationReadModel {
@@ -2085,14 +2095,21 @@ export function createSnapshotWithPendingUserInput(options?: {
               : {}),
             activities: [
               {
-                id: EventId.make("activity-user-input-requested"),
+                id: EventId.make(
+                  options?.choice
+                    ? "ask-choice:req-browser-user-input"
+                    : "activity-user-input-requested",
+                ),
                 tone: "info",
                 kind: "user-input.requested",
                 summary: "User input requested",
                 payload: {
                   requestId: "req-browser-user-input",
-                  isBlocking: options?.isBlocking ?? true,
-                  ...(options?.canLeaveUnanswered ? { canLeaveUnanswered: true } : {}),
+                  isBlocking: options?.choice ? false : (options?.isBlocking ?? true),
+                  ...(options?.choice ? { responseMode: "message" } : {}),
+                  ...(options?.choice || options?.canLeaveUnanswered
+                    ? { canLeaveUnanswered: true }
+                    : {}),
                   questions: options?.signIn
                     ? [
                         {
@@ -2147,6 +2164,7 @@ export function createSnapshotWithPendingUserInput(options?: {
                             },
                           ],
                         },
+                        ...(options?.additionalQuestions ?? []),
                       ],
                 },
                 turnId: null,

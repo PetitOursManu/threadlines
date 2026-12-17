@@ -33,7 +33,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       transcribe: rpcClient.dictation.transcribe,
     },
     previewAutomation: {
-      connect: (input, listener) => rpcClient.previewAutomation.connect(input, listener),
+      connect: (input, listener, options) =>
+        rpcClient.previewAutomation.connect(input, listener, options),
       respond: (response) => rpcClient.previewAutomation.respond(response),
       progress: (progress) => rpcClient.previewAutomation.progress(progress),
       connectClient: (input, listener, options) =>
@@ -100,7 +101,9 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       load: rpcClient.server.loadMcpApp,
       callTool: rpcClient.server.callMcpAppTool,
     },
+    fleetUpdate: rpcClient.server.fleetUpdate,
     providers: {
+      updateProvider: rpcClient.server.updateProvider,
       getExtensions: rpcClient.server.getProviderExtensions,
       startExtensionMcpOAuth: rpcClient.server.startProviderExtensionMcpOAuth,
       getExtensionOperationStatus: rpcClient.server.getProviderExtensionOperationStatus,
@@ -201,6 +204,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     },
     pullRequests: {
       list: rpcClient.pullRequests.list,
+      streamList: rpcClient.pullRequests.streamList,
       lookup: rpcClient.pullRequests.lookup,
       detail: rpcClient.pullRequests.detail,
       activity: rpcClient.pullRequests.activity,
@@ -236,6 +240,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
     orchestration: {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       warmUpTurn: rpcClient.orchestration.warmUpTurn,
+      setChoiceDraft: rpcClient.orchestration.setChoiceDraft,
+      subscribeChoiceDraft: rpcClient.orchestration.subscribeChoiceDraft,
       warmUpStandby: rpcClient.orchestration.warmUpStandby,
       getTurnDiff: rpcClient.orchestration.getTurnDiff,
       getFullThreadDiff: rpcClient.orchestration.getFullThreadDiff,
@@ -243,6 +249,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       listProjectMedia: rpcClient.orchestration.listProjectMedia,
       readChatMedia: rpcClient.orchestration.readChatMedia,
       getRevertPlan: rpcClient.orchestration.getRevertPlan,
+      readArchivedThread: rpcClient.orchestration.readArchivedThread,
       searchThreads: rpcClient.orchestration.searchThreads,
       getTurnActivities: rpcClient.orchestration.getTurnActivities,
       getArchivedShellSnapshot: rpcClient.orchestration.getArchivedShellSnapshot,

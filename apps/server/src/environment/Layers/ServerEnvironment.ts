@@ -1,3 +1,8 @@
+import {
+  windowsInteractionAvailable,
+  windowsForegroundAvailable,
+  windowsInspectionAvailable,
+} from "../../computerUse/platform.ts";
 import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@threadlines/contracts";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
@@ -90,6 +95,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
     capabilities: {
       repositoryIdentity: true,
       pullRequests: true,
+      choiceDrafts: true,
       issues: true,
       issuesSeenSync: true,
       issuesJira: true,
@@ -99,6 +105,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       browserLoopbackTunnel: true,
       browserScreenshotTypes: true,
       browserDialogs: true,
+      browserRecording: true,
       browserExtendedAutomation: true,
       browserRemotePreview: true,
       commandRuns: true,
@@ -107,6 +114,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       linkedThreadRead: true,
       fleetViewTelemetry: true,
       githubStarTelemetry: true,
+      setupTelemetry: true,
       scheduledTasks: true,
       themes: true,
       themeShowcase: true,
@@ -122,6 +130,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       projectSetup: true,
       stallReports: true,
       pullRequestObservations: true,
+      pullRequestListStream: true,
       pullRequestDraftPreview: true,
       multiProviderReview: true,
       gitCommitNoVerify: true,
@@ -132,6 +141,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       outsideAgents: true,
       pushAlerts: true,
       pagePreviewTheme: true,
+      suggestionRetry: true,
       phoneAlertControls: true,
       projectLead: true,
       childStartSelection: true,
@@ -139,6 +149,9 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       devices: true,
       deviceLogs: true,
       computerControl: true,
+      ...(windowsForegroundAvailable(serverConfig) ? { windowsForegroundControl: true } : {}),
+      ...(windowsInteractionAvailable(serverConfig) ? { windowsAppInteraction: true } : {}),
+      ...(windowsInspectionAvailable(serverConfig) ? { windowsAppInspection: true } : {}),
       deviceNames: true,
       draftGoalSetup: true,
       pullRequestSwitchesByNumber: true,
@@ -148,6 +161,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       worktreeRemoveDeleteBranch: true,
       worktreeHandoff: true,
       automaticWorktreeCleanup: true,
+      worktreeStorage: true,
       hostScopedPullRequests: true,
       sourceControlHostAuth: true,
       giteaHostAuth: true,
@@ -161,6 +175,8 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       sourceControlProjectOverrides: true,
       sourceControlAgentGitRules: true,
       vcsJujutsu: true,
+      roomReviews: true,
+      roomQueueOnRemoval: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;

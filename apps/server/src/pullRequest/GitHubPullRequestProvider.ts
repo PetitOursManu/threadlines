@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
+import { pullRequestChecksInMotion } from "@threadlines/shared/pullRequestPolling";
 import { withGitHubMergeQueue } from "../sourceControl/gitHubMergeQueue.ts";
 import type {
   PullRequestAction,
@@ -17,6 +18,7 @@ import type {
   PullRequestFileViewedState,
   PullRequestListState,
   PullRequestMergeMethod,
+  PullRequestMergeQueueStatus,
   PullRequestReviewer,
   PullRequestReviewerCandidate,
   PullRequestReviewThread,
@@ -49,10 +51,13 @@ import {
 import {
   ADD_REACTION_GRAPHQL_MUTATION,
   AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
+  AUTHORED_QUEUE_CHECKS_QUERY,
+  decodeAuthoredQueueChecks,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
-  BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
+  branchRulesRequest,
   buildCleanedGitHubMergeMessage,
   buildGitHubListBehindCheckRequest,
+  buildGitHubRepositoryPullRequestsListQuery,
   buildGitHubReviewerRequestJson,
   buildGitHubReviewSubmissionJson,
   decodeGitHubAuthoredPullRequestsJson,
@@ -69,6 +74,7 @@ import {
   decodeGitHubPullRequestNodeIdJson,
   decodeGitHubPullRequestReviewThreadsPageJson,
   decodeGitHubPullRequestViewedFilesPageJson,
+  decodeGitHubRepositoryPullRequestsListJson,
   decodeGitHubReviewThreadResolutionPageJson,
   type GitHubBranchRules,
   type GitHubFailedWorkflowRunsPage,
@@ -109,6 +115,7 @@ import {
   UPDATE_REVIEW_COMMENT_GRAPHQL_MUTATION,
 } from "./gitHubPullRequestGraphql.ts";
 import {
+  type GitHubPullRequestListRow,
   decodeGitHubPullRequestListJson,
   GITHUB_PULL_REQUEST_LIST_CHECKS_FIELD,
   GITHUB_PULL_REQUEST_LIST_FIELDS,
@@ -362,6 +369,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
+    readonly maxOutputBytes?: number;
   }) =>
     run({
       operation: input.operation,
@@ -369,6 +377,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       host: resolveHost(input.host),
       args: ["api", "graphql", ...apiHostArgs(input.host), "--input", "-"],
       stdin: encodeGraphQlRequestJson({ query: input.query, variables: input.variables }),
+      ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
     });
 
   const graphqlRead = <A>(input: {
@@ -377,6 +386,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
+    readonly maxOutputBytes?: number;
     readonly decode: (raw: string) => Result.Result<A, Cause.Cause<Schema.SchemaError>>;
   }) =>
     graphql(input).pipe(
@@ -607,50 +617,45 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
 
   const readBranchRules = (
     input: ProviderRepositoryRef & { readonly fresh?: boolean },
-    row: Pick<GitHubPullRequestDetailRow, "state" | "baseBranch">,
-  ): Effect.Effect<GitHubBranchRules> =>
+    branches: ReadonlySet<string>,
+  ) =>
     Effect.gen(function* () {
-      if (row.state !== "open") {
-        return EMPTY_BRANCH_RULES;
-      }
-      const key = branchRulesKey({
-        ...(input.host === undefined ? {} : { host: input.host }),
-        repository: input.repository,
-        baseBranch: row.baseBranch,
-      });
+      const rules = new Map<string, GitHubBranchRules>();
+      const missing: string[] = [];
       const nowMs = yield* Clock.currentTimeMillis;
-      const held = heldBranchRules.get(key);
-      if (
-        input.fresh !== true &&
-        held !== undefined &&
-        nowMs - held.readAtMs < BRANCH_RULES_HOLD_MS
-      ) {
-        return held.rules;
+      for (const baseBranch of branches) {
+        const held = heldBranchRules.get(branchRulesKey({ ...input, baseBranch }));
+        if (input.fresh !== true && held && nowMs - held.readAtMs < BRANCH_RULES_HOLD_MS) {
+          rules.set(baseBranch, held.rules);
+        } else {
+          missing.push(baseBranch);
+        }
       }
+      if (missing.length === 0) return rules;
       const authGenBeforeRead = authGeneration;
       const { owner, name } = repositoryParts(input.repository);
       const read = yield* graphqlRead({
         operation: "detail",
         cwd: input.cwd,
         ...(input.host === undefined ? {} : { host: input.host }),
-        query: BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
-        variables: { owner, name, qualifiedBaseRef: `refs/heads/${row.baseBranch}` },
-        decode: decodeGitHubBranchRulesJson,
+        ...branchRulesRequest(owner, name, missing),
+        decode: (raw) => decodeGitHubBranchRulesJson(raw, missing),
       }).pipe(
-        Effect.map((rules) => ({ rules, answered: true })),
-        // Permission or schema errors on branch protection rules must never
-        // fail the detail read or drop base comparison / merge queue state.
-        Effect.catch(() => Effect.succeed({ rules: EMPTY_BRANCH_RULES, answered: false })),
+        // Missing permission to read rules must not hide the pull requests.
+        Effect.orElseSucceed(() => new Map<string, GitHubBranchRules>()),
       );
-      if (read.answered && authGeneration === authGenBeforeRead) {
+      for (const [baseBranch, value] of read) {
+        rules.set(baseBranch, value);
+        if (authGeneration !== authGenBeforeRead) continue;
+        const key = branchRulesKey({ ...input, baseBranch });
         heldBranchRules.delete(key);
-        heldBranchRules.set(key, { rules: read.rules, readAtMs: nowMs });
+        heldBranchRules.set(key, { rules: value, readAtMs: nowMs });
         if (heldBranchRules.size > HELD_BRANCH_RULES_MAX) {
           const oldest = heldBranchRules.keys().next().value;
           if (oldest !== undefined) heldBranchRules.delete(oldest);
         }
       }
-      return read.rules;
+      return rules;
     });
 
   const completeUnresolvedThreadCount = (
@@ -924,6 +929,67 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       Effect.flatMap((repository) => body({ ...input, repository })),
     );
 
+  function missingQueueChecks(
+    row: Pick<GitHubPullRequestListRow, "state" | "updatedAt" | "mergeability">,
+    checks: GitHubPullRequestDetailRow["checks"],
+    now: number,
+  ): boolean {
+    return (
+      !checks.some((check) => check.status === "failure") &&
+      checks.some((check) => check.expected) &&
+      !pullRequestChecksInMotion(
+        {
+          state: row.state,
+          updatedAt: row.updatedAt,
+          mergeability: row.mergeability ?? "unknown",
+          checks,
+        },
+        now,
+      )
+    );
+  }
+
+  function detailQueueStatus(
+    queue: GitHubDetailBaseState["mergeQueue"],
+    row: GitHubPullRequestDetailRow,
+    checks: GitHubPullRequestDetailRow["checks"],
+    now: number,
+  ): PullRequestMergeQueueStatus | undefined {
+    if (queue === undefined) return undefined;
+    if (queue === null) return "disabled";
+    if (queue.position !== null) return "queued";
+    if (queue.removal && !row.autoMergeEnabled) return "failed";
+    return missingQueueChecks(row, checks, now) ? "missing-checks" : "enabled";
+  }
+
+  function waitingForQueue(row: GitHubPullRequestListRow) {
+    return (
+      row.mergeQueueStatus === "enabled" &&
+      row.mergeGate !== "clear" &&
+      row.checksState !== "pending" &&
+      row.checksState !== "failure" &&
+      !row.isDraft &&
+      row.mergeability !== "conflicting"
+    );
+  }
+
+  function withQueueChecks<A extends GitHubPullRequestListRow>(
+    row: A,
+    reported: GitHubPullRequestDetailRow["checks"] | undefined,
+    rules: GitHubBranchRules | undefined,
+    now: number,
+  ): A {
+    if (!waitingForQueue(row) || !reported || !rules?.requiredStatusChecks.length) return row;
+    const { checks } = applyRequiredStatusChecks({
+      state: row.state,
+      checks: reported,
+      requiredChecks: rules.requiredStatusChecks,
+    });
+    return missingQueueChecks(row, checks, now)
+      ? { ...row, mergeQueueStatus: "missing-checks", checksState: "pending" }
+      : row;
+  }
+
   /**
    * On open listings where a base branch enforces strict status checks, GitHub
    * reports `mergeStateStatus: "BLOCKED"` instead of `"BEHIND"` whenever
@@ -932,16 +998,17 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
    * so a fresh list still shows "update branch" before detail is opened.
    */
   const LIST_STRICT_BEHIND_MAX_ITEMS = 15;
-  const withStrictBehindFlags = (
+  const withBranchRequirements = (
     input: ProviderRepositoryRef & { readonly state: PullRequestListState },
-    rows: ReadonlyArray<ProviderChangeRequest>,
+    rows: ReadonlyArray<GitHubPullRequestListRow>,
   ): Effect.Effect<ReadonlyArray<ProviderChangeRequest>> =>
     Effect.gen(function* () {
       if (input.state !== "open") {
         return rows;
       }
       const blocked = rows.filter(
-        (row): row is ProviderChangeRequest & { readonly headSha: string } =>
+        (row): row is GitHubPullRequestListRow & { readonly headSha: string } =>
+          (row.mergeQueueStatus === undefined || row.mergeQueueStatus === "disabled") &&
           row.state === "open" &&
           !row.isDraft &&
           row.mergeability !== "conflicting" &&
@@ -949,29 +1016,23 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           typeof row.headSha === "string" &&
           row.headSha.length > 0,
       );
-      if (blocked.length === 0) {
-        return rows;
-      }
-      const baseBranches = [...new Set(blocked.map((row) => row.baseBranch))];
-      const strictBases = new Set<string>();
-      for (const baseBranch of baseBranches) {
-        const rules = yield* readBranchRules(
-          {
-            cwd: input.cwd,
-            ...(input.host === undefined ? {} : { host: input.host }),
-            repository: input.repository,
-          },
-          { state: "open", baseBranch },
-        );
-        if (rules.requiresUpToDateBranch === true) {
-          strictBases.add(baseBranch);
-        }
-      }
+      // The queue tests against the latest base. Check for missing requirements
+      // once CI settles, without comparing the head against a moving base.
+      const waiting = rows.filter(
+        (row) => waitingForQueue(row) && row.reportedChecks !== undefined,
+      );
+      if (blocked.length === 0 && waiting.length === 0) return rows;
+      const baseBranches = new Set([...blocked, ...waiting].map((row) => row.baseBranch));
+      const rulesByBase = yield* readBranchRules(input, baseBranches);
+      const now = yield* Clock.currentTimeMillis;
+      const checkedRows = rows.map((row) =>
+        withQueueChecks(row, row.reportedChecks, rulesByBase.get(row.baseBranch), now),
+      );
       const candidates = blocked
-        .filter((row) => strictBases.has(row.baseBranch))
+        .filter((row) => rulesByBase.get(row.baseBranch)?.requiresUpToDateBranch === true)
         .slice(0, LIST_STRICT_BEHIND_MAX_ITEMS);
       if (candidates.length === 0) {
-        return rows;
+        return checkedRows;
       }
       const { owner, name } = repositoryParts(input.repository);
       const request = buildGitHubListBehindCheckRequest({
@@ -989,12 +1050,120 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         decode: (raw) => decodeGitHubListBehindCheckJson(raw, numbers),
       }).pipe(Effect.catch(() => Effect.succeed<ReadonlySet<number>>(new Set())));
       if (behindNumbers.size === 0) {
-        return rows;
+        return checkedRows;
       }
-      return rows.map((row) =>
+      return checkedRows.map((row) =>
         behindNumbers.has(row.number) ? { ...row, needsBranchUpdate: true } : row,
       );
     });
+
+  /**
+   * 50 PRs with up to 100 detailed check contexts each can exceed the default
+   * 1 MB process output cap on busy repositories; allow up to 16 MiB for list
+   * payloads so large repos never fail decoding from truncated JSON.
+   */
+  const LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+  /** Hosts (such as older GHES) whose GraphQL schema lacks fields in the unified list query. */
+  const graphqlListUnsupportedHosts = new Set<string>();
+
+  const isGraphQlListSchemaFallbackDetail = (detail: string): boolean =>
+    /Field '[^']+' doesn't exist on type/iu.test(detail) ||
+    /Unknown type '[^']+'/iu.test(detail) ||
+    /No such type \S+, so it can't be a fragment condition/iu.test(detail) ||
+    /Fragment cannot be spread here/iu.test(detail) ||
+    /Field '[^']+' cannot be selected/iu.test(detail) ||
+    /Unknown argument '[^']+' on field/iu.test(detail);
+
+  const listChangeRequestsViaCli = (
+    validated: ProviderRepositoryRef & {
+      readonly state: PullRequestListState;
+      readonly limit: number;
+    },
+  ): Effect.Effect<ReadonlyArray<GitHubPullRequestListRow>, PullRequestProviderError> =>
+    run({
+      operation: "list",
+      cwd: validated.cwd,
+      host: resolveHost(validated.host),
+      maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+      args: [
+        "pr",
+        "list",
+        ...repositoryArgs(validated.repository, validated.host),
+        "--state",
+        validated.state,
+        "--limit",
+        String(validated.limit),
+        "--json",
+        listFieldsFor(validated.state),
+      ],
+    }).pipe(
+      Effect.flatMap((output) => {
+        const raw = output.stdout.trim();
+        if (raw.length === 0) {
+          return Effect.succeed([]);
+        }
+        const decoded = decodeGitHubPullRequestListJson(raw);
+        return Result.isSuccess(decoded)
+          ? Effect.succeed(decoded.success)
+          : Effect.fail(decodeError("list", "PR list", decoded.failure));
+      }),
+      Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows, true)),
+    );
+
+  const listChangeRequestsViaGraphql = (
+    validated: ProviderRepositoryRef & {
+      readonly state: PullRequestListState;
+      readonly limit: number;
+    },
+  ): Effect.Effect<
+    ReadonlyArray<GitHubPullRequestListRow> | "schema-fallback",
+    PullRequestProviderError
+  > => {
+    const { owner, name } = repositoryParts(validated.repository);
+    return github
+      .execute({
+        cwd: validated.cwd,
+        host: resolveHost(validated.host),
+        args: ["api", "graphql", ...apiHostArgs(validated.host), "--input", "-"],
+        stdin: encodeGraphQlRequestJson({
+          query: buildGitHubRepositoryPullRequestsListQuery(validated.state),
+          variables: { owner, name, first: validated.limit },
+        }),
+        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+      })
+      .pipe(
+        Effect.matchEffect({
+          onFailure: (error) => {
+            const providerError = toProviderError("list", error);
+            if (
+              providerError.reason === "failed" &&
+              isGraphQlListSchemaFallbackDetail(error.detail)
+            ) {
+              return Effect.succeed<"schema-fallback">("schema-fallback");
+            }
+            return Effect.fail(providerError);
+          },
+          onSuccess: (output) => {
+            const decoded = decodeGitHubRepositoryPullRequestsListJson(output.stdout.trim());
+            if (!Result.isSuccess(decoded)) {
+              return Effect.fail(decodeError("list", "GraphQL", decoded.failure));
+            }
+            const rows = decoded.success;
+            return rows === null
+              ? Effect.fail(
+                  new PullRequestProviderError({
+                    provider: PROVIDER_KIND,
+                    operation: "list",
+                    reason: "failed",
+                    detail: `Could not resolve to a Repository with the name '${validated.repository}'.`,
+                  }),
+                )
+              : Effect.succeed(rows);
+          },
+        }),
+      );
+  };
 
   const provider: PullRequestProviderApi = {
     kind: PROVIDER_KIND,
@@ -1013,35 +1182,22 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         }),
       ),
 
+    listIncludesWriteAccess: (host) => !graphqlListUnsupportedHosts.has(resolveHost(host)),
     listChangeRequests: (input) =>
-      withValidatedRef("list", input, (validated) =>
-        run({
-          operation: "list",
-          cwd: validated.cwd,
-          host: resolveHost(validated.host),
-          args: [
-            "pr",
-            "list",
-            ...repositoryArgs(validated.repository, validated.host),
-            "--state",
-            validated.state,
-            "--limit",
-            String(validated.limit),
-            "--json",
-            listFieldsFor(validated.state),
-          ],
-        }).pipe(
-          Effect.flatMap((output) => {
-            const raw = output.stdout.trim();
-            if (raw.length === 0) {
-              return Effect.succeed([]);
-            }
-            const decoded = decodeGitHubPullRequestListJson(raw);
-            return Result.isSuccess(decoded)
-              ? Effect.succeed(decoded.success)
-              : Effect.fail(decodeError("list", "PR list", decoded.failure));
-          }),
-          Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows)),
+      withValidatedRef("list", input, (validated) => {
+        const host = resolveHost(validated.host);
+        const readRows = graphqlListUnsupportedHosts.has(host)
+          ? listChangeRequestsViaCli(validated)
+          : listChangeRequestsViaGraphql(validated).pipe(
+              Effect.flatMap((rows) => {
+                if (rows === "schema-fallback") {
+                  graphqlListUnsupportedHosts.add(host);
+                  return listChangeRequestsViaCli(validated);
+                }
+                return Effect.succeed(rows);
+              }),
+            );
+        return readRows.pipe(
           Effect.flatMap((rows) =>
             withAuthorAvatars({
               operation: "list",
@@ -1050,9 +1206,9 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               rows,
             }),
           ),
-          Effect.flatMap((rows) => withStrictBehindFlags(validated, rows)),
-        ),
-      ),
+          Effect.flatMap((rows) => withBranchRequirements(validated, rows)),
+        );
+      }),
 
     lookupChangeRequests: (input) => lookupChangeRequests(input),
 
@@ -1067,7 +1223,35 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           first: input.limit,
         },
         decode: decodeGitHubAuthoredPullRequestsJson,
-      }),
+      }).pipe(
+        Effect.flatMap((rows) =>
+          Effect.gen(function* () {
+            const ids = rows.flatMap((row) =>
+              row.id &&
+              row.viewerCanWrite !== false &&
+              waitingForQueue(row) &&
+              input.includeRepository?.(row.repository) !== false
+                ? [row.id]
+                : [],
+            );
+            if (!ids.length) return rows;
+            const byId = yield* graphqlRead({
+              operation: "listAuthored",
+              cwd: input.cwd,
+              ...(input.host === undefined ? {} : { host: input.host }),
+              query: AUTHORED_QUEUE_CHECKS_QUERY,
+              variables: { ids },
+              decode: decodeAuthoredQueueChecks,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!byId) return rows;
+            const now = yield* Clock.currentTimeMillis;
+            return rows.map((row) => {
+              const info = row.id ? byId.get(row.id) : undefined;
+              return info ? withQueueChecks(row, info.checks, info.rules, now) : row;
+            });
+          }),
+        ),
+      ),
 
     getChangeRequest: (input) =>
       withValidatedRef("detail", input, (validated) =>
@@ -1107,23 +1291,36 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             ),
           ),
           Effect.flatMap((row) =>
-            Effect.all([readBaseState(validated, row), readBranchRules(validated, row)], {
-              concurrency: 2,
-            }).pipe(
-              Effect.map(([base, rules]) => {
+            Effect.all(
+              [
+                readBaseState(validated, row),
+                row.state === "open"
+                  ? readBranchRules(validated, new Set([row.baseBranch])).pipe(
+                      Effect.map((rules) => rules.get(row.baseBranch) ?? EMPTY_BRANCH_RULES),
+                    )
+                  : Effect.succeed(EMPTY_BRANCH_RULES),
+                Clock.currentTimeMillis,
+              ],
+              {
+                concurrency: 3,
+              },
+            ).pipe(
+              Effect.map(([base, rules, now]) => {
                 const { checks, checksState } = applyRequiredStatusChecks({
                   state: row.state,
                   checks: row.checks,
                   requiredChecks: rules.requiredStatusChecks,
                 });
                 const { checksState: _previousChecksState, ...restRow } = row;
+                const mergeQueueStatus = detailQueueStatus(base.mergeQueue, row, checks, now);
                 return {
                   ...restRow,
                   checks,
                   ...(checksState === undefined ? {} : { checksState }),
                   baseComparison: toBaseComparison(base.behindBy),
                   behindBy: base.behindBy,
-                  ...(base.mergeQueue === undefined ? {} : { mergeQueue: base.mergeQueue }),
+                  ...(base.mergeQueue == null ? {} : { mergeQueue: base.mergeQueue }),
+                  ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
                   ...(base.viewerCanUpdateBranch === undefined
                     ? {}
                     : { viewerCanUpdateBranch: base.viewerCanUpdateBranch }),
@@ -1846,6 +2043,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       heldBaseStates.clear();
       pullRequestNodeIds.clear();
       heldBranchRules.clear();
+      graphqlListUnsupportedHosts.clear();
     }),
   };
 

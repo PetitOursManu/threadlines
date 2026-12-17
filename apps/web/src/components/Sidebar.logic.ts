@@ -1,4 +1,5 @@
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
+import { usageContinuation, waitsForUsage } from "@threadlines/shared/usageLimits";
 import * as React from "react";
 import type {
   AgentThreadStatusWord,
@@ -20,6 +21,8 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "../lib/threadSort";
+import { keyedMemo } from "../lib/derivationMemo";
+import { compareNames } from "../lib/nameSort";
 import type { SidebarThreadSummary, Thread } from "../types";
 import { isLatestTurnSettled, isWaitingOnBackgroundTasks } from "../sessionShellLogic";
 import { startOfLocalDayMs } from "../timestampFormat";
@@ -59,12 +62,15 @@ export interface ThreadStatusPill {
     | "Answering"
     | "Checking back"
     | "Continues at reset"
+    | "Switching accounts"
     | "Goal Blocked"
     | "Goal Budget"
     | "Failed";
   colorClass: string;
   dotClass: string;
   pulse: boolean;
+  /** The agent can keep working while this question is open. */
+  hasPendingInput?: boolean;
   /**
    * "Waiting" on the threads its agent started rather than on its own
    * background work: how many still owe it an answer.
@@ -86,6 +92,8 @@ export const THREAD_STATUS_DOT_CLASSES = {
 /** The text tone of statuses that start again by themselves (waiting, checking back), like their cyan dot. */
 export const WAITING_STATUS_TONE = "text-cyan-600 dark:text-cyan-300/90";
 
+export const NEEDS_USER_STATUS_TONE = "text-amber-600 dark:text-amber-300/90";
+
 type ThreadStatusInput = Pick<
   SidebarThreadSummary,
   | "hasActionableProposedPlan"
@@ -99,6 +107,7 @@ type ThreadStatusInput = Pick<
   | "pendingChildApproval"
   | "pendingScheduleApproval"
   | "pendingSettingsChange"
+  | "pendingPeerMessage"
   | "pendingSecretRequest"
   | "awaitedChildThreadCount"
   | "checkBacks"
@@ -303,14 +312,14 @@ export function isContextMenuPointerDown(input: {
 
 const PENDING_APPROVAL_PILL: ThreadStatusPill = Object.freeze({
   label: "Pending Approval",
-  colorClass: "text-amber-600 dark:text-amber-300/90",
+  colorClass: NEEDS_USER_STATUS_TONE,
   dotClass: THREAD_STATUS_DOT_CLASSES.amber,
   pulse: false,
 });
 
 const AWAITING_INPUT_PILL: ThreadStatusPill = Object.freeze({
   label: "Awaiting Input",
-  colorClass: "text-amber-600 dark:text-amber-300/90",
+  colorClass: NEEDS_USER_STATUS_TONE,
   dotClass: THREAD_STATUS_DOT_CLASSES.amber,
   pulse: false,
 });
@@ -377,6 +386,7 @@ export function resolveThreadStatusPill(input: {
     thread.pendingChildApproval === true ||
     thread.pendingScheduleApproval === true ||
     thread.pendingSettingsChange === true ||
+    thread.pendingPeerMessage === true ||
     thread.pendingSecretRequest === true
   ) {
     return PENDING_APPROVAL_PILL;
@@ -403,22 +413,21 @@ export function resolveThreadStatusPill(input: {
     return ANSWERING_PILL;
   }
 
-  // The work stopped with a question still open: it waits on the user's
-  // answer (or their next message, which closes it) like a blocking one.
+  // Once work stops, the open question takes the status slot.
   if (thread.hasPendingUserInput) {
     return AWAITING_INPUT_PILL;
   }
 
-  // A usage limit stopped it and it continues once the limit resets: the row
-  // says when, like an agent checking back, not that it failed.
-  const continueAt = thread.session?.continueAtReset?.at ?? null;
-  if (continueAt !== null) {
+  // An automatic switch runs on the next sweep. Only a reset wait has a countdown.
+  const continuation = usageContinuation(thread.session);
+  if (continuation !== null) {
+    const switching = continuation.accountSwitch !== undefined;
     return {
-      label: "Continues at reset",
+      label: switching ? "Switching accounts" : "Continues at reset",
       colorClass: WAITING_STATUS_TONE,
       dotClass: THREAD_STATUS_DOT_CLASSES.cyan,
       pulse: false,
-      checkBackAt: continueAt,
+      ...(switching ? {} : { checkBackAt: continuation.at }),
     };
   }
 
@@ -494,20 +503,9 @@ export function resolveThreadStatusPill(input: {
   return null;
 }
 
-/**
- * Statuses where the agent has stopped and cannot continue without the user.
- * Narrower than "busy": a working thread needs nothing, and a ready plan is an
- * invitation rather than a block.
- */
-const NEEDS_USER_STATUSES: ReadonlySet<ThreadStatusPill["label"]> = new Set([
-  "Pending Approval",
-  "Awaiting Input",
-  "Failed",
-]);
-
-/** True when the thread is blocked waiting on the user. */
+/** True when the thread's status calls for the user's attention. */
 export function isNeedsUserStatus(status: ThreadStatusPill | null): boolean {
-  return status !== null && NEEDS_USER_STATUSES.has(status.label);
+  return status?.label === "Failed" || isWaitingOnUserStatus(status);
 }
 
 /**
@@ -522,6 +520,7 @@ export function threadHasNewsForUser(
   seenAt: string | null | undefined,
 ): boolean {
   return (
+    thread.hasPendingUserInput ||
     hasUnseenCompletionSince(thread, seenAt) ||
     hasUnseenSessionFailureSince(thread, seenAt) ||
     isWaitingOnUserStatus(
@@ -530,16 +529,13 @@ export function threadHasNewsForUser(
   );
 }
 
-/**
- * The single word a row spends on status. Only states that stop the agent and
- * hand the thread back earn one; in-flight work reads as "working" with its
- * elapsed time, and everything else rests with a timestamp instead.
- */
+/** Short status labels for the inbox. */
 const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Pending Approval": "approval",
   "Awaiting Input": "input",
   "Goal Blocked": "blocked",
   "Goal Budget": "budget",
+  "Switching accounts": "switching",
   Failed: "failed",
 };
 
@@ -554,9 +550,8 @@ export interface ThreadSeenSources {
 }
 
 /**
- * A thread's status the way every list shows it, and when the user last saw
- * it. A finished turn reads as new until it has been seen, on this device or
- * another, so a list that skipped the visit would call every chat unread.
+ * A thread's activity and when the user last saw it. A finished turn reads
+ * as new until it has been seen on this device or another.
  */
 export function resolveSeenThreadStatus(
   thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
@@ -572,6 +567,20 @@ export function resolveSeenThreadStatus(
     thread: { ...thread, ...(lastVisitedAt !== undefined ? { lastVisitedAt } : {}) },
   });
   return { lastVisitedAt, status };
+}
+
+/** Flag an open question without replacing the activity, its clock or the room agent. */
+export function resolveInboxThreadStatus(
+  thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
+  threadKey: string,
+  sources: ThreadSeenSources,
+) {
+  const seen = resolveSeenThreadStatus(thread, threadKey, sources);
+  if (!thread.hasPendingUserInput || !seen.status || !IN_FLIGHT.has(seen.status.label)) return seen;
+  return {
+    ...seen,
+    status: { ...seen.status, hasPendingInput: true, dotClass: AWAITING_INPUT_PILL.dotClass },
+  };
 }
 
 export function getProjectSortTimestamp(
@@ -604,64 +613,75 @@ export function sortProjectsForSidebar<
     return [...projects];
   }
 
-  const threadsByProjectId = new Map<string, TThread[]>();
-  for (const thread of threads) {
-    const existing = threadsByProjectId.get(thread.projectId) ?? [];
-    existing.push(thread);
-    threadsByProjectId.set(thread.projectId, existing);
-  }
-
-  return [...projects].toSorted((left, right) => {
-    const rightTimestamp = getProjectSortTimestamp(
-      right,
-      threadsByProjectId.get(right.id) ?? [],
-      sortOrder,
-    );
-    const leftTimestamp = getProjectSortTimestamp(
-      left,
-      threadsByProjectId.get(left.id) ?? [],
-      sortOrder,
-    );
-    const byTimestamp =
-      rightTimestamp === leftTimestamp ? 0 : rightTimestamp > leftTimestamp ? 1 : -1;
-    if (byTimestamp !== 0) return byTimestamp;
-    return left.name.localeCompare(right.name) || left.id.localeCompare(right.id);
-  });
+  const timestamps = latestThreadTimestamps(threads, sortOrder, (thread) => thread.projectId);
+  return sortByActivity(projects, timestamps, sortOrder, (project) => project.id);
 }
 
-/** `sortProjectsForSidebar` for environment-scoped inputs: threads attribute
-    to projects by `environment:project` key so same-id projects from
-    different environments stay distinct. Archived threads are ignored. */
+function latestThreadTimestamps<T extends ThreadSortInput>(
+  threads: readonly T[],
+  sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
+  projectKey: (thread: T) => string | null,
+) {
+  const timestamps = new Map<string, number>();
+  for (const thread of threads) {
+    const key = projectKey(thread);
+    if (key === null) continue;
+    const timestamp = getThreadSortTimestamp(thread, sortOrder);
+    timestamps.set(key, Math.max(timestamps.get(key) ?? Number.NEGATIVE_INFINITY, timestamp));
+  }
+  return timestamps;
+}
+
+function sortByActivity<T extends SidebarProject>(
+  projects: readonly T[],
+  timestamps: ReadonlyMap<string, number>,
+  sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
+  projectKey: (project: T) => string,
+): T[] {
+  return projects
+    .map((project) => {
+      const key = projectKey(project);
+      const timestamp = timestamps.get(key) ?? getProjectSortTimestamp(project, [], sortOrder);
+      return { project, key, timestamp };
+    })
+    .sort((left, right) => {
+      if (right.timestamp !== left.timestamp) return right.timestamp > left.timestamp ? 1 : -1;
+      return (
+        left.project.name.localeCompare(right.project.name) || left.key.localeCompare(right.key)
+      );
+    })
+    .map(({ project }) => project);
+}
+
+type ScopedSortThread = ThreadSortInput & {
+  environmentId: string;
+  projectId: string;
+  archivedAt: string | null;
+};
+
+// The project pickers read the same immutable list several times per store
+// update. Share the scan without copying thread summaries into scoped rows.
+const scopedThreadTimestamps = keyedMemo(
+  (threads: readonly ScopedSortThread[], sortOrder: Exclude<SidebarProjectSortOrder, "manual">) =>
+    latestThreadTimestamps(threads, sortOrder, (thread) =>
+      thread.archivedAt === null ? `${thread.environmentId}:${thread.projectId}` : null,
+    ),
+);
+
 export function sortScopedProjectsByActivity<
   TProject extends SidebarProject & { environmentId: string },
-  TThread extends ThreadSortInput & {
-    environmentId: string;
-    projectId: string;
-    archivedAt: string | null;
-  },
 >(
   projects: readonly TProject[],
-  threads: readonly TThread[],
+  threads: readonly ScopedSortThread[],
   sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
 ): TProject[] {
-  const scopedKey = (environmentId: string, id: string) => `${environmentId}:${id}`;
-  const projectByScopedKey = new Map(
-    projects.map((project) => [scopedKey(project.environmentId, project.id), project]),
+  if (projects.length < 2) return [...projects];
+  return sortByActivity(
+    projects,
+    scopedThreadTimestamps(threads, sortOrder),
+    sortOrder,
+    (project) => `${project.environmentId}:${project.id}`,
   );
-  const sortableProjects = projects.map((project) => ({
-    ...project,
-    id: scopedKey(project.environmentId, project.id),
-  }));
-  const sortableThreads = threads
-    .filter((thread) => thread.archivedAt === null)
-    .map((thread) => ({
-      ...thread,
-      projectId: scopedKey(thread.environmentId, thread.projectId) as Thread["projectId"],
-    }));
-  return sortProjectsForSidebar(sortableProjects, sortableThreads, sortOrder).flatMap((sorted) => {
-    const project = projectByScopedKey.get(sorted.id);
-    return project ? [project] : [];
-  });
 }
 
 // ── Inbox lifecycle ──────────────────────────────────────────────────
@@ -694,6 +714,7 @@ type InboxLifecycleInput = Pick<
   | "pendingChildApproval"
   | "pendingScheduleApproval"
   | "pendingSettingsChange"
+  | "pendingPeerMessage"
   | "pendingSecretRequest"
   | "awaitedChildThreadCount"
   | "handedBackTurnId"
@@ -1096,7 +1117,11 @@ export function fileInboxThreads(input: {
 }): FiledInboxThread[] {
   const prepared = input.threads.map((thread) => {
     const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    const { lastVisitedAt, status } = resolveSeenThreadStatus(thread, threadKey, input.seenSources);
+    const { lastVisitedAt, status } = resolveInboxThreadStatus(
+      thread,
+      threadKey,
+      input.seenSources,
+    );
     const seenAt = resolveThreadSeenAt(
       input.seenSources.seenThreadOverlays[threadKey]?.at,
       thread.lastSeenAt,
@@ -1206,7 +1231,6 @@ type InboxSortInput = Pick<
   "environmentId" | "id" | "title" | "createdAt" | "updatedAt" | "latestUserMessageAt" | "pinnedAt"
 >;
 
-const TITLE_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 const createdMs = (thread: Pick<SidebarThreadSummary, "createdAt">) =>
   toSortableTimestamp(thread.createdAt) ?? 0;
 const inboxThreadKey = (thread: Pick<SidebarThreadSummary, "environmentId" | "id">) =>
@@ -1253,7 +1277,7 @@ function sortInboxThreadsWithoutLeads<T extends InboxSortInput>(
       break;
     case "title_asc":
       compare = (left, right) =>
-        TITLE_COLLATOR.compare(left.title, right.title) || compareUnplacedThreads(left, right);
+        compareNames(left.title, right.title) || compareUnplacedThreads(left, right);
       break;
     case "custom": {
       const rankByKey = new Map(customOrder.map((key, index) => [key, index] as const));
@@ -1424,23 +1448,13 @@ export interface ProjectScopeOption {
   readonly needsYouCount: number;
 }
 
-/**
- * The scope menu's projects, most-recently-active first.
- *
- * A menu has room for all of them, so ordering is the whole job: whatever you
- * touched last sits under the cursor when the menu opens.
- */
+/** Keep the menu in name order even as threads in another project become active. */
 export function buildProjectScopeOptions(input: {
   readonly projects: ReadonlyArray<{ readonly key: string; readonly label: string }>;
-  readonly lastActivityMsByKey: ReadonlyMap<string, number>;
   readonly needsYouCountByKey: ReadonlyMap<string, number>;
 }): ProjectScopeOption[] {
-  return [...input.projects]
-    .toSorted(
-      (left, right) =>
-        (input.lastActivityMsByKey.get(right.key) ?? 0) -
-          (input.lastActivityMsByKey.get(left.key) ?? 0) || left.label.localeCompare(right.label),
-    )
+  return input.projects
+    .toSorted((left, right) => compareNames(left.label, right.label))
     .map((project) => ({
       key: project.key,
       label: project.label,
@@ -1777,7 +1791,7 @@ const NEEDS_YOU_NOW: ReadonlySet<ThreadStatusPill["label"]> = new Set([
 
 /** An approval or a question waits on the user (a failure, seen or not, is not one). */
 export function isWaitingOnUserStatus(status: ThreadStatusPill | null): boolean {
-  return status !== null && NEEDS_YOU_NOW.has(status.label);
+  return status !== null && (status.hasPendingInput === true || NEEDS_YOU_NOW.has(status.label));
 }
 
 /** A child that is waiting on the user's answer: never folded out of sight. */
@@ -1790,11 +1804,12 @@ const IN_FLIGHT: ReadonlySet<ThreadStatusPill["label"]> = new Set([
   "Starting",
   "Answering",
   "Waiting",
+  "Switching accounts",
 ]);
 
 /**
- * A child whose row shows work in flight (Working, Starting, Answering,
- * Waiting): what a family's summary line counts as working. What a Stop
+ * A child whose row shows work in flight, including an account switch:
+ * what a family's summary line counts as working. What a Stop
  * reaches is wider (threadMenu.logic.ts, `countThreadsToStop`).
  */
 export function isChildThreadWorking<T extends InboxFamilyStatus>(entry: T): boolean {
@@ -1826,6 +1841,7 @@ export function stillGoingInputOfSummary(
     waitsOnUser:
       thread.hasPendingApprovals ||
       thread.pendingSettingsChange === true ||
+      thread.pendingPeerMessage === true ||
       thread.pendingSecretRequest === true ||
       thread.pendingScheduleApproval === true ||
       thread.hasPendingUserInput ||
@@ -1834,7 +1850,7 @@ export function stillGoingInputOfSummary(
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
       (session?.awaitedBackgroundTaskCount ?? 0) > 0,
     openRequestCount: (thread.awaitedChildThreadCount ?? 0) + (thread.pendingChildApproval ? 1 : 0),
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
     checkBacks: thread.checkBacks,
   };
@@ -1854,7 +1870,7 @@ export function resolveThreadAttention(
   status: ThreadStatusPill | null,
 ): ThreadAttention | null {
   if (status === null) return null;
-  if (NEEDS_YOU_NOW.has(status.label)) return "needs-you";
+  if (isWaitingOnUserStatus(status)) return "needs-you";
   if (status.label === "Failed") return hasUnseenSessionFailure(thread) ? "needs-you" : null;
   return IN_FLIGHT.has(status.label) ? "working" : null;
 }

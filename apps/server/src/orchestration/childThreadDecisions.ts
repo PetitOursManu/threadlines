@@ -12,6 +12,8 @@
  * `baseFor`. The rules for who may ask live in `@threadlines/shared/childThreads`,
  * shared with the room MCP server.
  */
+import { waitsForUsage } from "@threadlines/shared/usageLimits";
+import { CHILD_REPORT_MESSAGE_ID_PREFIX } from "../persistence/activityPayloadCompaction.ts";
 import { holdsRuntimeCheckBack } from "@threadlines/shared/checkBacks";
 import { hasLiveCommandRun } from "@threadlines/shared/commandRuns";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
@@ -924,9 +926,11 @@ export function decideChildRequestUpdate(
   ];
 }
 
+export { CHILD_REPORT_MESSAGE_ID_PREFIX };
+
 /** The id of the report a request's answer is delivered as, so routing it twice finds it sent. */
 export const childReportMessageId = (requestId: ChildRequestId) =>
-  MessageId.make(`child-report:${requestId}`);
+  MessageId.make(`${CHILD_REPORT_MESSAGE_ID_PREFIX}${requestId}`);
 
 /**
  * A request is over (`thread.child-request.settle`). An answer (or a failure
@@ -1782,7 +1786,7 @@ export function threadIsStillGoing(thread: OrchestrationThread): boolean {
       awaitingInvite(thread.agentRequests) !== undefined,
     backgroundWork: hasBackgroundWork(session, "any"),
     openRequestCount: thread.childRequests.open.length,
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
     checkBacks: thread.checkBacks,
   });

@@ -39,6 +39,8 @@ const WAIT_EVENT_PREFIXES = [
   "thread.child-deliveries-cancelled",
   "thread.remote-child-updated",
   "thread.settings-change-",
+  "thread.peer-message-proposed",
+  "thread.peer-message-resolved",
   "thread.secret-request-",
   "thread.agent-request",
   "thread.command-request",
@@ -143,10 +145,12 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     flags: SyncFlags,
   ) {
-    const thread = yield* projectionSnapshotQuery.getThreadDetailById(threadId).pipe(
-      Effect.map(Option.getOrUndefined),
-      Effect.orElseSucceed(() => undefined),
-    );
+    const thread = yield* projectionSnapshotQuery
+      .getThreadDetailById(threadId, { requireGoal: true })
+      .pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
     if (thread === undefined || thread.goal === null || thread.deletedAt !== null) return;
     const scheduleAnswerWaiting = (yield* scheduleWaiting).has(threadId);
     // The decider decides again, from the thread as it stands then; this
@@ -265,11 +269,11 @@ export const make = Effect.gen(function* () {
     }
     // Cards answered or threads finished while the server was down, and a
     // pause or resume a restart cut off before the provider confirmed it.
-    const snapshot = yield* projectionSnapshotQuery
-      .getShellSnapshot()
-      .pipe(Effect.orElseSucceed(() => ({ threads: [] as const })));
+    const threadsWithGoals = yield* projectionSnapshotQuery
+      .listThreadShells({ with: "goal", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => [] as const));
     yield* Effect.forEach(
-      snapshot.threads.filter((thread) => thread.goal !== null),
+      threadsWithGoals,
       (thread) => enqueue(thread.id, { retryPause: true, retryResume: true }),
       { discard: true },
     );

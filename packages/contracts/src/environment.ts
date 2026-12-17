@@ -24,6 +24,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Older servers omit the key; clients read an absent value as unsupported. */
   pullRequests: Schema.optionalKey(Schema.Boolean),
+  /** The host shares unfinished answers on open Choice cards. */
+  choiceDrafts: Schema.optionalKey(Schema.Boolean),
   /**
    * The server lets a browser request wait for the user's answer (see
    * `PreviewAutomationProgressSchema`). Absent on older servers, whose clients
@@ -56,6 +58,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * emulation). Older servers omit this capability so newer clients do not
    * register unknown operation names or feature tags.
    */
+  browserRecording: Schema.optionalKey(Schema.Boolean),
   browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
   /**
    * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web
@@ -98,6 +101,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   fleetViewTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */
   githubStarTelemetry: Schema.optionalKey(Schema.Boolean),
+  setupTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** The server keeps a theme library (`themes.*`, docs/design/custom-themes.md). */
@@ -157,6 +161,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * then go by each surface's own reads.
    */
   pullRequestObservations: Schema.optionalKey(Schema.Boolean),
+  /** The PR page can show completed repositories during a cold load. */
+  pullRequestListStream: Schema.optionalKey(Schema.Boolean),
   /**
    * The server supports preparing and generating editable pull request drafts
    * (`git.preparePullRequestDraft`, `git.generatePullRequestDraft`) and
@@ -197,6 +203,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   eventTasks: Schema.optionalKey(Schema.Boolean),
   /** Takes phone alert registrations (`push.register`, `presence.setViewing`). */
   pushAlerts: Schema.optionalKey(Schema.Boolean),
+  /** Accepts an empty composer's subscription for a timed-out suggestion. */
+  suggestionRetry: Schema.optionalKey(Schema.Boolean),
   /**
    * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
    * `preview_page` screenshots match the reader's light/dark mode and palette.
@@ -286,6 +294,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * omit it; clients hide automatic worktree cleanup controls for them.
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+  worktreeStorage: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and
@@ -372,6 +381,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * a busy room's message to Grok when the agent at work finishes instead.
    */
   grokAnswersOnTheSide: Schema.optionalKey(Schema.Boolean),
+  /** Users can request independent reviews from the composer. */
+  roomReviews: Schema.optionalKey(Schema.Boolean),
+  /** Removing a room agent can redirect or cancel the user's queued messages. */
+  roomQueueOnRemoval: Schema.optionalKey(Schema.Boolean),
   /**
    * A project can have a lead chat (`OrchestrationProject.leadThreadId`,
    * `project.lead.set`, docs/design/lead-chat.md). Older servers omit it and
@@ -403,6 +416,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * clients then hide Settings › Computer & Chrome, the approval cards and the
    * live control row.
    */
+  windowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,

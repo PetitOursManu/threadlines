@@ -30,6 +30,7 @@ import {
   ANTIGRAVITY_ALWAYS_LOAD_META_KEY,
   buildOnDemandToolInstructions,
   CLAUDE_ALWAYS_LOAD_META_KEY,
+  isAntigravityLoadedUpFront,
   isLoadedUpFront,
   toolMeta,
 } from "./toolLoading.ts";
@@ -89,6 +90,10 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
       DeferredToolCallTool,
     ];
 
+    // On-demand tools kept eager on Antigravity 1.5.26+ so they bypass
+    // `call_mcp_tool` (see toolLoading.ts).
+    const antigravityEagerOnDemand = new Set<string>(["thread_start"]);
+
     for (const tool of allTools) {
       const meta = toolMeta(tool);
       if (isLoadedUpFront(tool)) {
@@ -96,15 +101,35 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
           meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY],
           `Up-front tool ${tool.name} must be wrapped in loadedUpFront() so Antigravity 1.5.26+ loads it eagerly`,
         ).toBe(true);
+        expect(isAntigravityLoadedUpFront(tool)).toBe(true);
         expect(meta?.[CLAUDE_ALWAYS_LOAD_META_KEY]).not.toBe(false);
       } else {
         expect(
           meta?.[CLAUDE_ALWAYS_LOAD_META_KEY],
           `On-demand tool ${tool.name} must be wrapped in loadedOnDemand()`,
         ).toBe(false);
-        expect(meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY]).toBeUndefined();
+        if (antigravityEagerOnDemand.has(tool.name)) {
+          expect(meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY]).toBe(true);
+          expect(isAntigravityLoadedUpFront(tool)).toBe(true);
+        } else {
+          expect(meta?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY]).toBeUndefined();
+          expect(isAntigravityLoadedUpFront(tool)).toBe(false);
+        }
       }
     }
+  });
+
+  it("hints at thread actions only for runtimes with access", () => {
+    const hint = (roomTools: string[]) =>
+      buildOnDemandToolInstructions({
+        roomPrefix: "mcp__threadlines_room__",
+        roomTools,
+      });
+    expect(hint(["thread_list"])).not.toContain("thread_request_action");
+    expect(hint(["thread_list"])).not.toContain("thread_archived");
+    const interactive = hint(["thread_request_action", "thread_archived"]);
+    expect(interactive).toContain("mcp__threadlines_room__thread_request_action");
+    expect(interactive).toContain("mcp__threadlines_room__thread_archived");
   });
 
   it("advertises on-demand computer tools in ToolSearch hints and keeps static computer instructions compact", () => {

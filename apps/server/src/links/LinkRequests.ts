@@ -973,6 +973,7 @@ const make = Effect.gen(function* () {
                 threadId: input.parent.threadId,
                 requestId,
                 kind: "request",
+                ...(!input.reportBack ? { noReport: true as const } : {}),
                 environmentId: input.parent.environmentId,
               },
               requestCeiling: {
@@ -1581,7 +1582,7 @@ const make = Effect.gen(function* () {
   const listThreads: LinkRequestsShape["listThreads"] = (link) =>
     Effect.gen(function* () {
       const shell = yield* snapshots
-        .getShellSnapshot()
+        .getShellSnapshot({ includeRepositoryIdentities: false })
         .pipe(Effect.orElseSucceed(() => ({ threads: [] as const })));
       const all = yield* providers.getProviders;
       return {

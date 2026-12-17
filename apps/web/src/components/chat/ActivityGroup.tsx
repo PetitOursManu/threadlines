@@ -15,6 +15,7 @@ import {
   type StretchPart,
 } from "./activitySteps";
 import { activityStepIcon } from "./activityStepIcon";
+import { ChatWebLink } from "./ChatWebLink";
 import { DiffStatLabel } from "./DiffStatLabel";
 import { detailEntranceRef } from "./timelineEntrance";
 
@@ -83,13 +84,15 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
 }: {
   step: ActivityStep;
 }) {
-  const { command, call, output, exitCode, files } = step.detail;
+  const { command, call, output, exitCode, files, webLinks } = step.detail;
   const tail = output ? outputTail(output) : null;
   const meta = [
     step.durationMs !== null ? formatDuration(step.durationMs) : null,
     exitCode !== undefined ? `exit ${exitCode}` : null,
   ].filter((part): part is string => part !== null);
-  const hasBody = Boolean(command || call || tail || (files && files.length > 0));
+  const hasBody = Boolean(
+    command || call || webLinks?.length || tail || (files && files.length > 0),
+  );
 
   return (
     <div
@@ -103,6 +106,22 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
         </p>
       ) : null}
       {call ? <p className="whitespace-pre-wrap break-all">{call}</p> : null}
+      {webLinks?.length ? (
+        <ul className="max-h-40 space-y-1 overflow-y-auto font-sans text-xs">
+          {webLinks.map(({ url, title }) => (
+            <li key={url} className="flex min-w-0 items-baseline gap-2">
+              <ChatWebLink
+                href={url}
+                threadRef={step.detail.threadRef ?? null}
+                className="truncate text-primary-readable hover:underline"
+              >
+                {title ?? url}
+              </ChatWebLink>
+              {title ? <span className="max-w-1/2 truncate">{new URL(url).hostname}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {files && files.length > 0 ? (
         <ul className="space-y-px">
           {files.map((file) => (
@@ -379,7 +398,10 @@ function SettledStretch({
   const lineItems = useMemo(() => activityLineItems(notable), [notable]);
   const lineCount = (summary !== null ? 1 : 0) + lineItems.length;
   const folds = folded && (lineCount > 1 || (foldLoneLine && lineItems.length > 0));
-  const stretch = useMemo(() => (folds ? summarizeStretch(steps) : null), [folds, steps]);
+  const stretch = useMemo(
+    () => (folds ? summarizeStretch(steps, foldOpen) : null),
+    [folds, steps, foldOpen],
+  );
   // Neither folded nor live (the Agents tab's last run): the newest lines
   // show, and the ones before them read as one folded line above.
   const earlierCount = stretch === null ? Math.max(0, lineItems.length - OPEN_TAIL_LINES) : 0;
@@ -390,9 +412,10 @@ function SettledStretch({
             lineItems
               .slice(0, earlierCount)
               .flatMap((item) => (item.kind === "step" ? [item.step] : item.steps)),
+            earlierOpen,
           )
         : null,
-    [earlierCount, lineItems],
+    [earlierCount, lineItems, earlierOpen],
   );
 
   if (summary === null && lineItems.length === 0) {

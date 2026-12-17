@@ -141,6 +141,7 @@ export function applyServerSettingsPatch(
   const {
     automaticGitFetchInterval,
     computerAlwaysAllowedApps,
+    windowsBlockedApps,
     computerBlockedApps,
     newThreadModelSelection,
     newThreadRoomAgents,
@@ -157,11 +158,18 @@ export function applyServerSettingsPatch(
   // and blocked scope arrays are deduplicated and canonically ordered.
   let nextWithReplacements = {
     ...next,
+    enableWindowsForegroundControl:
+      next.enableWindowsAppInspection &&
+      next.enableWindowsAppInteraction &&
+      next.enableWindowsForegroundControl,
+    enableWindowsAppInteraction:
+      next.enableWindowsAppInspection && next.enableWindowsAppInteraction,
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(computerAlwaysAllowedApps !== undefined ? { computerAlwaysAllowedApps } : {}),
+    ...(windowsBlockedApps !== undefined ? { windowsBlockedApps } : {}),
     ...(computerBlockedApps !== undefined ? { computerBlockedApps } : {}),
     ...(newThreadModelSelection !== undefined ? { newThreadModelSelection } : {}),
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),

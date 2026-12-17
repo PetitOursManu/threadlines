@@ -226,6 +226,13 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
           ? {
               desktopControlUrl: input.desktopControl.url,
               desktopControlToken: input.desktopControl.token,
+              ...(input.desktopControl.windowsAppInspection ? { windowsAppInspection: true } : {}),
+              ...(input.desktopControl.windowsForegroundControl
+                ? { windowsForegroundControl: true }
+                : {}),
+              ...(input.desktopControl.windowsAppInteraction
+                ? { windowsAppInteraction: true }
+                : {}),
             }
           : {}),
         ...Option.match(input.observabilitySettings.otlpTracesUrl, {

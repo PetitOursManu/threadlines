@@ -10,6 +10,7 @@ import type {
   PullRequestAction,
   PullRequestCommentUpdateKind,
   PullRequestListState,
+  PullRequestListResult,
   PullRequestLookupItem,
   PullRequestMergeMethod,
   PullRequestObservation,
@@ -45,6 +46,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 
 import {
   pullRequestReviewKey,
@@ -170,7 +172,7 @@ export const pullRequestQueryKeys = {
       environmentId,
       projectId,
       normalizedHostKey(host),
-      repository,
+      repository.toLowerCase(),
       ...("number" in item
         ? (["number", item.number] as const)
         : (["branch", item.branch] as const)),
@@ -621,9 +623,8 @@ export interface PullRequestWriteInput {
  * out of the open listing too, and this covers that without naming it.
  *
  * Only this pull request's own affected reads are awaited before the mutation
- * settles: listings and lookups across the workspace still invalidate and
- * refresh in the background rather than holding buttons or checkboxes disabled
- * while every repository re-lists.
+ * settles. Listings and lookups for the affected repository refresh in the
+ * background. Another computer may show the same repository.
  */
 function pullRequestWriteBase(
   input: PullRequestWriteInput,
@@ -662,7 +663,18 @@ function pullRequestWriteBase(
       void input.queryClient
         .invalidateQueries({
           queryKey: pullRequestQueryKeys.all,
-          predicate: (query) => !isAwaitedKey(query.queryKey),
+          predicate: ({ queryKey }) => {
+            if (queryKey[1] !== "lookup") return !isAwaitedKey(queryKey);
+            const host = normalizedHostKey(input.reference.host);
+            if (host && queryKey[4] && queryKey[4] !== host) return false;
+            // Older Azure servers can address the same repository by bare name.
+            const repo = input.reference.repository.toLowerCase();
+            return (
+              queryKey[5] === repo ||
+              ((host === "dev.azure.com" || queryKey[4] === "dev.azure.com") &&
+                String(queryKey[5]).split("/").at(-1) === repo.split("/").at(-1))
+            );
+          },
         })
         .catch(() => undefined);
       await ownRefresh;
@@ -1029,6 +1041,20 @@ export interface PullRequestEnvironment {
   readonly label: string;
 }
 
+// The sidebar can start a read before the page mounts. Keep unfinished rows
+// with that query, separate from the complete data that drives counts and alerts.
+const useListPreviews = create<ReadonlyMap<Query, PullRequestListResult>>(() => new Map());
+
+function setListPreview(query: Query, preview?: PullRequestListResult) {
+  useListPreviews.setState((previous) => {
+    if (!preview && !previous.has(query)) return previous;
+    const next = new Map(previous);
+    if (preview) next.set(query, preview);
+    else next.delete(query);
+    return next;
+  }, true);
+}
+
 export function pullRequestListQueryOptions(input: {
   readonly environmentId: EnvironmentId;
   readonly state: PullRequestListState;
@@ -1036,13 +1062,48 @@ export function pullRequestListQueryOptions(input: {
   const owedKey = listingOwedKey(input);
   return queryOptions({
     queryKey: pullRequestQueryKeys.list(input.environmentId, input.state),
-    queryFn: async () => {
+    queryFn: async (context) => {
       const owed = listingsOwedFreshRead.delete(owedKey);
       try {
-        return await ensureEnvironmentApi(input.environmentId).pullRequests.list({
-          state: input.state,
-          ...(owed ? { force: true as const } : {}),
+        const api = ensureEnvironmentApi(input.environmentId).pullRequests;
+        const request = { state: input.state, ...(owed ? { force: true as const } : {}) };
+        const query = context.client.getQueryCache().find({ queryKey: context.queryKey });
+        if (
+          input.state === "merged" ||
+          !api.streamList ||
+          !query ||
+          query.state.data !== undefined ||
+          !readEnvironmentDescriptor(input.environmentId)?.capabilities.pullRequestListStream
+        ) {
+          return await api.list(request);
+        }
+
+        // Keep the first rows mounted until React Query installs the final
+        // result. Clearing them when the promise resolves flashes the skeleton.
+        const { signal } = context;
+        const unsubscribe = context.client.getQueryCache().subscribe((event) => {
+          if (
+            event.query === query &&
+            (event.type === "removed" || query.state.fetchStatus === "idle")
+          )
+            clear();
         });
+        const clear = () => {
+          unsubscribe();
+          signal.removeEventListener("abort", clear);
+          setListPreview(query);
+        };
+        signal.addEventListener("abort", clear, { once: true });
+        try {
+          return await api.streamList(request, (partial) => {
+            if (!signal.aborted) setListPreview(query, partial);
+          });
+        } catch (error) {
+          // An aborted request already cleared its preview. A new account
+          // may now be publishing rows under the same query.
+          if (!signal.aborted) clear();
+          throw error;
+        }
       } catch (error) {
         if (owed) listingsOwedFreshRead.add(owedKey);
         throw error;
@@ -1246,7 +1307,7 @@ export interface PullRequestListSnapshot {
    * Empty for untagged repositories, other tabs, and older servers.
    */
   readonly releaseTracks: readonly PullRequestReleaseTrack[];
-  /** Nothing to show yet, not even a previous answer, and a read still going. */
+  /** A cold read is still pending. The page may already have some rows to show. */
   readonly isPending: boolean;
   /** Nothing to show, and every environment's read has failed. */
   readonly isUnavailable: boolean;
@@ -1269,7 +1330,10 @@ export function usePullRequestLists(input: {
   readonly state: PullRequestListState;
   readonly refetchIntervalMs: number;
   readonly enabled?: boolean;
+  readonly showProgress?: boolean;
 }): PullRequestListSnapshot {
+  const queryClient = useQueryClient();
+  const previews = useListPreviews((rows) => (input.showProgress ? rows : null));
   const environments = usePullRequestEnvironments();
   const enabled = input.enabled ?? true;
   const state = input.state;
@@ -1305,17 +1369,18 @@ export function usePullRequestLists(input: {
       );
       const merged = mergePullRequestListResults({
         state,
-        results: results.flatMap((_result, index) => {
-          const environment = environments[index];
-          return environment
-            ? [
-                {
-                  environmentId: environment.environmentId,
-                  environmentLabel: environment.label,
-                  data: usableData[index],
-                },
-              ]
-            : [];
+        results: environments.map((environment, index) => {
+          const query =
+            previews?.size && !usableData[index] && results[index]?.isFetching
+              ? queryClient.getQueryCache().find({
+                  queryKey: pullRequestQueryKeys.list(environment.environmentId, state),
+                })
+              : undefined;
+          return {
+            environmentId: environment.environmentId,
+            environmentLabel: environment.label,
+            data: usableData[index] ?? (query ? previews?.get(query) : undefined),
+          };
         }),
       });
       // A failed read has no answer coming until it is asked again, so waiting
@@ -1381,12 +1446,15 @@ export function startPullRequestAttentionRefresh(queryClient: QueryClient): () =
     const wasAttended = attended;
     attended = isPageAttended();
     if (attended && !wasAttended) {
-      void queryClient.refetchQueries({
-        queryKey: pullRequestQueryKeys.all,
-        type: "active",
-        stale: true,
-        predicate: saysPullRequestState,
-      });
+      void queryClient.refetchQueries(
+        {
+          queryKey: pullRequestQueryKeys.all,
+          type: "active",
+          stale: true,
+          predicate: saysPullRequestState,
+        },
+        { cancelRefetch: false },
+      );
     }
   });
 }

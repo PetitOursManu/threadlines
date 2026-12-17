@@ -33,6 +33,9 @@ export const DesktopBackendBootstrap = Schema.Struct({
    * Passed exclusively to the local backend spawned by this desktop app.
    */
   desktopControlUrl: Schema.optional(TrimmedNonEmptyString),
+  windowsAppInspection: Schema.optional(Schema.Boolean),
+  windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   desktopControlToken: Schema.optional(TrimmedNonEmptyString),
 });
 

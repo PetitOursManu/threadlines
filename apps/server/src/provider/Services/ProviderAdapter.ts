@@ -245,6 +245,13 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly provider: ProviderDriverKind;
   readonly capabilities: ProviderAdapterCapabilities;
+  /** Some native goal commands cannot carry the context a new goal needs. */
+  readonly needsManagedGoal?: (
+    threadId: ThreadId,
+    context?: string,
+    tokenBudget?: number | null,
+  ) => boolean;
+
   /**
    * `sendTurn` and `steerTurn` send their input's `deviceNote` their own way.
    * Absent: the provider service puts the note in front of `input` before the
@@ -313,7 +320,10 @@ export interface ProviderAdapterShape<TError> {
    * Send a turn to an active provider session.
    */
   readonly sendTurn: (
-    input: ProviderSendTurnInput,
+    input: ProviderSendTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /**
@@ -323,7 +333,10 @@ export interface ProviderAdapterShape<TError> {
    * `capabilities.activeTurnSteering` unset or `"unsupported"`.
    */
   readonly steerTurn?: (
-    input: ProviderSteerTurnInput,
+    input: ProviderSteerTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /**

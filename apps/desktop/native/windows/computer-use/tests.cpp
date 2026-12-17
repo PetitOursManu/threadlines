@@ -1,0 +1,636 @@
+#include "inspection.h"
+#include "broker.h"
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
+#include <atomic>
+#include <future>
+#include <iostream>
+#include <thread>
+
+namespace {
+using namespace tl;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+template<class F> void fails(const wchar_t* code, F action) {
+    try { action(); }
+    catch (Failure const& e) {
+        if (e.code != code) std::cerr << "Failure expected " << to_string(code) << " got " << to_string(e.code) << std::endl;
+        require(e.code == code, "wrong failure code");
+        return;
+    }
+    throw std::runtime_error("expected denial");
+}
+
+void policyTests() {
+    // Win32 exposes some multiline editors as Document. Cover Edit providers
+    // separately, including a field inside a scrollable parent.
+    for (bool oversized : {false, true}) {
+        Node edit{};
+        edit.key.type = UIA_EditControlTypeId;
+        edit.key.patterns = Value;
+        Ref saved{edit.key};
+        saved.original.tooLarge = oversized;
+        Text parent = L"viewer";
+        Array actions;
+        addActions(edit, saved, parent, actions);
+        require(actions.Size() == 1 && actions.GetStringAt(0) == L"scroll" &&
+                saved.scrollTarget == L"viewer", "non-writable Edit should only scroll");
+    }
+    for (auto type : {UIA_MenuItemControlTypeId, UIA_SplitButtonControlTypeId}) {
+        require(primaryAction(type, Expand | Invoke, ExpandCollapseState_LeafNode) == L"invoke",
+                "leaf should invoke");
+        require(primaryAction(type, Expand | Invoke, ExpandCollapseState_PartiallyExpanded).empty(),
+                "partial expansion should not invoke");
+    }
+    for (auto exe : {L"CHROME.EXE", L"msedge.exe", L"firefox.exe", L"brave.exe",
+                     L"1Password.exe", L"keepassxc.exe", L"consent.exe", L"LogonUI.exe",
+                     L"CredentialUIBroker.exe", L"SecurityHealthHost.exe", L"Threadlines.exe"})
+        require(protectedApp({exe}), "protected executable");
+    require(protectedApp({L"renamed.exe", L"chrome.exe"}), "original filename");
+    require(!protectedWindowClass(L"#32770") && protectedWindowClass(L"CredentialDialog") &&
+            protectedWindowClass(L"PasswordPrompt") && protectedWindowClass(L"ConsentUX"),
+            "ordinary and protected dialogs");
+    require(protectedApp({L"custom.exe", L"", L"Microsoft Edge"}), "product");
+    require(protectedApp({L"custom.exe", L"", L"", L"Bitwarden Inc."}), "signer");
+    require(protectedApp({L"custom.exe", L"", L"", L"", L"Microsoft.SecHealthUI_abc"}), "family");
+    require(protectedApp({L"custom.exe", L"", L"", L"", L"", L"Custom!1Password"}), "AUMID");
+    Parents parents{{42, 17}, {17, 9}, {9, 3}};
+    require(belongsToOwner(42, 9, parents) && belongsToOwner(9, 9, parents) &&
+            !belongsToOwner(17, 42, parents), "owner ancestry");
+
+    Metadata app{L"notes.exe", L"", L"Notes", L"Microsoft Corporation"};
+    require(!protectedApp(app), "normal publisher");
+    auto id = appId(app, L"path", L"a", L"");
+    require(id.starts_with(L"win:exe:") && id.size() == 72 &&
+            id == appId(app, L"path", L"b", L""), "signed id");
+    app.publisher.clear();
+    auto ephemeral = appId(app, L"path", L"a", L"hash");
+    require(ephemeral != appId(app, L"path", L"b", L"hash") &&
+            ephemeral != appId(app, L"path", L"a", L"changed"), "unsigned scope");
+    app.family = L"Example_xyz";
+    app.aumid = L"Example_xyz!Notes";
+    require(appId(app, L"", L"", L"") == L"win:package:Example_xyz!Notes", "package id");
+    app.aumid = L"Other!Notes";
+    fails(L"TARGET_BLOCKED", [&]{ appId(app, L"", L"", L""); });
+
+    Identity first{42, 101, id, L"Notes", L"Microsoft", L"image"};
+    Target target{reinterpret_cast<HWND>(123), first, L"notes", {}};
+    target.validate(target.hwnd, first, target.cls);
+    fails(L"TARGET_NOT_FOUND", [&]{target.validate(nullptr, first, target.cls);});
+    for (auto change : {0, 1, 2, 3}) {
+        auto now = first;
+        if (change == 0) ++now.pid;
+        if (change == 1) ++now.started;
+        if (change == 2) now.image += L"changed";
+        if (change == 3) now.bundleId += L"other";
+        fails(L"TARGET_NOT_FOUND", [&]{target.validate(target.hwnd, now, target.cls);});
+    }
+    require(sensitive(false, false, L"") && sensitive(true, true, L"") &&
+            sensitive(true, false, L"PasswordEntry") && !sensitive(true, false, L"subject"), "redaction");
+    Object params;
+    Limits defaults(params);
+    require(defaults.depth == 14 && defaults.nodes == 350, "defaults");
+    number(params, L"maxDepth", 999);
+    number(params, L"maxNodes", 99999);
+    require(Limits(params).depth == 24 && Limits(params).nodes == 800, "caps");
+    for (int i = 0; i < 4; ++i) target.history.retain(Snapshot{});
+    require(target.history.snapshots.size() == 3, "cache eviction");
+    Bounds b{-1200, -100, 1200, 600, 144};
+    params.SetNamedValue(L"crop", rect(20, 12, 780, 388));
+    auto c = cropFor(b, params);
+    require(c.x == 30 && c.y == 18 && c.width == 1170 && c.height == 582, "DPI");
+    RECT outer{-1207, -103, 7, 507};
+    auto inset = frameCrop(b, outer, 1214, 610, c);
+    require(inset.x == 37 && inset.y == 21 && inset.width == c.width && inset.height == c.height,
+            "DPI crop with asymmetric frame insets");
+    auto visible = frameCrop(b, outer, 1200, 600, c);
+    require(visible.x == c.x && visible.y == c.y, "visible frame needs no offset");
+    fails(L"WINDOW_NOT_CAPTURABLE", [&]{frameCrop(b, outer, 1214, 611, c);});
+    OffsetRect(&outer, 10, 0);
+    fails(L"WINDOW_NOT_CAPTURABLE", [&]{frameCrop(b, outer, 1214, 610, c);});
+    for (auto r : {rect(-1,0,1,1), rect(0,0,0,1), rect(0,0,801,400)}) {
+        params.SetNamedValue(L"crop", r);
+        fails(L"INVALID_REQUEST", [&]{cropFor(b, params);});
+    }
+    Inspection inspector(GetCurrentProcessId());
+    Inspection enabled(GetCurrentProcessId(), true);
+    auto probe = enabled.run({L"probe", Object{}});
+    require(integer(probe, L"protocolVersion") == 4 && !probe.GetNamedBoolean(L"readOnly") &&
+            probe.GetNamedBoolean(L"canInteract") == probe.GetNamedBoolean(L"canInspect"), "probe");
+    require(inspector.run({L"probe", Object{}}).GetNamedBoolean(L"readOnly"), "read-only default");
+    Object mode;
+    flag(mode, L"enabled", true);
+    fails(L"UNSUPPORTED_ACTION", [&]{ inspector.run({L"set_interaction", mode}); });
+    Inspection managed(GetCurrentProcessId(), false, true);
+    managed.run({L"set_interaction", mode});
+    fails(L"TARGET_NOT_FOUND", [&]{ managed.run({L"click", Object{}}); });
+    flag(mode, L"enabled", false);
+    managed.run({L"set_interaction", mode});
+    fails(L"UNSUPPORTED_ACTION", [&]{ managed.run({L"click", Object{}}); });
+    for (auto method : {L"click", L"type", L"scroll", L"press", L"drag", L"app"})
+        fails(L"UNSUPPORTED_ACTION", [&]{ inspector.run({method, Object{}}); });
+    for (auto method : {L"window_info", L"click", L"type", L"scroll"})
+        fails(L"TARGET_NOT_FOUND", [&]{ enabled.run({method, Object{}}); });
+    require(step(0, 30) == ScrollAmount_NoAmount && step(120, 20) == ScrollAmount_LargeIncrement &&
+            step(-1, 40) == ScrollAmount_SmallDecrement && step(5, 100) == ScrollAmount_NoAmount,
+            "bounded scroll increments");
+    fails(L"INVALID_REQUEST", []{ step(50001, 0); });
+    BString exact;
+    exact.data = SysAllocStringLen(Text(valueLimit, L'z').c_str(), static_cast<UINT>(valueLimit));
+    auto hash = fieldValue(exact);
+    require(!hash.tooLarge && hash.hash.size() == 64, "value at limit");
+    exact.data[valueLimit - 1] = L'a';
+    require(hash.hash != fieldValue(exact).hash, "digest must include last character");
+    auto code = [&](const char* request) {
+        auto result = respond(inspector, request);
+        require(!result.GetNamedBoolean(L"ok"), "unexpected RPC success");
+        return result.GetNamedObject(L"error").GetNamedString(L"code");
+    };
+    require(code("bad") == L"INVALID_REQUEST", "malformed");
+    auto malformed = respond(inspector, R"({"id":"x","method":"apps","params":false})");
+    require(!malformed.GetNamedBoolean(L"ok") && malformed.GetNamedString(L"id") == L"x",
+            "match malformed request to caller");
+    require(code(R"({"id":"x","method":"type"})") == L"UNSUPPORTED_ACTION", "mutation");
+    require(code(R"({"id":"x","method":"bogus"})") == L"UNSUPPORTED_ACTION", "unknown");
+    require(code(R"({"id":"x","method":"snapshot","params":{"ocr":true}})") == L"OCR_UNAVAILABLE", "ocr");
+    require(code(R"({"id":"x","method":"screenshot","params":{"windowId":1}})") == L"TARGET_NOT_FOUND", "unknown target");
+    std::cout << "Native policy, identity, snapshot, geometry and RPC tests passed" << std::endl;
+}
+
+// A real, disposable window and an unrelated covering window on a separate GUI thread.
+struct Fixture {
+    std::promise<HWND> ready;
+    std::thread gui;
+    HWND hwnd;
+    explicit Fixture(DWORD style) : gui([this, style] {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.lpszClassName = L"InspectionFixture";
+        wc.hbrBackground = CreateSolidBrush(RGB(0, 200, 0));
+        RegisterClassW(&wc);
+        auto window = CreateWindowExW(0, wc.lpszClassName, L"Fixture title", style | WS_VISIBLE,
+            20, 20, 400, 240, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!window) { ready.set_value(nullptr); return; }
+        CreateWindowExW(0, L"BUTTON", L"Read fixture", WS_CHILD | WS_VISIBLE,
+            10, 10, 140, 40, window, nullptr, wc.hInstance, nullptr);
+        CreateWindowExW(0, L"EDIT", L"DO_NOT_RETURN", WS_CHILD | WS_VISIBLE | ES_PASSWORD,
+            10, 60, 140, 40, window, nullptr, wc.hInstance, nullptr);
+        auto cover = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE | SS_BLACKRECT,
+            200, 60, 150, 160, nullptr, nullptr, wc.hInstance, nullptr);
+        UpdateWindow(window);
+        UpdateWindow(cover);
+        ready.set_value(window);
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DestroyWindow(cover);
+        DestroyWindow(window);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        DeleteObject(wc.hbrBackground);
+    }), hwnd(ready.get_future().get()) {}
+    ~Fixture() {
+        if (hwnd) PostThreadMessageW(GetWindowThreadProcessId(hwnd, nullptr), WM_QUIT, 0, 0);
+        gui.join();
+    }
+};
+
+void liveTests(DWORD style) {
+    Fixture f(style);
+    require(f.hwnd != nullptr, "fixture window creation");
+    Target target{f.hwnd, {GetCurrentProcessId(), 1, L"win:exe:sample", L"Demo", L"Example",
+                          L"privateImage", L"block"}, windowClass(f.hwnd), {}};
+    auto info = windowInfo(target, 77);
+    require(info.GetNamedString(L"title") == L"Fixture title" && integer(info, L"windowId") == 77 &&
+            !info.HasKey(L"hwnd") && !info.HasKey(L"image"), "single window info");
+    auto b = boundsOf(f.hwnd);
+    History history;
+    auto snapshot = TreeReader(Object{}, b, GetCurrentProcessId()).read(f.hwnd, 42, history);
+    auto text = to_string(snapshot.Stringify());
+    require(text.find("Read fixture") != std::string::npos &&
+            text.find("DO_NOT_RETURN") == std::string::npos, "live password suppression");
+    std::cout << "Live UI Automation tests passed" << std::endl;
+    if (GraphicsCaptureSession::IsSupported()) {
+        RECT outer{};
+        require(GetWindowRect(f.hwnd, &outer), "read outer window rectangle");
+        auto size = windowItem(f.hwnd).Size();
+        std::cout << (style == WS_POPUP ? "WS_POPUP" : "WS_OVERLAPPEDWINDOW")
+                  << " WGC " << size.Width << "x" << size.Height
+                  << " visible " << b.width << "x" << b.height
+                  << " outer " << outer.right - outer.left << "x" << outer.bottom - outer.top << std::endl;
+        auto pixels = captureWindow(f.hwnd, b, {230, 100, 10, 10});
+        require(pixels.size() == 400 && pixels[1] > 125 && pixels[0] < 50 && pixels[2] < 50,
+                "covered area must contain the green target only");
+        auto image = screenshot(f.hwnd, b, Object{});
+        require(image.GetNamedNumber(L"width") == std::round(b.width / b.scale()) &&
+                image.GetNamedNumber(L"height") == std::round(b.height / b.scale()), "visible screenshot size");
+        require(image.GetNamedString(L"base64").size() > 100 &&
+                image.GetNamedString(L"base64").size() <= 1600000, "encoded screenshot budget");
+        std::cout << "WGC captured the covered window and encoded a screenshot" << std::endl;
+    } else {
+        std::cout << "WGC unavailable on this host" << std::endl;
+    }
+    if (SetWindowDisplayAffinity(f.hwnd, WDA_MONITOR)) {
+        fails(L"WINDOW_NOT_CAPTURABLE", [&]{checkCapture(f.hwnd);});
+        SetWindowDisplayAffinity(f.hwnd, WDA_NONE);
+    }
+    ShowWindow(f.hwnd, SW_MINIMIZE);
+    fails(L"WINDOW_NOT_CAPTURABLE", [&]{checkCapture(f.hwnd);});
+}
+enum Control { Push = 101, Check, Edit, Locked, Password, Disabled, List, Format, Choice, Combo, Viewer };
+std::atomic<int> clicks{};
+std::atomic<bool> stall{};
+LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && LOWORD(wp) == Edit && HIWORD(wp) == EN_CHANGE && stall) {
+        writeLine(GetStdHandle(STD_OUTPUT_HANDLE), "writing");
+        Sleep(15000);
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == Push && HIWORD(wp) == BN_CLICKED) ++clicks;
+    if (msg == WM_COMMAND && LOWORD(wp) == Format && HIWORD(wp) == EN_CHANGE) {
+        static bool formatting = false;
+        if (!formatting) {
+            formatting = true;
+            SetWindowTextW(reinterpret_cast<HWND>(lp), L"formatted");
+            formatting = false;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Run the foreground app in another process. Two windows owned by one
+// application share foreground activation privileges on Windows.
+int coverProcess() {
+    auto title = L"Active cover " + std::to_wstring(GetCurrentProcessId());
+    HWND window = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", title.c_str(),
+        WS_POPUP | WS_VISIBLE | SS_BLACKRECT, 10, 10, 465, 650, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) return 2;
+    SetForegroundWindow(window);
+    UpdateWindow(window);
+    writeLine(GetStdHandle(STD_OUTPUT_HANDLE), "ready");
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    DestroyWindow(window);
+    return 0;
+}
+
+struct Controls {
+    HWND hwnd{}, cover{};
+    POINT cursor{};
+    std::unique_ptr<Worker> top;
+    std::promise<void> ready;
+    std::thread gui;
+    Controls() : gui([this] {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = fixtureProc;
+        wc.lpszClassName = L"BackgroundControls";
+        RegisterClassW(&wc);
+        hwnd = CreateWindowExW(0, wc.lpszClassName, L"Background actions", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            20, 20, 420, 620, nullptr, nullptr, wc.hInstance, nullptr);
+        auto add = [&](Control id, const wchar_t* cls, const wchar_t* text, DWORD flags, int y, int h = 28) {
+            return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | flags, 10, y, 300, h,
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), wc.hInstance, nullptr);
+        };
+        add(Push, L"BUTTON", L"Run once", BS_PUSHBUTTON, 5);
+        add(Check, L"BUTTON", L"Enable option", BS_AUTOCHECKBOX, 40);
+        add(Edit, L"EDIT", L"", ES_AUTOHSCROLL, 75);
+        add(Locked, L"EDIT", L"locked", ES_READONLY, 110);
+        add(Viewer, L"EDIT", L"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight",
+            ES_READONLY | ES_MULTILINE | WS_VSCROLL, 490, 76);
+        add(Password, L"EDIT", L"PRIVATE_PASSWORD", ES_PASSWORD, 145);
+        add(Disabled, L"BUTTON", L"Disabled action", WS_DISABLED, 180);
+        add(Format, L"EDIT", L"", ES_AUTOHSCROLL, 215);
+        auto list = add(List, L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY, 250, 85);
+        for (int i = 0; i < 18; ++i) {
+            auto label = L"Entry " + std::to_wstring(i);
+            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        }
+        INITCOMMONCONTROLSEX init{sizeof(init), ICC_TREEVIEW_CLASSES};
+        InitCommonControlsEx(&init);
+        auto tree = add(Choice, WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_LINESATROOT, 350, 100);
+        auto insert = [&](HTREEITEM parent, wchar_t* label) {
+            TVINSERTSTRUCTW row{};
+            row.hParent = parent;
+            row.hInsertAfter = TVI_LAST;
+            row.item.mask = TVIF_TEXT;
+            row.item.pszText = label;
+            return reinterpret_cast<HTREEITEM>(SendMessageW(tree, TVM_INSERTITEMW, 0,
+                                                           reinterpret_cast<LPARAM>(&row)));
+        };
+        wchar_t branch[] = L"Branch", leaf[] = L"Leaf";
+        insert(insert(TVI_ROOT, branch), leaf);
+        auto combo = add(Combo, L"COMBOBOX", L"", CBS_DROPDOWNLIST, 450, 100);
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Option"));
+        UpdateWindow(hwnd);
+        ready.set_value();
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }) {
+        ready.get_future().get();
+        if (!stall) {
+            top = std::make_unique<Worker>(GetCurrentProcessId(), false);
+            std::string message;
+            if (top->reader.line(message, 256) && message == "ready") {
+                auto title = L"Active cover " + std::to_wstring(GetProcessId(top->process.get()));
+                cover = FindWindowW(L"STATIC", title.c_str());
+                if (cover && windowPid(cover) != GetProcessId(top->process.get())) cover = nullptr;
+            }
+        }
+        GetCursorPos(&cursor);
+    }
+    ~Controls() {
+        if (cover) PostThreadMessageW(GetWindowThreadProcessId(cover, nullptr), WM_QUIT, 0, 0);
+        top.reset();
+        PostThreadMessageW(GetWindowThreadProcessId(hwnd, nullptr), WM_QUIT, 0, 0);
+        gui.join();
+    }
+    HWND child(Control id) const { return GetDlgItem(hwnd, id); }
+    void checkActive() {
+        POINT current{};
+        require(GetForegroundWindow() == cover, "covered app took focus");
+        require(GetCursorPos(&current) && current.x == cursor.x && current.y == cursor.y, "cursor moved");
+    }
+};
+
+void actionTests() {
+    Controls f;
+    require(f.hwnd && f.cover && f.child(List), "fixture controls");
+    require(GetForegroundWindow() == f.cover, "cover was not foreground");
+    auto pid = GetCurrentProcessId();
+    History history;
+    auto snapshot = [&] {
+        auto result = TreeReader(Object{}, boundsOf(f.hwnd), pid).read(f.hwnd, 77, history);
+        auto text = to_string(result.Stringify());
+        require(text.find("PRIVATE_PASSWORD") == std::string::npos, "password value leaked");
+        return result;
+    };
+    auto params = [&](Control control, Text item = {}) {
+        auto const& s = history.snapshots.back();
+        for (auto const& [ref, saved] : s.refs) {
+            if (item.empty() ? saved.key.automationId != std::to_wstring(control) : saved.key.name != item)
+                continue;
+            Object p;
+            put(p, L"snapshotId", s.id);
+            put(p, L"ref", ref);
+            return p;
+        }
+        std::cerr << "Missing fixture control " << control << std::endl;
+        throw std::runtime_error("missing fixture ref");
+    };
+    auto run = [&](const wchar_t* method, Object const& p) {
+        return performAction(f.hwnd, pid, history, {method, p}, [&]{ checkWindow(f.hwnd, pid); });
+    };
+    auto initial = snapshot();
+    auto description = to_string(initial.Stringify());
+    for (auto action : {"invoke", "toggle", "setValue", "scroll", "select", "expand"})
+        require(description.find(action) != std::string::npos, action);
+    for (auto const& [key, saved] : history.snapshots.back().refs)
+        require(saved.key.automationId != std::to_wstring(Password), "password got a ref");
+    auto click = params(Push);
+    for (auto key : {L"point", L"doubleClick", L"modifiers", L"button"}) {
+        auto bad = params(Push);
+        if (key == Text(L"button")) put(bad, key, L"right");
+        else flag(bad, key, true);
+        fails(L"UNSUPPORTED_ACTION", [&]{ run(L"click", bad); });
+    }
+    fails(L"TARGET_DISABLED", [&]{ run(L"click", params(Disabled)); });
+    fails(L"STALE_SNAPSHOT", [&]{
+        performAction(f.cover, pid, history, {L"click", click}, []{});
+    });
+    auto unsupportedScroll = params(Push);
+    number(unsupportedScroll, L"deltaY", 1);
+    fails(L"NEEDS_FOREGROUND", [&]{ run(L"scroll", unsupportedScroll); });
+    fails(L"NEEDS_FOREGROUND", [&]{ run(L"click", params(Edit)); });
+    auto changed = history;
+    auto& target = changed.snapshots.back().refs.at(Text(click.GetNamedString(L"ref")));
+    target.key.runtime.back() ^= 1;
+    fails(L"STALE_SNAPSHOT", [&]{
+        performAction(f.hwnd, pid, changed, {L"click", click}, []{});
+    });
+    target = lookup(history, click);
+    target.ancestors.front() += L"mismatch";
+    fails(L"STALE_SNAPSHOT", [&]{
+        performAction(f.hwnd, pid, changed, {L"click", click}, []{});
+    });
+    require(!clicks, "rejected clicks ran");
+    std::cout << "Step invoke" << std::endl;
+    run(L"click", click);
+    for (int i = 0; i < 40 && !clicks; ++i) Sleep(10);
+    require(clicks == 1 && history.snapshots.empty(), "button count or invalidation");
+    fails(L"STALE_SNAPSHOT", [&]{ run(L"click", click); });
+    f.checkActive();
+
+    std::cout << "Step toggle" << std::endl;
+    snapshot();
+    run(L"click", params(Check));
+    require(SendMessageW(f.child(Check), BM_GETCHECK, 0, 0) == BST_CHECKED, "checkbox");
+    f.checkActive();
+
+    std::cout << "Step edit" << std::endl;
+    snapshot();
+    auto locked = params(Locked);
+    put(locked, L"text", L"no");
+    fails(L"TARGET_READ_ONLY", [&]{ run(L"type", locked); });
+    std::cout << "Step scroll read-only edit" << std::endl;
+    auto viewer = params(Viewer);
+    auto readOnly = lookup(history, viewer);
+    require(!readOnly.writable && !readOnly.scrollTarget.empty(), "read-only edit scroll discovery");
+    number(viewer, L"deltaY", 100);
+    run(L"scroll", viewer);
+    require(SendMessageW(f.child(Viewer), EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "read-only edit scroll");
+    f.checkActive();
+    snapshot();
+    auto fill = params(Edit);
+    put(fill, L"text", L"draft");
+    flag(fill, L"submit", true);
+    fails(L"UNSUPPORTED_ACTION", [&]{ run(L"type", fill); });
+    require(!GetWindowTextLengthW(f.child(Edit)), "submit wrote before refusal");
+    flag(fill, L"submit", false);
+    run(L"type", fill);
+    require(GetWindowTextLengthW(f.child(Edit)) == 5, "empty fill");
+    f.checkActive();
+    snapshot();
+    auto overwrite = params(Edit);
+    put(overwrite, L"text", L"replacement");
+    fails(L"NEEDS_FOREGROUND", [&]{ run(L"type", overwrite); });
+    flag(overwrite, L"clear", true);
+    SetWindowTextW(f.child(Edit), L"other");
+    fails(L"STALE_SNAPSHOT", [&]{ run(L"type", overwrite); });
+    require(GetWindowTextLengthW(f.child(Edit)) == 5, "changed draft overwritten");
+    snapshot();
+    overwrite = params(Edit);
+    flag(overwrite, L"clear", true);
+    put(overwrite, L"text", L"replacement");
+    run(L"type", overwrite);
+    require(GetWindowTextLengthW(f.child(Edit)) == 11, "replace value");
+
+    std::cout << "Step field limits" << std::endl;
+    snapshot();
+    auto large = params(Edit);
+    put(large, L"text", Text(valueLimit + 1, L'a'));
+    fails(L"VALUE_TOO_LARGE", [&]{ run(L"type", large); });
+    SetWindowTextW(f.child(Edit), Text(valueLimit + 1, L'b').c_str());
+    auto big = snapshot();
+    require(to_string(big.Stringify()).find("valueTooLarge") != std::string::npos, "over-cap marker");
+    large = params(Edit);
+    flag(large, L"clear", true);
+    put(large, L"text", L"new");
+    fails(L"VALUE_TOO_LARGE", [&]{ run(L"type", large); });
+    require(GetWindowTextLengthW(f.child(Edit)) == valueLimit + 1, "large draft changed");
+    SetWindowTextW(f.child(Edit), L"");
+    snapshot();
+    auto secret = params(Edit);
+    put(secret, L"text", L"unsafe");
+    SendMessageW(f.child(Edit), EM_SETPASSWORDCHAR, L'*', 0);
+    fails(L"TARGET_BLOCKED", [&]{ run(L"type", secret); });
+    require(!GetWindowTextLengthW(f.child(Edit)), "password write");
+    SendMessageW(f.child(Edit), EM_SETPASSWORDCHAR, 0, 0);
+    snapshot();
+    auto format = params(Format);
+    put(format, L"text", L"requested");
+    flag(format, L"clear", true);
+    fails(L"OUTCOME_UNKNOWN", [&]{ run(L"type", format); });
+    require(history.snapshots.empty(), "unconfirmed write retained snapshot");
+
+    std::cout << "Step select" << std::endl;
+    snapshot();
+    run(L"click", params(List, L"Entry 1"));
+    require(SendMessageW(f.child(List), LB_GETCURSEL, 0, 0) == 1, "selection");
+    f.checkActive();
+    std::cout << "Step scroll" << std::endl;
+    snapshot();
+    auto scroll = params(List, L"Entry 1");
+    number(scroll, L"deltaY", -1);
+    require(!run(L"scroll", scroll).GetNamedBoolean(L"dispatched"), "boundary");
+    number(scroll, L"deltaY", 100);
+    run(L"scroll", scroll);
+    require(SendMessageW(f.child(List), LB_GETTOPINDEX, 0, 0) > 0, "scrollable ancestor");
+    f.checkActive();
+    std::cout << "Step expand" << std::endl;
+    snapshot();
+    auto tree = f.child(Choice);
+    auto root = TreeView_GetRoot(tree);
+    run(L"click", params(Choice, L"Branch"));
+    require(TreeView_GetNextVisible(tree, root), "tree expand");
+    f.checkActive();
+    std::cout << "Step leaf" << std::endl;
+    snapshot();
+    run(L"click", params(Choice, L"Leaf"));
+    require(TreeView_GetSelection(tree) == TreeView_GetChild(tree, root), "tree leaf selection");
+    f.checkActive();
+    std::cout << "Step collapse" << std::endl;
+    snapshot();
+    run(L"click", params(Choice, L"Branch"));
+    require(!TreeView_GetNextVisible(tree, root), "tree collapse");
+    f.checkActive();
+    for (bool expand : {true, false}) {
+        std::cout << "Step combo " << (expand ? "expand" : "collapse") << std::endl;
+        snapshot();
+        auto request = params(Combo);
+        auto const& refs = history.snapshots.back().refs;
+        require(std::count_if(refs.begin(), refs.end(), [](auto const& pair) {
+            return pair.second.key.type == UIA_ComboBoxControlTypeId &&
+                   pair.second.key.automationId == std::to_wstring(Combo);
+        }) == 1, "combo popup created a cycle");
+        run(L"click", request);
+        require((SendMessageW(f.child(Combo), CB_GETDROPPEDSTATE, 0, 0) != 0) == expand, "combo state");
+        f.checkActive();
+    }
+    snapshot();
+    auto lost = params(Push);
+    int validations = 0;
+    fails(L"OUTCOME_UNKNOWN", [&]{
+        performAction(f.hwnd, pid, history, {L"click", lost}, [&]{
+            if (++validations == 2) stale();
+        });
+    });
+    for (int i = 0; i < 40 && clicks < 2; ++i) Sleep(10);
+    require(clicks == 2 && history.snapshots.empty(), "uncertain invoke repeated or retained snapshot");
+    f.checkActive();
+    std::cout << "Live UIA background action tests passed" << std::endl;
+}
+// The test executable is its own worker. Hang a real Edit provider in
+// EN_CHANGE, after the write has reached the control but before UIA returns.
+int blockedWorker() {
+    stall = true;
+    Controls f;
+    History history;
+    auto pid = GetCurrentProcessId();
+    TreeReader(Object{}, boundsOf(f.hwnd), pid).read(f.hwnd, 77, history);
+    auto const& s = history.snapshots.back();
+    for (auto const& [ref, saved] : s.refs) {
+        if (saved.key.automationId != std::to_wstring(Edit)) continue;
+        Object p;
+        put(p, L"snapshotId", s.id);
+        put(p, L"ref", ref);
+        put(p, L"text", L"blocked");
+        performAction(f.hwnd, pid, history, {L"type", p}, [&]{ checkWindow(f.hwnd, pid); });
+        break;
+    }
+    return 1;
+}
+
+void cancellationTests() {
+    Broker broker(GetCurrentProcessId(), true);
+    auto worker = std::make_shared<Worker>(broker.owner, true);
+    broker.worker = worker;
+    broker.running = L"sent";
+    broker.writing = true;
+    broker.pending.push_back({L"queued", "", true});
+    std::string message;
+    require(worker->reader.line(message, 256) && message == "writing", "worker never started writing");
+    std::vector<Object> replies;
+    broker.cancel({L"ABORTED", L"Stopped"}, [&](Object const& r){ replies.push_back(r); });
+    require(WaitForSingleObject(worker->process.get(), 3000) == WAIT_OBJECT_0, "worker still running");
+    require(replies.size() == 2 && !broker.worker && broker.pending.empty(), "cancelled pending work");
+    require(replies.front().GetNamedBoolean(L"workerReset"), "cancel must invalidate worker refs");
+    auto sent = replies.front().GetNamedObject(L"error");
+    auto queued = replies.back().GetNamedObject(L"error");
+    require(sent.GetNamedString(L"code") == L"OUTCOME_UNKNOWN" &&
+            sent.GetNamedBoolean(L"inspectBeforeRetry") && !sent.GetNamedBoolean(L"retryable") &&
+            queued.GetNamedString(L"code") == L"ABORTED", "cancel after dispatch");
+    for (auto reason : {L"TIMEOUT", L"HELPER_DISCONNECTED"}) {
+        broker.running = L"sent";
+        broker.cancel({reason, L""}, [](Object const& r) {
+            require(r.GetNamedObject(L"error").GetNamedBoolean(L"inspectBeforeRetry"), "interruption");
+        });
+    }
+    std::cout << "Native cancellation during a live edit passed" << std::endl;
+}
+#include "foregroundTests.h"
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    try {
+        if (argc == 3 && Text(argv[1]) == L"--worker") return coverProcess();
+        if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground")
+            return foregroundClient(wcstoul(argv[2], nullptr, 10));
+        if (argc == 4 && Text(argv[1]) == L"--worker") return blockedWorker();
+        policyTests();
+        foregroundTests();
+        liveForegroundTests();
+        liveTests(WS_POPUP);
+        liveTests(WS_OVERLAPPEDWINDOW);
+        actionTests();
+        cancellationTests();
+        return 0;
+    } catch (tl::Failure const& e) {
+        std::cerr << winrt::to_string(e.code) << std::endl;
+    } catch (winrt::hresult_error const& e) {
+        std::cerr << winrt::to_string(e.message()) << std::endl;
+    } catch (std::exception const& e) {
+        std::cerr << e.what() << std::endl;
+    }
+    return 1;
+}

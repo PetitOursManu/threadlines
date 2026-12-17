@@ -1,3 +1,5 @@
+import { peerDestinationPreview } from "@threadlines/shared/peerDestination";
+import { restorePluginMentions } from "~/composerMentionPath";
 import {
   type EnvironmentId,
   type MessageId,
@@ -57,7 +59,7 @@ import type { TranscriptHighlightContextDraft } from "../lib/transcriptHighlight
 import type { DraftThreadEnvMode } from "../composerDraftStore";
 import { ownAgentSession } from "../rooms";
 import { hasActiveContextCompactionActivity } from "../lib/contextCompactionActivities";
-import { threadMemo } from "../lib/derivationMemo";
+import { keyedMemo, threadMemo } from "../lib/derivationMemo";
 import {
   deriveForkContextEntries,
   deriveMovedInEntries,
@@ -1561,6 +1563,15 @@ function deriveActivityBackgroundRunsCore(input: {
   return { baseSnapshot, knownUrls, knownPids, baseCommandHints };
 }
 
+// A streamed reply replaces one message. Keep the result of scanning each
+// unchanged message so a chat with no preview only scans the new text.
+const mentionsBackgroundRun = keyedMemo(
+  (message: ChatMessage) =>
+    (/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
+      /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
+    extractBackgroundPidHints(message.text).length > 0,
+);
+
 function applyMessageBackgroundRunSeeds(
   core: ActivityBackgroundRunsCore,
   messages: ReadonlyArray<ChatMessage>,
@@ -1573,12 +1584,7 @@ function applyMessageBackgroundRunSeeds(
   let previewMessage: ChatMessage | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
-    if (
-      message.role === "assistant" &&
-      ((/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
-        /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
-        extractBackgroundPidHints(message.text).length > 0)
-    ) {
+    if (message.role === "assistant" && mentionsBackgroundRun(message)) {
       previewMessage = message;
       break;
     }
@@ -1704,7 +1710,46 @@ export interface PullRequestDialogState {
   threadId: ThreadId;
 }
 
-export function readFileAsDataUrl(file: File): Promise<string> {
+// Chromium labels WebM files picked from disk as video even for audio-only recordings.
+async function isAudioOnlyWebm(file: File): Promise<boolean> {
+  const video = document.createElement("video");
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 2000);
+      const finish = (audioOnly: boolean) => {
+        clearTimeout(timer);
+        resolve(audioOnly);
+      };
+      video.addEventListener(
+        "loadedmetadata",
+        () => finish(video.videoWidth === 0 && video.videoHeight === 0),
+        { once: true },
+      );
+      video.addEventListener("error", () => finish(false), { once: true });
+      video.preload = "metadata";
+      video.src = url;
+    });
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function readComposerAttachment(attachment: ComposerAttachment) {
+  const { type, file, name, sizeBytes } = attachment;
+  const audioWebm =
+    type === "file" &&
+    /\.webm$/iu.test(name) &&
+    (attachment.mimeType === "video/webm" || attachment.mimeType === "application/octet-stream") &&
+    (await isAudioOnlyWebm(file));
+  const mimeType = audioWebm ? "audio/webm" : attachment.mimeType;
+  const dataUrl = await readFileAsDataUrl(audioWebm ? file.slice(0, file.size, mimeType) : file);
+  return { type, name, mimeType, sizeBytes, dataUrl };
+}
+
+function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.addEventListener("load", () => {
@@ -1870,7 +1915,7 @@ export function deriveComposerSendState(options: {
     // a complete message by itself -- the annotation says where, the note says
     // what -- and demanding words on top of it makes people type "see above".
     hasSendableContent:
-      trimmedPrompt.length > 0 ||
+      peerDestinationPreview(trimmedPrompt, "").trim().length > 0 ||
       options.attachmentCount > 0 ||
       sendableTerminalContexts.length > 0 ||
       sendableTranscriptHighlightContexts.length > 0 ||
@@ -2255,7 +2300,7 @@ export function settleSetupTerminalReveal(
   if (settled === undefined) return null;
   setupTerminalRevealsByThreadKey.delete(threadKey);
   const payload = settled.payload;
-  return settled.kind === "setup-script.started" &&
+  return settled.kind !== "setup-script.skipped" &&
     typeof payload === "object" &&
     payload !== null &&
     "terminalId" in payload &&
@@ -2526,7 +2571,7 @@ export function appendRestoredFollowUpText(
   currentPrompt: string,
   texts: ReadonlyArray<string>,
 ): string {
-  return [currentPrompt.trimEnd(), ...texts.map((text) => text.trim())]
+  return [currentPrompt.trimEnd(), ...texts.map((text) => restorePluginMentions(text.trim()))]
     .filter((part) => part.length > 0)
     .join("\n\n");
 }

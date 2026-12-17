@@ -601,6 +601,63 @@ describe("providerMaintenanceRunner", () => {
     );
   });
 
+  for (const { name, output, folderError } of [
+    {
+      name: "explains npm failing to rename an agent in a protected folder",
+      output: {
+        stderr:
+          "npm error code EACCES\nnpm error syscall rename\nnpm error path /private/tools/codex",
+      },
+      folderError: true,
+    },
+    {
+      name: "recognizes a file permission error on stdout",
+      output: { stdout: "npm ERR! EPERM: operation not permitted, unlink 'C:\\tools\\codex.exe'" },
+      folderError: true,
+    },
+    {
+      name: "explains a read-only installation folder",
+      output: { stderr: "EROFS: read-only file system, mkdir '/opt/tools'" },
+      folderError: true,
+    },
+    {
+      name: "does not infer folder permissions from the exit code alone",
+      output: { stderr: "Registry request failed" },
+      folderError: false,
+    },
+    {
+      name: "does not mistake a refused connection for a folder error",
+      output: { stderr: "npm error code EACCES\nnpm error syscall connect" },
+      folderError: false,
+    },
+  ]) {
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const { registry } = yield* makeRegistry();
+        const updater = yield* makeTestRunner(registry);
+        const result = yield* updater.updateProvider(CODEX_DRIVER);
+        const state = result.providers[0]?.updateState;
+
+        assert.strictEqual(state?.status, "failed");
+        assert.strictEqual(
+          state?.message,
+          folderError
+            ? "Permission denied. Check that Threadlines can write to the agent's install folder, then try again."
+            : "Update command exited with code 243.",
+        );
+        assert.strictEqual(state?.output, output.stderr ?? output.stdout);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            latestVersionHttpClient("0.0.0"),
+            mockSpawnerLayer(() => ({ ...output, code: 243 })),
+            Logger.layer([]),
+          ),
+        ),
+      ),
+    );
+  }
+
   it.effect("explains a command that WSL refused to start", () =>
     Effect.gen(function* () {
       const { registry } = yield* makeRegistry();
@@ -756,7 +813,18 @@ describe("providerMaintenanceRunner", () => {
     return withProcessPlatform(
       "win32",
       Effect.gen(function* () {
-        const { registry } = yield* makeRegistry(baseClaudeProvider);
+        const failedClaudeProvider: ServerProvider = {
+          ...baseClaudeProvider,
+          updateState: {
+            status: "failed",
+            startedAt: "2026-04-06T10:00:00.000Z",
+            finishedAt: "2026-04-06T10:00:01.000Z",
+            message:
+              "Claude is still running (2 processes found), so Windows cannot replace its executable.",
+            output: null,
+          },
+        };
+        const { registry, updateStatesRef } = yield* makeRegistry(failedClaudeProvider);
         const updater = yield* makeTestRunner({
           ...registry,
           getProviderMaintenanceCapabilitiesForInstance: () =>
@@ -765,12 +833,16 @@ describe("providerMaintenanceRunner", () => {
 
         const result = yield* updater.resolveUpdateBlockers(CLAUDE_DRIVER);
         const updateState = result.providers[0]?.updateState;
+        const publishedStates = yield* Ref.get(updateStatesRef);
 
         assert.deepStrictEqual(calls, ["command:powershell.exe stop"]);
         assert.strictEqual(result.stoppedProcessCount, 2);
         assert.strictEqual(result.remainingProcessCount, 0);
-        assert.strictEqual(updateState?.status, "unchanged");
-        assert.include(updateState?.message ?? "", "Stopped 2 processes");
+        assert.strictEqual(updateState, undefined);
+        assert.include(result.message, "Stopped 2 processes");
+        assert.isFalse(
+          publishedStates.some((state) => state.status === "running" || state.status === "queued"),
+        );
       }),
     ).pipe(
       Effect.provide(
@@ -790,6 +862,45 @@ describe("providerMaintenanceRunner", () => {
       ),
     );
   });
+
+  it.effect("records a failure without publishing running when Claude processes remain", () =>
+    withProcessPlatform(
+      "win32",
+      Effect.gen(function* () {
+        const { registry, updateStatesRef } = yield* makeRegistry(baseClaudeProvider);
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed(claudeWindowsUpdateCapabilities()),
+        });
+
+        const result = yield* updater.resolveUpdateBlockers(CLAUDE_DRIVER);
+        const updateState = result.providers[0]?.updateState;
+        const publishedStates = yield* Ref.get(updateStatesRef);
+
+        assert.strictEqual(result.stoppedProcessCount, 1);
+        assert.strictEqual(result.remainingProcessCount, 1);
+        assert.strictEqual(updateState?.status, "failed");
+        assert.include(updateState?.message ?? "", "Claude still has 1 process running");
+        assert.isFalse(
+          publishedStates.some((state) => state.status === "running" || state.status === "queued"),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("0.0.0"),
+          mockSpawnerLayer(() => ({
+            stdout: JSON.stringify({
+              StoppedProcessCount: 1,
+              RemainingProcessCount: 1,
+              Remaining: [{ ProcessId: 9999 }],
+            }),
+          })),
+        ),
+      ),
+    ),
+  );
 
   it.effect("keeps the stop command's output when Claude processes cannot be stopped", () =>
     withProcessPlatform(
@@ -815,6 +926,46 @@ describe("providerMaintenanceRunner", () => {
         Layer.mergeAll(
           latestVersionHttpClient("0.0.0"),
           mockSpawnerLayer(() => ({ stderr: "Access is denied", code: 1 })),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("does not emit the native auto-stop lock message for npm-managed Windows Claude", () =>
+    withProcessPlatform(
+      "win32",
+      Effect.gen(function* () {
+        const { registry } = yield* makeRegistry(baseClaudeProvider);
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed(
+              makeProviderMaintenanceCapabilities({
+                provider: CLAUDE_DRIVER,
+                packageName: "@anthropic-ai/claude-code",
+                updateExecutable: "npm",
+                updateArgs: ["install", "-g", "@anthropic-ai/claude-code@latest"],
+                updateLockKey: "npm-global",
+              }),
+            ),
+        });
+
+        const result = yield* updater.updateProvider(CLAUDE_DRIVER);
+        const updateState = result.providers[0]?.updateState;
+
+        assert.strictEqual(updateState?.status, "failed");
+        assert.notInclude((updateState?.message ?? "").toLowerCase(), "replace its executable");
+        assert.include(updateState?.message ?? "", "Close running sessions and try again.");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("0.0.0"),
+          mockSpawnerLayer(() => ({
+            stderr:
+              "The process cannot access the file because it is being used by another process.",
+            code: 1,
+          })),
         ),
       ),
     ),
@@ -1019,6 +1170,55 @@ describe("providerMaintenanceRunner", () => {
       );
     },
   );
+
+  it.effect("pins an idle update and its repair and never runs a canceled or changed offer", () => {
+    const calls: ReadonlyArray<string>[] = [];
+    return Effect.gen(function* () {
+      const { registry } = yield* makeRegistry(
+        { ...baseProvider, version: "1.0.0" },
+        {
+          onRefreshInstance: (providers) =>
+            providers.map((p) =>
+              calls.length < 2
+                ? { ...p, runnable: false, version: null, status: "error" as const }
+                : { ...baseProvider, version: "1.1.0" },
+            ),
+        },
+      );
+      const capabilities = codexRepairCapabilities();
+      const runner = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(capabilities),
+      });
+      const whenIdle = {
+        version: "1.1.0",
+        command: capabilities.update!.command,
+        claim: Effect.succeed(true),
+      };
+      const run = (input: typeof whenIdle) =>
+        runner.updateProvider({ provider: CODEX_DRIVER, whenIdle: input });
+      yield* run({ ...whenIdle, claim: Effect.succeed(false) });
+      yield* Effect.flip(run({ ...whenIdle, command: "another installer" }));
+      yield* Effect.flip(run({ ...whenIdle, version: "latest" }));
+      assert.deepStrictEqual(calls, []);
+      const result = yield* run(whenIdle);
+      assert.deepStrictEqual(calls, [
+        ["install", "-g", "@openai/codex@1.1.0"],
+        ["install", "-g", "@openai/codex@1.1.0"],
+      ]);
+      assert.equal(result.providers[0]?.version, "1.1.0");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("1.1.0"),
+          mockSpawnerLayer((_command, args) => {
+            calls.push(args);
+            return { stdout: "changed 1 package" };
+          }),
+        ),
+      ),
+    );
+  });
 
   it.effect("reports the reinstall's own failure when the retry after an update fails", () => {
     const brokenMessage = "Codex is installed but cannot start. Missing optional dependency.";

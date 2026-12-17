@@ -1284,7 +1284,8 @@ it.effect(
           Effect.tap(() => Effect.sync(() => (adopted = true))),
           Effect.forkChild,
         );
-        yield* advanceTestClock(10);
+        // A foreground turn can wait for all five minutes of Codex instruction loading.
+        yield* advanceTestClock(300_000);
         assert.equal(adopted, false);
         // Whoever adopts it meanwhile is waiting on that instance's launch.
         assert.equal(yield* provider.earlyStartInFlight(slow), codexInstanceId);
@@ -1316,6 +1317,24 @@ it.effect(
           yield* provider.startEarlySession(again, earlyInput(again, "/tmp/asking")),
           "blocked",
         );
+
+        // Stop while a message waits on a launch. A new message can use
+        // the same key without waiting for the abandoned start.
+        const cancelled = asThreadId("thread-early-cancelled");
+        codex.startSession.mockImplementationOnce(() => Effect.never);
+        assert.equal(
+          yield* provider.startEarlySession(cancelled, earlyInput(cancelled)),
+          "started",
+        );
+        const waiter = yield* provider.adoptEarlySession(cancelled).pipe(Effect.forkChild);
+        yield* advanceTestClock(10);
+        yield* Fiber.interrupt(waiter);
+        assert.equal(yield* provider.earlyStartInFlight(cancelled), undefined);
+        assert.equal(
+          yield* provider.startEarlySession(cancelled, earlyInput(cancelled)),
+          "started",
+        );
+        assert.equal((yield* provider.adoptEarlySession(cancelled))?.threadId, cancelled);
 
         // An ordinary start holds the key while it starts: typing meanwhile
         // starts nothing more.
@@ -2651,6 +2670,54 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("keeps a managed fallback on its thread and recognizes it on restart", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("hybrid-goal");
+      const adapter = routing.codex.adapter;
+      let unsupported = false;
+      Object.assign(adapter, { needsManagedGoal: () => unsupported });
+      try {
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: "/tmp/hybrid",
+          runtimeMode: "full-access",
+        });
+        routing.codex.setThreadGoal.mockImplementationOnce(() =>
+          Effect.suspend(() => {
+            unsupported = true;
+            return Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: CODEX_DRIVER,
+                method: "goal/set",
+                code: "nativeGoalUnavailable",
+                detail: "unsupported",
+              }),
+            );
+          }),
+        );
+        const goal = yield* provider.setThreadGoal({ threadId, objective: "test fallback" });
+        unsupported = false;
+        assert.equal(goal.checks, 0);
+        assert.equal(
+          (yield* provider.getCapabilities(codexInstanceId, goal)).managedThreadGoals,
+          true,
+        );
+        assert.isUndefined(
+          (yield* provider.getCapabilities(codexInstanceId, {})).managedThreadGoals,
+        );
+        assert.equal((yield* provider.getThreadGoal({ threadId }))?.objective, "test fallback");
+        assert.equal((yield* provider.pauseThreadGoalForStop({ threadId }))?.status, "paused");
+        yield* provider.clearThreadGoal({ threadId });
+        assert.isNull(yield* provider.getThreadGoal({ threadId }));
+      } finally {
+        Reflect.deleteProperty(adapter, "needsManagedGoal");
+      }
+    }),
+  );
+
   it.effect("pauses an active goal for stop without changing its objective or budget", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
@@ -3505,6 +3572,45 @@ routing.layer("ProviderServiceLive routing", (it) => {
           getBindingSpy.mockRestore();
         }
       }),
+  );
+
+  it.effect("an automatic account switch sends only on the prepared account and live session", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-guarded-switch");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const send = {
+        threadId,
+        input: "continue",
+        modelSelection: createModelSelection(codexInstanceId, "gpt-5"),
+        requireSharedHistory: true,
+      } as const;
+      routing.codex.sendTurn.mockClear();
+      const moved = yield* Effect.flip(
+        provider.sendTurn({
+          ...send,
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex-work"), "gpt-5"),
+        }),
+      );
+      assert.instanceOf(moved, ProviderValidationError);
+      assert.include(moved.issue, "prepared account");
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 0);
+      yield* provider.sendTurn(send);
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+
+      yield* routing.codex.stopAll();
+      routing.codex.startSession.mockClear();
+      const stale = yield* Effect.flip(provider.sendTurn(send));
+      assert.instanceOf(stale, ProviderValidationError);
+      assert.include(stale.issue, "prepared account");
+      assert.equal(routing.codex.startSession.mock.calls.length, 0);
+      assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+    }),
   );
 
   it.effect("recovers stale sessions for sendTurn using persisted cwd", () =>

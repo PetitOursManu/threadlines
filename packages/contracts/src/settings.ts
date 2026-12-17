@@ -101,6 +101,9 @@ export const AutoArchiveInactiveThreadsDays = Schema.Union([
 export type AutoArchiveInactiveThreadsDays = typeof AutoArchiveInactiveThreadsDays.Type;
 export const DEFAULT_AUTO_ARCHIVE_INACTIVE_THREADS_DAYS: AutoArchiveInactiveThreadsDays = 0;
 
+export const WorktreeStorageMode = Schema.Literals(["manual", "automatic", "save-space"]);
+export type WorktreeStorageMode = typeof WorktreeStorageMode.Type;
+
 export const AUTO_CLEANUP_UNUSED_WORKTREES_DAY_OPTIONS = [0, 1, 3, 7, 14, 30] as const;
 export const AutoCleanupUnusedWorktreesDays = Schema.Union([
   Schema.Literal(0),
@@ -580,8 +583,8 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Max parallel subagents",
         description:
-          "How many subagents a session can run at once. Blank uses the Claude Code default (20).",
-        providerSettingsForm: { placeholder: "20", clearWhenEmpty: "omit" },
+          "How many subagents a session can run at once. Blank uses the Claude Code default (64, or 32 with 4 GB of memory or less).",
+        providerSettingsForm: { placeholder: "64", clearWhenEmpty: "omit" },
       }),
     ),
     maxSubagentsPerSession: TrimmedString.pipe(
@@ -1035,6 +1038,30 @@ export const PullRequestAutoFixMaxRounds = Schema.Int.check(
 ).check(Schema.isLessThanOrEqualTo(PULL_REQUEST_AUTO_FIX_MAX_ROUNDS_MAX));
 export type PullRequestAutoFixMaxRounds = typeof PullRequestAutoFixMaxRounds.Type;
 
+const UsageSwitchCap = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(1),
+  Schema.isLessThanOrEqualTo(100),
+);
+
+/** Only accounts the user explicitly included may exchange a turn. */
+export const UsageSwitchAccount = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  capPercent: Schema.optionalKey(UsageSwitchCap),
+  modelCaps: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, UsageSwitchCap)),
+  releaseHours: Schema.optionalKey(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(24)),
+  ),
+});
+export type UsageSwitchAccount = typeof UsageSwitchAccount.Type;
+
+const UsageSwitchAccounts = Schema.Array(UsageSwitchAccount).check(
+  Schema.makeFilter((accounts) =>
+    new Set(accounts.map((account) => account.instanceId)).size === accounts.length
+      ? true
+      : "Choose each account only once.",
+  ),
+);
+
 export const SourceControlWritingStyleOverride = Schema.Struct({
   mode: SourceControlWritingStyleMode,
   customInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
@@ -1193,6 +1220,13 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  // Older installations have no stored choice. Only first launch seeds automatic.
+  worktreeStorageMode: WorktreeStorageMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("manual" as const)),
+  ),
+  worktreeRebuildDependencies: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   /** Automatically remove safe unused Threadlines worktrees after this many inactive days. `0` disables automatic cleanup. */
   autoCleanupUnusedWorktreesDays: AutoCleanupUnusedWorktreesDays.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AUTO_CLEANUP_UNUSED_WORKTREES_DAYS)),
@@ -1365,6 +1399,19 @@ export const ServerSettings = Schema.Struct({
    * Turning it off revokes active Mac app grants immediately. Default off.
    */
   enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Windows users approve one window at a time. No persistent allow list. */
+  enableWindowsForegroundControl: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  enableWindowsAppInteraction: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  enableWindowsAppInspection: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  windowsBlockedApps: Schema.Array(
+    Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
    * Zero-extension real Chrome control via chrome://inspect/#remote-debugging
    * and unified browser policy across native computer use. Turning it off
@@ -1428,14 +1475,21 @@ export const ServerSettings = Schema.Struct({
    * and the composer hides OpenCode suggestions while it is off. Never chosen: on.
    */
   opencodeSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  piSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  museSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  fxSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  acpRegistrySuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  codexMeteredSuggestions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  opencodeMeteredSuggestions: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   /**
-   * "Continue at reset" for every thread a Claude or Codex usage limit stops,
-   * when the limit names its reset time: the thread continues by itself once
-   * it resets. Only messages the user typed (and the continue messages that
-   * follow them) count; a scheduled run's, another thread's or a room agent's
-   * request waits for the user. Read as each limit lands. Never chosen: off.
+   * Continue eligible turns at a known usage reset. Includes local child requests
+   * whose parent is waiting. Independent of automatic account switching.
    */
   continueAfterUsageLimits: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Account IDs on this computer. Empty keeps manual selection and existing reset behavior. */
+  usageSwitchAccounts: UsageSwitchAccounts.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
    * A turn the user started that a server restart (quit, update, crash) cut
    * off continues by itself when the server starts again, unless it waited on
@@ -1616,6 +1670,8 @@ export const ServerSettingsPatch = Schema.Struct({
   sourceControlAutoNameWorktreeBranches: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(WorktreeSubmodulesMode),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
+  worktreeStorageMode: Schema.optionalKey(WorktreeStorageMode),
+  worktreeRebuildDependencies: Schema.optionalKey(Schema.Boolean),
   autoCleanupUnusedWorktreesDays: Schema.optionalKey(AutoCleanupUnusedWorktreesDays),
   autoCleanupUnusedWorktreesDeleteBranch: Schema.optionalKey(Schema.Boolean),
   sourceControlReviewModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
@@ -1683,6 +1739,14 @@ export const ServerSettingsPatch = Schema.Struct({
   enableClaudeArtifacts: Schema.optionalKey(Schema.Boolean),
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsBlockedApps: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
+    ),
+  ),
   enableComputerUse: Schema.optionalKey(Schema.Boolean),
   enableChromeControl: Schema.optionalKey(Schema.Boolean),
   computerAlwaysAllowedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
@@ -1693,7 +1757,14 @@ export const ServerSettingsPatch = Schema.Struct({
   codexSuggestions: Schema.optionalKey(Schema.Boolean),
   antigravitySuggestions: Schema.optionalKey(Schema.Boolean),
   opencodeSuggestions: Schema.optionalKey(Schema.Boolean),
+  piSuggestions: Schema.optionalKey(Schema.Boolean),
+  museSuggestions: Schema.optionalKey(Schema.Boolean),
+  fxSuggestions: Schema.optionalKey(Schema.Boolean),
+  acpRegistrySuggestions: Schema.optionalKey(Schema.Boolean),
+  codexMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
+  opencodeMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
+  usageSwitchAccounts: Schema.optionalKey(UsageSwitchAccounts),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),
   startAgentsWhileTyping: Schema.optionalKey(Schema.Boolean),

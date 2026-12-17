@@ -7,6 +7,7 @@ import { render } from "vitest-browser-react";
 import monoFontUrl from "@fontsource-variable/cascadia-mono/files/cascadia-mono-latin-wght-normal.woff2?url";
 
 import { useAgentPageTheme } from "../components/chat/agentPageClient";
+import { StickyGroupHeader } from "../components/ui/StickyGroupHeader";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 import { resolveThemeTokens } from "@threadlines/shared/themeTokens";
 
@@ -148,41 +149,41 @@ describe("theme store, applied", () => {
     expect([0, 50, 75, 87.5, 100].map(glassClarity)).toEqual([0, 0, 0, 0.5, 1]);
   });
 
-  it("keeps a group's pinned header the group's own glass until it pins, then solid over what scrolls under", async () => {
-    const screen = await render(
-      <div data-testid="scroller" style={{ height: 120, overflow: "auto" }}>
-        <div style={{ height: 40 }} />
-        <div className="surface-group p-2.5">
-          <div data-sticky-group-header="" className="sticky top-2 z-10">
-            <div
-              data-sticky-group-fill=""
-              data-testid="fill"
-              className="absolute inset-x-0 -top-2 bottom-0 -z-10 surface-group-solid"
-            />
-            Turn changes
-          </div>
-          <div style={{ height: 400 }} />
-        </div>
-      </div>,
-    );
-    const visibility = () => getComputedStyle(screen.getByTestId("fill").element()).visibility;
-    try {
-      // Without glass the solid layer always shows, as before.
-      expect(visibility()).toBe("visible");
-      root().setAttribute("data-glass", "");
-      expect(visibility()).toBe("hidden");
-      // Whether the header is pinned is read when a frame is drawn, and a busy
-      // machine can take longer than the default second to draw one.
-      const onceDrawn = { timeout: 10_000 };
-      screen.getByTestId("scroller").element().scrollTop = 200;
-      await vi.waitFor(() => expect(visibility()).toBe("visible"), onceDrawn);
-      screen.getByTestId("scroller").element().scrollTop = 0;
-      await vi.waitFor(() => expect(visibility()).toBe("hidden"), onceDrawn);
-    } finally {
-      root().removeAttribute("data-glass");
-      await screen.unmount();
-    }
-  });
+  it.each(["default", "observer"])(
+    "shows a glass group's solid fill only while pinned (%s)",
+    async (mode) => {
+      // Chromium supports scroll-state. Exercise the other path there too.
+      const supports =
+        mode === "observer" ? vi.spyOn(CSS, "supports").mockReturnValue(false) : null;
+      try {
+        const screen = await render(
+          <div data-testid="scroller" style={{ height: 120, overflow: "auto" }}>
+            <div style={{ height: 40 }} />
+            <div className="surface-group p-2.5">
+              <StickyGroupHeader>Turn changes</StickyGroupHeader>
+              <div style={{ height: 400 }} />
+            </div>
+          </div>,
+        );
+        const scroller = screen.getByTestId("scroller").element();
+        const fill = scroller.querySelector("[data-sticky-group-fill]")!;
+        const visibility = () => getComputedStyle(fill).visibility;
+        expect(visibility()).toBe("visible");
+        root().setAttribute("data-glass", "");
+        expect(visibility()).toBe("hidden");
+
+        // Both the observer and scroll-state queries update when a frame is drawn.
+        const onceDrawn = { timeout: 10_000 };
+        scroller.scrollTop = 200;
+        await vi.waitFor(() => expect(visibility()).toBe("visible"), onceDrawn);
+        scroller.scrollTop = 0;
+        await vi.waitFor(() => expect(visibility()).toBe("hidden"), onceDrawn);
+      } finally {
+        supports?.mockRestore();
+        root().removeAttribute("data-glass");
+      }
+    },
+  );
 
   it("draws glass only for a theme with art: clear canvas layers, tinted surfaces, opaque sticky headers, no fades", async () => {
     const screen = await render(
@@ -245,7 +246,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("title")).toBe(0);
       expect(alpha("column")).toBe(0);
       expect(alpha("home")).toBe(0);
@@ -260,7 +263,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("column")).toBe(0);
 
       // The still image instead: each surface paints its floor, raised to the still's minimum.
@@ -268,7 +273,9 @@ describe("theme store, applied", () => {
         glassTintCss(
           cssGlassTints(floors, { kind: "still", reason: "motion", minimumTint: 0.65 }, false, 0),
         ),
+        false,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(false);
       expect(alpha("title")).toBeCloseTo(0.7, 2);
       expect(alpha("column")).toBeCloseTo(0.65, 2);
       // The home screen's text keeps a tint over the still too.

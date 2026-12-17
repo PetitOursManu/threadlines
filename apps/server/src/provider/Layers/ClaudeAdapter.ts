@@ -16,6 +16,7 @@ import {
   type PermissionDecisionClassification,
   type PermissionResult,
   type PermissionUpdate,
+  type SDKAPIRetryMessage,
   type SDKAssistantMessageError,
   type SDKControlGetContextUsageResponse,
   type SDKMessage,
@@ -175,7 +176,7 @@ import {
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
 import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
-import { CLAUDE_COMPUTER_TOOL_IDS, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
+import { claudeComputerToolIds, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -458,6 +459,8 @@ interface ClaudeTurnState {
   readonly capturedProposedPlanKeys: Set<string>;
   nextSyntheticAssistantBlockIndex: number;
   thinkingTokensEstimate?: number;
+  /** Last time an inline mid-turn assistant message read `getContextUsage`. */
+  lastAssistantContextUsageReadAtMs?: number | undefined;
   /** The service's error text, while the turn's newest message is the note
    *  the CLI writes in place of a reply when an API request fails. */
   apiErrorText?: string | undefined;
@@ -714,6 +717,7 @@ interface ClaudeSessionContext {
   // turn yet (so the CLI could not have exited plan mode on plan acceptance).
   planModeFresh: boolean;
   currentApiModelId: string | undefined;
+  modelEpoch: number;
   currentFlagSettings: ClaudeFlagSettingsSnapshot;
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
    *  reads them at launch, so the next turn reloads them first. */
@@ -873,9 +877,12 @@ interface ClaudeSessionContext {
   reportedCwd: string | undefined;
   turnState: ClaudeTurnState | undefined;
   lastKnownContextWindow: number | undefined;
+  lastKnownContextWindowModelEpoch: number | undefined;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastEmittedTokenUsage: ThreadTokenUsageSnapshot | undefined;
   lastAssistantUuid: string | undefined;
+  // Claude can send more replies on its own before we submit another turn.
+  suggestNextMessage: boolean;
   lastCompletedTurnId: TurnId | undefined;
   lastThreadStartedId: string | undefined;
   /** The CLI's version, from its init message; unknown until the first turn. */
@@ -932,6 +939,7 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   /** The end of a shell task's output (the last 8 KiB), running or ended.
    *  Optional: absent on CLIs that predate the get_task_output request. */
   readonly getTaskOutput?: (taskId: string) => Promise<{
+    readonly task_id?: string;
     readonly output: string;
     readonly total_bytes: number;
     readonly truncated: boolean;
@@ -1293,6 +1301,7 @@ export function lockDownClaudeQueryOptions(
       CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
     },
     settings,
+    ...(base.settingsDelivery !== undefined ? { settingsDelivery: base.settingsDelivery } : {}),
     extraArgs: { "thinking-display": "summarized" },
     includePartialMessages: true,
     systemPrompt: {
@@ -1685,11 +1694,12 @@ function isApiErrorResult(result: SDKResultMessage, apiErrorSeen = false): boole
   if (result.subtype !== "success" || result.is_error !== true) {
     return false;
   }
-  // Skipped actions alone leave Claude's reply in the result; a service error
-  // in the same turn (a status, or the note in place of a reply) still fails it.
+  // Skipped actions alone leave Claude's reply in the result. A service error
+  // or a five-hour stop in the same turn still fails it.
   return (
     apiErrorSeen ||
     typeof result.api_error_status === "number" ||
+    result.terminal_reason === "five_hour_line_reached" ||
     claudeAutoModeUncheckedDenials(result).length === 0
   );
 }
@@ -1715,13 +1725,19 @@ export function claudeAutoModeUncheckedNotice(result: SDKResultMessage): string 
   };
   const noVerdict = skipped((reason) => reason === "no_verdict");
   const noCheck = skipped((reason) => reason === "no_check_in_session");
-  // Claude Code may add reasons; those still get a plain note.
-  const other = skipped((reason) => reason !== "no_verdict" && reason !== "no_check_in_session");
+  const nobodyToAsk = skipped((reason) => reason === "nobody_to_ask");
+  // Claude Code may add reasons. Those still get a plain note.
+  const other = skipped(
+    (reason) =>
+      reason !== "no_verdict" && reason !== "no_check_in_session" && reason !== "nobody_to_ask",
+  );
   return [
     noVerdict !== undefined &&
       `Auto mode's safety check didn't answer, so Claude skipped ${noVerdict}. Send the message again to retry.`,
     noCheck !== undefined &&
       `Auto mode's safety check doesn't run in this session, so Claude skipped ${noCheck}.`,
+    nobodyToAsk !== undefined &&
+      `Claude skipped ${nobodyToAsk} because it needed approval and had no one to ask.`,
     other !== undefined && `Auto mode couldn't check ${other}, so Claude skipped it.`,
     "Nothing was judged unsafe.",
   ]
@@ -2011,6 +2027,8 @@ export function claudeFailureCategory(
   if (fromApiError) return fromApiError;
   if (!result) return undefined;
   switch (result.terminal_reason) {
+    case "five_hour_line_reached":
+      return "rate_limit";
     case "prompt_too_long":
       return "context_length";
     case "max_turns":
@@ -3106,27 +3124,35 @@ function titleForToolName(toolName: string, itemType: CanonicalItemType): string
 
 /** Renders an SDK `api_retry` system message as a short status line, e.g.
  *  "Claude API rate limited, retrying in 4s (attempt 2/10)". */
-function describeApiRetry(message: unknown): string {
-  const record = message && typeof message === "object" ? (message as Record<string, unknown>) : {};
-  const status = typeof record.error_status === "number" ? record.error_status : null;
+function describeApiRetry(message: SDKAPIRetryMessage): string {
+  const { error_status: status, usage_limit: limit } = message;
+  const seconds = Math.max(1, Math.round(message.retry_delay_ms / 1000));
+  const delay = Number.isFinite(seconds) ? ` in ${Duration.format(Duration.seconds(seconds))}` : "";
+  const attempts =
+    Number.isFinite(message.attempt) && Number.isFinite(message.max_retries)
+      ? ` (attempt ${message.attempt}/${message.max_retries})`
+      : "";
+  if (limit) {
+    const name =
+      limit.rate_limit_type
+        ?.replace(/^five_hour/, "5-hour")
+        .replace(/^seven_day/, "weekly")
+        .replace("_opus", " Opus")
+        .replace("_sonnet", " Sonnet")
+        .replaceAll("_", " ") || "usage";
+    const reset = new Date(limit.resets_at * 1000);
+    const when = Number.isFinite(reset.getTime()) ? ` It resets at ${reset.toUTCString()}.` : "";
+    return `Claude reached its ${name} limit.${when} Claude will retry${delay}${attempts}.`;
+  }
   const reason =
     status === 429
       ? "Claude API rate limited"
       : status === 529
         ? "Claude API overloaded"
-        : status !== null
+        : typeof status === "number"
           ? `Claude API error ${status}`
           : "Claude API connection issue";
-  const delayMs = typeof record.retry_delay_ms === "number" ? record.retry_delay_ms : undefined;
-  const delay =
-    delayMs !== undefined
-      ? `, retrying in ${Math.max(1, Math.round(delayMs / 1000))}s`
-      : ", retrying";
-  const attempt = typeof record.attempt === "number" ? record.attempt : undefined;
-  const maxRetries = typeof record.max_retries === "number" ? record.max_retries : undefined;
-  const attempts =
-    attempt !== undefined && maxRetries !== undefined ? ` (attempt ${attempt}/${maxRetries})` : "";
-  return `${reason}${delay}${attempts}`;
+  return `${reason}, retrying${delay}${attempts}`;
 }
 
 /**
@@ -3363,11 +3389,8 @@ function supportsClaudeAppendOnly(cliVersion: string | undefined): boolean {
 const ASK_USER_QUESTION_UNANSWERED_CAPABILITY = "ask_user_question_unanswered_v1";
 
 /**
- * How each unanswered question went unanswered, as AskUserQuestion's
- * `annotations` (keyed by question text, like its answers). Claude doesn't
- * read these, its answers say it in words; they keep the transcript exact.
- * Only for a CLI that lists the capability: an older one refuses the whole
- * answer when it sees them.
+ * Older CLIs reject annotations. On newer ones, replied_in_chat tells Claude
+ * to wait for another user message. Threadlines already sent that text in answers.
  */
 function claudeUnansweredAnnotations(input: {
   readonly unanswered: UserInputUnanswered | undefined;
@@ -3382,7 +3405,9 @@ function claudeUnansweredAnnotations(input: {
   }
   const entries = input.questionIds.flatMap((id) => {
     const reason = input.unanswered?.[id];
-    return reason === undefined ? [] : [[id, { unanswered: reason }] as const];
+    return reason === undefined || reason === "replied_in_chat"
+      ? []
+      : [[id, { unanswered: reason }] as const];
   });
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
@@ -3449,6 +3474,8 @@ function claudeCanForkCodeModeWithoutCodeMode(
 
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
+const MINIMUM_CLAUDE_SETTINGS_DELIVERY_INITIALIZE_VERSION = "2.1.327";
+const MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION = "2.1.341";
 
 /** The oldest Claude Code that takes `config` as a permission answer's classification. */
 const MINIMUM_CLAUDE_CONFIG_CLASSIFICATION_VERSION = "2.1.336";
@@ -3510,6 +3537,25 @@ function claudeMcpServersDelivery(
     compareSemverVersions(cliVersion, MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION) >= 0
     ? "initialize"
     : "argv";
+}
+
+/** These launch modes cannot read or confirm inline settings over stdin. */
+function claudeSettingsDelivery(
+  cliVersion: string | undefined,
+  extraArgs: Readonly<Record<string, string | null>>,
+): "initialize" | "argv" {
+  if (
+    cliVersion === undefined ||
+    parseSemver(cliVersion) === null ||
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_SETTINGS_DELIVERY_INITIALIZE_VERSION) < 0 ||
+    extraArgs["sdk-url"] !== undefined ||
+    extraArgs.settings !== undefined ||
+    extraArgs.bg !== undefined ||
+    (extraArgs.worktree !== undefined && extraArgs.tmux !== undefined)
+  ) {
+    return "argv";
+  }
+  return "initialize";
 }
 
 /** A finished workflow's output file holds every agent's final entry and the
@@ -4938,14 +4984,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const rememberClaudeContextUsage = (
     context: ClaudeSessionContext,
     usage: ThreadTokenUsageSnapshot,
+    modelEpoch: number,
   ): void => {
     context.lastKnownTokenUsage = usage;
     if (usage.maxTokens !== undefined) {
       context.lastKnownContextWindow = usage.maxTokens;
+      context.lastKnownContextWindowModelEpoch = modelEpoch;
     }
   };
 
   const CLAUDE_CONTEXT_USAGE_TIMEOUT = Duration.seconds(2);
+  const CLAUDE_ASSISTANT_CONTEXT_USAGE_THROTTLE_MS = 5_000;
 
   const readCurrentClaudeContextUsage = Effect.fn("readCurrentClaudeContextUsage")(function* (
     context: ClaudeSessionContext,
@@ -5019,14 +5068,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const readOptions = options?.failureLogLevel
       ? { failureLogLevel: options.failureLogLevel }
       : undefined;
-    const currentContextSnapshot = yield* readCurrentClaudeContextUsage(context, readOptions);
+    const capturedModelEpoch = context.modelEpoch;
+    // Skip the live RPC when the caller explicitly prefers a fallback snapshot
+    // that already carries both context-window fields for the active model epoch.
+    const canUseFallbackWithoutRead =
+      options?.preferFallbackUsage === true &&
+      options.fallbackUsage !== undefined &&
+      options.fallbackUsage.maxTokens !== undefined &&
+      options.fallbackUsage.compactsAutomatically !== undefined &&
+      context.lastKnownContextWindowModelEpoch === capturedModelEpoch;
+    const currentContextSnapshot = canUseFallbackWithoutRead
+      ? undefined
+      : yield* readCurrentClaudeContextUsage(context, readOptions);
+    if (!canUseFallbackWithoutRead && context.modelEpoch !== capturedModelEpoch) {
+      return undefined;
+    }
     const freshUsage =
       options?.preferFallbackUsage === true
         ? (options.fallbackUsage ?? currentContextSnapshot)
         : (currentContextSnapshot ?? options?.fallbackUsage);
-    if (freshUsage) {
-      rememberClaudeContextUsage(context, freshUsage);
-    }
 
     const lastGoodUsage =
       freshUsage ??
@@ -5048,6 +5108,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : {}),
       ...(compactsAutomatically !== undefined ? { compactsAutomatically } : {}),
     };
+    if (freshUsage) {
+      rememberClaudeContextUsage(context, usageWithContextWindow, capturedModelEpoch);
+    }
     const withProcessedTotals = mergeClaudeProcessedUsageTotals(
       usageWithContextWindow,
       options?.accumulatedTotals,
@@ -5644,6 +5707,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : baseErrorMessage;
     if (resultContextWindow !== undefined) {
       context.lastKnownContextWindow = resultContextWindow;
+      context.lastKnownContextWindowModelEpoch = context.modelEpoch;
     }
     const usageLimit =
       status === "failed" && turnState
@@ -5747,7 +5811,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       items: [...turnState.items],
       ...(context.lastAssistantUuid ? { assistantUuid: context.lastAssistantUuid } : {}),
     });
-    context.lastCompletedTurnId = status === "completed" ? turnState.turnId : undefined;
+    context.lastCompletedTurnId =
+      status === "completed" && context.suggestNextMessage ? turnState.turnId : undefined;
 
     yield* emitClaudeContextUsageSnapshot(context, usageSnapshot, { turnId: turnState.turnId });
 
@@ -5924,6 +5989,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (context.turnState) {
       return;
     }
+    context.lastCompletedTurnId = undefined;
     const trigger = context.pendingTurnTrigger;
     context.pendingTurnTrigger = undefined;
     const turnId = TurnId.make(yield* randomUUIDv4);
@@ -7725,9 +7791,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return yield* refuse("Claude is still answering the last goal change.");
     }
     yield* applyTurnSettings(context, {
+      suggestNextMessage: false,
       threadId: input.threadId,
       modelSelection: input.modelSelection,
     });
+    context.suggestNextMessage = false;
+    context.lastCompletedTurnId = undefined;
     const outcome = yield* sendGoalCommand(
       context,
       { kind: "set", args: objective },
@@ -7870,14 +7939,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context.lastAssistantUuid = message.uuid;
     yield* updateResumeCursor(context);
 
-    const usageSnapshot = yield* buildClaudeContextUsageSnapshot(context, {
-      failureLogLevel: "debug",
-    });
-    yield* emitClaudeContextUsageSnapshot(
-      context,
-      usageSnapshot,
-      context.turnState ? { turnId: context.turnState.turnId } : undefined,
-    );
+    const originatingTurnState = context.turnState;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const lastReadAtMs = originatingTurnState?.lastAssistantContextUsageReadAtMs;
+    if (
+      lastReadAtMs === undefined ||
+      nowMs - lastReadAtMs >= CLAUDE_ASSISTANT_CONTEXT_USAGE_THROTTLE_MS
+    ) {
+      const usageSnapshot = yield* buildClaudeContextUsageSnapshot(context, {
+        failureLogLevel: "debug",
+      });
+      if (context.turnState !== originatingTurnState) {
+        return;
+      }
+      if (originatingTurnState) {
+        originatingTurnState.lastAssistantContextUsageReadAtMs = yield* Clock.currentTimeMillis;
+      }
+      yield* emitClaudeContextUsageSnapshot(
+        context,
+        usageSnapshot,
+        originatingTurnState ? { turnId: originatingTurnState.turnId } : undefined,
+      );
+    }
   });
 
   /**
@@ -8407,6 +8490,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           },
         });
         {
+          const originatingTurnState = context.turnState;
           const fallbackUsage = normalizeClaudeCompactBoundaryUsage(
             message,
             context.lastKnownTokenUsage,
@@ -8417,10 +8501,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             failureLogLevel: "debug",
             preferFallbackUsage: true,
           });
+          if (context.turnState !== originatingTurnState) {
+            return;
+          }
           yield* emitClaudeContextUsageSnapshot(
             context,
             usageSnapshot,
-            context.turnState ? { turnId: context.turnState.turnId } : undefined,
+            originatingTurnState ? { turnId: originatingTurnState.turnId } : undefined,
           );
         }
         return;
@@ -8821,11 +8908,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return;
       }
       case "api_retry": {
-        // First-attempt retries are routine stream hiccups the SDK absorbs on
-        // its own; keep those in server diagnostics only. Cascades that reach
-        // attempt 2+ still surface as an activity warning.
-        const attempt = (message as { readonly attempt?: unknown }).attempt;
-        if (typeof attempt === "number" && attempt <= 1) {
+        // A usage limit can leave even the first retry waiting for hours.
+        if (message.attempt <= 1 && !message.usage_limit) {
           yield* Effect.logInfo("claude.api-retry.first-attempt", {
             threadId: context.session.threadId,
             message,
@@ -9537,6 +9621,32 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
 
+      // A room's side answer (see ProviderSessionStartInput.lockdown) forks
+      // the answering agent's conversation, or starts fresh without one. It
+      // never resumes a session of its own. An independent review always
+      // starts fresh.
+      const sideKind = roomSideKindOf(input.lockdown);
+      const lockdown = sideKind !== undefined;
+      const requestedResumeState = lockdown
+        ? sideKind === "ask" &&
+          input.forkFrom !== undefined &&
+          isUuid(input.forkFrom.providerThreadId)
+          ? { resume: input.forkFrom.providerThreadId }
+          : undefined
+        : readClaudeResumeState(input.resumeCursor);
+      // Validate the parsed session ID before replacing a live conversation.
+      if (
+        !lockdown &&
+        input.resumePolicy === "required" &&
+        requestedResumeState?.resume === undefined
+      ) {
+        return yield* new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "startSession",
+          issue: "Cannot resume this Claude conversation without a valid session ID.",
+        });
+      }
+
       const existingContext = sessions.get(input.threadId);
       if (existingContext) {
         // Replacing a live session tears down its Claude process, and any
@@ -9577,19 +9687,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       const startedAt = yield* nowIso;
-      // A room's side answer (see ProviderSessionStartInput.lockdown) forks
-      // the answering agent's conversation, or starts fresh without one. It
-      // never resumes a session of its own. An independent review always
-      // starts fresh.
-      const sideKind = roomSideKindOf(input.lockdown);
-      const lockdown = sideKind !== undefined;
-      const requestedResumeState = lockdown
-        ? sideKind === "ask" &&
-          input.forkFrom !== undefined &&
-          isUuid(input.forkFrom.providerThreadId)
-          ? { resume: input.forkFrom.providerThreadId }
-          : undefined
-        : readClaudeResumeState(input.resumeCursor);
       const threadId = input.threadId;
       const isCodeModeSideFork =
         requestedResumeState?.resume !== undefined &&
@@ -10360,8 +10457,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           } satisfies PermissionResult;
         }
 
-        // Return the answers to the SDK in the expected format:
-        // { questions: [...], answers: { questionText: selectedLabel } }
+        // AskUserQuestion expects comma-separated labels keyed by question text.
+        // Keep the picks separate in Threadlines' resolved event and in MCP forms.
+        const sdkAnswers = { ...answers };
+        for (const { id, multiSelect } of questions) {
+          const answer = answers[id];
+          if (
+            multiSelect &&
+            Array.isArray(answer) &&
+            answer.every((item) => typeof item === "string")
+          ) {
+            sdkAnswers[id] = answer.join(", ");
+          }
+        }
         const annotations = claudeUnansweredAnnotations({
           unanswered,
           questionIds: questions.map((question) => question.id),
@@ -10371,7 +10479,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           behavior: "allow",
           updatedInput: {
             questions: toolInput.questions,
-            answers,
+            answers: sdkAnswers,
             ...(annotations !== undefined ? { annotations } : {}),
           },
         } satisfies PermissionResult;
@@ -10822,6 +10930,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : {}),
         },
         mcpServersDelivery,
+        settingsDelivery: claudeSettingsDelivery(launchVersion, extraArgs),
         ...(apiModelId ? { model: apiModelId } : {}),
         pathToClaudeCodeExecutable: claudeBinaryPath,
         systemPrompt: {
@@ -10880,7 +10989,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(credential !== undefined && deviceTools ? CLAUDE_DEVICE_TOOL_IDS : []),
           // Threadlines enforces its own trusted per-app and Chrome tab-picker
           // approval cards inside ComputerControlService.
-          ...(credential !== undefined && computerTools ? CLAUDE_COMPUTER_TOOL_IDS : []),
+          ...(credential !== undefined && computerTools ? claudeComputerToolIds() : []),
         ],
         ...(effectiveEffort
           ? {
@@ -10898,7 +11007,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ...(newSessionId ? { sessionId: newSessionId } : {}),
         includePartialMessages: true,
         enableFileCheckpointing: true,
-        promptSuggestions: input.promptSuggestions !== false,
+        promptSuggestions: promptSuggestionsSupported,
         persistSession: true,
         // Subagent conversations arrive as messages tagged with
         // parent_tool_use_id; routing keeps them out of the main transcript
@@ -10956,7 +11065,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : []),
           ],
         },
-        env: sdkEnvironment,
+        // Account folders share transcripts. Only a native resume needs the
+        // selected login to continue another account's session. Older CLIs
+        // ignore this variable but would reject --allow-account-switch.
+        env: existingResumeSessionId
+          ? { ...sdkEnvironment, CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1" }
+          : sdkEnvironment,
         ...(input.cwd || pageAssets !== undefined
           ? {
               additionalDirectories: [
@@ -10985,6 +11099,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             input.projectInstructions,
           )
         : normalQueryOptions;
+      // Side answers rebuild extraArgs, so apply the resume flag to the final query.
+      if (
+        existingResumeSessionId &&
+        launchVersion !== undefined &&
+        parseSemver(launchVersion) !== null &&
+        compareSemverVersions(launchVersion, MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION) >= 0 &&
+        queryOptions.extraArgs?.["allow-account-switch"] === undefined
+      ) {
+        queryOptions.extraArgs = { ...queryOptions.extraArgs, "allow-account-switch": null };
+      }
 
       yield* Effect.annotateCurrentSpan({
         "provider.kind": PROVIDER,
@@ -11010,11 +11134,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.include_partial_messages": true,
         "claude.query.enable_file_checkpointing": true,
         "claude.query.prompt_suggestions": queryOptions.promptSuggestions === true,
+        "claude.query.settings_delivery": queryOptions.settingsDelivery ?? "argv",
         "claude.query.mcp_servers_delivery": queryOptions.mcpServersDelivery ?? "argv",
         "claude.query.additional_directories": input.cwd ? [input.cwd] : [],
         "claude.query.setting_sources": [...CLAUDE_SETTING_SOURCES],
         "claude.query.settings_json": encodeJsonStringForDiagnostics(settings) ?? "",
-        "claude.query.extra_args_json": encodeJsonStringForDiagnostics(extraArgs) ?? "",
+        "claude.query.extra_args_json":
+          encodeJsonStringForDiagnostics(queryOptions.extraArgs) ?? "",
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
@@ -11099,6 +11225,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         currentInteractionMode: input.interactionMode === "plan" ? "plan" : undefined,
         planModeFresh: input.interactionMode === "plan",
         currentApiModelId: apiModelId,
+        modelEpoch: 0,
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
         resumeSessionId: sessionId,
@@ -11148,9 +11275,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         reportedCwd: undefined,
         turnState: undefined,
         lastKnownContextWindow: undefined,
+        lastKnownContextWindowModelEpoch: undefined,
         lastKnownTokenUsage: undefined,
         lastEmittedTokenUsage: undefined,
         lastAssistantUuid: resumeState?.resumeSessionAt,
+        suggestNextMessage: false,
         lastCompletedTurnId: undefined,
         lastThreadStartedId: undefined,
         cliVersion: undefined,
@@ -11304,6 +11433,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const applyTurnSettings = Effect.fn("applyTurnSettings")(function* (
     context: ClaudeSessionContext,
     input: {
+      readonly suggestNextMessage: boolean;
       readonly threadId: ThreadId;
       readonly modelSelection: ModelSelection | undefined;
     },
@@ -11326,6 +11456,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
         });
         context.currentApiModelId = apiModelId;
+        context.modelEpoch += 1;
+        // Switching API models (e.g. 1M -> 200k) invalidates the remembered
+        // context window so a compaction before the next assistant turn probes
+        // the new model's limit instead of reusing the previous model's max.
+        context.lastKnownContextWindow = undefined;
+        context.lastKnownContextWindowModelEpoch = undefined;
+        if (context.lastKnownTokenUsage?.maxTokens !== undefined) {
+          const { maxTokens: _staleMaxTokens, ...restUsage } = context.lastKnownTokenUsage;
+          context.lastKnownTokenUsage = restUsage;
+        }
       }
       context.session = {
         ...context.session,
@@ -11355,7 +11495,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // session. Best-effort: a failed apply must not block the user's turn,
     // and an un-updated snapshot means the next turn retries.
     {
-      const choices = yield* currentSettingsChoices(input.threadId);
+      const settings = yield* currentSettingsChoices(input.threadId);
+      const choices: ClaudeSettingsChoices = input.suggestNextMessage
+        ? settings
+        : { ...settings, promptSuggestions: "off" };
       const desiredFlagSettings =
         modelSelection !== undefined
           ? deriveClaudeFlagSettings(
@@ -11513,7 +11656,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* completeTurn(context, "completed");
     }
 
+    const suggestNextMessage =
+      input.suggestNextMessage === true && input.interactionMode !== "plan";
     const modelSelection = yield* applyTurnSettings(context, {
+      suggestNextMessage,
       threadId: input.threadId,
       modelSelection: input.modelSelection,
     });
@@ -11548,6 +11694,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = TurnId.make(yield* randomUUIDv4);
+    context.suggestNextMessage = suggestNextMessage;
     const turnState: ClaudeTurnState = {
       turnId,
       startedAt: yield* nowIso,
@@ -11858,6 +12005,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.orElseSucceed(() => Option.none()),
     );
     if (Option.isNone(read)) return { status: "pending" } as const;
+    // Another client can reuse our request ID in a shared session.
+    if (read.value.task_id !== undefined && read.value.task_id !== taskId) {
+      return { status: "pending" } as const;
+    }
     const { output, total_bytes: totalBytes } = read.value;
     return {
       status: "running",
@@ -12150,6 +12301,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
+    // A real rewind includes failed backups in skippedLinks. Never add the counts.
+    const { skippedForFailedBackup = 0, skippedLinks = 0 } = result.value;
+    if (skippedForFailedBackup > 0 || skippedLinks > 0) {
+      yield* emitRuntimeWarning(
+        context,
+        "Claude could not restore all files. Check your changes before continuing.",
+        { userMessageId, skippedForFailedBackup, skippedLinks },
+        { warningKind: "partial-rewind" },
+      );
+    }
     if (!result.value.canRewind) {
       yield* Effect.logWarning("claude.rewind-files.unavailable", {
         threadId: context.session.threadId,

@@ -478,6 +478,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect(
+        "keeps the saved login selection through a slow check and clears it on downgrade",
+        () =>
+          Effect.gen(function* () {
+            const memory: CodexWorkspaceMemory = {};
+            const check = (accountSessions?: CodexAppServerProviderSnapshot["accountSessions"]) =>
+              checkCodexProviderStatus(
+                defaultCodexSettings,
+                () =>
+                  Effect.succeed(
+                    makeCodexProbeSnapshot({
+                      account: {
+                        ...makeCodexProbeSnapshot().account,
+                        workspaceRouting: {
+                          chatgptAccountId: "shared",
+                          backendOrigin: "https://chatgpt.com",
+                          accountRoutingOverride: "NO_CONSTRAINT",
+                        },
+                      },
+                      ...(accountSessions ? { accountSessions } : {}),
+                    }),
+                  ),
+                process.env,
+                memory,
+              );
+            const sessions = ["one", "two"].map((sessionId) => ({
+              sessionId,
+              isActive: sessionId === "two",
+              lastUsedAt: 1,
+              selectedWorkspaceAccountId: "shared",
+              workspaces: [{ accountId: "shared" }],
+            }));
+            const { auth } = yield* check({ sessions, supportsChatgptAccountSwitching: true });
+            assert.strictEqual(auth.supportsChatgptAccountSwitching, true);
+            assert.deepStrictEqual(
+              auth.workspaces?.map((workspace) => workspace.current),
+              [false, true],
+            );
+            const slow = yield* check();
+            assert.deepStrictEqual(slow.auth.workspaces, auth.workspaces);
+            assert.strictEqual(slow.auth.supportsChatgptAccountSwitching, true);
+            const disabled = yield* check({ sessions: [], supportsChatgptAccountSwitching: false });
+            assert.strictEqual(disabled.auth.workspaces, undefined);
+            assert.strictEqual(disabled.auth.supportsChatgptAccountSwitching, undefined);
+            const legacy = yield* check({ sessions });
+            assert.strictEqual(legacy.auth.supportsChatgptAccountSwitching, undefined);
+            assert.deepStrictEqual(legacy.auth.workspaces, [{ id: "shared", current: true }]);
+            const empty = yield* check({ sessions: [] });
+            assert.deepStrictEqual(empty.auth.workspaces, legacy.auth.workspaces);
+          }),
+      );
+
       it.effect("names the gateway Codex runs on beside the ChatGPT sign-in it still holds", () =>
         Effect.gen(function* () {
           const providers = (defaultProviderId: string) => ({
@@ -938,7 +990,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
                 {
                   id: "serviceTier",
                   label: "Speed",
-                  description: "1.5x speed. Increased usage.",
+                  description: "Use priority capacity when available.",
                   type: "select",
                   options: [
                     { id: "default", label: "Standard" },
@@ -1556,6 +1608,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         assert.deepStrictEqual(
           mergeProviderSnapshot(previousProvider, refreshedProvider).accountUsage,
           usage,
+        );
+      });
+
+      it("only restores Codex usage for the same selected workspace of a login", () => {
+        const signedIn = (...current: string[]) =>
+          ({
+            instanceId: ProviderInstanceId.make("codex"),
+            driver: ProviderDriverKind.make("codex"),
+            status: "ready",
+            enabled: true,
+            installed: true,
+            auth: {
+              status: "authenticated",
+              type: "chatgpt",
+              email: "same@example.com",
+              workspaces: ["personal", "team"].map((id) => ({ id, current: current.includes(id) })),
+            },
+            checkedAt: "2026-06-10T15:01:00.000Z",
+            version: "0.147.0",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          }) as const satisfies ServerProvider;
+        const previous = {
+          ...signedIn("personal"),
+          checkedAt: "2026-06-10T15:00:00.000Z",
+          accountUsage: {
+            source: "codex-rate-limits",
+            checkedAt: "2026-06-10T15:00:00.000Z",
+            primaryLimitId: "codex",
+            limits: [
+              {
+                limitId: "codex",
+                secondary: {
+                  usedPercent: 9,
+                  remainingPercent: 91,
+                  windowDurationMins: 10_080,
+                  resetsAt: 1_781_168_400,
+                },
+              },
+            ],
+          },
+        } as const satisfies ServerProvider;
+
+        const { workspaces: _workspaces, ...login } = previous.auth;
+        const unlisted = { ...signedIn(), auth: login };
+        for (const next of [signedIn("team"), signedIn(), signedIn("personal", "team"), unlisted]) {
+          const merged = mergeProviderSnapshot(previous, next);
+          assert.strictEqual(merged.accountUsage, undefined);
+          assert.strictEqual(merged.auth.capabilities?.usage, undefined);
+        }
+        const same = mergeProviderSnapshot(previous, signedIn("personal"));
+        assert.deepStrictEqual(same.accountUsage, previous.accountUsage);
+        assert.strictEqual(same.auth.capabilities?.usage?.status, "verified");
+
+        // Older Codex versions may report no workspace list at all.
+        const previousUnlisted = { ...previous, auth: login };
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(previousUnlisted, unlisted).accountUsage,
+          previous.accountUsage,
+        );
+        assert.strictEqual(
+          mergeProviderSnapshot(previousUnlisted, signedIn("team")).accountUsage,
+          undefined,
         );
       });
 
