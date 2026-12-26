@@ -3,6 +3,7 @@
  * teardown coordinator shared across BOTH native Mac computer-use grants and
  * real Chrome tab grants.
  */
+import type { WindowsStopState } from "./WindowsBrowserStop.ts";
 import type { ComputerGrantRecord, ComputerGrantRegistry } from "./computerUsePolicy.ts";
 import type { HelperPillEvent, MacosComputerUseHelper } from "./MacosComputerUseHelper.ts";
 
@@ -30,6 +31,8 @@ export interface OverlayUpdatePayload {
 }
 
 export interface OverlayHostHooks {
+  readonly hideWindowsOverlay?: (threadId: string) => void;
+  readonly setWindowsStop?: (state: WindowsStopState | null, allowOpen: boolean) => void;
   readonly registerGlobalShortcut?: (accelerator: string, onTrigger: () => void) => void;
   readonly unregisterGlobalShortcut?: (accelerator: string) => void;
   readonly subscribePowerSuspend?: (onSuspend: () => void) => () => void;
@@ -48,6 +51,17 @@ export class DesktopOverlayCoordinator {
   private transportActive = false;
   private disposed = false;
   private unsubscribePower: (() => void) | null = null;
+  private readonly visibleWindowsGrants = new Map<
+    string,
+    {
+      grant: ComputerGrantRecord;
+      action: string;
+      monitor?: WindowsStopState["monitor"];
+    }
+  >();
+  private visual?: { id: string; grant: ComputerGrantRecord; foreground: boolean } | undefined;
+  private clearAction: ReturnType<typeof setTimeout> | undefined;
+  private pillGrantId: string | undefined;
   private displayedThreadId: string | null = null;
   private displayedGrantId: string | null = null;
 
@@ -67,8 +81,17 @@ export class DesktopOverlayCoordinator {
     }
   }
 
+  private rememberedWindowsAccess = false;
+
+  setRememberedWindowsAccess(active: boolean) {
+    this.rememberedWindowsAccess = active;
+    this.syncPanicShortcut();
+  }
+
   private syncPanicShortcut(): void {
-    const shouldRegister = !this.disposed && (this.activeGrantCount > 0 || this.transportActive);
+    const shouldRegister =
+      !this.disposed &&
+      (this.activeGrantCount > 0 || this.transportActive || this.rememberedWindowsAccess);
     if (shouldRegister) {
       if (!this.shortcutRegistered) {
         this.shortcutRegistered = true;
@@ -103,12 +126,117 @@ export class DesktopOverlayCoordinator {
     }
   }
 
+  private hideVisual(): void {
+    if (!this.visual) return;
+    clearTimeout(this.clearAction);
+    const row = this.visibleWindowsGrants.get(this.visual.grant.grantId);
+    if (row) row.action = "";
+    this.hooks.hideWindowsOverlay?.(this.visual.grant.caller.threadId);
+    this.visual = undefined;
+  }
+
+  // Keep the border on the same window between actions.
+  beginWindowsAction(grant: ComputerGrantRecord, action: string, foreground = false): string {
+    if (!this.hooks.setWindowsStop || this.disposed || grant.status !== "active") return "";
+    if (!foreground && this.registry.foregroundMutex.currentHolder()) return "";
+    if (this.visual?.grant.grantId !== grant.grantId) this.hideVisual();
+    else clearTimeout(this.clearAction);
+    const id = crypto.randomUUID();
+    this.visual = { id, grant, foreground };
+    this.trackWindowsGrant(grant, action);
+    return id;
+  }
+
+  finishWindowsAction(id: string): void {
+    if (this.visual?.id !== id) return;
+    // Keep the caption through the short native ripple, then show idle access.
+    this.clearAction = setTimeout(() => {
+      if (this.visual?.id !== id) return;
+      const row = this.visibleWindowsGrants.get(this.visual.grant.grantId);
+      if (row) row.action = "";
+      this.visual = { ...this.visual, foreground: false };
+      this.syncWindowsStop();
+    }, 650);
+    this.clearAction.unref?.();
+  }
+
+  setWindowsMonitor(id: string, monitor: { x: number; y: number }): void {
+    if (this.visual?.id !== id) return;
+    const row = this.visibleWindowsGrants.get(this.visual.grant.grantId);
+    if (!row) return;
+    row.monitor = monitor;
+    this.syncWindowsStop();
+  }
+
+  private trackWindowsGrant(grant: ComputerGrantRecord, action: string) {
+    const rows = this.visibleWindowsGrants;
+    const previous = rows.get(grant.grantId);
+    rows.delete(grant.grantId);
+    rows.set(grant.grantId, { grant, action, monitor: previous?.monitor });
+    this.syncWindowsStop(true);
+  }
+
+  canToggleWindowsGrant(id: string, paused: boolean): boolean {
+    const grant = this.registry.getGrant(id);
+    return (
+      id === this.pillGrantId &&
+      grant?.status === (paused ? "active" : "paused") &&
+      (grant.kind === "chrome_tab" || grant.inspection?.unified === true)
+    );
+  }
+
+  syncWindowsStop(allowOpen = false): void {
+    if (!this.hooks.setWindowsStop) return;
+    const rows = this.visibleWindowsGrants;
+    const holder = this.registry.foregroundMutex.currentHolder();
+    if (
+      this.visual &&
+      (this.visual.grant.status !== "active" ||
+        (this.visual.foreground && this.visual.grant.inspection?.operation !== "foreground"))
+    )
+      this.hideVisual();
+    const grants = [...rows.keys()];
+    const id = holder && rows.has(holder) ? holder : grants.at(-1);
+    this.pillGrantId = id;
+    const row = id && rows.get(id);
+    if (!row) return this.hooks.setWindowsStop(null, false);
+    const { grant, action, monitor } = row;
+    const tab = grant.kind === "chrome_tab";
+    const foreground =
+      grant.inspection?.operation === "foreground" &&
+      (!grant.inspection.unified ||
+        holder === grant.grantId ||
+        (this.visual?.grant === grant && this.visual.foreground));
+    this.hooks.setWindowsStop(
+      {
+        grantId: grant.grantId,
+        grants,
+        target: grant.targetLabel,
+        action:
+          action ||
+          (tab
+            ? "Connected"
+            : grant.inspection?.operation === "snapshot" ||
+                grant.inspection?.operation === "screenshot"
+              ? "Inspection"
+              : "Ready"),
+        mode: tab ? "Browser tab" : foreground ? "Foreground" : "Background",
+        paused: grant.status === "paused",
+        canPause: tab || grant.inspection?.unified === true,
+        monitor,
+      },
+      allowOpen,
+    );
+  }
+
   /**
    * Hides the floating overlay immediately when the currently displayed grant is
    * revoked (for example after an `allow_once` action finishes while another
    * thread still keeps an idle `allow_thread` grant).
    */
   onGrantRevoked(grantId: string): void {
+    if (this.visual?.grant.grantId === grantId) this.hideVisual();
+    if (this.visibleWindowsGrants.delete(grantId)) this.syncWindowsStop();
     if (this.displayedGrantId !== grantId) {
       return;
     }
@@ -129,7 +257,19 @@ export class DesktopOverlayCoordinator {
    * when the thread currently displayed on the pill finishes its turn, while
    * keeping `allow_thread` permissions intact for follow-up turns.
    */
-  async hideOverlayForIdleThread(threadId: string): Promise<void> {
+  async hideOverlayForIdleThread(threadId: string, ended?: ReadonlySet<string>): Promise<void> {
+    // A follow-up turn can acquire its own grant before the old idle notice arrives.
+    const belongsToTurn = (grant: ComputerGrantRecord) =>
+      grant.caller.threadId === threadId &&
+      (!grant.inspection || !ended || ended.has(grant.grantId));
+    if (this.visual && belongsToTurn(this.visual.grant)) this.hideVisual();
+    for (const [id, row] of this.visibleWindowsGrants) {
+      if (!belongsToTurn(row.grant)) continue;
+      if (row.grant.inspection || row.grant.status !== "paused")
+        this.visibleWindowsGrants.delete(id);
+      else row.action = "";
+    }
+    this.syncWindowsStop();
     if (this.displayedThreadId !== threadId) {
       return;
     }
@@ -160,6 +300,32 @@ export class DesktopOverlayCoordinator {
     modeOverride?: string,
     targetWindowId?: number,
   ): Promise<void> {
+    if (
+      this.hooks.setWindowsStop &&
+      (grant.kind === "chrome_tab" || grant.inspection !== undefined) &&
+      grant.status !== "revoked" &&
+      !this.disposed
+    ) {
+      this.trackWindowsGrant(grant, actionLabel ?? "");
+      return;
+    }
+    await this.refreshGrantOnPill(grant, actionLabel, modeOverride, targetWindowId);
+  }
+
+  // Resume and popup events can change the Mac label while the agent is idle.
+  // Neither event should reopen the Windows Stop window.
+  async refreshGrantOnPill(
+    grant: ComputerGrantRecord,
+    actionLabel?: string,
+    modeOverride?: string,
+    targetWindowId?: number,
+  ): Promise<void> {
+    if (this.hooks.setWindowsStop) {
+      const row = this.visibleWindowsGrants.get(grant.grantId);
+      if (row) row.action = actionLabel ?? "";
+      this.syncWindowsStop();
+      return;
+    }
     const modeLabel =
       modeOverride ?? (grant.kind === "chrome_tab" ? "Background tab" : "Background");
     await this.updateOverlay({

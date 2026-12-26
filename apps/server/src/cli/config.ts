@@ -387,6 +387,11 @@ export const resolveServerConfig = (
     const cwd = path.resolve(yield* expandHomePath(rawCwd.trim()));
     yield* fs.makeDirectory(cwd, { recursive: true });
     const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
+    // Check before opening SQLite. An existing install may never have saved settings.
+    const freshInstall =
+      !(yield* fs.exists(derivedPaths.dbPath)) &&
+      !(yield* fs.exists(derivedPaths.environmentIdPath)) &&
+      !(yield* fs.exists(derivedPaths.settingsPath));
     yield* ensureServerDirectories(derivedPaths);
     const persistedObservabilitySettings = yield* loadPersistedObservabilitySettings(
       derivedPaths.settingsPath,
@@ -468,6 +473,7 @@ export const resolveServerConfig = (
     );
 
     const config: ServerConfigShape = {
+      freshInstall,
       appVersion,
       logLevel,
       traceMinLevel: env.traceMinLevel,
@@ -500,6 +506,10 @@ export const resolveServerConfig = (
       desktopBootstrapToken,
       desktopLaunchId,
       desktopControlUrl,
+      windowsAppInspection: bootstrap?.windowsAppInspection,
+      windowsAppInteraction: bootstrap?.windowsAppInteraction,
+      windowsAppLaunch: bootstrap?.windowsAppLaunch,
+      windowsForegroundControl: bootstrap?.windowsForegroundControl,
       desktopControlToken,
       shellEnvironmentPrepared,
       autoBootstrapProjectFromCwd,

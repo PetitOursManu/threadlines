@@ -18,6 +18,7 @@ import {
   type EnvironmentApi,
   MessageId,
   type OrchestrationEvent,
+  type OrchestrationLatestTurn,
   type OrchestrationReadModel,
   type ProjectId,
   type ProjectSetupDestination,
@@ -34,6 +35,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ThreadId,
   type TurnId,
+  type UserInputQuestion,
   WS_METHODS,
   ChildRequestId,
   type ComputerLinkInvite,
@@ -93,6 +95,7 @@ import {
 import { resetBrowserLiveStoreForTests, useBrowserLiveStore } from "../browserLiveStore";
 import { __resetEnvironmentApiOverridesForTests } from "../environmentApi";
 import {
+  type SavedEnvironmentRecord,
   resetSavedEnvironmentRegistryStoreForTests,
   resetSavedEnvironmentRuntimeStoreForTests,
   useSavedEnvironmentRegistryStore,
@@ -118,7 +121,7 @@ import {
 import { dismissFirstRunSetup } from "./setup/firstRunGate";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { useUiStateStore } from "../uiStateStore";
-import type { SidebarThreadSummary } from "../types";
+import type { SidebarThreadSummary, ThreadSession } from "../types";
 import { createAuthenticatedSessionHandlers } from "../../test/authHttpHandlers";
 import { BrowserWsRpcHarness, type NormalizedWsRpcRequestBody } from "../../test/wsRpcHarness";
 
@@ -435,6 +438,8 @@ export function createMockEnvironmentApi(input: {
     orchestration: {
       dispatchCommand: input.dispatchCommand,
       warmUpTurn: input.warmUpTurn ?? (async () => undefined),
+      setChoiceDraft: async () => null,
+      subscribeChoiceDraft: () => () => undefined,
       warmUpStandby: input.warmUpStandby ?? (async () => undefined),
       getTurnDiff: (() => {
         throw new Error("Not implemented in browser test.");
@@ -463,6 +468,7 @@ export function createMockEnvironmentApi(input: {
           Promise.reject(
             new Error("Not implemented in browser test."),
           )) as EnvironmentApi["orchestration"]["getRevertPlan"]),
+      readArchivedThread: async () => ({ messages: [] }),
       searchThreads: (async () => ({
         matches: [],
         truncated: false,
@@ -950,14 +956,72 @@ export function toShellSnapshot(snapshot: OrchestrationReadModel) {
   };
 }
 
+function toOrchestrationSessionStatus(session: ThreadSession): OrchestrationSessionStatus {
+  if (session.orchestrationStatus !== undefined) {
+    return session.orchestrationStatus;
+  }
+  switch (session.status) {
+    case "running":
+    case "ready":
+    case "error":
+      return session.status;
+    case "connecting":
+      return "starting";
+    case "disconnected":
+    case "closed":
+      return "stopped";
+  }
+}
+
+function applyWorkingOverridesToSnapshotThread(
+  thread: OrchestrationReadModel["threads"][number],
+  runningTurn: OrchestrationLatestTurn,
+  overrides: Partial<SidebarThreadSummary>,
+): OrchestrationReadModel["threads"][number] {
+  const nextSession =
+    overrides.session === null
+      ? null
+      : thread.session
+        ? {
+            ...thread.session,
+            status:
+              overrides.session !== undefined
+                ? toOrchestrationSessionStatus(overrides.session)
+                : ("running" as const),
+            activeTurnId:
+              overrides.session !== undefined
+                ? (overrides.session.activeTurnId ?? null)
+                : runningTurn.turnId,
+          }
+        : thread.session;
+
+  return {
+    ...thread,
+    latestTurn: overrides.latestTurn !== undefined ? overrides.latestTurn : runningTurn,
+    session: nextSession,
+    ...(overrides.title !== undefined ? { title: overrides.title } : {}),
+    ...(overrides.updatedAt !== undefined ? { updatedAt: overrides.updatedAt } : {}),
+    ...(overrides.lastSeenAt !== undefined ? { lastSeenAt: overrides.lastSeenAt } : {}),
+    ...(overrides.parentThreadId !== undefined ? { parentThreadId: overrides.parentThreadId } : {}),
+    ...(overrides.attachedToParent !== undefined
+      ? { attachedToParent: overrides.attachedToParent }
+      : {}),
+    ...(overrides.handedBackAt !== undefined ? { handedBackAt: overrides.handedBackAt } : {}),
+    ...(overrides.handedBackTurnId !== undefined
+      ? { handedBackTurnId: overrides.handedBackTurnId }
+      : {}),
+    ...(overrides.remoteOrigin !== undefined ? { remoteOrigin: overrides.remoteOrigin } : {}),
+  };
+}
+
 /**
  * Puts a thread to work, or has it wait on the user, the way the shell
  * stream's next summary would, without a server round trip. A thread at work
- * is at work in this computer's fixture too, so a later load of its detail
- * says the same: the open thread's stream, or the sidebar's background load
- * of the open thread's neighbours and top rows once the page idles, which a
- * busy machine lands after the edit. Waiting on the user needs nothing there:
- * a detail with no activities keeps the row's pending approval. `overrides`
+ * is at work in this computer's fixture too, and pushed onto any already-open
+ * detail stream for that thread, so a detail load that was already in flight
+ * (from the open thread or the sidebar's idle prewarmer) cannot leave the row
+ * stuck back at idle. Waiting on the user needs nothing there: a detail with
+ * no activities keeps the row's pending approval. Summary-only `overrides`
  * reach the row only.
  */
 export function setSidebarThreadWork(
@@ -974,20 +1038,22 @@ export function setSidebarThreadWork(
     completedAt: null,
     assistantMessageId: null,
   };
+  let updatedSnapshotThread: OrchestrationReadModel["threads"][number] | null = null;
   if (work === "working" && environmentId === LOCAL_ENVIRONMENT_ID) {
     fixture.snapshot = {
       ...fixture.snapshot,
-      threads: fixture.snapshot.threads.map((thread) =>
-        thread.id === threadId
-          ? {
-              ...thread,
-              latestTurn: runningTurn,
-              session: thread.session
-                ? { ...thread.session, status: "running", activeTurnId: runningTurn.turnId }
-                : thread.session,
-            }
-          : thread,
-      ),
+      snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+      threads: fixture.snapshot.threads.map((thread) => {
+        if (thread.id !== threadId) {
+          return thread;
+        }
+        updatedSnapshotThread = applyWorkingOverridesToSnapshotThread(
+          thread,
+          runningTurn,
+          overrides,
+        );
+        return updatedSnapshotThread;
+      }),
     };
   }
   useStore.setState((state) => {
@@ -1017,6 +1083,19 @@ export function setSidebarThreadWork(
       },
     };
   });
+  if (updatedSnapshotThread !== null) {
+    rpcHarness.emitStreamValue(
+      ORCHESTRATION_WS_METHODS.subscribeThread,
+      {
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: fixture.snapshot.snapshotSequence,
+          thread: updatedSnapshotThread,
+        },
+      },
+      (request) => request.threadId === threadId,
+    );
+  }
 }
 
 /**
@@ -1074,6 +1153,7 @@ export async function saveFleetComputers(
     readonly os: "darwin" | "windows" | "linux";
     readonly state: "connected" | "connecting" | "disconnected";
     readonly lastConnectedAt?: string;
+    readonly relay?: SavedEnvironmentRecord["relay"];
   }>,
 ): Promise<void> {
   for (const computer of computers) {
@@ -1083,6 +1163,7 @@ export async function saveFleetComputers(
       httpBaseUrl: `https://${computer.environmentId}.example.test`,
       wsBaseUrl: `wss://${computer.environmentId}.example.test/ws`,
       createdAt: NOW_ISO,
+      ...(computer.relay ? { relay: computer.relay } : {}),
       lastConnectedAt: computer.lastConnectedAt ?? NOW_ISO,
     });
   }
@@ -1131,7 +1212,7 @@ export function withPrimaryCapabilities(
   };
 }
 
-/** This computer's server takes agents outside Threadlines (docs/design/outside-agents.md). */
+/** This computer's server takes agents outside Threadlines. */
 export function withOutsideAgentsFixture(nextFixture: TestFixture): void {
   withPrimaryCapabilities(nextFixture, { outsideAgents: true });
 }
@@ -2044,9 +2125,12 @@ export function createSnapshotWithSecondaryProject(options?: {
 }
 
 export function createSnapshotWithPendingUserInput(options?: {
+  choice?: boolean;
   isBlocking?: boolean;
   running?: boolean;
   signIn?: boolean;
+  /** Extra groups after the standard scope and risk questions. */
+  additionalQuestions?: ReadonlyArray<UserInputQuestion>;
   /** The agent can be told a question went unanswered (Skip, Close, Reply in chat). */
   canLeaveUnanswered?: boolean;
 }): OrchestrationReadModel {
@@ -2085,14 +2169,21 @@ export function createSnapshotWithPendingUserInput(options?: {
               : {}),
             activities: [
               {
-                id: EventId.make("activity-user-input-requested"),
+                id: EventId.make(
+                  options?.choice
+                    ? "ask-choice:req-browser-user-input"
+                    : "activity-user-input-requested",
+                ),
                 tone: "info",
                 kind: "user-input.requested",
                 summary: "User input requested",
                 payload: {
                   requestId: "req-browser-user-input",
-                  isBlocking: options?.isBlocking ?? true,
-                  ...(options?.canLeaveUnanswered ? { canLeaveUnanswered: true } : {}),
+                  isBlocking: options?.choice ? false : (options?.isBlocking ?? true),
+                  ...(options?.choice ? { responseMode: "message" } : {}),
+                  ...(options?.choice || options?.canLeaveUnanswered
+                    ? { canLeaveUnanswered: true }
+                    : {}),
                   questions: options?.signIn
                     ? [
                         {
@@ -2147,6 +2238,7 @@ export function createSnapshotWithPendingUserInput(options?: {
                             },
                           ],
                         },
+                        ...(options?.additionalQuestions ?? []),
                       ],
                 },
                 turnId: null,

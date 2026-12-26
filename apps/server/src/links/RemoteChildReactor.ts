@@ -1,6 +1,6 @@
 /**
  * RemoteChildReactor: the parent's computer's side of children on linked
- * computers (docs/design/fleet.md, "Records and reactors on A").
+ * computers.
  *
  * It owns every child request that carries `remote` (ChildThreadReactor and
  * runtime ingestion skip them). Per linked computer:
@@ -119,8 +119,8 @@ type Parent = Pick<
 
 /**
  * Its children there, while it still shows them: neither archived nor
- * deleted, nor stopped for its move (familyWorkStopped, docs/design/fleet.md,
- * Part 3f, (g)): a parent that moved away no longer knows them.
+ * deleted, nor stopped for its move (familyWorkStopped):
+ * a parent that moved away no longer knows them.
  */
 const childrenFollowed = (parent: Parent, environmentId: string) =>
   parent.deletedAt !== null || parent.archivedAt !== null || familyWorkStopped(parent)
@@ -699,12 +699,19 @@ const make = Effect.gen(function* () {
   };
 
   /** Whether a request's answer was written into its parent (not dropped by Stop, a wrap, ...). */
-  const answerWritten = (requestId: ChildRequestId) =>
-    sql<{ readonly found: number }>`
-      SELECT 1 AS "found" FROM projection_thread_messages
-      WHERE message_id = ${childReportMessageId(requestId)}
-      LIMIT 1
+  const answerWritten = (requestId: ChildRequestId) => {
+    const messageId = childReportMessageId(requestId);
+    return sql<{ readonly found: number }>`
+      SELECT 1 AS "found"
+      WHERE EXISTS (
+        SELECT 1 FROM projection_thread_messages
+        WHERE message_id = ${messageId}
+      ) OR EXISTS (
+        SELECT 1 FROM deleted_child_report_receipts
+        WHERE message_id = ${messageId}
+      )
     `.pipe(Effect.map((rows) => rows.length > 0));
+  };
 
   /**
    * Acks a recorded report, saying whether its answer reached the parent; one
@@ -1255,7 +1262,7 @@ const make = Effect.gen(function* () {
       if (event.type === "thread.remote-child-updated") {
         const child = event.payload.child;
         const environmentId = child.environmentId;
-        // Came home (docs/design/fleet.md, Part 3f, (h)): no longer followed
+        // Came home: no longer followed
         // there, so an open watch starts over without it.
         if (event.payload.removed === true) {
           holdersByChild

@@ -43,6 +43,10 @@
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
     },
+    "./usageAccountSelection": {
+      "types": "./src/usageAccountSelection.ts",
+      "import": "./src/usageAccountSelection.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"
@@ -238,6 +242,10 @@
     "./scrubUserPaths": {
       "types": "./src/scrubUserPaths.ts",
       "import": "./src/scrubUserPaths.ts"
+    },
+    "./syncOperationTracker": {
+      "types": "./src/syncOperationTracker.ts",
+      "import": "./src/syncOperationTracker.ts"
     },
     "./shell": {
       "types": "./src/shell.ts",
@@ -443,6 +451,10 @@
       "types": "./src/threadAutoArchive.ts",
       "import": "./src/threadAutoArchive.ts"
     },
+    "./threadActionRequest": {
+      "types": "./src/threadActionRequest.ts",
+      "import": "./src/threadActionRequest.ts"
+    },
     "./uuid": {
       "types": "./src/uuid.ts",
       "import": "./src/uuid.ts"
@@ -459,6 +471,10 @@
       "types": "./src/roomAgentRequests.ts",
       "import": "./src/roomAgentRequests.ts"
     },
+    "./peerDestination": {
+      "types": "./src/peerDestination.ts",
+      "import": "./src/peerDestination.ts"
+    },
     "./childThreads": {
       "types": "./src/childThreads.ts",
       "import": "./src/childThreads.ts"
@@ -470,6 +486,10 @@
     "./projectLead": {
       "types": "./src/projectLead.ts",
       "import": "./src/projectLead.ts"
+    },
+    "./threadVerification": {
+      "types": "./src/threadVerification.ts",
+      "import": "./src/threadVerification.ts"
     },
     "./threadFiling": {
       "types": "./src/threadFiling.ts",
@@ -506,6 +526,10 @@
     "./settingsChangeState": {
       "types": "./src/settingsChangeState.ts",
       "import": "./src/settingsChangeState.ts"
+    },
+    "./peerMessageState": {
+      "types": "./src/peerMessageState.ts",
+      "import": "./src/peerMessageState.ts"
     },
     "./secretRequestState": {
       "types": "./src/secretRequestState.ts",

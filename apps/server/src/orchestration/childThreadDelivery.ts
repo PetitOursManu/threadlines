@@ -1,7 +1,6 @@
 /**
  * Child threads: when a child's work is an answer for its parent or a report
- * to it, and what it says (docs/design/child-threads.md, "Delivery", and
- * docs/design/agent-autonomy-no-limits.md, "Delivery rules"). Pure: runtime
+ * to it, and what it says. Pure: runtime
  * ingestion calls it once a child's turn has ended and its words are final
  * (or its runtime exited with the turn), the reactor once a child that was
  * finishing background work goes quiet, and startup for whatever a restart
@@ -10,6 +9,12 @@
  * linked computer (LinkRequests), whose requests live in a ledger rather than
  * on a parent here, and which owes no reports.
  */
+import { waitsForUsage } from "@threadlines/shared/usageLimits";
+import {
+  formatVerificationChildReportSuffix,
+  isVerificationLive,
+  verificationRunForTurn,
+} from "@threadlines/shared/threadVerification";
 import {
   type ChildRequestOutcome,
   CommandId,
@@ -23,6 +28,7 @@ import {
 import { isOwedReport, owedReportKeyOf } from "@threadlines/shared/childThreads";
 
 import { childReportMessageId, childReportText } from "./childThreadDecisions.ts";
+import { withRequesterQuestions } from "./requesterQuestions.ts";
 import { turnStartingMessage } from "./continueTurns.ts";
 
 /** What the delivery rules read of a request, wherever it is kept. */
@@ -76,17 +82,27 @@ export type ChildDelivery =
       readonly error?: string;
     };
 
-/** A turn's last saved answer: its final assistant message with words in it. */
+/** Return the final answer together with any questions for the requester. */
 export function lastAnswerOfTurn(
-  thread: Pick<OrchestrationThread, "messages">,
-  turnId: TurnId,
+  thread: Pick<OrchestrationThread, "messages" | "activities">,
+  turnId: TurnId | null,
+  childRequestId?: ChildDeliveryRequest["requestId"],
 ): string | undefined {
-  return [...thread.messages]
-    .reverse()
-    .find(
-      (message) =>
-        message.role === "assistant" && message.turnId === turnId && message.text.trim().length > 0,
-    )?.text;
+  const answer =
+    turnId === null
+      ? undefined
+      : thread.messages.findLast(
+          (message) =>
+            message.role === "assistant" &&
+            message.turnId === turnId &&
+            message.text.trim().length > 0,
+        )?.text;
+  return withRequesterQuestions(
+    thread,
+    turnId,
+    answer,
+    childRequestId ? { childRequestId } : undefined,
+  );
 }
 
 const settleCommandId = (requestId: OrchestrationChildRequest["requestId"]) =>
@@ -111,13 +127,10 @@ function settle(
 
 /** What the child had said so far, for an answer cut short. */
 const partialAnswer = (
-  child: Pick<OrchestrationThread, "messages">,
+  child: Pick<OrchestrationThread, "messages" | "activities">,
   request: ChildDeliveryRequest,
 ) => {
-  const candidate =
-    request.candidateTurnId === undefined
-      ? undefined
-      : lastAnswerOfTurn(child, request.candidateTurnId);
+  const candidate = lastAnswerOfTurn(child, request.candidateTurnId ?? null, request.requestId);
   return candidate === undefined
     ? ""
     : `\n\nIts last reply before that:\n\n${childReportText(candidate)}`;
@@ -151,6 +164,8 @@ export function childDeliveryForTurnEnd(input: {
   readonly pendingMessageId: MessageId | null;
   /** The child's background work it still waits on, as of the turn's end. */
   readonly awaitedBackgroundTaskCount: number;
+  /** True when the child's project verify script must check this turn before reporting. */
+  readonly holdForVerification?: boolean | undefined;
   /**
    * A linked computer's ledger: a turn no message started still continues a
    * request waiting on background work, since nothing else brings a linked
@@ -173,7 +188,7 @@ export function childDeliveryForTurnEnd(input: {
     return null;
   }
   if (end.outcome === "completed") {
-    if (input.awaitedBackgroundTaskCount > 0) {
+    if (input.awaitedBackgroundTaskCount > 0 || input.holdForVerification === true) {
       return {
         type: "thread.child-request.update",
         commandId: CommandId.make(
@@ -184,16 +199,19 @@ export function childDeliveryForTurnEnd(input: {
         candidateTurnId: end.turnId,
       };
     }
+    const suffix = formatVerificationChildReportSuffix(
+      verificationRunForTurn(child.verification, end.turnId),
+    );
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, end.turnId)),
+      `${childReportText(lastAnswerOfTurn(child, end.turnId, request.requestId))}${suffix}`,
       end.turnId,
     );
   }
   if (end.outcome === "failed") {
     // A usage limit paused it: the request waits for the continue at the
-    // reset, which answers it (docs/design/lead-chat.md, "Usage limits").
+    // reset, which answers it.
     if (isHeldByContinueAtReset(child, request)) {
       return null;
     }
@@ -265,7 +283,10 @@ export function reportFailureText(child: OrchestrationThread, error: string): st
     (queued) => queued.fromThread?.kind === "report",
   ).length;
   const failed = `'${child.title}' failed: ${error.replace(/\.$/, "")}.`;
-  if ((child.session?.continueAtReset ?? null) !== null) {
+  if (child.session?.lastErrorUsageLimit?.pendingSwitch) {
+    return `${failed} It will try another eligible account.`;
+  }
+  if (child.session?.continueAtReset != null) {
     return `${failed} It continues by itself when the limit resets.`;
   }
   if (waiting === 0) {
@@ -286,14 +307,28 @@ export function childReportForTurnEnd(input: {
   readonly child: OrchestrationThread;
   readonly end: ChildTurnEnd;
   readonly pendingMessageId: MessageId | null;
+  readonly holdForVerification?: boolean | undefined;
 }): ChildReportDelivery | null {
   const { child, end } = input;
   const entry = owedEntryForTurn(child, end.turnId);
   if (entry === undefined) return null;
+  if (end.outcome === "completed" && input.holdForVerification === true) {
+    return null;
+  }
   const owed = owedReportKeyOf(entry);
+  const completedReply =
+    end.outcome === "completed" ? reportReplyText(child, end.turnId) : undefined;
+  const verificationSuffix =
+    end.outcome === "completed"
+      ? formatVerificationChildReportSuffix(verificationRunForTurn(child.verification, end.turnId))
+      : "";
   const text =
     end.outcome === "completed"
-      ? reportReplyText(child, end.turnId)
+      ? completedReply !== undefined
+        ? `${completedReply}${verificationSuffix}`
+        : verificationSuffix.trim().length > 0
+          ? verificationSuffix.trim()
+          : undefined
       : end.outcome === "failed"
         ? reportFailureText(child, end.error ?? "Its turn did not finish.")
         : stoppedOnPurpose(child, end.turnId)
@@ -325,6 +360,7 @@ export function childDeliveryForEndedTurn(input: {
   readonly end: ChildTurnEnd;
   readonly pendingMessageId: MessageId | null;
   readonly awaitedBackgroundTaskCount: number;
+  readonly holdForVerification?: boolean | undefined;
 }): ChildDelivery | ChildReportDelivery | null {
   return childDeliveryForTurnEnd(input) ?? childReportForTurnEnd(input);
 }
@@ -382,7 +418,7 @@ export function childReportAfterRestart(
         ? // A turn a Stop named was stopped on purpose, restart or not (rule 6).
           undefined
         : turn?.state === "completed"
-          ? reportReplyText(child, turnId)
+          ? `${reportReplyText(child, turnId)}${formatVerificationChildReportSuffix(verificationRunForTurn(child.verification, turnId))}`
           : turn?.state === "error"
             ? reportFailureText(child, child.session?.lastError ?? "Its turn did not finish.")
             : `'${child.title}' was interrupted by a Threadlines restart. Send it a message with thread_send to continue.`;
@@ -397,7 +433,7 @@ export function childReportAfterRestart(
 
 /**
  * Whether a parent's request is held open by the child's wait to continue
- * after a usage limit (docs/design/lead-chat.md, "Usage limits"): the child
+ * after a usage limit: the child
  * waits to continue at the reset, and the request is `running` and answered
  * by the turn that stopped on the limit. Only such a request is held: one
  * waiting on background work (`awaiting_background`) follows its own path.
@@ -409,7 +445,7 @@ export function isHeldByContinueAtReset(
   const session = child.session;
   return (
     session !== null &&
-    (session.continueAtReset ?? null) !== null &&
+    waitsForUsage(session) &&
     request.status === "running" &&
     request.childMessageId === failedTurnMessage(child)?.id
   );
@@ -463,10 +499,13 @@ export function childDeliveryForQuietCandidate(
   if (request.status !== "awaiting_background" || request.candidateTurnId === undefined) {
     return null;
   }
+  const suffix = formatVerificationChildReportSuffix(
+    verificationRunForTurn(child.verification, request.candidateTurnId),
+  );
   return settle(
     request,
     "answered",
-    childReportText(lastAnswerOfTurn(child, request.candidateTurnId)),
+    `${childReportText(lastAnswerOfTurn(child, request.candidateTurnId, request.requestId))}${suffix}`,
     request.candidateTurnId,
   );
 }
@@ -485,6 +524,7 @@ export function isQuietCandidate(
     request.candidateTurnId !== undefined &&
     child.latestTurn?.turnId === request.candidateTurnId &&
     child.latestTurn.state !== "running" &&
+    !isVerificationLive(child.verification) &&
     (session === null ||
       (session.status !== "running" &&
         session.status !== "starting" &&
@@ -564,10 +604,13 @@ export function childDeliveryAfterRestart(
       : null;
   if (waiting !== null) return waiting;
   if (finishedTurnId !== null) {
+    const verificationSuffix = formatVerificationChildReportSuffix(
+      verificationRunForTurn(child.verification, finishedTurnId),
+    );
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, finishedTurnId)),
+      `${childReportText(lastAnswerOfTurn(child, finishedTurnId, request.requestId))}${verificationSuffix}`,
       finishedTurnId,
     );
   }

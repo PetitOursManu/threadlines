@@ -157,6 +157,14 @@ import Migration0129 from "./Migrations/129_PullRequestViewedFiles.ts";
 import Migration0130 from "./Migrations/130_IssuesSeenWatermarks.ts";
 import Migration0131 from "./Migrations/131_StorageMaintenanceCursors.ts";
 import Migration0132 from "./Migrations/132_ProjectionTurnsProviderInitiated.ts";
+import Migration0134 from "./Migrations/134_FleetUpdates.ts";
+import Migration0133 from "./Migrations/133_ProjectionThreadPeerMessages.ts";
+import Migration0135 from "./Migrations/135_ProjectionThreadRequesterQuestions.ts";
+import Migration0136 from "./Migrations/136_ProjectionThreadSessionUsageLimitIndex.ts";
+import Migration0137 from "./Migrations/137_StorageMaintenanceCompactionAndReceipts.ts";
+import Migration0138 from "./Migrations/138_ProjectionThreadVerification.ts";
+import Migration0139 from "./Migrations/139_FleetForceUpdates.ts";
+import Migration0140 from "./Migrations/140_ProjectionThreadActionReviews.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -301,6 +309,14 @@ export const migrationEntries = [
   [130, "IssuesSeenWatermarks", Migration0130],
   [131, "StorageMaintenanceCursors", Migration0131],
   [132, "ProjectionTurnsProviderInitiated", Migration0132],
+  [133, "ProjectionThreadPeerMessages", Migration0133],
+  [134, "FleetUpdates", Migration0134],
+  [135, "ProjectionThreadRequesterQuestions", Migration0135],
+  [136, "ProjectionThreadSessionUsageLimitIndex", Migration0136],
+  [137, "StorageMaintenanceCompactionAndReceipts", Migration0137],
+  [138, "ProjectionThreadVerification", Migration0138],
+  [139, "FleetForceUpdates", Migration0139],
+  [140, "ProjectionThreadActionReviews", Migration0140],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */
@@ -317,7 +333,7 @@ const latestMigrationId = migrationEntries.reduce((latest, [id]) => Math.max(lat
  * migration's id when it does the same.
  */
 export const WHOLE_TABLE_MIGRATION_IDS: ReadonlySet<number> = new Set([
-  8, 11, 16, 24, 25, 26, 29, 34, 37, 47, 48, 50, 68, 70, 99, 126,
+  8, 11, 16, 24, 25, 26, 29, 34, 37, 47, 48, 50, 68, 70, 99, 126, 135,
 ]);
 
 /** Steady-state SQLite page cache set in `Layers/Sqlite.ts` (32 MiB). */

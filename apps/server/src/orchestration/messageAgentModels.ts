@@ -18,16 +18,46 @@
 import type {
   MessageAgentModel,
   ModelSelection,
+  OrchestrationMessage,
   OrchestrationThread,
+  ProviderInstanceId,
   ThreadParticipantId,
 } from "@threadlines/contracts";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
-import { roomAgentKey } from "@threadlines/shared/threadParticipants";
+import { numberedRoomHandle, roomAgentKey } from "@threadlines/shared/threadParticipants";
 
 type AgentModelThread = Pick<
   OrchestrationThread,
   "modelSelection" | "participants" | "sentModels" | "sideTurn" | "sideTurns"
 >;
+
+/**
+ * An agent as the room introduces it to another agent. The user may call an
+ * agent by the name they gave it ("Reviewer"), so every agent is introduced
+ * with it.
+ */
+export function roomAgentName(
+  thread: Pick<OrchestrationThread, "modelSelection" | "participants" | "agentRole">,
+  id: ThreadParticipantId | null,
+  message?: OrchestrationMessage,
+): string {
+  const stamp = message?.agentModels?.[roomAgentKey(id)];
+  if (id === null) {
+    const model = stamp?.modelSelection.model ?? thread.modelSelection.model;
+    return thread.agentRole !== undefined
+      ? `the thread's own agent, "${thread.agentRole}" (${model})`
+      : `the thread's own agent (${model})`;
+  }
+  const participant = thread.participants.find((entry) => entry.id === id);
+  if (participant === undefined) {
+    return "an agent that has left";
+  }
+  const handle = stamp?.handle ?? participant.handle;
+  const model = stamp?.modelSelection.model ?? participant.modelSelection.model;
+  return participant.role !== undefined
+    ? `${handle}, "${participant.role}" (${model})`
+    : `${handle} (${model})`;
+}
 
 /** An agent's own model setting: what its next turn runs with. */
 export function currentAgentModel(
@@ -74,32 +104,44 @@ export function assistantMessageModel(
 }
 
 /**
- * Stamps for the agents a message names. Each agent's `nameIndex` counts the
- * agents before it on the same model, in the order the room's labels number
- * them: the thread's own agent, then every added agent as it joined (those
- * that left and guests included). A guest joining with this message goes
- * after all of them.
+ * Keep the handle's number when an agent changes models. The fallback for
+ * older handles counts agents on that model in join order, including guests
+ * and agents who left.
  */
 export function messageAgentModels(
   thread: AgentModelThread,
   agents: ReadonlyArray<{
     readonly participantId: ThreadParticipantId | null;
     readonly modelSelection: ModelSelection;
+    readonly automaticSwitchFrom?: ProviderInstanceId;
+    readonly resetAfterSwitch?: string;
   }>,
 ): Record<string, MessageAgentModel> {
-  const order: ReadonlyArray<ThreadParticipantId | null> = [
-    null,
-    ...thread.participants.map((entry) => entry.id),
+  const order = [
+    { id: null, modelSelection: thread.modelSelection, handle: undefined },
+    ...thread.participants,
   ];
   const stamps: Record<string, MessageAgentModel> = {};
   for (const agent of agents) {
-    const position = order.indexOf(agent.participantId);
+    const position = order.findIndex((entry) => entry.id === agent.participantId);
+    const participant = order[position];
+    const handle =
+      participant?.modelSelection.model === agent.modelSelection.model
+        ? participant.handle
+        : undefined;
     const before = position < 0 ? order : order.slice(0, position);
+    // An earlier agent can switch to Astra and become Astra 2. That
+    // doesn't make the original Astra the second one.
     const sameModel = before.filter(
-      (other) => currentAgentModel(thread, other).model === agent.modelSelection.model,
+      (other) =>
+        other.modelSelection.model === agent.modelSelection.model &&
+        (handle === undefined || numberedRoomHandle(handle, other.handle) === undefined),
     ).length;
     stamps[roomAgentKey(agent.participantId)] = {
       modelSelection: agent.modelSelection,
+      ...(agent.automaticSwitchFrom ? { automaticSwitchFrom: agent.automaticSwitchFrom } : {}),
+      ...(agent.resetAfterSwitch ? { resetAfterSwitch: agent.resetAfterSwitch } : {}),
+      ...(handle !== undefined ? { handle } : {}),
       nameIndex: sameModel + 1,
     };
   }

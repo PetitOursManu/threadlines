@@ -19,6 +19,80 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "./serverSettings.ts";
 
+it("defaults to asking and keeps Chrome and app choices independent", () => {
+  expect(DEFAULT_SERVER_SETTINGS).toMatchObject({
+    computerAppApprovalMode: "ask",
+    chromeApprovalMode: "ask",
+  });
+  const apps = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    computerAppApprovalMode: "always",
+  });
+  expect(apps).toMatchObject({
+    computerAppApprovalMode: "always",
+    chromeApprovalMode: "ask",
+    enableComputerUse: false,
+    enableWindowsAppInspection: false,
+  });
+  expect(
+    applyServerSettingsPatch(apps, {
+      chromeApprovalMode: "always",
+      computerAppApprovalMode: "ask",
+    }),
+  ).toMatchObject({
+    computerAppApprovalMode: "ask",
+    chromeApprovalMode: "always",
+    enableChromeControl: false,
+  });
+});
+
+it("requires both Windows prerequisites and never restores foreground on re-enable", () => {
+  expect(DEFAULT_SERVER_SETTINGS.enableWindowsForegroundControl).toBe(false);
+  for (const name of ["enableWindowsAppInteraction", "enableWindowsAppInspection"] as const) {
+    const active = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      enableWindowsAppInspection: true,
+      enableWindowsAppInteraction: true,
+      enableWindowsForegroundControl: true,
+    });
+    expect(active.enableWindowsForegroundControl).toBe(true);
+    const off = applyServerSettingsPatch(active, { [name]: false });
+    expect(off.enableWindowsForegroundControl).toBe(false);
+    expect(
+      applyServerSettingsPatch(off, { enableWindowsForegroundControl: true })
+        .enableWindowsForegroundControl,
+    ).toBe(false);
+    expect(applyServerSettingsPatch(off, { [name]: true }).enableWindowsForegroundControl).toBe(
+      false,
+    );
+  }
+});
+it("allows launch without interaction and clears it when inspection stops", () => {
+  const on = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    enableWindowsAppInspection: true,
+    enableWindowsAppLaunch: true,
+  });
+  expect(on).toMatchObject({ enableWindowsAppLaunch: true, enableWindowsAppInteraction: false });
+  const off = applyServerSettingsPatch(on, { enableWindowsAppInspection: false });
+  expect(off.enableWindowsAppLaunch).toBe(false);
+  expect(
+    applyServerSettingsPatch(off, { enableWindowsAppLaunch: true }).enableWindowsAppLaunch,
+  ).toBe(false);
+});
+
+it("turns off interaction when Windows inspection is disabled", () => {
+  expect(DEFAULT_SERVER_SETTINGS.enableWindowsAppInteraction).toBe(false);
+  const both = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    enableWindowsAppInspection: true,
+    enableWindowsAppInteraction: true,
+  });
+  expect(both.enableWindowsAppInteraction).toBe(true);
+  const off = applyServerSettingsPatch(both, { enableWindowsAppInspection: false });
+  expect(off.enableWindowsAppInteraction).toBe(false);
+  expect(
+    applyServerSettingsPatch(off, { enableWindowsAppInteraction: true })
+      .enableWindowsAppInteraction,
+  ).toBe(false);
+});
+
 describe("serverSettings helpers", () => {
   it("normalizes optional persisted strings", () => {
     expect(normalizePersistedServerSettingString(undefined)).toBeUndefined();
@@ -509,4 +583,38 @@ describe("serverSettings helpers", () => {
     expect(effectiveRestored.agentGitBlockForcePushIn).toEqual(["chats", "goals"]);
     expect(effectiveRestored.agentGitBlockAiTrailers).toBe(true);
   });
+});
+
+it("deduplicates signed Windows approvals and gives blocks priority", () => {
+  const signed = {
+    bundleId: "win:exe:" + "a".repeat(64),
+    appName: "Notes",
+    publisher: "Example",
+    access: "foreground" as const,
+  };
+  const allowed = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    windowsAllowedApps: [
+      signed,
+      signed,
+      { ...signed, bundleId: "win:session:unsigned" },
+      { ...signed, publisher: " " },
+    ],
+  });
+  expect(allowed.windowsAllowedApps).toEqual([signed]);
+  const newer = { ...signed, bundleId: "win:package:Example!Mail", appName: "Mail" };
+  const removed = applyServerSettingsPatch(
+    { ...allowed, windowsAllowedApps: [signed, newer] },
+    {
+      removeWindowsAllowedApp: signed.bundleId,
+    },
+  );
+  expect(removed.windowsAllowedApps).toEqual([newer]);
+  expect(removed).not.toHaveProperty("removeWindowsAllowedApp");
+  const block = { bundleId: signed.bundleId, appName: "Notes" };
+  const blocked = applyServerSettingsPatch(allowed, { windowsBlockedApps: [block, block] });
+  expect(blocked.windowsBlockedApps).toEqual([block]);
+  expect(blocked.windowsAllowedApps).toEqual([]);
+  expect(applyServerSettingsPatch(blocked, { windowsBlockedApps: [] }).windowsAllowedApps).toEqual(
+    [],
+  );
 });

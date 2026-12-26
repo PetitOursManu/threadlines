@@ -1,5 +1,5 @@
 /**
- * Which room tools a runtime may use (docs/design/rooms-slice-2.md, Part B).
+ * Which room tools a runtime may use.
  *
  * One table, read by everything that has to agree on it: the credential
  * registry (what a token may call), the room endpoint (what a handler
@@ -8,8 +8,8 @@
  * also refused the others at the endpoint, so a runtime that ignores its list
  * still cannot reach them.
  *
- * The thread tools (child threads, docs/design/child-threads.md) and the
- * schedule tools (docs/design/fleet.md, Part 6) ride on the same endpoint and
+ * The thread tools (child threads) and the
+ * schedule tools ride on the same endpoint and
  * are main-runtime only: a side runtime answers one question read-only and
  * never starts or steers other threads. `scheduled_run_finish` goes only to
  * the runtime of a thread a scheduled run started.
@@ -18,19 +18,21 @@
 /** The room endpoint's name, as each provider namespaces its tools. */
 export const ROOM_MCP_SERVER_NAME = "threadlines_room";
 
-/**
- * Tools for starting, reading, messaging, stopping and wrapping up other
- * threads, and moving the caller's own thread to a linked computer
- * (`thread_move`).
- */
+/** Only an interactive thread can request user-confirmed actions or look up archived threads. */
+export const THREAD_ACTION_TOOL_NAMES = ["thread_request_action", "thread_archived"] as const;
+
+/** Tools for working with threads, including confirmed actions and moves. */
 export const THREAD_TOOL_NAMES = [
   "thread_agents",
   "thread_start",
   "thread_list",
   "thread_read",
   "thread_send",
+  "thread_peer_send",
+  "thread_peer_inbox",
   "thread_stop",
   "thread_wrap",
+  ...THREAD_ACTION_TOOL_NAMES,
   "thread_move",
 ] as const;
 
@@ -42,6 +44,9 @@ export const SCHEDULED_RUN_TOOL_NAME = "scheduled_run_finish";
 
 /** Agents' guide to Threadlines itself (guideTools.ts). */
 export const GUIDE_TOOL_NAME = "app_guide";
+
+/** A nonblocking question for the caller's own chat. */
+export const CHOICE_TOOL_NAME = "ask_choice";
 
 /** Asking to change Threadlines settings, on a card the user answers (settingsChangeTools.ts). */
 export const SETTINGS_CHANGE_TOOL_NAME = "settings_change";
@@ -58,7 +63,9 @@ export const PROJECT_NOTE_WRITE_TOOL_NAME = "project_note_write";
 
 /** The app's own tools: every local thread's own runtime gets them, room tools or not. */
 export const APP_TOOL_NAMES = [
+  "setup_status",
   GUIDE_TOOL_NAME,
+  CHOICE_TOOL_NAME,
   SETTINGS_CHANGE_TOOL_NAME,
   SECRET_REQUEST_TOOL_NAME,
   ALERT_ASSISTANTS_TOOL_NAME,
@@ -88,14 +95,20 @@ export const ROOM_TOOL_NAMES = [
 ] as const;
 export type RoomToolName = (typeof ROOM_TOOL_NAMES)[number] | typeof SCHEDULED_RUN_TOOL_NAME;
 
+/** Scheduled runs may report completion but cannot ask for thread actions. */
+const SCHEDULED_ROOM_TOOL_NAMES = [
+  ...ROOM_TOOL_NAMES.filter((tool) => !THREAD_ACTION_TOOL_NAMES.some((name) => name === tool)),
+  SCHEDULED_RUN_TOOL_NAME,
+] as const;
+
 /** What kind of side runtime a credential belongs to. */
 export type RoomSideKind = "ask" | "review";
 
 /**
- * The room tools one runtime may use. A main runtime gets every tool (the
- * decider still decides who may make a request), and `scheduled_run_finish`
- * too when its thread is a scheduled run's; with `guideOnly` (rooms, invites
- * and agent-started threads all off) it gets only the app's own tools, so it
+ * The room tools one runtime may use. A main runtime gets the interactive
+ * or scheduled set (the decider still decides who may make a request).
+ * With `guideOnly` (rooms, invites and agent-started threads all off)
+ * it gets only the app's own tools, so it
  * can still explain why and still ask to change a setting. An answerer reads
  * the room, the checkout and the guide, and changes nothing; an independent
  * reviewer reads only the checkout, never the conversation.
@@ -112,7 +125,7 @@ export function roomToolsFor(
       return options?.guideOnly === true
         ? APP_TOOL_NAMES
         : options?.scheduledRun === true
-          ? [...ROOM_TOOL_NAMES, SCHEDULED_RUN_TOOL_NAME]
+          ? SCHEDULED_ROOM_TOOL_NAMES
           : ROOM_TOOL_NAMES;
     case "ask":
       return ["room_history", "room_diff", GUIDE_TOOL_NAME];

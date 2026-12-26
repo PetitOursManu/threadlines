@@ -40,6 +40,10 @@ const REPLAY_SERVER_SETTINGS = {
   codexSuggestions: false,
   antigravitySuggestions: false,
   opencodeSuggestions: false,
+  piSuggestions: false,
+  museSuggestions: false,
+  fxSuggestions: false,
+  acpRegistrySuggestions: false,
 } as const;
 
 type ProviderMode =
@@ -120,7 +124,7 @@ export const runReplayScenario = (input: {
   readonly scenario: ReplayScenario;
   readonly mode: ProviderMode;
   readonly timeoutMs: number;
-  /** Keys to watch from the start (docs/design/secret-scrubbing.md); the scenario's own check is skipped, since hiding changes its text. */
+  /** Keys to watch from the start; the scenario's own check is skipped, since hiding changes its text. */
   readonly secretScrubber?: SecretScrubberShape;
   /** Runs on every stored event and the final thread instead of the scenario's check. */
   readonly inspect?: (stored: {

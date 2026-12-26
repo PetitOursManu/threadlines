@@ -1,5 +1,5 @@
 /**
- * The Terminals page (docs/terminal.md, "The Terminals page"): terminal tabs
+ * The Terminals page: terminal tabs
  * and split panes tied to no chat. Each computer has its own set, kept by its
  * own server; the picker in the title row chooses the project the next tab or
  * split starts in, and picking a project on another computer shows that
@@ -32,6 +32,7 @@ import { resolveShortcutCommand, shortcutLabelForCommand } from "../../keybindin
 import { isTerminalFocused } from "../../lib/terminalFocus";
 import { cn, randomUUID } from "../../lib/utils";
 import { isKeyboardOwnedByDialog } from "../../commands/shortcutBlock";
+import { sortByName } from "../../lib/nameSort";
 import { useServerKeybindings } from "../../rpc/serverState";
 import { selectWorkspaceProjectsAcrossEnvironments, useStore } from "../../store";
 import { useCommandHandlers } from "../../commands/commandHandlers";
@@ -162,29 +163,34 @@ export function TerminalsPage() {
         (entry) => entry.environmentId === selectedKey.slice(COMPUTER_KEY_PREFIX.length),
       )
     : undefined;
-  const computer =
+  const selectedComputer =
     (pickedProject
       ? computers.find((entry) => entry.environmentId === pickedProject.environmentId)
       : pickedComputer) ?? computers[0];
-  const project = pickedProject ?? computer?.projects[0] ?? null;
-
-  // Asked to show a computer (a port notice's Show): its first project, unless
-  // the pick is already there. The address then drops the ask.
+  // Never mount the last computer's terminals while opening a different one.
   const navigate = useNavigate();
   const askedEnvironment = useSearch({
     strict: false,
     select: (search: Record<string, unknown>) => parseTerminalsSearch(search).environment ?? null,
   });
+  const computer =
+    askedEnvironment === null
+      ? selectedComputer
+      : computers.find((entry) => entry.environmentId === askedEnvironment);
+  const project =
+    pickedProject && pickedProject.environmentId === computer?.environmentId
+      ? pickedProject
+      : (computer?.projects[0] ?? null);
   useEffect(() => {
-    if (askedEnvironment === null) return;
-    const asked = computers.find((entry) => entry.environmentId === askedEnvironment);
-    if (asked === undefined) return;
-    if (computer?.environmentId !== askedEnvironment) {
-      const first = asked.projects[0];
-      setSelectedKey(first ? projectKeyOf(first) : `${COMPUTER_KEY_PREFIX}${asked.environmentId}`);
+    if (askedEnvironment === null || !computer) return;
+    if (selectedComputer?.environmentId !== askedEnvironment) {
+      const first = computer.projects[0];
+      setSelectedKey(
+        first ? projectKeyOf(first) : `${COMPUTER_KEY_PREFIX}${computer.environmentId}`,
+      );
     }
     void navigate({ to: "/terminals", search: {}, replace: true });
-  }, [askedEnvironment, computer?.environmentId, computers, navigate, setSelectedKey]);
+  }, [askedEnvironment, selectedComputer?.environmentId, computer, navigate, setSelectedKey]);
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 flex-col" data-testid="terminals-page">
@@ -201,7 +207,17 @@ export function TerminalsPage() {
           />
         ) : null}
       </PageTitlebar>
-      {computer === undefined ? (
+      {computer === undefined && askedEnvironment !== null ? (
+        <TerminalsPageMessage
+          title="This computer's terminals are unavailable"
+          detail="Check its connection and projects in Fleet."
+          action={
+            <Button variant="outline" onClick={() => void navigate({ to: "/fleet" })}>
+              Open Fleet
+            </Button>
+          }
+        />
+      ) : computer === undefined ? (
         <TerminalsPageMessage
           title="No projects yet"
           detail="Add a project, then open terminals in its folder here."
@@ -318,7 +334,7 @@ function TerminalsProjectPicker({
                   Open tabs (no project)
                 </MenuItem>
               ) : null}
-              {entry.projects.map((candidate) => {
+              {sortByName(entry.projects).map((candidate) => {
                 const selected = projectKeyOf(candidate) === selectedKey;
                 return (
                   <MenuItem

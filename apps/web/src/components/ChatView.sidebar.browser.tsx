@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
+import { useChatFindStore } from "../chatFindStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import type { SidebarThreadSummary } from "../types";
 import {
@@ -50,6 +51,10 @@ import {
   PROJECT_ID,
   SECOND_PROJECT_ID,
   LOCAL_ENVIRONMENT_ID,
+  REMOTE_ENVIRONMENT_ID,
+  injectRemoteEnvironmentProjects,
+  projectRepositoryIdentity,
+  withProjectRepository,
   BrowserHostHarness,
   THREAD_REF,
   THREAD_KEY,
@@ -208,6 +213,95 @@ describe("ChatView (full app): sidebar", () => {
       ),
     };
   }
+
+  it("lists projects A to Z in the sidebar and project pickers while keeping Home's map and default target on recent activity", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withProjectRepository(
+        withQuietProjects(
+          createSnapshotForTargetUser({
+            targetMessageId: "msg-project-order" as MessageId,
+            targetText: "project order",
+          }),
+          ["Studio 10", "studio 2", "Alpha"],
+        ),
+      ),
+    });
+
+    try {
+      await page.getByTestId("inbox-scope-trigger").click();
+      const names = ["Alpha", "Project", "studio 2", "Studio 10"];
+      const options = page.getByRole("menuitemcheckbox");
+      for (const [index, name] of names.entries()) {
+        await expect.element(options.nth(index)).toMatchTextContent(name);
+      }
+      await userEvent.keyboard("{Escape}");
+
+      const target = page.getByRole("heading", { name: /What's next in/ }).getByRole("button");
+      const folders = () =>
+        Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
+          row.getAttribute("title"),
+        );
+      const alpha = "/repo/quiet/Alpha";
+      const project = "/repo/project";
+      const two = "/repo/quiet/studio 2";
+      const ten = "/repo/quiet/Studio 10";
+
+      // The draft still starts in Project, even though Alpha sorts first.
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.element(page.getByText("Switch project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+      await page.getByRole("menuitem", { name: "studio 2", exact: true }).click();
+      await expect.element(target).toHaveAccessibleName("studio 2");
+
+      // Home keeps Project on top of the workspace map and as the default target,
+      // while its Aim at a project menu also lists projects A to Z.
+      await mounted.router.navigate({ to: "/" });
+      await expect.element(target).toHaveAccessibleName("Project");
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await target.click();
+      await expect.element(page.getByText("Aim at a project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+
+      // Dragging inside the picker customizes the picker without reordering Home
+      // or changing the default new-thread project.
+      await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Studio 10" }),
+        page.getByRole("menuitem", { name: "Alpha" }),
+      );
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await userEvent.keyboard("{Escape}");
+
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
+
+      // A pin on a second checkout brings the single grouped row to the top.
+      injectRemoteEnvironmentProjects(REMOTE_ENVIRONMENT_ID, [
+        {
+          id: PROJECT_ID,
+          name: "Other checkout",
+          cwd: "/remote/project",
+          repositoryIdentity: projectRepositoryIdentity({ rootPath: "/remote/project" }),
+        },
+      ]);
+      useUiStateStore.getState().setProjectPinned(["/remote/project"], true);
+      await expect.poll(folders).toEqual([project, ten, alpha, two]);
+      await page.getByTestId("project-picker-reset-order").click();
+      await expect.poll(folders).toEqual([project, alpha, two, ten]);
+    } finally {
+      useUiStateStore.getState().setProjectPinned(["/remote/project"], false);
+      await mounted.cleanup();
+    }
+  });
 
   it("narrows the live list from the scope menu and keeps the project name on its rows", async () => {
     const mounted = await mountChatView({
@@ -382,6 +476,78 @@ describe("ChatView (full app): sidebar", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-timeline-row-id]")).toBeNull());
     return { rowId, top };
   };
+
+  it("remembers the live row and clears find and selection between two long chats", async () => {
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-switch" as MessageId,
+        targetText: "switch target",
+      }),
+      SCROLL_OTHER_THREAD,
+    );
+    const messages = snapshot.threads[0]!.messages.map((message) => ({
+      ...message,
+      id: MessageId.make(`other-${message.id}`),
+    }));
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === SCROLL_OTHER_THREAD ? { ...thread, messages } : thread,
+        ),
+      },
+    });
+    try {
+      const list = await waitForElement(chatList, "The chat should show its messages.");
+      await vi.waitFor(() => expect(listAtEnd(list)).toBe(true), { timeout: 5_000 });
+      useChatFindStore.getState().requestOpen();
+      await expect.element(page.getByTestId("chat-find-input")).toBeVisible();
+      const touch = new Touch({ identifier: 1, target: list, clientY: 300 });
+      list.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch] }));
+      list.scrollTop -= 450;
+      await nextFrames(2);
+      const rowId = firstRowInView(list)!;
+      const top = rowTop(list, rowId)!;
+      expect(listAtEnd(list)).toBe(false);
+      await openThread(mounted, SCROLL_OTHER_THREAD);
+      await vi.waitFor(
+        () => {
+          expect(rowTop(chatList()!, "other-msg-assistant-21")).not.toBeNull();
+          expect(listAtEnd(chatList()!)).toBe(true);
+          expect(useChatFindStore.getState().open).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      await waitForLayout();
+      const body = await waitForElement(
+        () =>
+          chatList()?.querySelector<HTMLElement>(
+            '[data-transcript-message-id="other-msg-assistant-21"]',
+          ) ?? null,
+        "The other chat should show its last reply.",
+      );
+      body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      const text = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+      window.getSelection()!.setBaseAndExtent(text, 0, text, text.textContent!.length);
+      body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      const selectionActions = () => document.querySelector("[data-transcript-selection-popover]");
+      await vi.waitFor(() => expect(selectionActions()).not.toBeNull(), { timeout: 5_000 });
+
+      await openThread(mounted, THREAD_ID);
+      await vi.waitFor(
+        () => {
+          expect(selectionActions()).toBeNull();
+          const restored = rowTop(chatList()!, rowId);
+          expect(restored).not.toBeNull();
+          expect(Math.abs(restored! - top)).toBeLessThanOrEqual(2);
+        },
+        { timeout: 5_000 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("opens a chat where it was left, from the first frame it draws", async () => {
     const mounted = await mountTwoThreads();
@@ -1253,8 +1419,8 @@ describe("ChatView (full app): sidebar", () => {
             .getByTestId("chats-list-row-status"),
         )
         .toMatchTextContent(/^working/);
-      // The list says what is working, so the rail stops saying it.
-      expect(document.querySelector('[data-testid="rail-chats-working"]')).toBeNull();
+      // The working count stays on the rail even while the chats list is open.
+      await expect.element(page.getByTestId("rail-chats-working")).toMatchTextContent("1");
 
       await page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" }).click();
       await waitForURL(
@@ -1371,20 +1537,33 @@ describe("ChatView (full app): sidebar", () => {
       const toggle = page.getByTestId("inbox-chats-toggle");
       await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
       await expect.element(page.getByTestId(`thread-row-${THREAD_ID}`)).toBeVisible();
-      await expect
-        .element(
-          page
-            .getByTestId("chats-list-row")
-            .filter({ hasText: "Best way to store passkeys" })
-            .getByTestId("chats-list-row-status"),
-        )
-        .toMatchTextContent(/^working/);
+      const liveStatus = page
+        .getByTestId("chats-list-row")
+        .filter({ hasText: "Best way to store passkeys" })
+        .getByTestId("chats-list-row-status");
+      await expect.element(liveStatus).toMatchTextContent(/^working/);
       await expect.element(page.getByTestId("inbox-chats-new-chat")).toBeVisible();
+
+      // The row shows both states. Count the chat once under needs you.
+      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
+        hasPendingUserInput: true,
+        hasBlockingUserInput: false,
+      });
+      await expect.element(liveStatus).toMatchTextContent(/^working.*input$/);
+      await expect
+        .element(threadsButton.getByTestId("rail-needs-you-badge"))
+        .toMatchTextContent("2");
 
       // Folded, the header says what the hidden chats are doing.
       await toggle.click();
       await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
       expect(document.querySelector('[data-testid="chats-list-row"]')).toBeNull();
+      await expect
+        .element(page.getByTestId("inbox-chats-folded"))
+        .toMatchTextContent(/^2 need you$/);
+      setSidebarThreadWork(LOCAL_ENVIRONMENT_ID, workingChatId, "working", {
+        hasPendingUserInput: false,
+      });
       await expect
         .element(page.getByTestId("inbox-chats-folded"))
         .toMatchTextContent(/1 needs you.*1 working/);
@@ -1646,20 +1825,12 @@ describe("ChatView (full app): sidebar", () => {
         ),
       };
       const chatsButton = page.getByTestId("rail-chats");
-      // The chats list beside the open chat marks the answer, so the rail leaves it be.
+      // An unread answer shows as a blue dot on the rail even while the chats
+      // list is open, with no needs-you count: nothing waits on the user.
       await vi.waitFor(() => {
         expect(
           document.querySelectorAll('[data-testid="chats-list-row"][data-unread]'),
         ).toHaveLength(1);
-      });
-      expect(
-        document.querySelector('[data-testid="rail-chats"] [data-testid="rail-unread-dot"]'),
-      ).toBeNull();
-      // With the list hidden, an unread answer is a blue dot, not a count:
-      // nothing waits on the user.
-      await page.getByTestId("titlebar-sidebar-toggle").click();
-      await vi.waitFor(() => {
-        expect(useUiStateStore.getState().sidebarListOpen).toBe(false);
       });
       await expect.element(chatsButton.getByTestId("rail-unread-dot")).toBeVisible();
       expect(
@@ -1668,6 +1839,12 @@ describe("ChatView (full app): sidebar", () => {
       expect(
         document.querySelector('[data-testid="rail-threads"] [data-testid="rail-unread-dot"]'),
       ).toBeNull();
+      // Hiding the list keeps the dot visible until the chat is opened.
+      await page.getByTestId("titlebar-sidebar-toggle").click();
+      await vi.waitFor(() => {
+        expect(useUiStateStore.getState().sidebarListOpen).toBe(false);
+      });
+      await expect.element(chatsButton.getByTestId("rail-unread-dot")).toBeVisible();
 
       // From a chat, the shortcuts walk the chats, never into the inbox.
       press("next");
@@ -2360,7 +2537,7 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("follows a side answer's links between its question and where it was posted", async () => {
+  it("follows a side question's link down to the row its answer landed on", async () => {
     const agentId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
     const sideTurnId = "side-reveal" as SideTurnId;
     const base = createSnapshotForTargetUser({
@@ -2427,10 +2604,10 @@ describe("ChatView (full app): sidebar", () => {
       );
       // Where a followed link puts its row: a fifth of the way down the list,
       // or as far as the list goes when the row is near its end.
-      const expectRevealed = async (messageId: string) => {
+      const expectRevealed = async (selector: string) => {
         await vi.waitFor(
           () => {
-            const row = document.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
+            const row = document.querySelector<HTMLElement>(selector);
             expect(row).not.toBeNull();
             const listRect = list.getBoundingClientRect();
             const top = row!.getBoundingClientRect().top;
@@ -2446,28 +2623,42 @@ describe("ChatView (full app): sidebar", () => {
         );
       };
 
-      // Up from the answer, which the list opens at, to its question...
-      const back = await waitForElement(
-        () =>
-          [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
-            button.textContent?.includes("Is the lock released"),
-          ) ?? null,
-        "Unable to find the answer's link back to its question.",
-      );
-      back.click();
-      await expectRevealed("side-question-reveal");
-
-      // ...and down again from the line under the question.
-      const below = await waitForElement(
+      // The list opens at the end, on the answer's row, open. Fold it, then go
+      // up to the question.
+      const toggle = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side-reveal"] [data-side-summary] button',
+        );
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      toggle()!.click();
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+      const link = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-side-answer-status="answered-below"] button',
+        );
+      // Scrolled up by the wheel, as a reader goes back to the question.
+      for (let step = 0; step < 40 && !link(); step += 1) {
+        list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -300 }));
+        list.scrollTop -= 300;
+        await nextFrames(2);
+      }
+      const below = await waitForElement(link, "Unable to find the link leading to the answer.");
+      expect(below.textContent).toBe("Answered below");
+      await userEvent.click(below);
+      await expectRevealed('[data-timeline-row-id="review-arrival:side-reveal"]');
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      const branch = await waitForElement(
         () =>
           document.querySelector<HTMLButtonElement>(
-            '[data-side-answer-status="answered-below"] button',
+            '[data-message-id="side-answer-reveal"] button[aria-label="Branch from here"]',
           ),
-        "Unable to find the line leading to the answer.",
+        "Unable to branch from the revealed side answer.",
       );
-      expect(below.textContent).toContain("answer is below");
-      below.click();
-      await expectRevealed("side-answer-reveal");
+      await userEvent.hover(branch.closest<HTMLElement>("[data-assistant-message-section]")!);
+      await userEvent.click(branch);
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(answer.text),
+      );
     } finally {
       await mounted.cleanup();
     }
@@ -3063,6 +3254,23 @@ describe("ChatView (full app): sidebar", () => {
         const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
         expect(liveNode).not.toBeNull();
         const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
+        // The pulse stands on the node, as an HTML layer the compositor can move.
+        const halo = document.querySelector("[data-chat-column] > span > .no-thread-halo");
+        expect(halo).toBeInstanceOf(HTMLElement);
+        const haloStyle = getComputedStyle(halo!);
+        const haloBox = halo!.parentElement!.getBoundingClientRect();
+        const [originX, originY] = haloStyle.transformOrigin.split(" ").map(Number.parseFloat);
+        expect(haloBox.left + Number.parseFloat(haloStyle.left) + originX!).toBeCloseTo(
+          liveLineX,
+          1,
+        );
+        expect(
+          haloBox.top -
+            liveSvg!.getBoundingClientRect().top +
+            Number.parseFloat(haloStyle.top) +
+            originY!,
+        ).toBeCloseTo(Number(liveNode!.getAttribute("cy")), 1);
+        expect(liveSvg!.querySelector(".no-thread-halo")).toBeNull();
         const nowX = nowAnchor!.getBoundingClientRect().left;
 
         // The live line bends rightward from the target project's now dot into
@@ -3098,6 +3306,149 @@ describe("ChatView (full app): sidebar", () => {
         "Home should switch to rows layout on narrow viewports.",
       );
       expect(getComputedStyle(map).paddingRight).toBe("0px");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps the selected project question visible without scrolling on a short phone viewport", async () => {
+    const baseSnapshot = withActiveProjects(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-short-phone-draft" as MessageId,
+        targetText: "short phone draft",
+      }),
+      ["Alpha", "Beta", "Gamma", "Delta"],
+    );
+    const threadTemplate = baseSnapshot.threads[0]!;
+    const extraProjectThreads = Array.from({ length: 6 }, (_, index) => {
+      const id = `thread-short-phone-${index + 1}` as ThreadId;
+      return {
+        ...threadTemplate,
+        id,
+        title: `Recent task ${index + 1} on the current project`,
+        updatedAt: isoAt(index + 1),
+        messages: threadTemplate.messages.map((message, messageIndex) => ({
+          ...message,
+          id: `msg-short-phone-${index + 1}-${messageIndex}` as MessageId,
+        })),
+        session: threadTemplate.session
+          ? {
+              ...threadTemplate.session,
+              threadId: id,
+            }
+          : null,
+      };
+    });
+    const snapshot = {
+      ...baseSnapshot,
+      threads: [...baseSnapshot.threads, ...extraProjectThreads],
+    };
+
+    const mounted = await mountChatView({
+      viewport: { ...DEFAULT_VIEWPORT, name: "short-phone", width: 390, height: 520 },
+      snapshot,
+    });
+
+    try {
+      // Open Home with enough active projects to overflow the map area.
+      await mounted.router.navigate({ to: "/" });
+      const homeScroller = await waitForElement(
+        () => document.querySelector<HTMLElement>("[data-draft-scroll]"),
+        "Home should render its scrollable map container.",
+      );
+      await vi.waitFor(() => {
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
+        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
+        expect(question).not.toBeNull();
+        expect(composer).not.toBeNull();
+        expect(homeScroller.scrollHeight).toBeGreaterThan(homeScroller.clientHeight);
+        expect(homeScroller.scrollTop).toBe(0);
+        const questionRect = question!.getBoundingClientRect();
+        const composerRect = composer!.getBoundingClientRect();
+        const scrollerRect = homeScroller.getBoundingClientRect();
+        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
+      });
+
+      // Zoom into the project with 7 threads (rows layout with recent threads + more fold).
+      const busyProjectTitle = baseSnapshot.projects[0]!.title;
+      const projectRow = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>(
+            `[data-testid="workspace-map-project"][aria-label="Open ${busyProjectTitle}"]`,
+          ),
+        "Home should list the busy project.",
+      );
+      projectRow.click();
+      await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "Clicking the busy project should open its draft map.",
+      );
+
+      await document.fonts.ready;
+      let pinnedTopBeforeScroll = 0;
+      await vi.waitFor(() => {
+        const scroller = document.querySelector<HTMLElement>("[data-draft-scroll]");
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
+        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
+        const map = document.querySelector<HTMLElement>('[data-testid="project-thread-map"]');
+        const liveLine = document.querySelector<SVGSVGElement>('[data-draft-live-line="gutter"]');
+        expect(scroller).not.toBeNull();
+        expect(question).not.toBeNull();
+        expect(composer).not.toBeNull();
+        expect(map).not.toBeNull();
+        expect(liveLine).not.toBeNull();
+        // Settle the h2 entrance rise (`no-thread-rise`, 7px translateY after a
+        // 160ms delay) so the baseline captures the pinned layout position, not
+        // an in-flight transform.
+        for (const animation of question!.getAnimations()) {
+          animation.finish();
+        }
+        expect(scroller!.clientHeight).toBeGreaterThan(0);
+        expect(scroller!.scrollHeight).toBeGreaterThan(scroller!.clientHeight);
+        expect(scroller!.scrollTop).toBe(0);
+        const questionRect = question!.getBoundingClientRect();
+        const composerRect = composer!.getBoundingClientRect();
+        const scrollerRect = scroller!.getBoundingClientRect();
+        expect(getComputedStyle(question!).paddingLeft).toBe("20px");
+        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
+        pinnedTopBeforeScroll = questionRect.top;
+      });
+
+      // Expanding the thread map and scrolling it keep the project question pinned.
+      const moreButton = document.querySelector<HTMLButtonElement>(
+        '[data-testid="project-thread-map-more"]',
+      );
+      expect(moreButton).not.toBeNull();
+      moreButton!.click();
+      await vi.waitFor(() => {
+        expect(
+          document.querySelectorAll('[data-testid="project-thread-map-thread"]').length,
+        ).toBeGreaterThan(4);
+      });
+
+      const draftScroller = document.querySelector<HTMLElement>("[data-draft-scroll]")!;
+      draftScroller.scrollTop = draftScroller.scrollHeight;
+      await vi.waitFor(() => {
+        expect(draftScroller.scrollTop).toBeGreaterThan(0);
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2")!;
+        expect(Math.abs(question.getBoundingClientRect().top - pinnedTopBeforeScroll)).toBeLessThan(
+          1,
+        );
+      });
+
+      // The pinned project picker opens directly without scrolling back.
+      const pickerButton = page
+        .getByRole("heading", { name: /What's next in/ })
+        .getByRole("button");
+      await expect.element(pickerButton).toBeVisible();
+      await pickerButton.click();
+      await expect.element(page.getByRole("menuitem", { name: "Alpha" })).toBeVisible();
+      await userEvent.keyboard("{Escape}");
     } finally {
       await mounted.cleanup();
     }

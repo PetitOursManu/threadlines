@@ -5,6 +5,8 @@ import {
   ChevronRightIcon,
   Clock3Icon,
   CloudIcon,
+  CloudOffIcon,
+  CloudSyncIcon,
   CornerDownRightIcon,
   CrownIcon,
   LinkIcon,
@@ -41,6 +43,7 @@ import { OutsideOriginMark } from "../outsideAgents/AssistantMark";
 import { isThreadSessionStarting } from "../../lib/threadSort";
 import { isSidebarThreadRunning, selectProjectByRef, useStore } from "../../store";
 import { useWatchPullRequestsWhileShown } from "../../lib/pullRequestWatch";
+import { savedComputerConnection, savedComputerStatusLabels } from "../fleet/fleet.logic";
 import { usePrimaryEnvironmentId } from "../../environments/primary";
 import {
   useSavedEnvironmentRegistryStore,
@@ -49,6 +52,7 @@ import {
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { useSharedAgeTick } from "../../hooks/useSharedTimeTick";
 import { formatCheckBackCountdownShort, nextCheckBack } from "../chat/checkBacks";
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
@@ -59,6 +63,8 @@ import { useServerProviders } from "../../rpc/serverState";
 import { prStatusIndicator, terminalStatusFromRunningIds } from "../ThreadStatusIndicators";
 import {
   leadThreadPullRequest,
+  projectProviderKind,
+  projectRepositoryScope,
   pullRequestFromGitStatus,
   withPullRequestRecord,
   withListedLanding,
@@ -68,6 +74,8 @@ import {
   formatChildThreadCount,
   formatChildThreadsHighlight,
   inboxStatusWord,
+  isWaitingOnUserStatus,
+  NEEDS_USER_STATUS_TONE,
   remoteChildStatusText,
   THREAD_STATUS_DOT_CLASSES,
   WAITING_STATUS_TONE,
@@ -336,7 +344,7 @@ function RowFloatingActions(props: {
  * favicon, its monogram fallback, and the git status all depend on the right
  * one.
  */
-function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: string } | null {
+function useThreadProject(thread: SidebarThreadSummary) {
   return useStore(
     useShallow(
       useMemo(
@@ -345,7 +353,12 @@ function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: st
             state,
             scopeProjectRef(thread.environmentId, thread.projectId),
           );
-          return project ? { cwd: project.cwd, name: project.name } : null;
+          if (!project) return null;
+          const lookupProvider =
+            project.kind !== "general-chat" && projectRepositoryScope(project) !== null
+              ? projectProviderKind(project)
+              : null;
+          return { cwd: project.cwd, name: project.name, lookupProvider };
         },
         [thread.environmentId, thread.projectId],
       ),
@@ -362,23 +375,30 @@ function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: st
  */
 export function ThreadEnvironmentBadge(props: { thread: SidebarThreadSummary }) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const runtimeLabel = useSavedEnvironmentRuntimeStore(
-    (state) => state.byId[props.thread.environmentId]?.descriptor?.label ?? null,
-  );
-  const savedLabel = useSavedEnvironmentRegistryStore(
-    (state) => state.byId[props.thread.environmentId]?.label ?? null,
+  const environmentId = props.thread.environmentId;
+  const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId]);
+  const { runtimeLabel, connection } = useSavedEnvironmentRuntimeStore(
+    useShallow((state) => ({
+      runtimeLabel: state.byId[environmentId]?.descriptor?.label,
+      connection: record
+        ? savedComputerConnection(record, state.byId[environmentId])
+        : ("connected" as const),
+    })),
   );
   if (primaryEnvironmentId === null || props.thread.environmentId === primaryEnvironmentId) {
     return null;
   }
 
-  const label = runtimeLabel ?? savedLabel ?? "Remote";
+  const name = runtimeLabel ?? record?.label ?? "Remote";
+  const status = savedComputerStatusLabels[connection];
+  const label = status ? `${name} · ${status}` : name;
+  const Icon = connection === "reconnecting" ? CloudSyncIcon : status ? CloudOffIcon : CloudIcon;
   return (
     <Tooltip>
       <TooltipTrigger
         render={<span aria-label={label} className="inline-flex items-center justify-center" />}
       >
-        <CloudIcon className="block size-3 text-muted-foreground/50" />
+        <Icon className="block size-3 text-muted-foreground/50" />
       </TooltipTrigger>
       <TooltipPopup side="top">{label}</TooltipPopup>
     </Tooltip>
@@ -391,10 +411,11 @@ function formatDiffCount(count: number): string {
 
 /**
  * The elapsed half of "working · 4m". Its own component so the second-by-second
- * tick re-renders one label instead of every row in the list.
+ * tick re-renders one label instead of every row in the list. Every label
+ * ticks on one shared clock, so a list of working threads updates in one pass.
  */
-function ThreadElapsedLabel({ startedAt }: { startedAt: string }) {
-  const nowMs = useRelativeTimeTick(1_000);
+export function ThreadElapsedLabel({ startedAt }: { startedAt: string }) {
+  const nowMs = useSharedAgeTick(1_000);
   return <>{formatWorkingDurationLabel(startedAt, nowMs)}</>;
 }
 
@@ -461,6 +482,7 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   // In a room, an agent answering on the side while the others are idle: its
   // own name, and a clock from when it was asked.
   const isAnswering = status?.label === "Answering";
+  const isVerifying = status?.label === "Verifying";
   const pillWord = inboxStatusWord(status);
   // Moving to a linked computer, or moved there: frozen here either way, so
   // the one quiet word wins the slot over whatever it last did. A move that
@@ -469,7 +491,11 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   const moveWord =
     thread.moveStatus === undefined ||
     (thread.moveStatus === "queued" &&
-      (pillWord !== null || isInFlight || isAnswering || status?.label === "Waiting"))
+      (pillWord !== null ||
+        isInFlight ||
+        isAnswering ||
+        isVerifying ||
+        status?.label === "Waiting"))
       ? null
       : threadMoveStatusWord(thread.moveStatus);
   const statusWord = moveWord ?? pillWord;
@@ -503,12 +529,12 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
       : formatBackgroundWaitWord(describedAwaitedTasks(thread.session));
   const liveClockStartedAt = isInFlight
     ? inFlightStartedAt
-    : isWaiting
+    : isWaiting || isVerifying
       ? (thread.latestTurn?.completedAt ?? null)
       : isAnswering
         ? (thread.sideTurns?.[0]?.startedAt ?? null)
         : null;
-  const isLive = isInFlight || isWaiting || isAnswering;
+  const isLive = isInFlight || isWaiting || isAnswering || isVerifying;
   // An agent will come back: a countdown to when.
   const checkBackAt =
     status?.label === "Checking back" || status?.label === "Continues at reset"
@@ -523,10 +549,31 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
     isLive,
     liveWord: isAnswering
       ? "answering"
-      : (waitWord ?? (status?.label === "Starting" ? "starting" : "working")),
+      : isVerifying
+        ? "verifying"
+        : (waitWord ?? (status?.label === "Starting" ? "starting" : "working")),
     liveClockStartedAt,
     hasStatusLabel: statusWord !== null || isLive || checkBackAt !== null,
   };
+}
+
+/**
+ * When the thread's working clock started, if its status slot would read
+ * "working · 4m" and nothing else: the slot a surface can shorten to the clock
+ * alone. Null while it says anything more (a word of its own, a check-back,
+ * starting, answering, waiting, or input it asks for).
+ */
+export function threadWorkingClockStartedAt(
+  thread: SidebarThreadSummary,
+  status: ThreadStatusPill | null,
+): string | null {
+  if (status?.label !== "Working" || status.hasPendingInput === true) {
+    return null;
+  }
+  const parts = resolveRowStatusParts(thread, status);
+  return parts.statusWord === null && parts.checkBackAt === null && parts.liveWord === "working"
+    ? parts.liveClockStartedAt
+    : null;
 }
 
 /** The jump shortcut a row shows in its status slot while the modifier is held. */
@@ -559,10 +606,12 @@ function RowLiveStatus({
   word,
   clockStartedAt,
   namesAgent = false,
+  hasPendingInput = false,
 }: {
   word: string;
   clockStartedAt: string | null;
   namesAgent?: boolean;
+  hasPendingInput?: boolean | undefined;
 }) {
   const showsWord = !(namesAgent && word === "working" && clockStartedAt !== null);
   return (
@@ -574,6 +623,12 @@ function RowLiveStatus({
           <span className="shrink-0">
             <ThreadElapsedLabel startedAt={clockStartedAt} />
           </span>
+        </>
+      ) : null}
+      {hasPendingInput ? (
+        <>
+          <MetaSeparator />
+          <span className={cn("shrink-0", NEEDS_USER_STATUS_TONE)}>input</span>
         </>
       ) : null}
     </>
@@ -621,7 +676,11 @@ export function ThreadStatusText({
       ) : checkBackAt !== null ? (
         <RowCheckBackStatus at={checkBackAt} />
       ) : isLive ? (
-        <RowLiveStatus word={liveWord} clockStartedAt={liveClockStartedAt} />
+        <RowLiveStatus
+          word={liveWord}
+          clockStartedAt={liveClockStartedAt}
+          hasPendingInput={status?.hasPendingInput}
+        />
       ) : (
         (resting ?? (
           <RelativeTimeLabel
@@ -638,7 +697,7 @@ const CHILD_SUMMARY_HIGHLIGHT_TONES: Record<
   NonNullable<ChildThreadsSummary["highlight"]>["kind"],
   string | undefined
 > = {
-  "needs-you": "text-amber-600 dark:text-amber-300/90",
+  "needs-you": NEEDS_USER_STATUS_TONE,
   failed: "text-red-600 dark:text-red-400/90",
   working: undefined,
 };
@@ -727,7 +786,7 @@ export interface InboxThreadRowProps {
    * header, which already names the project. Default on.
    */
   showProjectMark?: boolean | undefined;
-  /** Its project's lead chat (docs/design/lead-chat.md): a mark before the title. */
+  /** Its project's lead chat: a mark before the title. */
   isLead?: boolean | undefined;
   isActive: boolean;
   jumpLabel: string | null;
@@ -760,9 +819,7 @@ export interface InboxThreadRowProps {
   cancelRename: () => void;
   markThreadDone: (threadKey: string) => void;
   /**
-   * The pull request the listings know about for this thread, read once for
-   * the whole inbox. Only consulted when the checkout is standing on some
-   * other branch, where its own status has nothing to say.
+   * The inbox resolves this branch from shared listings, lookups and observations.
    */
   listPullRequest: ThreadPullRequest | null;
   /** The pull requests the thread's agent opened on other branches, as the listings see them. */
@@ -860,11 +917,28 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     worktreePath: thread.worktreePath,
     effectiveCwd: thread.effectiveCwd,
   });
-  // Only rows with a pinned branch ask: the git status feeds the change
-  // request badge alone, and that badge never renders without a pinned branch.
+  // A missing badge can mean a pending lookup. Only ask the checkout when
+  // the inbox cannot identify the branch or the user selected this chat.
+  const lookupProvider = threadProject?.lookupProvider;
+  const needsCheckout =
+    isActive ||
+    isSelected ||
+    !lookupProvider ||
+    (gitCwd !== threadProject?.cwd && gitCwd !== thread.worktreePath) ||
+    !thread.branch?.trim() ||
+    thread.branch === "HEAD" ||
+    thread.branch.startsWith("refs/") ||
+    // GitManager gives fork checkouts a local name that the host cannot resolve.
+    /^threadlines\/pr-\d+\//u.test(thread.branch);
+  const local = useGitStatus({
+    environmentId: thread.environmentId,
+    cwd: thread.branch !== null && !needsCheckout ? gitCwd : null,
+    localOnly: true,
+  });
+  const mappedBranch = local.data?.refName === thread.branch && local.data.requiresCheckoutPrLookup;
   const gitStatus = useGitStatus({
     environmentId: thread.environmentId,
-    cwd: thread.branch !== null ? gitCwd : null,
+    cwd: thread.branch !== null && (needsCheckout || mappedBranch) ? gitCwd : null,
   });
   const pullRequestRecords = usePullRequestRecords(thread.environmentId);
   // The +/- is the thread's own running total, summed by the server across the
@@ -879,9 +953,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   // every thread in it, so its ref (and that ref's change request) says
   // nothing about this thread. The hover card is where the current ref gets
   // its say.
-  // The checkout's own status wins on this branch, because it is the only one
-  // that knows a merge or a close; the listing covers a thread whose checkout
-  // has moved on, and dates a landing the status cannot.
+  // Prefer live status when it covers this branch. The listing dates a landing.
   const statusPullRequest = pullRequestFromGitStatus(thread.branch, gitStatus.data);
   // Weighed against what the computer last heard from any read, so the badge
   // says what the composer's row and the chat's links say.
@@ -1234,6 +1306,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                           word={liveWord}
                           clockStartedAt={liveClockStartedAt}
                           namesAgent={namesRoomAgent}
+                          hasPendingInput={status?.hasPendingInput}
                         />
                       </>
                     ) : (
@@ -1337,7 +1410,10 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                   <ThreadEnvironmentBadge thread={thread} />
                   <ThreadPullRequestBadge
                     pullRequests={pullRequests}
-                    provider={gitStatus.data?.sourceControlProvider}
+                    provider={
+                      gitStatus.data?.sourceControlProvider ??
+                      (lookupProvider ? { kind: lookupProvider, name: "", baseUrl: "" } : undefined)
+                    }
                     threadRef={threadRef}
                     openPrLink={openPrLink}
                   />
@@ -1476,8 +1552,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
   const wrappedCheckBackAt = isDone
     ? (nextCheckBack(thread.checkBacks)?.scheduledFor ?? null)
     : null;
-  const needsYou =
-    shownStatus?.label === "Pending Approval" || shownStatus?.label === "Awaiting Input";
+  const needsYou = isWaitingOnUserStatus(shownStatus);
 
   const handleRowClick = useCallback(
     (event: React.MouseEvent) => {
@@ -2002,8 +2077,8 @@ export interface InboxLinkRequestRowProps {
 }
 
 /**
- * A thread another computer's agent asked to start, waiting for the user
- * (docs/design/fleet.md, Part 2 "Ask first"). Marked as a request, not a
+ * A thread another computer's agent asked to start, waiting for the user.
+ * Marked as a request, not a
  * thread: it leads with what would start, then which thread on which
  * computer asked, with Deny and Allow. A move (Part 3) leads with the thread,
  * then which computer wants to move it where, what goes with it and where it
@@ -2156,8 +2231,8 @@ export interface InboxMoveGroupRowProps {
 }
 
 /**
- * Several moves from one computer waiting for the user (docs/design/fleet.md,
- * Part 3c): one row, "Mac wants to move 3 threads to Windows PC", the
+ * Several moves from one computer waiting for the user:
+ * one row, "Mac wants to move 3 threads to Windows PC", the
  * threads' titles with how much of each is here already, and Don't allow and
  * Allow all. Clicking it opens Fleet, where each move has its own Allow.
  */

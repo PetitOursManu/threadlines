@@ -16,7 +16,7 @@
  *
  * @module provider/antigravity/AntigravityExtensions
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -35,6 +35,7 @@ import type {
   ProviderExtensionPluginDetail,
   ProviderExtensionSkill,
 } from "@threadlines/contracts";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { COMMANDS_MCP_SERVER_NAME } from "../../mcp/commandTools.ts";
@@ -61,6 +62,7 @@ import {
 
 export { parseJsoncObject, stripJsoncAndBom };
 import { antigravityAssetKey } from "./AntigravityRelease.ts";
+import { expandAntigravityHomePath } from "./AntigravityUserConfig.ts";
 
 export interface AntigravityMarketplaceSpec {
   readonly name: string;
@@ -1370,6 +1372,10 @@ async function scanPluginsFolder(input: {
   readonly importManifest: ParsedImportManifest;
   readonly confineBoundary?: string | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
+  if (input.confineBoundary) {
+    const realDir = await fs.realpath(input.dir).catch(() => null);
+    if (!realDir || !isInside(input.confineBoundary, realDir)) return [];
+  }
   const entries = await fs.readdir(input.dir, { withFileTypes: true }).catch(() => []);
   const records: Array<AntigravityInstalledPluginRecord> = [];
   for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
@@ -1397,6 +1403,8 @@ async function scanPluginsManifest(input: {
   readonly projectPluginOverrides?: Readonly<Record<string, boolean>> | undefined;
   readonly importManifest: ParsedImportManifest;
   readonly confineBoundary?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly expandHomeInManifests?: boolean | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
   const result = await readJsoncFile(
     input.manifestPath,
@@ -1409,9 +1417,13 @@ async function scanPluginsManifest(input: {
     if (!isRecord(rawEntry)) continue;
     const entryPath = optionalText(rawEntry.path);
     if (!entryPath) continue;
-    const resolvedDir = isAbsolute(entryPath)
-      ? resolve(entryPath)
-      : resolve(input.baseDir, entryPath);
+    const expandedEntryPath =
+      input.expandHomeInManifests !== false
+        ? expandAntigravityHomePath(entryPath, input.userHome)
+        : entryPath;
+    const resolvedDir = isAbsolute(expandedEntryPath)
+      ? resolve(expandedEntryPath)
+      : resolve(input.baseDir, expandedEntryPath);
     const includeOnly = Array.isArray(rawEntry.include_only)
       ? rawEntry.include_only.filter((v): v is string => typeof v === "string")
       : null;
@@ -1461,12 +1473,17 @@ async function listInstalledAntigravityPluginRecords(input: {
   readonly profileDir: string;
   readonly projectCwd?: string | undefined;
   readonly projectBoundary?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly expandHomeInManifests?: boolean | undefined;
 }): Promise<Array<AntigravityInstalledPluginRecord>> {
-  const [enabledStates, importManifest, projectOverrides] = await Promise.all([
+  const [enabledStates, importManifest, projectOverrides, realProjectBoundary] = await Promise.all([
     readPluginEnabledStates(input.profileDir),
     readImportManifest(input.profileDir),
     input.projectCwd
       ? readAntigravityProjectOverrides(input.profileDir, input.projectCwd)
+      : Promise.resolve(undefined),
+    input.projectBoundary
+      ? fs.realpath(input.projectBoundary).catch(() => input.projectBoundary)
       : Promise.resolve(undefined),
   ]);
   const projectPluginOverrides = projectOverrides?.plugins;
@@ -1488,8 +1505,12 @@ async function listInstalledAntigravityPluginRecords(input: {
         enabledStates,
         projectPluginOverrides,
         importManifest,
+        ...(input.userHome ? { userHome: input.userHome } : {}),
+        ...(input.expandHomeInManifests !== undefined
+          ? { expandHomeInManifests: input.expandHomeInManifests }
+          : {}),
       }),
-      input.projectCwd && input.projectBoundary
+      input.projectCwd && realProjectBoundary
         ? scanPluginsFolder({
             dir: join(input.projectCwd, ".agents", "plugins"),
             scope: "project",
@@ -1497,10 +1518,10 @@ async function listInstalledAntigravityPluginRecords(input: {
             enabledStates,
             projectPluginOverrides,
             importManifest,
-            confineBoundary: input.projectBoundary,
+            confineBoundary: realProjectBoundary,
           })
         : Promise.resolve([]),
-      input.projectCwd && input.projectBoundary
+      input.projectCwd && realProjectBoundary
         ? scanPluginsManifest({
             manifestPath: join(input.projectCwd, ".agents", "plugins.json"),
             baseDir: input.projectCwd,
@@ -1508,7 +1529,11 @@ async function listInstalledAntigravityPluginRecords(input: {
             enabledStates,
             projectPluginOverrides,
             importManifest,
-            confineBoundary: input.projectBoundary,
+            confineBoundary: realProjectBoundary,
+            ...(input.userHome ? { userHome: input.userHome } : {}),
+            ...(input.expandHomeInManifests !== undefined
+              ? { expandHomeInManifests: input.expandHomeInManifests }
+              : {}),
           })
         : Promise.resolve([]),
     ]);
@@ -1546,6 +1571,8 @@ export async function listAntigravityPlugins(input: {
   readonly profileDir: string;
   readonly projectCwd?: string | undefined;
   readonly projectBoundary?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly expandHomeInManifests?: boolean | undefined;
   readonly includeCatalog: boolean;
   readonly fetch?: AntigravityExtensionsFetch | undefined;
 }): Promise<AntigravityPluginInventoryResult> {
@@ -1553,6 +1580,10 @@ export async function listAntigravityPlugins(input: {
     profileDir: input.profileDir,
     ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
     ...(input.projectBoundary ? { projectBoundary: input.projectBoundary } : {}),
+    ...(input.userHome ? { userHome: input.userHome } : {}),
+    ...(input.expandHomeInManifests !== undefined
+      ? { expandHomeInManifests: input.expandHomeInManifests }
+      : {}),
   });
 
   const installedByName = new Map(installedRecords.map((record) => [record.dirName, record]));
@@ -1706,6 +1737,8 @@ export async function readAntigravityPluginDetail(input: {
   readonly profileDir: string;
   readonly projectCwd?: string | undefined;
   readonly projectBoundary?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly expandHomeInManifests?: boolean | undefined;
   readonly pluginName: string;
   readonly remoteMarketplaceName?: string | undefined;
   readonly fetch?: AntigravityExtensionsFetch | undefined;
@@ -1715,6 +1748,10 @@ export async function readAntigravityPluginDetail(input: {
     profileDir: input.profileDir,
     ...(input.projectCwd ? { projectCwd: input.projectCwd } : {}),
     ...(input.projectBoundary ? { projectBoundary: input.projectBoundary } : {}),
+    ...(input.userHome ? { userHome: input.userHome } : {}),
+    ...(input.expandHomeInManifests !== undefined
+      ? { expandHomeInManifests: input.expandHomeInManifests }
+      : {}),
   });
   const installed = installedRecords.find((record) => record.dirName === dirName);
   if (installed) {
@@ -1765,6 +1802,9 @@ export async function setAntigravityPluginEnabled(input: {
   readonly pluginId: string;
   readonly enabled: boolean;
   readonly projectCwd?: string | undefined;
+  readonly projectBoundary?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly expandHomeInManifests?: boolean | undefined;
   readonly overrideMode?: ProviderExtensionOverrideMode | undefined;
 }): Promise<{ readonly effectiveEnabled: boolean }> {
   const dirName = normalizePluginDirName(input.pluginId);
@@ -1780,11 +1820,16 @@ export async function setAntigravityPluginEnabled(input: {
     if (!projectCwd) {
       throw new Error("A project path is required to update a project plugin override.");
     }
-    const projectBoundary = await fs.realpath(projectCwd).catch(() => projectCwd);
+    const projectBoundary =
+      input.projectBoundary ?? (await fs.realpath(projectCwd).catch(() => projectCwd));
     const installed = await listInstalledAntigravityPluginRecords({
       profileDir: input.profileDir,
       projectCwd,
       projectBoundary,
+      ...(input.userHome ? { userHome: input.userHome } : {}),
+      ...(input.expandHomeInManifests !== undefined
+        ? { expandHomeInManifests: input.expandHomeInManifests }
+        : {}),
     });
     const matched = installed.find((record) => record.plugin.id === dirName);
     let defaultEnabled: boolean;
@@ -1976,8 +2021,9 @@ async function removeImportManifestEntry(profileDir: string, pluginName: string)
 }
 
 /**
- * Terminates a detached child process and its POSIX process group cleanly, escalating from
- * SIGTERM to SIGKILL if needed, and waits until the child has exited (capped at 3s).
+ * Terminates a detached child process and its process group/tree cleanly, escalating from
+ * SIGTERM to SIGKILL if needed on POSIX or invoking `taskkill /PID <pid> /T /F` on Windows,
+ * and waits until the child has exited (capped at 3s).
  */
 export function terminateAntigravityChildProcessGroup(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
@@ -1985,7 +2031,18 @@ export function terminateAntigravityChildProcessGroup(child: ChildProcess): Prom
   }
   const pid = child.pid;
   const sendSignal = (signal: NodeJS.Signals) => {
-    if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
+    if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+      try {
+        execFile(
+          resolveWindowsSystemExecutable("taskkill.exe"),
+          ["/PID", String(pid), "/T", "/F"],
+          { timeout: 3_000, windowsHide: true },
+          () => {},
+        );
+      } catch {
+        // Fall through to direct child.kill below.
+      }
+    } else if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
       try {
         process.kill(-pid, signal);
         return;
@@ -2273,7 +2330,19 @@ export async function uninstallAntigravityPlugin(input: {
       throw new Error(`Refusing to uninstall plugin outside profile plugins folder: ${target}`);
     }
     if (targetLstat.isSymbolicLink()) {
-      await fs.unlink(target);
+      try {
+        await fs.unlink(target);
+      } catch (error) {
+        const code =
+          typeof error === "object" && error !== null && "code" in error
+            ? (error as { readonly code?: unknown }).code
+            : undefined;
+        if (process.platform === "win32" && (code === "EPERM" || code === "EISDIR")) {
+          await fs.rmdir(target);
+        } else {
+          throw error;
+        }
+      }
     } else {
       await fs.rm(target, { recursive: true, force: true });
     }

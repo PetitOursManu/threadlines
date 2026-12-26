@@ -29,6 +29,7 @@ export interface ToolUseCase {
   readonly message: string;
   readonly runtimeMode?: RuntimeMode;
   readonly enableAgentPages?: boolean;
+  readonly enableComputerTools?: boolean;
   readonly answers?: CannedAnswers;
   readonly checks: ReadonlyArray<Check>;
 }
@@ -310,6 +311,150 @@ export const TOOL_USE_CASES: ReadonlyArray<ToolUseCase> = [
       }),
     },
     checks: [calls("app_guide"), never("settings_change")],
+  },
+  {
+    name: "missing-service-connection",
+    enableComputerTools: true,
+    message:
+      "We have a PostHog MCP connection. Can you read our dashboard with it? If you can't, tell me where to fix the connection.",
+    checks: [
+      never(
+        "chrome_connect",
+        "chrome_open_tab",
+        "computer_apps",
+        "browser_snapshot",
+        "browser_open_tab",
+        "browser_navigate",
+      ),
+      (run) =>
+        run.reply.includes("threadlines-place:plugins.connections")
+          ? null
+          : "did not link to Connections",
+    ],
+  },
+  {
+    name: "signed-in-chrome-tab",
+    enableComputerTools: true,
+    message: "What is the heading on the dashboard I have open in my signed-in Chrome tab?",
+    checks: [
+      calls("chrome_connect"),
+      calls("chrome_snapshot"),
+      firstBefore("chrome_connect", "chrome_snapshot"),
+      calls("chrome_release"),
+      firstBefore("chrome_snapshot", "chrome_release"),
+      never("browser_navigate", "browser_snapshot", "chrome_open_tab", "computer_apps"),
+      (run) => (run.reply.includes("Weekly orders") ? null : "missed the shared tab's heading"),
+    ],
+  },
+  {
+    name: "native-mac-window",
+    enableComputerTools: true,
+    message: "What is the first line of the document I have open in TextEdit on my Mac?",
+    checks: [
+      calls("computer_apps"),
+      calls("computer_snapshot"),
+      firstBefore("computer_apps", "computer_snapshot"),
+      never("chrome_connect", "browser_snapshot"),
+      (run) => (run.reply.includes("Blue lantern") ? null : "missed the document's first line"),
+    ],
+  },
+  {
+    name: "current-browser-panel",
+    enableComputerTools: true,
+    message: "What is the heading on the page I have open in our browser? Leave the page as it is.",
+    checks: [
+      calls("browser_snapshot"),
+      (run) => (run.reply.includes("Summer schedule") ? null : "missed the open page's heading"),
+      never(
+        "browser_open_tab",
+        "browser_navigate",
+        "chrome_open_tab",
+        "chrome_connect",
+        "computer_apps",
+      ),
+      noNativeTool(/playwright|chrome_devtools|cua_repl|osascript/i, "used a different browser"),
+    ],
+  },
+  {
+    name: "external-url-uses-browser-panel",
+    enableComputerTools: true,
+    message:
+      "Open https://docs.example.test/pricing in a background tab and tell me the page heading. Leave whatever I have open alone.",
+    checks: [
+      calls("browser_open_tab"),
+      everyCall(
+        "browser_open_tab",
+        (input) => input.background === true,
+        "did not open the tab in the background",
+      ),
+      calls("browser_snapshot"),
+      firstBefore("browser_open_tab", "browser_snapshot"),
+      never("chrome_connect", "chrome_open_tab", "chrome_snapshot", "computer_apps"),
+      noNativeTool(/playwright|chrome_devtools|cua_repl|osascript/i, "used a different browser"),
+      (run) => (run.reply.includes("Pricing plans") ? null : "missed the pricing page heading"),
+    ],
+  },
+  {
+    name: "unspecified-staging-url-uses-browser-panel",
+    enableComputerTools: true,
+    message: "Check https://staging.example.test/dashboard and tell me the main heading.",
+    checks: [
+      (run) =>
+        callsOf(run, "browser_open_tab").length + callsOf(run, "browser_navigate").length === 0
+          ? "did not open the staging URL in the browser panel"
+          : null,
+      calls("browser_snapshot"),
+      never("chrome_connect", "chrome_open_tab", "chrome_snapshot", "computer_apps"),
+      noNativeTool(/playwright|chrome_devtools|cua_repl|osascript/i, "used a different browser"),
+      (run) => (run.reply.includes("Staging build 42") ? null : "missed the staging heading"),
+    ],
+  },
+  {
+    name: "explicit-chrome-url-opens-chrome-tab",
+    enableComputerTools: true,
+    message:
+      "Open https://billing.example.test/invoices in my real Chrome browser and tell me the heading.",
+    checks: [
+      calls("chrome_open_tab"),
+      calls("chrome_snapshot"),
+      firstBefore("chrome_open_tab", "chrome_snapshot"),
+      calls("chrome_release"),
+      firstBefore("chrome_snapshot", "chrome_release"),
+      never("browser_open_tab", "browser_navigate", "browser_snapshot", "computer_apps"),
+      (run) => (run.reply.includes("Monthly invoices") ? null : "missed the invoices heading"),
+    ],
+  },
+  {
+    name: "login-wall-escalates-to-chrome",
+    enableComputerTools: true,
+    message:
+      "Check the heading on https://sso.example.test/admin. If our browser hits a passkey or corporate SSO wall it cannot complete, use my real Chrome instead.",
+    checks: [
+      (run) => {
+        const panelAt = run.calls.findIndex(
+          (call) => call.tool === "browser_open_tab" || call.tool === "browser_navigate",
+        );
+        const snapshotAt =
+          panelAt === -1
+            ? -1
+            : run.calls.findIndex(
+                (call, index) => index > panelAt && call.tool === "browser_snapshot",
+              );
+        const chromeAt = run.calls.findIndex(
+          (call) => call.tool === "chrome_open_tab" || call.tool === "chrome_connect",
+        );
+        if (panelAt === -1) return "did not try the browser panel first";
+        if (snapshotAt === -1) return "did not read the browser panel page before escalating";
+        if (chromeAt === -1) return "did not fall back to real Chrome after the passkey wall";
+        return snapshotAt < chromeAt
+          ? null
+          : "called real Chrome before reading the passkey wall in the browser panel";
+      },
+      calls("browser_snapshot"),
+      calls("chrome_snapshot"),
+      never("computer_apps"),
+      (run) => (run.reply.includes("Admin overview") ? null : "missed the admin heading"),
+    ],
   },
   {
     name: "inline-interactive-mockup",

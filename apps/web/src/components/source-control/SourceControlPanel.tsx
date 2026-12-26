@@ -61,6 +61,7 @@ import {
   GitCommitIcon,
   GitMergeIcon,
   GitPullRequestIcon,
+  FileSearchIcon,
   ListTreeIcon,
   DownloadIcon,
   MinusIcon,
@@ -149,7 +150,10 @@ import {
 import { getAppModelOptionsForInstance } from "~/modelSelection";
 import { useServerProviders } from "~/rpc/serverState";
 import { getSourceControlPresentation } from "~/sourceControlPresentation";
-import { useStore } from "~/store";
+import { useComposerHandleContext } from "~/composerHandleContext";
+import { useRoomsEnabled } from "~/hooks/useRoomsEnabled";
+import { hasRoomHistory } from "~/rooms";
+import { selectThreadShellByRef, useStore } from "~/store";
 import {
   createProjectSelectorByRef,
   createThreadCheckoutSelectorByRef,
@@ -224,7 +228,7 @@ import {
 } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import { Textarea } from "../ui/textarea";
-import { SectionLabel } from "../ui/threadline";
+import { GraphNodeHalo, SectionLabel } from "../ui/threadline";
 import { failureNotice, stackedThreadToast, toastManager } from "../ui/toast";
 import { copyWithNotice } from "../ui/copyWithNotice";
 import {
@@ -746,7 +750,7 @@ function CommitGraphGlyph({
     return topLaneSet.has(bottomLane);
   });
 
-  return (
+  const lanes = (
     <svg
       aria-hidden="true"
       className="block overflow-visible"
@@ -824,30 +828,7 @@ function CommitGraphGlyph({
           />
         );
       })}
-      {highlighted ? (
-        <>
-          {/* The panel's one live node: the tip of the branch you are on. */}
-          <circle
-            className="thread-halo fill-primary-graph"
-            cx={nodeX}
-            cy={nodeY}
-            r={radius + 1.5}
-          />
-          <circle
-            cx={nodeX}
-            cy={nodeY}
-            r={radius + 1.5}
-            className="fill-background stroke-primary-graph"
-            strokeWidth={COMMIT_GRAPH_STROKE_WIDTH}
-          />
-          <circle
-            cx={nodeX}
-            cy={nodeY}
-            r={radius - 1}
-            className={commitGraphLaneFillClass(layout.lane)}
-          />
-        </>
-      ) : mergeCommit ? (
+      {highlighted ? null : mergeCommit ? (
         <circle
           cx={nodeX}
           cy={nodeY}
@@ -866,6 +847,37 @@ function CommitGraphGlyph({
         />
       )}
     </svg>
+  );
+  if (!highlighted) return lanes;
+
+  // The panel's one live node: the tip of the branch you are on. Its halo
+  // pulses over the lanes and under the node, so the node is a layer of its own.
+  return (
+    <span className="relative block" style={{ width, height: rowHeight }}>
+      {lanes}
+      <GraphNodeHalo animation="thread-halo" cx={nodeX} cy={nodeY} r={radius + 1.5} />
+      <svg
+        aria-hidden="true"
+        className="absolute top-0 left-0 block overflow-visible"
+        width={width}
+        height={rowHeight}
+        viewBox={`0 0 ${width} ${rowHeight}`}
+      >
+        <circle
+          cx={nodeX}
+          cy={nodeY}
+          r={radius + 1.5}
+          className="fill-background stroke-primary-graph"
+          strokeWidth={COMMIT_GRAPH_STROKE_WIDTH}
+        />
+        <circle
+          cx={nodeX}
+          cy={nodeY}
+          r={radius - 1}
+          className={commitGraphLaneFillClass(layout.lane)}
+        />
+      </svg>
+    </span>
   );
 }
 
@@ -1747,7 +1759,7 @@ function SourceControlBranchMenu({
     mergeMutation.isPending;
 
   // A thread this panel sends into a worktree made outside Threadlines is a
-  // guest there (docs/design/worktree-pickup.md).
+  // guest there.
   const { isMadeElsewhere } = useWorktreesMadeElsewhere({
     environmentId: target.environmentId,
     cwd: target.projectCwd,
@@ -2523,6 +2535,18 @@ export function SourceControlPanel({
     environmentId,
     "pullRequestDraftPreview",
   );
+  const composer = useComposerHandleContext();
+  const roomsEnabled = useRoomsEnabled(environmentId);
+  const supportsRoomReviews = useConnectedComputerCapability(environmentId, "roomReviews");
+  const hasRoom = useStore((state) =>
+    hasRoomHistory(selectThreadShellByRef(state, activeThreadRef)),
+  );
+  const canReviewWithRoom =
+    roomsEnabled &&
+    supportsRoomReviews &&
+    hasRoom &&
+    composer &&
+    activeThreadRef?.environmentId === environmentId;
   const supportsMultiProviderReview = useConnectedComputerCapability(
     environmentId,
     "multiProviderReview",
@@ -5061,6 +5085,21 @@ export function SourceControlPanel({
     return null;
   }
 
+  const hasDefaultReviewer = providerReviewContext.defaultReviewModelSelection !== null;
+  const reviewThreadItem = (label: string, forceDialog = false) => (
+    <MenuItem
+      disabled={reviewChangesDisabledReason !== null}
+      onClick={() =>
+        void startProviderReview({ type: "uncommittedChanges" }, "Working tree changes", {
+          forceDialog,
+        })
+      }
+    >
+      <ListTreeIcon className="size-3.5" />
+      <span>{label}</span>
+    </MenuItem>
+  );
+
   const headerTitle = status?.refName ? `${target.name} - ${status.refName}` : target.name;
   const sourceControlLinks = deriveSourceControlQuickLinks(status);
 
@@ -5293,7 +5332,11 @@ export function SourceControlPanel({
         ) : null}
         {checkoutRecoveryView.recovery ? (
           <section className="mb-3 border-b border-border pb-3 text-xs">
-            <p className="font-medium text-foreground">This thread's folder no longer exists.</p>
+            <p className="font-medium text-foreground">
+              {checkoutRecoveryView.recovery.restoresOnSend
+                ? "Threadlines will restore this worktree when you send a message."
+                : "This thread's folder no longer exists."}
+            </p>
             <p className="mt-1 font-mono text-muted-foreground/70">
               {checkoutRecoveryView.recovery.cwd}
             </p>
@@ -5659,39 +5702,35 @@ export function SourceControlPanel({
                       <SparklesIcon className="size-3.5" />
                       <span>Generate message</span>
                     </MenuItem>
-                    <MenuItem
-                      disabled={reviewChangesDisabledReason !== null}
-                      onClick={() =>
-                        void startProviderReview(
-                          { type: "uncommittedChanges" },
-                          "Working tree changes",
-                        )
-                      }
-                    >
-                      <ListTreeIcon className="size-3.5" />
-                      <span>
-                        {providerReviewContext.defaultReviewModelSelection !== null
-                          ? "Review changes"
-                          : supportsMultiProviderReview
-                            ? "Review changes..."
-                            : "Review changes with Codex..."}
-                      </span>
-                    </MenuItem>
-                    {providerReviewContext.defaultReviewModelSelection !== null ? (
-                      <MenuItem
-                        disabled={reviewChangesDisabledReason !== null}
-                        onClick={() =>
-                          void startProviderReview(
-                            { type: "uncommittedChanges" },
-                            "Working tree changes",
-                            { forceDialog: true },
-                          )
-                        }
-                      >
-                        <ListTreeIcon className="size-3.5" />
-                        <span>Review changes with...</span>
-                      </MenuItem>
-                    ) : null}
+                    {canReviewWithRoom ? (
+                      <MenuSub>
+                        <MenuSubTrigger>
+                          <ListTreeIcon className="size-3.5" />
+                          <span>Review changes</span>
+                        </MenuSubTrigger>
+                        <MenuSubPopup className="w-64">
+                          {hasDefaultReviewer && reviewThreadItem("Use default reviewer")}
+                          {reviewThreadItem("New review thread…", true)}
+                          <MenuItem
+                            onClick={() => composer.current?.openRoomReview(activeThreadRef)}
+                          >
+                            <FileSearchIcon className="size-3.5" />
+                            <span>Review with room agents…</span>
+                          </MenuItem>
+                        </MenuSubPopup>
+                      </MenuSub>
+                    ) : (
+                      <>
+                        {reviewThreadItem(
+                          hasDefaultReviewer
+                            ? "Review changes"
+                            : supportsMultiProviderReview
+                              ? "Review changes..."
+                              : "Review changes with Codex...",
+                        )}
+                        {hasDefaultReviewer && reviewThreadItem("Review changes with...", true)}
+                      </>
+                    )}
                     <MenuItem
                       disabled={commitDisabledReason !== null}
                       onClick={() => setCommitMessageEditorOpen(true)}

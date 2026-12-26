@@ -13,9 +13,9 @@ import "./index.css";
 import { StatusBarEdge } from "./components/StatusBarEdge";
 import { isElectron } from "./env";
 import { installOnScreenKeyboardFlag } from "./lib/onScreenKeyboard";
-import { isPageAttended, onPageAttentionChange } from "./lib/pageAttention";
 import { installPopupPickGuard } from "./lib/popupPickGuard";
 import { isMacPlatform } from "./lib/utils";
+import { installPushNavigation } from "./pushAlerts/pushNavigation";
 import { getRouter } from "./router";
 import { APP_DISPLAY_NAME } from "./branding";
 import { syncDocumentWindowControlsOverlayClass } from "./lib/windowControlsOverlay";
@@ -25,6 +25,14 @@ import { IS_NATIVE_SHELL } from "./native/platform";
 const history = isElectron ? createHashHistory() : createBrowserHistory();
 
 const router = getRouter(history);
+
+// Listen before the root's async auth and saved-environment loaders run.
+if (!isElectron && navigator.serviceWorker) {
+  const dispose = installPushNavigation(navigator.serviceWorker, (href) =>
+    router.navigate({ href }),
+  );
+  import.meta.hot?.dispose(dispose);
+}
 
 if (isElectron) {
   document.documentElement.classList.add("electron");
@@ -52,8 +60,7 @@ installOnScreenKeyboardFlag();
 // it picks up the loops already on screen, and without it they run at the
 // screen's own rate.
 void import("./lib/steppedLoops").then(
-  (module) =>
-    module.installSteppedLoops({ isAttended: isPageAttended, onChange: onPageAttentionChange }),
+  (module) => module.installSteppedLoops(),
   () => {},
 );
 

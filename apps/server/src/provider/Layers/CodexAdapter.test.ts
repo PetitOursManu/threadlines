@@ -36,6 +36,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import type * as CodexClient from "effect-codex-app-server/client";
@@ -50,6 +51,10 @@ import {
 } from "../testAgentProcess.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import {
   type ProviderAdapterError,
   ProviderAdapterRequestError,
@@ -76,6 +81,7 @@ import {
 import { makeLaunchGate, withLaunchGateClosed } from "../managedRuntime/LaunchGate.ts";
 
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
+const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 it.effect("discovers compatible root Codex conversations without exposing subagents", () => {
@@ -262,6 +268,7 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     (overrides?: {
       readonly model?: string | undefined;
       readonly cwd?: string | undefined;
+      readonly resumeCursor?: unknown;
     }): Promise<ProviderSession> =>
       Promise.resolve({
         provider: ProviderDriverKind.make("codex"),
@@ -444,6 +451,9 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   }
 
   getSession = Effect.promise(() => this.startImpl());
+  supportsAudio = vi.fn((model?: string) =>
+    Effect.succeed((model ?? this.options.model) === "gpt-6.3-astra"),
+  );
 
   sendTurn(input: CodexSessionRuntimeSendTurnInput) {
     return Effect.promise(() => this.sendTurnImpl(input));
@@ -702,6 +712,47 @@ validationLayer("CodexAdapterLive validation", (it) => {
       assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
     }),
   );
+  it.effect("keeps the live Codex session when a required resume lacks a usable thread ID", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const threadId = asThreadId("thread-invalid-resume");
+      yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+      const originalRuntime = validationRuntimeFactory.lastRuntime;
+      assert.ok(originalRuntime);
+      validationRuntimeFactory.factory.mockClear();
+      for (const resumeCursor of [undefined, {}, { threadId: 7 }, { threadId: "  " }]) {
+        const result = yield* adapter
+          .startSession({
+            threadId,
+            runtimeMode: "full-access",
+            resumePolicy: "required",
+            resumeCursor,
+          })
+          .pipe(Effect.result);
+        assert.equal(result._tag, "Failure");
+        assert.ok(isProviderAdapterValidationError(result.failure));
+        assert.equal(yield* adapter.hasSession(threadId), true);
+      }
+      assert.equal(originalRuntime.closeImpl.mock.calls.length, 0);
+      assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
+    }),
+  );
+  it.effect("passes a required Codex resume to the runtime with its original cursor", () =>
+    Effect.gen(function* () {
+      validationRuntimeFactory.factory.mockClear();
+      const adapter = yield* CodexAdapter;
+      const resumeCursor = { threadId: "native-thread", rolloutPath: "/tmp/moved/rollout.jsonl" };
+      yield* adapter.startSession({
+        threadId: asThreadId("thread-valid-resume"),
+        runtimeMode: "full-access",
+        resumePolicy: "required",
+        resumeCursor,
+      });
+      const input = validationRuntimeFactory.factory.mock.calls[0]?.[0];
+      assert.deepStrictEqual(input?.resumeCursor, resumeCursor);
+      assert.equal(input?.resumeRequired, true);
+    }),
+  );
   it.effect("maps codex model options before starting a session", () =>
     Effect.gen(function* () {
       validationRuntimeFactory.factory.mockClear();
@@ -734,15 +785,19 @@ validationLayer("CodexAdapterLive validation", (it) => {
       validationRuntimeFactory.factory.mockClear();
       const adapter = yield* CodexAdapter;
 
-      yield* adapter.startSession({
-        provider: ProviderDriverKind.make("codex"),
-        threadId: asThreadId("thread-review"),
-        runtimeMode: "full-access",
-        lockdown: "side-review",
-        roomTools: true,
-        projectInstructions: "Use vp for repo scripts.",
-        forkFrom: { providerThreadId: "reviewer-own-thread" },
-      });
+      const { tracer, decisions } = traceStandbyDecisions();
+      yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-review"),
+          runtimeMode: "full-access",
+          lockdown: "side-review",
+          roomTools: true,
+          projectInstructions: "Use vp for repo scripts.",
+          forkFrom: { providerThreadId: "reviewer-own-thread" },
+        })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(decisions(), [["ineligible", "side_answer"]]);
 
       const options = validationRuntimeFactory.factory.mock.calls[0]?.[0];
       assert.equal(options?.lockdown?.kind, "review");
@@ -871,12 +926,18 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                     item: {
                       id: "child-user-1",
                       type: "userMessage",
-                      content: [{ type: "text", text: "Earlier instruction" }],
+                      content: [
+                        { type: "text", text: "Earlier instruction" },
+                        {
+                          type: "image",
+                          imageRef: { index: 0, itemId: "child-user-1", turnId: "child-turn" },
+                        },
+                      ],
                     },
                   },
                 ],
                 nextCursor: "page-3",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse)
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse)
             : ({
                 data: [
                   {
@@ -889,7 +950,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                   },
                 ],
                 nextCursor: "page-2",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse),
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse),
         ),
       );
 
@@ -907,7 +968,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
           {
             id: "child-user-1",
             role: "user",
-            text: "Earlier instruction",
+            text: "Earlier instruction\n[image]",
             toolUses: [],
           },
           {
@@ -926,6 +987,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 2,
           },
@@ -933,6 +995,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 1,
             cursor: "page-2",
@@ -1210,6 +1273,88 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
     }),
   );
 
+  it.effect("sends supported audio on start and steer and keeps other files as path notes", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const { attachmentsDir } = yield* ServerConfig;
+      const threadId = asThreadId("sess-audio");
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("codex"),
+        "gpt-6.3-astra",
+      );
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        runtimeMode: "full-access",
+        modelSelection,
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime;
+      assert.ok(runtime);
+      const attachments = (
+        [
+          ["voice.WAV", "audio/x-wav"],
+          ["music.mp3", "application/octet-stream"],
+          ["recording.m4a", "audio/mp4"],
+          ["sound.webm", "audio/webm"],
+          ["tone.ogg", "audio/ogg"],
+          ["movie.webm", "video/webm"],
+          ["archive.flac", "audio/flac"],
+        ] as const
+      ).map(([name, mimeType], index) => ({
+        type: "file" as const,
+        kind: "other" as const,
+        id: `sess-audio-12345678-1234-1234-1234-123456789ab${index}`,
+        name,
+        mimeType,
+        sizeBytes: 1,
+      }));
+      const paths = attachments.map((file) =>
+        path.join(attachmentsDir, attachmentRelativePath(file)),
+      );
+      fs.mkdirSync(attachmentsDir, { recursive: true });
+      for (const file of paths) {
+        fs.writeFileSync(file, Buffer.of(0));
+        yield* Effect.addFinalizer(() => Effect.sync(() => fs.rmSync(file, { force: true })));
+      }
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "Listen",
+        modelSelection,
+        attachments,
+      });
+      yield* adapter.steerTurn!({
+        threadId,
+        expectedTurnId: turn.turnId,
+        input: "Again",
+        attachments,
+      });
+      for (const call of [
+        runtime.sendTurnImpl.mock.calls[0],
+        runtime.steerTurnImpl.mock.calls[0],
+      ]) {
+        const items = call?.[0].attachments;
+        assert.deepStrictEqual(
+          items?.slice(0, 5),
+          paths.slice(0, 5).map((path) => ({ type: "localAudio", path })),
+        );
+        assert.deepStrictEqual(
+          items?.slice(5).map((item) => item.type),
+          ["text", "text"],
+        );
+      }
+      assert.deepStrictEqual(runtime.supportsAudio.mock.calls, [["gpt-6.3-astra"], [undefined]]);
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Open the file",
+        attachments: attachments.slice(0, 1),
+        modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.2-sol"),
+      });
+      const note = runtime.sendTurnImpl.mock.calls[1]?.[0].attachments?.[0];
+      assert.ok(note?.type === "text" && note.text.includes(paths[0]!));
+    }),
+  );
+
   it.effect("keeps legacy fastMode selections working for Codex turns", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
@@ -1424,7 +1569,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       });
       const runtime = suggestionsRuntimeFactory.lastRuntime;
       assert.ok(runtime);
-      const send = (turnId: string, suggestNextMessage: boolean) =>
+      const send = (turnId: string, suggestNextMessage: boolean, ready = true) =>
         Effect.gen(function* () {
           runtime.sendTurnImpl.mockResolvedValueOnce({ threadId, turnId: asTurnId(turnId) });
           yield* adapter.sendTurn({
@@ -1432,7 +1577,9 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
             input: "Next step?",
             modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-test"),
             attachments: [],
-            ...(suggestNextMessage ? { suggestNextMessage: true } : {}),
+            ...(suggestNextMessage
+              ? { suggestNextMessage: true, suggestionReady: Effect.succeed(ready) }
+              : {}),
           });
         });
       const turnEvent = (method: "turn/started" | "turn/completed", turnId: string) =>
@@ -1480,6 +1627,11 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       // Another agent's or a task's turn: nobody is about to type.
       yield* send("turn-agent", false);
       yield* turnEvent("turn/completed", "turn-agent");
+      yield* settle;
+      assert.equal(runtime.sampleThreadCalls.length, 1);
+
+      yield* send("turn-queued", true, false);
+      yield* turnEvent("turn/completed", "turn-queued");
       yield* settle;
       assert.equal(runtime.sampleThreadCalls.length, 1);
 
@@ -1664,12 +1816,15 @@ const lifecycleLayer = it.layer(
   ),
 );
 
-function startLifecycleRuntime() {
+function startLifecycleRuntime(model?: string) {
   return Effect.gen(function* () {
     const adapter = yield* CodexAdapter;
     yield* adapter.startSession({
       provider: ProviderDriverKind.make("codex"),
       threadId: asThreadId("thread-1"),
+      ...(model
+        ? { modelSelection: createModelSelection(ProviderInstanceId.make("codex"), model) }
+        : {}),
       runtimeMode: "full-access",
     });
     const runtime = lifecycleRuntimeFactory.lastRuntime;
@@ -1846,6 +2001,39 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       yield* adapter.clearThreadGoal(asThreadId("thread-1"));
       assert.equal(runtime.clearGoalImpl.mock.calls.length, 1);
       assert.equal(runtime.goalState, null);
+    }),
+  );
+
+  it.effect("gives a goal that starts work the selected model settings", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime("gpt-5.6-sol");
+      assert.ok(adapter.setThreadGoal);
+      const threadId = asThreadId("thread-1");
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("codex"),
+        "gpt-6.3-astra",
+        [
+          { id: "reasoningEffort", value: "high" },
+          { id: "fastMode", value: true },
+        ],
+      );
+      const base = { threadId, modelSelection, origin: "user" as const };
+      const settings = { model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" };
+
+      yield* adapter.setThreadGoal({ ...base, objective: "Ship it" });
+      yield* adapter.setThreadGoal({ ...base, status: "paused" });
+      yield* adapter.setThreadGoal({ ...base, tokenBudget: 5 });
+      yield* adapter.setThreadGoal({ ...base, status: "active" });
+      yield* adapter.setThreadGoal({
+        ...base,
+        objective: "Another account's model",
+        modelSelection: { ...modelSelection, instanceId: ProviderInstanceId.make("codex-work") },
+      });
+
+      assert.deepEqual(
+        runtime.setGoalImpl.mock.calls.map(([goal]) => goal.settings),
+        [settings, undefined, undefined, settings, undefined],
+      );
     }),
   );
 
@@ -2527,6 +2715,111 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         firstEvent.value.payload.message,
         "The filename or extension is too long. (os error 206)",
       );
+    }),
+  );
+
+  for (const [selected, resolved] of [
+    ["gpt-6.3-astra", "gpt-6.3-astra"],
+    ["gpt-5.5-codex", "gpt-5.5"],
+  ] as const) {
+    it.effect(`hides the Codex resume warning only for the selected model ${selected}`, () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime(selected);
+        const firstEvent = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        const warning = (model: string) =>
+          "This session was recorded with model `gpt-6.2-astra` but is resuming with `" +
+          model +
+          "`. Consider switching back to `gpt-6.2-astra` as it may affect Codex performance.";
+        for (const model of [resolved, "gpt-6.1-sol"]) {
+          yield* runtime.emit({
+            id: asEventId(model),
+            kind: "notification",
+            provider: ProviderDriverKind.make("codex"),
+            threadId: asThreadId("thread-1"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            method: "warning",
+            payload: { threadId: "thread-1", message: warning(model) },
+          });
+        }
+        const event = yield* Fiber.join(firstEvent);
+        assert.ok(Option.isSome(event) && event.value.type === "runtime.warning");
+        assert.equal(event.value.payload.message, warning("gpt-6.1-sol"));
+      }),
+    );
+  }
+  it.effect("drops HTTPS fallback on success and keeps the same warning on a later failure", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const events = yield* Stream.take(adapter.streamEvents, 10).pipe(
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const base = {
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+      } as const;
+      const message =
+        "Falling back from WebSockets to HTTPS transport. stream disconnected before completion";
+      for (const status of ["completed", "failed", "interrupted"] as const) {
+        const turnId = asTurnId(`turn-${status}`);
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`start-${status}`),
+          method: "turn/started",
+          providerThreadId: "thread-1",
+          turnId,
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("child-warning"),
+            method: "warning",
+            payload: { threadId: "child", message },
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`warning-${status}`),
+          method: "warning",
+          payload: { threadId: "thread-1", message },
+        });
+        if (status === "completed") {
+          yield* runtime.emit({
+            ...base,
+            id: asEventId("socket-error"),
+            method: "process/stderr",
+            message: "failed to connect to websocket",
+          });
+        }
+        yield* runtime.emit({
+          ...base,
+          id: asEventId(`end-${status}`),
+          method: "turn/completed",
+          turnId,
+          payload: { threadId: "thread-1", turn: { id: turnId, items: [], status } },
+        });
+      }
+      const results = Array.from(yield* Fiber.join(events).pipe(Effect.timeout("1 second")));
+      assert.deepStrictEqual(
+        results.map((event) => event.type),
+        [
+          "turn.started",
+          "runtime.warning",
+          "runtime.error",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+          "turn.started",
+          "runtime.warning",
+          "turn.completed",
+        ],
+      );
+      assert.equal(results[1]?.eventId, "child-warning");
+      assert.equal(results[5]?.turnId, "turn-failed");
+      assert.equal(results[8]?.turnId, "turn-interrupted");
     }),
   );
 
@@ -3327,7 +3620,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }),
   );
 
-  it.effect("projects async question messages once with choices and free-text questions", () =>
+  it.effect("keeps native async choices single-select regardless of the prompt wording", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
       const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
@@ -3342,6 +3635,10 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         questions: [
           { title: "Which providers are signed in?", options: ["Both", "Only one"] },
           { title: "Anything else I should know?" },
+          {
+            title: "Exports are ready.\nSelect all that apply. Which formats do you want?",
+            options: ["PDF (Recommended)", "CSV (Recommended)", "  ", "HTML"],
+          },
         ],
       };
       const base = {
@@ -3384,7 +3681,11 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
           events[0].payload.questions.map((question) =>
             question.options.map((option) => option.label),
           ),
-          [["Both", "Only one"], []],
+          [["Both", "Only one"], [], ["PDF (Recommended)", "CSV (Recommended)", "HTML"]],
+        );
+        assert.deepEqual(
+          events[0].payload.questions.map((question) => question.multiSelect),
+          [false, false, false],
         );
       }
       assert.equal(events[1]?.type, "content.delta");
@@ -4199,10 +4500,30 @@ it.effect(
     }),
 );
 
+function traceStandbyDecisions() {
+  const spans: Tracer.NativeSpan[] = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      if (options.name === "CodexAdapter.startSession") spans.push(span);
+      return span;
+    },
+  });
+  return {
+    tracer,
+    decisions: () =>
+      spans.map(({ attributes }) => [
+        attributes.get("codex.standby_decision"),
+        attributes.get("codex.standby_reason"),
+      ]),
+  };
+}
+
 it.effect(
   "warmUpStandby pre-initializes without starting a thread and startSession adopts or discards it",
   () =>
     Effect.gen(function* () {
+      const { tracer, decisions } = traceStandbyDecisions();
       const runtimeFactory = makeRuntimeFactory();
       const layer = Layer.effect(
         CodexAdapter,
@@ -4260,6 +4581,21 @@ it.effect(
         assert.equal(standbyRuntime.startImpl.mock.calls[0]?.[0]?.model, "gpt-6.1-sol");
         assert.equal(session.model, "gpt-6.1-sol");
 
+        const resume = {
+          threadId: asThreadId("idle-resume"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access" as const,
+          resumeCursor: { threadId: "saved-conversation" },
+        };
+        yield* adapter.warmUpStandby!({ ...resume, poolOnly: true });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        yield* adapter.warmUpStandby!(resume);
+        assert.equal((yield* adapter.startSession(resume)).standbyAdopted, true);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        const resumed = runtimeFactory.lastRuntime!;
+        assert.equal(resumed.initializeOnlyImpl.mock.calls.length, 1);
+        assert.deepEqual(resumed.startImpl.mock.calls[0]?.[0]?.resumeCursor, resume.resumeCursor);
+
         // Standby on thread B is discarded when extensions change before startSession.
         yield* adapter.warmUpStandby!({
           provider: ProviderDriverKind.make("codex"),
@@ -4269,12 +4605,12 @@ it.effect(
         });
         for (
           let attempt = 0;
-          attempt < 20 && runtimeFactory.factory.mock.calls.length < 2;
+          attempt < 20 && runtimeFactory.factory.mock.calls.length < 3;
           attempt += 1
         ) {
           yield* Effect.yieldNow;
         }
-        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
         yield* adapter.noteExtensionsChanged!();
         yield* adapter.startSession({
           provider: ProviderDriverKind.make("codex"),
@@ -4282,7 +4618,400 @@ it.effect(
           cwd: process.cwd(),
           runtimeMode: "full-access",
         });
-        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 4);
+
+        const draft = { ...resume, threadId: asThreadId("different-options") };
+        yield* adapter.warmUpStandby!(draft);
+        yield* Effect.yieldNow;
+        const cold = yield* adapter.startSession({ ...draft, agentPages: true });
+        assert.equal(cold.standbyAdopted, false);
+        assert.deepEqual(decisions(), [
+          ["adopted", undefined],
+          ["adopted", undefined],
+          ["miss_empty", undefined],
+          ["miss_mismatch", "launch_options"],
+        ]);
+      }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+    }),
+);
+
+it.effect(
+  "records Codex main, late, subagent, and prompt-suggestion token deltas while skipping resume replays",
+  () =>
+    Effect.gen(function* () {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const runtimeFactory = makeScopedRuntimeFactory();
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+      const layer = Layer.effect(
+        CodexAdapter,
+        Effect.gen(function* () {
+          const codexConfig = decodeCodexSettings({});
+          return yield* makeCodexAdapter(codexConfig, {
+            makeRuntime: runtimeFactory.factory,
+            promptSuggestions: {
+              shouldSuggest: Effect.succeed(true),
+              effortFor: () => Effect.succeed(undefined),
+            },
+          });
+        }),
+      ).pipe(
+        Layer.provide(telemetryLayer),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-codex-tokens");
+        const emittedEvents: Array<string> = [];
+        const suggestionDone = yield* Deferred.make<void>();
+        const collector = yield* adapter.streamEvents.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              emittedEvents.push(event.type);
+              if (event.type === "turn.prompt-suggestion.updated") {
+                yield* Deferred.succeed(suggestionDone, undefined);
+              }
+            }),
+          ),
+          Effect.forkChild,
+        );
+
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          cwd: process.cwd(),
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.3-codex"),
+          runtimeMode: "full-access",
+        });
+        const runtime = runtimeFactory.lastRuntime;
+        assert.ok(runtime);
+        runtime.sampleThreadEffect = (input) =>
+          Effect.succeed({
+            responseId: "sample-tokens-1",
+            sourceTurnId: input.expectedTurnId,
+            text: '"Run the tests."',
+            inputTokens: 150,
+            cachedInputTokens: 50,
+            outputTokens: 20,
+          });
+
+        // 1. Replayed historical token usage on resume before any local turn (including two
+        // increasing notifications and an out-of-order older notification) -> baseline only, never counted.
+        yield* runtime.emit({
+          id: asEventId("evt-codex-resume-replay-1"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: asTurnId("historical-turn-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: "historical-turn-1",
+            tokenUsage: {
+              total: {
+                inputTokens: 6_000,
+                cachedInputTokens: 2_000,
+                cacheWriteInputTokens: 0,
+                outputTokens: 300,
+                reasoningOutputTokens: 50,
+                totalTokens: 6_300,
+              },
+              last: {
+                inputTokens: 6_000,
+                cachedInputTokens: 2_000,
+                cacheWriteInputTokens: 0,
+                outputTokens: 300,
+                reasoningOutputTokens: 50,
+                totalTokens: 6_300,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+        yield* runtime.emit({
+          id: asEventId("evt-codex-resume-replay-2"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: asTurnId("historical-turn-2"),
+          createdAt: "2026-01-01T00:00:00.100Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: "historical-turn-2",
+            tokenUsage: {
+              total: {
+                inputTokens: 10_000,
+                cachedInputTokens: 4_000,
+                cacheWriteInputTokens: 100,
+                outputTokens: 500,
+                reasoningOutputTokens: 100,
+                totalTokens: 10_500,
+              },
+              last: {
+                inputTokens: 4_000,
+                cachedInputTokens: 2_000,
+                cacheWriteInputTokens: 100,
+                outputTokens: 200,
+                reasoningOutputTokens: 50,
+                totalTokens: 4_200,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+        // Out-of-order older replay must NOT rewind the high-water baseline.
+        yield* runtime.emit({
+          id: asEventId("evt-codex-resume-replay-stale"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: asTurnId("historical-turn-1"),
+          createdAt: "2026-01-01T00:00:00.200Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: "historical-turn-1",
+            tokenUsage: {
+              total: {
+                inputTokens: 6_000,
+                cachedInputTokens: 2_000,
+                cacheWriteInputTokens: 0,
+                outputTokens: 300,
+                reasoningOutputTokens: 50,
+                totalTokens: 6_300,
+              },
+              last: {
+                inputTokens: 6_000,
+                cachedInputTokens: 2_000,
+                cacheWriteInputTokens: 0,
+                outputTokens: 300,
+                reasoningOutputTokens: 50,
+                totalTokens: 6_300,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+
+        // 2. Local turn starts, gets rerouted to another model, completes BEFORE its late tokenUsage arrives,
+        // and triggers sampleThread.
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          input: "hello",
+          suggestNextMessage: true,
+          suggestionReady: Effect.succeed(true),
+        });
+        yield* runtime.emit({
+          id: asEventId("evt-codex-reroute"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: turn.turnId,
+          createdAt: "2026-01-01T00:00:00.500Z",
+          method: "model/rerouted",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: turn.turnId,
+            fromModel: "gpt-5.3-codex",
+            toModel: "gpt-5.4",
+            reason: "highRiskCyberActivity",
+          },
+        } satisfies ProviderEvent);
+        yield* runtime.emit({
+          id: asEventId("evt-codex-turn-done"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: turn.turnId,
+          createdAt: "2026-01-01T00:00:01.000Z",
+          method: "turn/completed",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turn: { id: turn.turnId, items: [], status: "completed", error: null },
+          },
+        } satisfies ProviderEvent);
+        yield* Deferred.await(suggestionDone);
+
+        // Late token usage for the just-completed local turn IS counted as delta over resume baseline
+        // (including cacheWriteInputTokens) and attributed to the rerouted model.
+        yield* runtime.emit({
+          id: asEventId("evt-codex-late-usage"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: turn.turnId,
+          createdAt: "2026-01-01T00:00:02.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: turn.turnId,
+            tokenUsage: {
+              total: {
+                inputTokens: 10_400,
+                cachedInputTokens: 4_100,
+                cacheWriteInputTokens: 140,
+                outputTokens: 580,
+                reasoningOutputTokens: 120,
+                totalTokens: 10_980,
+              },
+              last: {
+                inputTokens: 400,
+                cachedInputTokens: 100,
+                cacheWriteInputTokens: 40,
+                outputTokens: 80,
+                reasoningOutputTokens: 20,
+                totalTokens: 480,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+
+        // Duplicate identical cumulative total produces zero delta.
+        yield* runtime.emit({
+          id: asEventId("evt-codex-dup-usage"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          turnId: turn.turnId,
+          createdAt: "2026-01-01T00:00:03.000Z",
+          method: "thread/tokenUsage/updated",
+          payload: {
+            threadId: "provider-thread-codex-tokens",
+            turnId: turn.turnId,
+            tokenUsage: {
+              total: {
+                inputTokens: 10_400,
+                cachedInputTokens: 4_100,
+                cacheWriteInputTokens: 140,
+                outputTokens: 580,
+                reasoningOutputTokens: 120,
+                totalTokens: 10_980,
+              },
+              last: {
+                inputTokens: 400,
+                cachedInputTokens: 100,
+                cacheWriteInputTokens: 40,
+                outputTokens: 80,
+                reasoningOutputTokens: 20,
+                totalTokens: 480,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+
+        // 3. Child subagent metadata + internal subagent/tokenUsage/updated is recorded under child model
+        // without emitting a parent thread.token-usage.updated event.
+        for (let i = 0; i < 10; i += 1) {
+          yield* Effect.yieldNow;
+        }
+        const tokenEventsBeforeChild = emittedEvents.filter(
+          (type) => type === "thread.token-usage.updated",
+        ).length;
+        assert.ok(tokenEventsBeforeChild > 0);
+        yield* runtime.emit({
+          id: asEventId("evt-codex-child-meta"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "provider-thread-codex-tokens",
+          createdAt: "2026-01-01T00:00:04.000Z",
+          method: "subagent/status/changed",
+          payload: {
+            agentThreadId: "child-codex-thread-1",
+            model: "gpt-5.3-codex-spark",
+          },
+        } satisfies ProviderEvent);
+        yield* runtime.emit({
+          id: asEventId("evt-codex-child-usage"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          providerThreadId: "child-codex-thread-1",
+          turnId: turn.turnId,
+          createdAt: "2026-01-01T00:00:05.000Z",
+          method: "subagent/tokenUsage/updated",
+          payload: {
+            threadId: "child-codex-thread-1",
+            turnId: "child-turn-1",
+            tokenUsage: {
+              total: {
+                inputTokens: 600,
+                cachedInputTokens: 200,
+                outputTokens: 90,
+                reasoningOutputTokens: 15,
+                totalTokens: 690,
+              },
+              last: {
+                inputTokens: 600,
+                cachedInputTokens: 200,
+                outputTokens: 90,
+                reasoningOutputTokens: 15,
+                totalTokens: 690,
+              },
+            },
+          },
+        } satisfies ProviderEvent);
+
+        for (let i = 0; i < 10; i += 1) {
+          yield* Effect.yieldNow;
+        }
+        yield* Fiber.interrupt(collector);
+
+        assert.equal(
+          emittedEvents.filter((type) => type === "thread.token-usage.updated").length,
+          tokenEventsBeforeChild,
+        );
+
+        assert.deepStrictEqual(recorded, [
+          {
+            provider: "codex",
+            model: "gpt-5.3-codex",
+            totals: {
+              uncachedInputTokens: 100,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 20,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "codex",
+            model: "gpt-5.4",
+            totals: {
+              uncachedInputTokens: 260,
+              cachedInputTokens: 100,
+              cacheCreationTokens: 40,
+              outputTokens: 80,
+              reasoningTokens: 20,
+            },
+          },
+          {
+            provider: "codex",
+            model: "gpt-5.3-codex-spark",
+            totals: {
+              uncachedInputTokens: 400,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 0,
+              outputTokens: 90,
+              reasoningTokens: 15,
+            },
+          },
+        ]);
       }).pipe(Effect.provide(layer));
     }),
 );

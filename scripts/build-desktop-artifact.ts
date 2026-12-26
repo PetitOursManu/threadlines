@@ -19,6 +19,11 @@ import {
   buildMacAdaptiveIconSync,
 } from "./lib/mac-adaptive-icon.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
+import {
+  BUNDLED_SERVER_DIST_DIR,
+  desktopServerDependencies,
+  SERVER_DIST_DIR,
+} from "./lib/server-bundles.ts";
 import { parseUpdateManifest, serializeUpdateManifest } from "./lib/update-manifest.ts";
 import { isTransientNetworkFailure } from "./fetch-with-network-retry.ts";
 import { APP_THREAD_LINK_SCHEMES } from "@threadlines/shared/appThreadLinks";
@@ -566,28 +571,33 @@ const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.Comm
 });
 
 /**
- * What codesign prints when Apple's timestamp server (timestamp.apple.com)
- * doesn't answer `--timestamp`. The server drops requests now and then; the
- * same signature succeeds on the next try.
+ * What Apple codesign or Windows SignTool prints when the RFC 3161 timestamp
+ * server (timestamp.apple.com or timestamp.acs.microsoft.com) drops a request.
+ * The same signature normally succeeds on retry.
  */
-const APPLE_TIMESTAMP_FAILURE_PATTERNS = [
+const CODE_SIGNING_TIMESTAMP_FAILURE_PATTERNS = [
   "a timestamp was expected but was not found",
   "the timestamp service is not available",
+  "the specified timestamp server either could not be reached or returned an invalid response",
+  "failed to connect to the timestamp server",
 ] as const;
 
-function isAppleTimestampFailure(error: unknown): boolean {
-  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return APPLE_TIMESTAMP_FAILURE_PATTERNS.some((pattern) => message.includes(pattern));
+function isCodeSigningTimestampFailure(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error))
+    .toLowerCase()
+    .replace(/\s+/gu, " ");
+  return CODE_SIGNING_TIMESTAMP_FAILURE_PATTERNS.some((pattern) => message.includes(pattern));
 }
 
 function isTransientPackagingFailure(error: unknown): boolean {
-  return isTransientNetworkFailure(error) || isAppleTimestampFailure(error);
+  return isTransientNetworkFailure(error) || isCodeSigningTimestampFailure(error);
 }
 
 /**
- * Runs electron-builder again, up to twice, when it fails on a network blip or
- * on Apple's timestamp server. Each run re-extracts Electron and signs from
- * scratch, so a retry never sees a half-signed app.
+ * Runs electron-builder or a code-signing step again, up to twice, when it
+ * fails on a network blip or a transient timestamp-server error. Each
+ * electron-builder run re-extracts Electron and signs from scratch, so a retry
+ * never sees a half-signed app.
  */
 export function retryTransientElectronPackaging<A, E, R>(
   packaging: Effect.Effect<A, E, R>,
@@ -900,6 +910,47 @@ export function resolveDesktopBuildIconAssets(_version: string): DesktopBuildIco
   };
 }
 
+export const WINDOWS_HELPER = "bin/threadlines-computer-use.exe";
+export const WINDOWS_BINARIES = [WINDOWS_HELPER, "bin/threadlines-win32-focus.node"];
+export function windowsHelperSignatureScript(sign: boolean) {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$file = $env:THREADLINES_HELPER_FILE",
+    ...(sign
+      ? [
+          "Import-Module TrustedSigning -RequiredVersion 0.5.8",
+          "$options = $env:THREADLINES_SIGNING_OPTIONS | ConvertFrom-Json -AsHashtable",
+          "Invoke-TrustedSigning @options -Files $file",
+        ]
+      : []),
+    "if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'Valid') { throw 'Invalid Windows inspection helper signature' }",
+  ].join("; ");
+}
+const checkWindowsHelper = Effect.fn("checkWindowsHelper")(function* (
+  file: string,
+  signed: boolean,
+  sign: boolean,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (!(yield* fs.exists(file)))
+    return yield* new BuildScriptError({ message: "Missing Windows inspection helper at " + file });
+  if (!signed) return;
+  const { publisherName: _, ...options } = yield* AzureTrustedSigningOptionsConfig;
+  const command = runCommand(
+    ChildProcess.make(
+      "pwsh",
+      ["-NoProfile", "-NonInteractive", "-Command", windowsHelperSignatureScript(sign)],
+      {
+        env: {
+          ...process.env,
+          THREADLINES_HELPER_FILE: file,
+          THREADLINES_SIGNING_OPTIONS: JSON.stringify(options),
+        },
+      },
+    ),
+  );
+  yield* sign ? retryTransientElectronPackaging(command) : command;
+});
 export const MAC_COMPUTER_USE_HELPER_BINARY_NAME = "threadlines-computer-use";
 export const MAC_COMPUTER_USE_HELPER_RESOURCE_PATH = `bin/${MAC_COMPUTER_USE_HELPER_BINARY_NAME}`;
 
@@ -947,6 +998,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   stageResourcesDir?: string,
   /** Signs the main app with passkey entitlements and embeds the profile that allows them. */
   macPasskeys?: { readonly provisioningProfile: string; readonly entitlementsFileName: string },
+  targetArch?: typeof BuildArch.Type,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1073,6 +1125,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     // conpty_console_list.node, etc.) are unpacked outside app.asar.
     buildConfig.asarUnpack = ["**/node_modules/node-pty/**"];
     buildConfig.extraResources = [
+      ...(targetArch === "x64"
+        ? WINDOWS_BINARIES.map((to) => ({ from: stageResourcePath(to), to }))
+        : []),
       {
         from: "apps/desktop/resources/icon.ico",
         to: "icon.ico",
@@ -1183,6 +1238,31 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   }
 });
 
+/** Which build of the server an app ships (see lib/server-bundles.ts). */
+export function shipsBundledServer(platform: typeof BuildPlatform.Type): boolean {
+  return platform === "win";
+}
+
+/**
+ * Copies the server and its web client into the staged app. Both builds of the
+ * server land in the same place, so the app starts either one the same way.
+ * Only `serverDist` holds the web client.
+ */
+export const stageServer = Effect.fn("stageServer")(function* (input: {
+  readonly serverDist: string;
+  readonly bundledServerDist: string | undefined;
+  readonly target: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (input.bundledServerDist === undefined) {
+    yield* fs.copy(input.serverDist, input.target);
+    return;
+  }
+  yield* fs.copy(input.bundledServerDist, input.target);
+  yield* fs.copy(path.join(input.serverDist, "client"), path.join(input.target, "client"));
+});
+
 const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   options: ResolvedBuildOptions,
 ) {
@@ -1220,16 +1300,17 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
       }),
   });
 
-  // Electron runs the bundled server on Node (`node:sqlite`), never Bun; omit
-  // Bun-only runtime packages so they do not bloat app.asar and installers.
-  const desktopServerDependencies = Object.fromEntries(
-    Object.entries(serverDependencies).filter(
-      ([name]) => name !== "@effect/platform-bun" && name !== "@effect/sql-sqlite-bun",
-    ),
-  );
+  // Packages the server never loads in this app would only bloat app.asar and
+  // the installers.
   const resolvedServerDependencies = yield* Effect.try({
     try: () =>
-      resolveCatalogDependencies(desktopServerDependencies, workspaceCatalog, "apps/server"),
+      resolveCatalogDependencies(
+        desktopServerDependencies(serverDependencies, {
+          bundledServer: shipsBundledServer(options.platform),
+        }),
+        workspaceCatalog,
+        "apps/server",
+      ),
     catch: (cause) =>
       new BuildScriptError({
         message: "Could not resolve production dependencies from apps/server/package.json.",
@@ -1258,8 +1339,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   const distDirs = {
     desktopDist: path.join(repoRoot, "apps/desktop/dist-electron"),
     desktopResources: path.join(repoRoot, "apps/desktop/resources"),
-    serverDist: path.join(repoRoot, "apps/server/dist"),
+    serverDist: path.join(repoRoot, "apps/server", SERVER_DIST_DIR),
   };
+  const bundledServerDist = shipsBundledServer(options.platform)
+    ? path.join(repoRoot, "apps/server", BUNDLED_SERVER_DIST_DIR)
+    : undefined;
   const bundledClientEntry = path.join(distDirs.serverDist, "client/index.html");
 
   if (!options.skipBuild) {
@@ -1277,7 +1361,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     );
   }
 
-  for (const [label, dir] of Object.entries(distDirs)) {
+  const requiredDirs = Object.entries({
+    ...distDirs,
+    ...(bundledServerDist === undefined ? {} : { bundledServerDist }),
+  });
+  for (const [label, dir] of requiredDirs) {
     if (!(yield* fs.exists(dir))) {
       return yield* new BuildScriptError({
         message: `Missing ${label} at ${dir}. Run 'vp run build:desktop' first.`,
@@ -1314,7 +1402,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   yield* Effect.log("[desktop-artifact] Staging release app...");
   yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
-  yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
+  yield* stageServer({
+    serverDist: distDirs.serverDist,
+    bundledServerDist,
+    target: path.join(stageAppDir, "apps/server/dist"),
+  });
 
   yield* assertPlatformBuildResources(
     options.platform,
@@ -1338,6 +1430,27 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   // release CI compiles shared JS bundles on Linux before packaging on macOS.
   if (options.platform === "mac") {
     yield* stageMacComputerUseHelper(repoRoot, stageResourcesDir, options.arch, options.verbose);
+  } else if (options.platform === "win" && options.arch === "x64") {
+    if (process.platform !== "win32" || process.arch !== "x64")
+      return yield* new BuildScriptError({
+        message: "Windows x64 packaging requires a Windows x64 build host.",
+      });
+    yield* runCommand(
+      ChildProcess.make(
+        process.execPath,
+        [path.join(repoRoot, "apps/desktop/scripts/build-windows-computer-use.mjs")],
+        { cwd: repoRoot, ...commandOutputOptions(options.verbose) },
+      ),
+    );
+    for (const file of WINDOWS_BINARIES) {
+      const staged = path.join(stageResourcesDir, file);
+      yield* fs.makeDirectory(path.dirname(staged), { recursive: true });
+      yield* fs.copyFile(
+        path.join(repoRoot, "apps/desktop/dist-native", path.basename(file)),
+        staged,
+      );
+      yield* checkWindowsHelper(staged, options.signed, true);
+    }
   }
 
   const stageDependencies = {
@@ -1399,6 +1512,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
             provisioningProfile: options.macProvisioningProfile,
             entitlementsFileName: MAC_PASSKEY_ENTITLEMENTS_FILE_NAME,
           },
+      options.arch,
     ),
     ...(passkeySigning === undefined
       ? {}
@@ -1506,6 +1620,15 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   const stageEntries = yield* fs.readDirectory(stageDistDir);
+  if (options.platform === "win" && options.arch === "x64") {
+    for (const file of WINDOWS_BINARIES)
+      yield* checkWindowsHelper(
+        path.join(stageDistDir, "win-unpacked", "resources", file),
+        options.signed,
+        false,
+      );
+  }
+
   if (options.platform === "mac") {
     yield* applyMacMinimumSystemVersion(stageDistDir, stageEntries);
     yield* verifyPackagedMacComputerUseHelper(stageDistDir, stageEntries, options.arch);

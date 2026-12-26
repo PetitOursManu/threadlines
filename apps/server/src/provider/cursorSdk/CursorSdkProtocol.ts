@@ -111,6 +111,46 @@ export interface CursorSdkWorkspacePrewarmParams {
   readonly hostMcpBridgeUrls?: ReadonlyArray<string>;
 }
 
+export interface CursorSdkMcpElicitationRequest {
+  readonly serverName: string;
+  readonly toolCallId: string;
+  readonly toolName?: string;
+  readonly mode: "url";
+  readonly elicitationId: string;
+  readonly url: string;
+  readonly host: string;
+  readonly message: string;
+}
+
+export interface CursorSdkMcpElicitationResponse {
+  readonly action: "accept" | "decline" | "cancel";
+}
+
+export type CursorSdkToolApprovalRequest = {
+  readonly toolCallId?: string;
+  readonly reason?: string;
+} & (
+  | { readonly kind: "shell"; readonly command: string; readonly workingDirectory: string }
+  | {
+      readonly kind: "write";
+      readonly path: string;
+      readonly isNewFile: boolean;
+      readonly diff: string;
+    }
+  | { readonly kind: "delete" | "read"; readonly path: string }
+  | {
+      readonly kind: "mcp";
+      readonly serverName: string;
+      readonly toolName: string;
+      readonly args: Readonly<Record<string, unknown>>;
+    }
+  | { readonly kind: "unknown"; readonly original: Readonly<Record<string, unknown>> }
+);
+
+export type CursorSdkToolApprovalDecision =
+  | { readonly kind: "approved" }
+  | { readonly kind: "rejected"; readonly reason: string; readonly interrupt?: boolean };
+
 export interface CursorSdkAgentCreateParams {
   readonly sessionKey: string;
   readonly cwd: string;
@@ -118,6 +158,7 @@ export interface CursorSdkAgentCreateParams {
   readonly mode: "agent" | "plan";
   readonly autoReview: boolean;
   readonly sandboxEnabled: boolean;
+  readonly toolApprovalEnabled?: boolean;
   readonly hostMcpBridgeUrls?: ReadonlyArray<string>;
   readonly name?: string;
 }
@@ -130,6 +171,7 @@ export interface CursorSdkAgentResumeParams {
   readonly mode: "agent" | "plan";
   readonly autoReview: boolean;
   readonly sandboxEnabled: boolean;
+  readonly toolApprovalEnabled?: boolean;
   readonly hostMcpBridgeUrls?: ReadonlyArray<string>;
 }
 
@@ -223,6 +265,22 @@ export interface CursorSdkRequestMap {
     readonly params: CursorSdkAgentSendParams;
     readonly result: { readonly runId: string; readonly requestId?: string };
   };
+  readonly "agent.elicitation.respond": {
+    readonly params: {
+      readonly sessionKey: string;
+      readonly elicitationRequestId: string;
+      readonly response: CursorSdkMcpElicitationResponse;
+    };
+    readonly result: { readonly resolved: boolean };
+  };
+  readonly "agent.approval.respond": {
+    readonly params: {
+      readonly sessionKey: string;
+      readonly approvalId: string;
+      readonly decision: CursorSdkToolApprovalDecision;
+    };
+    readonly result: { readonly resolved: boolean };
+  };
   readonly "agent.steer": {
     readonly params: CursorSdkAgentSteerParams;
     readonly result: { readonly outcome: "complete_delivered" | "revert_to_followup" | "queued" };
@@ -249,7 +307,7 @@ export interface CursorSdkRequestMap {
   };
   readonly "textgen.run": {
     readonly params: CursorSdkTextGenParams;
-    readonly result: { readonly text: string };
+    readonly result: { readonly text: string; readonly usage?: CursorSdkTokenUsage };
   };
   readonly shutdown: {
     readonly params: Record<string, never>;
@@ -275,6 +333,32 @@ export type CursorSdkWorkerEvent =
       readonly type: "auth.login.url";
       readonly loginRequestId: string;
       readonly url: string;
+    }
+  | {
+      readonly type: "run.elicitation_request";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly elicitationRequestId: string;
+      readonly request: CursorSdkMcpElicitationRequest;
+    }
+  | {
+      readonly type: "run.elicitation_aborted";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly elicitationRequestId: string;
+    }
+  | {
+      readonly type: "run.approval_request";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly approvalId: string;
+      readonly request: CursorSdkToolApprovalRequest;
+    }
+  | {
+      readonly type: "run.approval_aborted";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly approvalId: string;
     }
   | {
       readonly type: "run.delta";

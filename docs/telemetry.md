@@ -12,7 +12,11 @@ Threadlines sends product and reliability events such as:
 
 - app/server startup heartbeat;
 - in the desktop app, how long its background service took to answer after
-  the app started it, in milliseconds, how many tries that took, whether it
+  the app started it, in milliseconds, how much of that went to each step
+  (loading its code, opening the database, reading the list of projects and
+  chats, and everything else), whether this version had saved compiled code yet
+  (it has none on its first start), whether the database had been written since
+  the computer restarted, how many tries that took, whether it
   outlasted the readiness deadline, whether the database-update status window
   appeared, how many database migrations ran, their total duration, and the
   slowest migration's numeric id and duration; and if the background service
@@ -24,6 +28,13 @@ Threadlines sends product and reliability events such as:
   startup check timed out. Community agents are answered together, as whether
   any of them is, without saying which. This is sent once the startup checks
   finish and again when an answer changes;
+- which setup step you see (`setup.step_shown`). We record the step
+  (`agents`, `connect`, or `folder`), whether this is the first run, whether
+  we found any agents and whether any are ready. When you finish
+  (`setup.finished`), we record whether this is the first run (`isFirstRun`),
+  whether you chose `folder` or `general_chat` and whether you skipped Connect.
+  When you click "Set up later" (`setup.dismissed`), we record the step.
+  These events exclude folder paths, repository names, accounts and free text;
 - when a community agent (one from the open ACP registry) is installed or
   removed, with its public registry id and version;
 - when an agent runtime is installed, updated, or repaired from Settings, with
@@ -39,13 +50,24 @@ Threadlines sends product and reliability events such as:
   start in milliseconds and whether resuming the prior conversation failed and
   had to fall back to history re-seeding;
 - turn sent (including whether it ran in the main lane, as a room side answer,
-  or as an independent room review, plus the client device kind such as `phone`,
-  `tablet`, or `computer`, optional `here`/`elsewhere` place, and allowlisted OS
-  platform, never the device name), steered (with the same optional client
-  device kind, place, and allowlisted OS platform), interrupted, native code
-  review started, and compact-requested events;
+  or as an independent room review, how many active agents are in the room,
+  plus the client device kind such as `phone`, `tablet`, or `computer`,
+  optional `here`/`elsewhere` place, and allowlisted OS platform, never the
+  device name), steered (with the same optional client device kind, place, and
+  allowlisted OS platform), interrupted, native code review started, and
+  compact-requested events;
 - room side-answer settlements (outcome and whether they hit the 30-minute
-  limit) and multi-agent council review starts (number of reviewers);
+  limit), multi-agent council review starts (number of reviewers), and room
+  membership changes when an agent joins a room (at thread creation, added
+  later, or promoted from a guest reviewer, with the resulting room agent
+  count, agent kind, and sanitized model, never agent handles or custom account
+  names, and never replayed agents on a moved thread) or leaves a room (with
+  the resulting room agent count);
+- once a day (and when the server stops), tokens processed through Threadlines
+  by agent kind (plus public registry id for community agents) and sanitized
+  model, split into total, uncached input, cached input, cache creation,
+  output, and reasoning tokens. Only work run through Threadlines is counted,
+  never external CLI sessions or prompt contents;
 - automatic recovery and wait events: how many interrupted turns were picked up
   after a restart (and whether restart continuation is on), when a paused
   usage-limit turn continues automatically (and whether it reset early), and
@@ -56,13 +78,18 @@ Threadlines sends product and reliability events such as:
   finishes pairing (`grant`, pairing method, allowlisted device kind, and
   allowlisted OS platform), once a day how many authenticated device or
   linked-computer connections opened (by `grant`, allowlisted device kind and OS
-  platform, and `direct` vs `relay` route), when an outbound Fleet computer link
-  is created (whether its end-to-end check succeeded and its allowlisted remote
-  OS platform), once a day how many cross-computer Fleet thread starts, sends,
-  and Ask-first approval decisions were handled by outcome, and once a day how
-  many times the Fleet screen was opened by client device kind and place (never
-  route paths, device names, computer names, relay addresses, host/device ids,
-  project names, or thread titles);
+  platform, and `direct` vs `relay` route), once a day (and when the server
+  stops) relay frame counts, awake seconds, event task delivery counts, usage
+  bucket, configured limits, and whether the default relay was used, plus once
+  per UTC day when relay usage crosses 50%, 80%, or 100% of the daily frame
+  allowance or hits a daily limit (`host_daily`, `relay_busy`, or
+  `hooks_daily`), when an outbound Fleet computer link is created (whether its
+  end-to-end check succeeded and its allowlisted remote OS platform), once a day
+  how many cross-computer Fleet thread starts, sends, and Ask-first approval
+  decisions were handled by outcome, and once a day how many times the Fleet
+  screen was opened by client device kind and place (never route paths, device
+  names, computer names, relay addresses, host/device ids, project names, or
+  thread titles);
 - thread moves between linked computers when a move finishes or aborts:
   outcome, abort code if aborted, whether it was a room, family, batch, or
   queued move, whether live work was interrupted, whether a parent link or
@@ -165,7 +192,9 @@ Threadlines sends product and reliability events such as:
   failed. Never your GitHub account name, whether your account sponsors
   Threadlines, or raw error text;
 - basic counts and feature flags on startup such as project count, thread
-  count, lead chat count, projects with a brief, project notes, extra accounts,
+  count, single-agent thread count and multi-agent room counts (total rooms,
+  2-agent rooms, and 3+ agent rooms, excluding deleted and moved-away threads),
+  lead chat count, projects with a brief, project notes, extra accounts,
   outbound and inbound linked computers, paired devices by kind (phones,
   tablets, browsers, and remote desktop clients), enabled scheduled/event tasks,
   connected outside agents and assistants, how many themes are kept in the theme

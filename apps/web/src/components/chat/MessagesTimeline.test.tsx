@@ -912,7 +912,7 @@ describe("MessagesTimeline", () => {
       'class="working-dots relative -top-px -mr-0.5 shrink-0" data-state="working"',
     );
     expect(markup).toContain(
-      '<span class="working-shimmer min-w-0 truncate" data-turn-working-label="true">Typechecking</span>',
+      '<span class="working-shimmer min-w-0 truncate" data-turn-working-label="true">Typechecking<span class="working-shimmer-mask" aria-hidden="true"><span class="working-shimmer-glint" data-shimmer="Typechecking"></span></span></span>',
     );
     expect(markup).not.toContain("text-warning-foreground");
     expect((markup.match(/class="thread-halo /gu) ?? []).length).toBe(0);
@@ -936,7 +936,7 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('data-state="approval"');
     expect(markup).toContain("text-warning-foreground");
     expect(markup).toContain(
-      '<span class="working-shimmer min-w-0 truncate" data-tone="warning" data-turn-working-label="true">Waiting for approval</span>',
+      '<span class="working-shimmer min-w-0 truncate" data-tone="warning" data-turn-working-label="true">Waiting for approval<span class="working-shimmer-mask" aria-hidden="true"><span class="working-shimmer-glint" data-shimmer="Waiting for approval"></span></span></span>',
     );
   });
 
@@ -2036,7 +2036,7 @@ describe("MessagesTimeline", () => {
       ],
     ]);
 
-    it("tags every part of an independent review, and keeps the tag once it is over", async () => {
+    it("keeps the request tag and the result after a review ends", async () => {
       const { MessagesTimeline } = await import("./MessagesTimeline");
       const { deriveSideAnswers } = await import("./sideAnswers");
       const sideTurnId = SideTurnId.make("side-review");
@@ -2077,13 +2077,10 @@ describe("MessagesTimeline", () => {
         />,
       );
 
-      expect(markup).toContain("Opus 5.5 → GPT-6 Astra 2");
-      // On the request and on the answer's author line.
-      expect(markup.split("Independent review · no room context")).toHaveLength(3);
-      // The answer names how hard the reviewer reasoned.
-      expect(markup).toContain(">Extra High</span>");
-      // Never read as the user's own message.
-      expect(markup).not.toContain("to GPT-6 Astra 2");
+      expect(markup.replace(/<[^>]+>/gu, "")).toContain("to GPT-6 Astra 2");
+      expect(markup).toContain('data-timeline-row-kind="review-arrival"');
+      expect(markup).toContain("It leaks when the write fails.");
+      expect(markup).toContain("independent review");
     });
 
     it("says where an answer that outran its call goes, then sends it there in one line", async () => {
@@ -2181,7 +2178,9 @@ describe("MessagesTimeline", () => {
         />,
       );
       expect(answered).not.toContain("when done");
-      expect(answered).toContain("Sent GPT-6 Astra 2&#x27;s answer to Opus 5.5");
+      expect(answered.replace(/<[^>]+>/gu, "")).toContain(
+        "Sent GPT-6 Astra 2&#x27;s answer to Opus 5.5",
+      );
     });
 
     it("names an agent a room tool call gave by its id, on the step and on the working line", async () => {
@@ -2257,7 +2256,8 @@ describe("MessagesTimeline", () => {
 
       // In a room the hand-off reads as its writer speaking: name, then to whom.
       expect(markup).toContain(">Opus 5.5</span>");
-      expect(markup).toContain("→ GPT-6 Astra 2");
+      expect(markup.replace(/<[^>]+>/gu, "")).toContain("Opus 5.5·Highto GPT-6 Astra 2");
+      expect(markup).not.toContain("→");
       expect(markup).toContain("handed off");
       expect(markup).toContain("Cancelled: GPT-6 Astra 2 left the room.");
     });

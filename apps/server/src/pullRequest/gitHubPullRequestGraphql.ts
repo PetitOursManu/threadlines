@@ -35,6 +35,11 @@ import {
   GitHubStatusCheckSchema,
   type GitHubPullRequestListRow,
 } from "./gitHubPullRequestList.ts";
+import {
+  LIST_QUEUE_FIELDS,
+  listQueueFields,
+  listMergeQueueStatus,
+} from "../sourceControl/gitHubMergeQueue.ts";
 import type { GitHubRequiredStatusCheck } from "./gitHubPullRequestDetail.ts";
 
 type DecodeFailure = Cause.Cause<Schema.SchemaError>;
@@ -184,9 +189,14 @@ export const REVIEW_THREAD_RESOLUTION_PAGE_GRAPHQL_QUERY = `query($owner: String
  * permission or schema failure on protection fields never drops base comparison
  * or merge-queue state.
  */
-export const BRANCH_PROTECTION_RULES_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $qualifiedBaseRef: String!) {
-  repository(owner: $owner, name: $name) {
-    ref(qualifiedName: $qualifiedBaseRef) {
+export function branchRulesRequest(owner: string, name: string, branches: readonly string[]) {
+  const variables: Record<string, GitHubGraphQlVariable> = { owner, name };
+  const definitions = ["$owner: String!", "$name: String!"];
+  const fields = branches.map((branch, index) => {
+    const variable = `base${index}`;
+    variables[variable] = `refs/heads/${branch}`;
+    definitions.push(`$${variable}: String!`);
+    return `${branchRulesAlias(index)}: ref(qualifiedName: $${variable}) {
       branchProtectionRule {
         requiresStrictStatusChecks
         requiresConversationResolution
@@ -199,9 +209,15 @@ export const BRANCH_PROTECTION_RULES_GRAPHQL_QUERY = `query($owner: String!, $na
         requiredStatusCheckContexts
         requiresConversationResolution
       }
-    }
-  }
-}`;
+    }`;
+  });
+  return {
+    query: `query(${definitions.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`,
+    variables,
+  };
+}
+
+const branchRulesAlias = (index: number) => (index === 0 ? "ref" : `ref${index}`);
 
 /** Best-effort org teams lookup for reviewer suggestions; isolated from assignableUsers so missing `read:org` never breaks user suggestions. */
 export const ORG_TEAMS_GRAPHQL_QUERY = `query($owner: String!, $name: String!) {
@@ -313,6 +329,97 @@ export const PULL_REQUEST_MERGE_CREDITS_GRAPHQL_QUERY = `query($owner: String!, 
   }
 }`;
 
+const REPOSITORY_LIST_STATE: Readonly<Record<PullRequestListState, string>> = {
+  open: "OPEN",
+  merged: "MERGED",
+  closed: "CLOSED",
+};
+
+/**
+ * Single-request GraphQL listing for one GitHub repository, combining the core
+ * PR fields, author avatars, and (for open listings) merge-queue status and
+ * head-commit check rollup in one `gh api graphql` call instead of running
+ * `gh pr list`, `withGitHubMergeQueue`, and `withAuthorAvatars` sequentially.
+ */
+export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestListState): string {
+  const openFields =
+    state === "open"
+      ? `
+        headRefOid
+        isInMergeQueue
+        ${LIST_QUEUE_FIELDS}
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                state
+                contexts(first: ${GRAPHQL_PAGE_SIZE}) {
+                  pageInfo { hasNextPage }
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      status
+                      conclusion
+                      detailsUrl
+                      startedAt
+                      completedAt
+                      checkSuite { workflowRun { workflow { name } } }
+                    }
+                    ... on StatusContext {
+                      context
+                      state
+                      targetUrl
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`
+      : "";
+  const mergedFields = state === "merged" ? "\n        mergeCommit { oid }" : "";
+  return `query($owner: String!, $name: String!, $first: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    viewerPermission
+    pullRequests(first: $first, states: [${REPOSITORY_LIST_STATE[state]}], orderBy: { field: CREATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage }
+      nodes {
+        number
+        title
+        url
+        isDraft
+        state
+        additions
+        deletions
+        createdAt
+        updatedAt
+        ${state === "merged" ? "mergedAt" : state === "closed" ? "closedAt" : ""}
+        headRefName
+        isCrossRepository
+        baseRefName
+        mergeable
+        mergeStateStatus
+        reviewDecision
+        autoMergeRequest { enabledAt }
+        author { __typename login avatarUrl ... on Node { id } }
+        labels(first: ${GRAPHQL_PAGE_SIZE}) { nodes { name color } }
+        reviewRequests(first: ${GRAPHQL_PAGE_SIZE}) {
+          nodes {
+            requestedReviewer {
+              __typename
+              ... on User { login }
+              ... on Team { slug name }
+            }
+          }
+        }${openFields}${mergedFields}
+      }
+    }
+  }
+}`;
+}
+
 /** Labels and outstanding review requests are short lists; this is room to spare. */
 const AUTHORED_CONNECTION_PAGE_SIZE = 20;
 
@@ -327,7 +434,17 @@ const AUTHORED_CONNECTION_PAGE_SIZE = 20;
  * of its last commit, since a search cannot be asked for `statusCheckRollup`
  * the way `gh pr list` is.
  */
-export const AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY = `query($q: String!, $first: Int!) {
+export function buildGitHubAuthoredPullRequestsQuery(state: PullRequestListState): string {
+  const openFields =
+    state === "open"
+      ? `
+        id
+        isInMergeQueue
+        ${LIST_QUEUE_FIELDS}
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`
+      : "";
+  return `query($q: String!, $first: Int!) {
+  viewer { login }
   search(query: $q, type: ISSUE, first: $first) {
     nodes {
       ... on PullRequest {
@@ -336,7 +453,7 @@ export const AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY = `query($q: String!, $first: 
         url
         isDraft
         state
-        mergedAt
+        ${state === "merged" ? "mergedAt" : ""}
         createdAt
         updatedAt
         headRefName
@@ -347,18 +464,17 @@ export const AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY = `query($q: String!, $first: 
         mergeStateStatus
         reviewDecision
         autoMergeRequest { enabledAt }
-        isInMergeQueue
         author { login avatarUrl }
         repository { nameWithOwner viewerPermission }
         labels(first: ${AUTHORED_CONNECTION_PAGE_SIZE}) { nodes { name color } }
         reviewRequests(first: ${AUTHORED_CONNECTION_PAGE_SIZE}) {
           nodes { requestedReviewer { ... on User { login } } }
-        }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        }${openFields}
       }
     }
   }
 }`;
+}
 
 /**
  * GitHub counts a merged pull request as closed as well, so the closed slice
@@ -370,12 +486,26 @@ const AUTHORED_SEARCH_STATE: Readonly<Record<PullRequestListState, string>> = {
   closed: "is:closed is:unmerged",
 };
 
-/** The search phrase {@link AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY} runs. */
+/** The search phrase {@link buildGitHubAuthoredPullRequestsQuery} runs. */
 export function gitHubAuthoredSearchQuery(input: {
-  readonly viewer: string;
+  readonly excludeRepositories?: readonly string[];
   readonly state: PullRequestListState;
 }): string {
-  return `is:pr author:${input.viewer.trim()} ${AUTHORED_SEARCH_STATE[input.state]}`;
+  let query = `is:pr author:@me ${AUTHORED_SEARCH_STATE[input.state]}`;
+  // Budget each exclusion as a NOT and count even qualifiers toward the length limit.
+  // The service still filters every covered repository before publishing observations.
+  const excluded = new Set<string>();
+  for (const repository of input.excludeRepositories ?? []) {
+    if (excluded.size === 5) break;
+    if (!/^[a-z0-9_-]+\/[a-z0-9_.-]+$/iu.test(repository)) continue;
+    const key = repository.toLowerCase();
+    if (excluded.has(key)) continue;
+    const term = ` -repo:${repository}`;
+    if (query.length + term.length > 256) continue;
+    query += term;
+    excluded.add(key);
+  }
+  return query;
 }
 
 /**
@@ -385,7 +515,7 @@ export function gitHubAuthoredSearchQuery(input: {
  * costs GitHub about one point however many pull requests it names.
  */
 const LOOKUP_PULL_REQUEST_FIELDS =
-  "number title url state isDraft headRefName baseRefName additions deletions createdAt updatedAt mergedAt closedAt isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }";
+  "number title url state isDraft headRefName baseRefName additions deletions createdAt updatedAt mergedAt closedAt autoMergeRequest { enabledAt }";
 
 /**
  * How many candidates a branch is asked for, open and settled separately so a
@@ -408,15 +538,17 @@ export function gitHubPullRequestLookupRequest(input: {
   readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
 } {
   const declarations = ["$owner: String!", "$name: String!"];
-  const selections = ["defaultBranchRef { name }"];
+  const selections = input.branches.length ? ["defaultBranchRef { name }"] : [];
   const variables: Record<string, GitHubGraphQlVariable> = { owner: input.owner, name: input.name };
   input.numbers.forEach((number, index) => {
     declarations.push(`$n${index}: Int!`);
     variables[`n${index}`] = number;
-    selections.push(`n${index}: pullRequest(number: $n${index}) { ...LookupFields }`);
+    selections.push(
+      `n${index}: pullRequest(number: $n${index}) { ...LookupFields isInMergeQueue }`,
+    );
   });
   const candidates = (alias: string, index: number, states: string) =>
-    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields } }`;
+    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields isCrossRepository headRefOid ${alias === "bo" ? "isInMergeQueue" : ""} } }`;
   input.branches.forEach((branch, index) => {
     declarations.push(`$b${index}: String!`);
     variables[`b${index}`] = branch;
@@ -481,7 +613,10 @@ function sameRepositoryCandidates(raw: unknown): {
       return [];
     }
     const row = decodeGitHubPullRequestListRow(node);
-    return row === null ? [] : [row];
+    if (row === null) return [];
+    return Option.isSome(origin) && origin.value.isCrossRepository === false
+      ? [{ ...row, isCrossRepository: false }]
+      : [row];
   });
   return { rows, more: candidates.value.pageInfo.hasNextPage };
 }
@@ -1098,8 +1233,8 @@ export interface GitHubDetailBaseState {
     readonly hasNextPage: boolean;
     readonly endCursor: string | null;
   };
-  /** Present only where the base requires a merge queue. */
-  readonly mergeQueue?: {
+  /** Null when GitHub explicitly disabled the queue, absent if it did not say. */
+  readonly mergeQueue?: null | {
     readonly position: number | null;
     readonly removal?: PullRequestMergeQueueRemoval;
   };
@@ -1208,7 +1343,9 @@ export function decodeGitHubDetailBaseStateJson(
     ...threadFields,
   };
   if (pullRequest?.isMergeQueueEnabled !== true) {
-    return Result.succeed(shared);
+    return Result.succeed(
+      pullRequest?.isMergeQueueEnabled === false ? { ...shared, mergeQueue: null } : shared,
+    );
   }
   const positionRaw = pullRequest.mergeQueueEntry?.position;
   const position =
@@ -1236,54 +1373,48 @@ export function decodeGitHubReviewThreadResolutionPageJson(
   return Result.succeed(threads ?? { unresolvedCount: 0, hasNextPage: false, endCursor: null });
 }
 
-const RawBranchRulesSchema = Schema.Struct({
-  data: Schema.Struct({
-    repository: Schema.NullOr(
+const BaseRules = Schema.Struct({
+  branchProtectionRule: Schema.optional(
+    Schema.NullOr(
       Schema.Struct({
-        ref: Schema.optional(
+        requiresStrictStatusChecks: Schema.optional(Schema.NullOr(Schema.Boolean)),
+        requiresConversationResolution: Schema.optional(Schema.NullOr(Schema.Boolean)),
+        requiredStatusChecks: Schema.optional(
           Schema.NullOr(
-            Schema.Struct({
-              branchProtectionRule: Schema.optional(
-                Schema.NullOr(
-                  Schema.Struct({
-                    requiresStrictStatusChecks: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                    requiresConversationResolution: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                    requiredStatusChecks: Schema.optional(
-                      Schema.NullOr(
-                        Schema.Array(
-                          Schema.NullOr(
-                            Schema.Struct({
-                              context: Schema.optional(Schema.NullOr(Schema.String)),
-                              app: Schema.optional(
-                                Schema.NullOr(
-                                  Schema.Struct({
-                                    slug: Schema.optional(Schema.NullOr(Schema.String)),
-                                  }),
-                                ),
-                              ),
-                            }),
-                          ),
-                        ),
-                      ),
+            Schema.Array(
+              Schema.NullOr(
+                Schema.Struct({
+                  context: Schema.optional(Schema.NullOr(Schema.String)),
+                  app: Schema.optional(
+                    Schema.NullOr(
+                      Schema.Struct({
+                        slug: Schema.optional(Schema.NullOr(Schema.String)),
+                      }),
                     ),
-                  }),
-                ),
+                  ),
+                }),
               ),
-              refUpdateRule: Schema.optional(
-                Schema.NullOr(
-                  Schema.Struct({
-                    requiredStatusCheckContexts: Schema.optional(
-                      Schema.NullOr(Schema.Array(Schema.NullOr(Schema.String))),
-                    ),
-                    requiresConversationResolution: Schema.optional(Schema.NullOr(Schema.Boolean)),
-                  }),
-                ),
-              ),
-            }),
+            ),
           ),
         ),
       }),
     ),
+  ),
+  refUpdateRule: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        requiredStatusCheckContexts: Schema.optional(
+          Schema.NullOr(Schema.Array(Schema.NullOr(Schema.String))),
+        ),
+        requiresConversationResolution: Schema.optional(Schema.NullOr(Schema.Boolean)),
+      }),
+    ),
+  ),
+});
+
+const RawBranchRulesSchema = Schema.Struct({
+  data: Schema.Struct({
+    repository: Schema.NullOr(Schema.Record(Schema.String, Schema.NullOr(BaseRules))),
   }),
 });
 
@@ -1298,12 +1429,19 @@ export interface GitHubBranchRules {
 
 export function decodeGitHubBranchRulesJson(
   raw: string,
-): Result.Result<GitHubBranchRules, DecodeFailure> {
+  branches: readonly string[],
+): Result.Result<ReadonlyMap<string, GitHubBranchRules>, DecodeFailure> {
   const decoded = decodeBranchRules(raw);
-  if (!Result.isSuccess(decoded)) {
-    return Result.fail(decoded.failure);
-  }
-  const ref = decoded.success.data.repository?.ref;
+  if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
+  const rules = new Map<string, GitHubBranchRules>();
+  branches.forEach((branch, index) => {
+    const ref = decoded.success.data.repository?.[branchRulesAlias(index)];
+    if (ref !== undefined) rules.set(branch, branchRules(ref));
+  });
+  return Result.succeed(rules);
+}
+
+function branchRules(ref: typeof BaseRules.Type | null | undefined): GitHubBranchRules {
   const protection = ref?.branchProtectionRule ?? null;
   const updateRule = ref?.refUpdateRule ?? null;
 
@@ -1338,11 +1476,11 @@ export function decodeGitHubBranchRulesJson(
         ? false
         : undefined;
 
-  return Result.succeed({
+  return {
     ...(requiresUpToDateBranch === undefined ? {} : { requiresUpToDateBranch }),
     ...(requiresConversationResolution === undefined ? {} : { requiresConversationResolution }),
     requiredStatusChecks: [...byKey.values()],
-  });
+  };
 }
 
 /**
@@ -1501,7 +1639,83 @@ export function decodeGitHubMergeQueueStandingJson(
   return Result.succeed(pullRequest?.isInMergeQueue === true ? nonEmptyText(pullRequest.id) : null);
 }
 
+// Search reports one verdict per PR. Read the required and reported checks in
+// one batch for outside repositories where a queue may be waiting on missing CI.
+export const AUTHORED_QUEUE_CHECKS_QUERY = `query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      baseRef {
+        branchProtectionRule { requiredStatusChecks { context app { slug } } }
+        refUpdateRule { requiredStatusCheckContexts }
+      }
+      commits(last: 1) { nodes { commit { statusCheckRollup {
+        contexts(first: 100) {
+          pageInfo { hasNextPage }
+          nodes {
+            ... on CheckRun { name status conclusion detailsUrl }
+            ... on StatusContext { context state }
+          }
+        }
+      } } } }
+    }
+  }
+}`;
+
+const QueueCheckCommit = Schema.Struct({
+  commit: Schema.Struct({
+    statusCheckRollup: Schema.NullOr(
+      Schema.Struct({
+        contexts: Schema.Struct({
+          pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
+          nodes: Schema.Array(Schema.NullOr(GitHubStatusCheckSchema)),
+        }),
+      }),
+    ),
+  }),
+});
+const decodeQueueChecks = decodeJsonResult(
+  Schema.Struct({
+    data: Schema.Struct({
+      nodes: Schema.Array(
+        Schema.NullOr(
+          Schema.Struct({
+            id: Schema.String,
+            baseRef: Schema.NullOr(BaseRules),
+            commits: Schema.Struct({ nodes: Schema.Array(Schema.NullOr(QueueCheckCommit)) }),
+          }),
+        ),
+      ),
+    }),
+  }),
+);
+
+export function decodeAuthoredQueueChecks(raw: string) {
+  return Result.map(
+    decodeQueueChecks(raw),
+    ({ data }) =>
+      new Map(
+        data.nodes.flatMap((node) => {
+          const head = node?.commits.nodes[0];
+          if (!node || !head) return [];
+          const contexts = head.commit.statusCheckRollup?.contexts;
+          if (contexts?.pageInfo.hasNextPage) return [];
+          return [
+            [
+              node.id,
+              {
+                rules: branchRules(node.baseRef),
+                checks: normalizeChecks(contexts?.nodes.filter((check) => check !== null)),
+              },
+            ] as const,
+          ];
+        }),
+      ),
+  );
+}
+
 const RawAuthoredNodeSchema = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
   number: Schema.optional(Schema.NullOr(Schema.Number)),
   title: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
@@ -1519,6 +1733,7 @@ const RawAuthoredNodeSchema = Schema.Struct({
   reviewDecision: Schema.optional(Schema.NullOr(Schema.String)),
   autoMergeRequest: Schema.optional(Schema.NullOr(Schema.Struct({}))),
   isInMergeQueue: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  ...listQueueFields,
   author: Schema.optional(Schema.NullOr(GitHubAuthorSchema)),
   repository: Schema.optional(
     Schema.NullOr(
@@ -1588,6 +1803,7 @@ type RawAuthoredNode = typeof RawAuthoredNodeSchema.Type;
 
 const RawAuthoredSearchSchema = Schema.Struct({
   data: Schema.Struct({
+    viewer: Schema.optional(Schema.Struct({ login: Schema.String })),
     search: Schema.NullOr(
       Schema.Struct({ nodes: Schema.Array(Schema.NullOr(RawAuthoredNodeSchema)) }),
     ),
@@ -1632,6 +1848,7 @@ function toViewerCanWrite(permission: string | null | undefined): boolean | null
 function toGitHubListRowShape(node: RawAuthoredNode): unknown {
   const rollupState = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
   return {
+    id: node.id,
     number: node.number,
     title: node.title,
     url: node.url,
@@ -1668,11 +1885,14 @@ function toGitHubListRowShape(node: RawAuthoredNode): unknown {
  */
 export function decodeGitHubAuthoredPullRequestsJson(
   raw: string,
+  onViewer?: (login: string) => void,
 ): Result.Result<ReadonlyArray<GitHubAuthoredPullRequestRow>, DecodeFailure> {
   const decoded = decodeAuthoredSearch(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
+  const login = nonEmptyText(decoded.success.data.viewer?.login);
+  if (login) onViewer?.(login);
 
   const rows: GitHubAuthoredPullRequestRow[] = [];
   for (const node of decoded.success.data.search?.nodes ?? []) {
@@ -1683,14 +1903,320 @@ export function decodeGitHubAuthoredPullRequestsJson(
     const row = decodeGitHubPullRequestListRow(toGitHubListRowShape(node));
     if (row !== null) {
       const viewerCanWrite = toViewerCanWrite(node.repository?.viewerPermission);
+      const mergeQueueStatus = row.state === "open" ? listMergeQueueStatus(node) : undefined;
+      // The search rollup is a single verdict, not a list of reported checks.
+      const { reportedChecks: _reportedChecks, ...summary } = row;
       rows.push({
-        ...row,
+        ...summary,
+        ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
         repository,
         ...(viewerCanWrite === null ? {} : { viewerCanWrite }),
       });
     }
   }
   return Result.succeed(rows);
+}
+
+const RawRepositoryListAuthorSchema = Schema.Struct({
+  __typename: Schema.optional(Schema.NullOr(Schema.String)),
+  login: Schema.optional(Schema.NullOr(Schema.String)),
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  avatarUrl: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const RawRepositoryListCheckNodeSchema = Schema.Struct({
+  __typename: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  context: Schema.optional(Schema.NullOr(Schema.String)),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
+  conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+  state: Schema.optional(Schema.NullOr(Schema.String)),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  detailsUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  targetUrl: Schema.optional(Schema.NullOr(Schema.String)),
+  startedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  completedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  checkSuite: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        workflowRun: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              workflow: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    name: Schema.optional(Schema.NullOr(Schema.String)),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
+const RawRepositoryListNodeSchema = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  number: Schema.optional(Schema.NullOr(Schema.Number)),
+  title: Schema.optional(Schema.NullOr(Schema.String)),
+  url: Schema.optional(Schema.NullOr(Schema.String)),
+  isDraft: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  state: Schema.optional(Schema.NullOr(Schema.String)),
+  mergedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  closedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  mergeCommit: Schema.optional(
+    Schema.NullOr(Schema.Struct({ oid: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
+  createdAt: Schema.optional(Schema.NullOr(Schema.String)),
+  updatedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  headRefName: Schema.optional(Schema.NullOr(Schema.String)),
+  isCrossRepository: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  headRefOid: Schema.optional(Schema.NullOr(Schema.String)),
+  baseRefName: Schema.optional(Schema.NullOr(Schema.String)),
+  additions: Schema.optional(Schema.NullOr(Schema.Number)),
+  deletions: Schema.optional(Schema.NullOr(Schema.Number)),
+  mergeable: Schema.optional(Schema.NullOr(Schema.String)),
+  mergeStateStatus: Schema.optional(Schema.NullOr(Schema.String)),
+  reviewDecision: Schema.optional(Schema.NullOr(Schema.String)),
+  autoMergeRequest: Schema.optional(Schema.NullOr(Schema.Struct({}))),
+  isInMergeQueue: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  ...listQueueFields,
+  author: Schema.optional(Schema.NullOr(RawRepositoryListAuthorSchema)),
+  labels: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(
+          Schema.NullOr(
+            Schema.Struct({
+              name: Schema.optional(Schema.NullOr(Schema.String)),
+              color: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+  reviewRequests: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(
+          Schema.NullOr(
+            Schema.Struct({
+              requestedReviewer: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    __typename: Schema.optional(Schema.NullOr(Schema.String)),
+                    login: Schema.optional(Schema.NullOr(Schema.String)),
+                    slug: Schema.optional(Schema.NullOr(Schema.String)),
+                    name: Schema.optional(Schema.NullOr(Schema.String)),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+  commits: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(
+          Schema.NullOr(
+            Schema.Struct({
+              commit: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    statusCheckRollup: Schema.optional(
+                      Schema.NullOr(
+                        Schema.Struct({
+                          state: Schema.optional(Schema.NullOr(Schema.String)),
+                          contexts: Schema.optional(
+                            Schema.NullOr(
+                              Schema.Struct({
+                                pageInfo: Schema.optional(
+                                  Schema.NullOr(
+                                    Schema.Struct({
+                                      hasNextPage: Schema.optional(Schema.NullOr(Schema.Boolean)),
+                                    }),
+                                  ),
+                                ),
+                                nodes: Schema.Array(
+                                  Schema.NullOr(RawRepositoryListCheckNodeSchema),
+                                ),
+                              }),
+                            ),
+                          ),
+                        }),
+                      ),
+                    ),
+                  }),
+                ),
+              ),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+
+const RawRepositoryPullRequestsListSchema = Schema.Struct({
+  data: Schema.Struct({
+    viewer: Schema.optional(Schema.Struct({ login: Schema.String })),
+    repository: Schema.NullOr(
+      Schema.Struct({
+        viewerPermission: Schema.optional(Schema.NullOr(Schema.String)),
+        pullRequests: Schema.NullOr(
+          Schema.Struct({
+            pageInfo: Schema.optional(Schema.Struct({ hasNextPage: Schema.Boolean })),
+            nodes: Schema.Array(Schema.NullOr(RawRepositoryListNodeSchema)),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+
+const decodeRepositoryPullRequestsList = decodeJsonResult(RawRepositoryPullRequestsListSchema);
+
+/**
+ * Decodes the unified repository pull-request list GraphQL response into the
+ * same `GitHubPullRequestListRow` shape produced by `gh pr list`. Returns
+ * `null` when `data.repository` is null so callers can report repository lookup
+ * failures cleanly. When `statusCheckRollup.contexts` is paginated
+ * (`hasNextPage: true`), omits `reportedChecks` and falls back to the rollup
+ * `state` verdict so required checks on later pages are never misclassified as
+ * missing.
+ */
+export function decodeGitHubRepositoryPullRequestsListJson(
+  raw: string,
+  onViewer?: (login: string) => void,
+): Result.Result<ReadonlyArray<GitHubPullRequestListRow> | null, DecodeFailure> {
+  const decoded = decodeRepositoryPullRequestsList(raw);
+  if (!Result.isSuccess(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  const login = nonEmptyText(decoded.success.data.viewer?.login);
+  if (login) onViewer?.(login);
+  const repository = decoded.success.data.repository;
+  if (repository === null) {
+    return Result.succeed(null);
+  }
+
+  const viewerCanWrite = toViewerCanWrite(repository.viewerPermission);
+  const rows: GitHubPullRequestListRow[] = [];
+  for (const node of repository.pullRequests?.nodes ?? []) {
+    if (node === null) {
+      continue;
+    }
+    const headCommit = node.commits?.nodes?.[0]?.commit ?? null;
+    const rollup = headCommit?.statusCheckRollup ?? null;
+    const contexts = rollup?.contexts ?? null;
+    const checksTruncated = contexts?.pageInfo?.hasNextPage === true;
+    const statusCheckRollup =
+      headCommit === null
+        ? null
+        : rollup === null
+          ? []
+          : checksTruncated || contexts === null
+            ? rollup.state
+              ? [{ state: rollup.state }]
+              : null
+            : contexts.nodes.flatMap((check) => {
+                if (check === null) {
+                  return [];
+                }
+                const workflowName = check.checkSuite?.workflowRun?.workflow?.name ?? null;
+                return [
+                  {
+                    __typename: check.__typename ?? null,
+                    name: check.name ?? null,
+                    context: check.context ?? null,
+                    workflowName,
+                    status: check.status ?? null,
+                    conclusion: check.conclusion ?? null,
+                    state: check.state ?? null,
+                    description: check.description ?? null,
+                    detailsUrl: check.detailsUrl ?? null,
+                    targetUrl: check.targetUrl ?? null,
+                    startedAt: check.startedAt ?? null,
+                    completedAt: check.completedAt ?? null,
+                  },
+                ];
+              });
+    const author =
+      node.author == null
+        ? null
+        : {
+            login: node.author.login ?? "",
+            isBot: node.author.__typename === "Bot",
+            id: node.author.id ?? null,
+            avatarUrl: node.author.avatarUrl ?? null,
+          };
+    const row = decodeGitHubPullRequestListRow({
+      id: node.id,
+      number: node.number,
+      title: node.title,
+      url: node.url,
+      author,
+      headRefName: node.headRefName,
+      headRefOid: node.headRefOid,
+      baseRefName: node.baseRefName,
+      state: node.state,
+      mergedAt: node.mergedAt,
+      closedAt: node.closedAt,
+      mergeCommit: node.mergeCommit,
+      isDraft: node.isDraft,
+      additions: node.additions,
+      deletions: node.deletions,
+      createdAt: node.createdAt,
+      updatedAt: node.updatedAt,
+      mergeable: node.mergeable,
+      mergeStateStatus: node.mergeStateStatus,
+      reviewDecision: node.reviewDecision,
+      autoMergeRequest: node.autoMergeRequest,
+      isInMergeQueue: node.isInMergeQueue,
+      reviewRequests: (node.reviewRequests?.nodes ?? []).flatMap((request) => {
+        const reviewer = request?.requestedReviewer;
+        if (!reviewer) {
+          return [];
+        }
+        return [
+          {
+            __typename: reviewer.__typename ?? null,
+            login: reviewer.login ?? null,
+            slug: reviewer.slug ?? null,
+            name: reviewer.name ?? null,
+          },
+        ];
+      }),
+      labels: (node.labels?.nodes ?? []).map((label) => ({
+        name: label?.name ?? "",
+        color: label?.color ?? null,
+      })),
+      statusCheckRollup,
+    });
+    if (row === null) {
+      continue;
+    }
+    const mergeQueueStatus = row.state === "open" ? listMergeQueueStatus(node) : undefined;
+    const baseRow = checksTruncated
+      ? (({ reportedChecks: _reportedChecks, ...rest }) => rest)(row)
+      : row;
+    rows.push({
+      ...baseRow,
+      ...(viewerCanWrite === null ? {} : { viewerCanWrite }),
+      ...(node.isCrossRepository == null ? {} : { isCrossRepository: node.isCrossRepository }),
+      ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
+    });
+  }
+  const complete =
+    repository.pullRequests?.pageInfo?.hasNextPage === false &&
+    rows.length === repository.pullRequests.nodes.length;
+  return Result.succeed(complete ? rows.map((row) => ({ ...row, completeList: true })) : rows);
 }
 
 const RawPullRequestNodeIdSchema = Schema.Struct({

@@ -47,7 +47,7 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
         yield* runMigrations({ toMigrationInclusive: 67, readAhead });
         assert.deepStrictEqual(reads, []);
 
-        // 068, 070, 099 and 126 each read a whole table or large index B-tree.
+        // The remaining heavy migrations share one read-ahead, starting with 068.
         yield* runMigrations({ readAhead });
         assert.deepStrictEqual(reads, [false]);
 
@@ -138,6 +138,15 @@ it.layer(NodeSqliteClient.layerMemory())("runMigrations", (it) => {
 });
 
 describe("migration runner concurrency and guards", () => {
+  it("registers migration IDs in strictly increasing order", () => {
+    // The runner skips a reused ID as if another process had applied it.
+    let previousId = 0;
+    for (const [id, name] of migrationEntries) {
+      assert.isAbove(id, previousId, `Migration ${id}_${name} must follow ID ${previousId}`);
+      previousId = id;
+    }
+  });
+
   it.live(
     "continues through the requested target when another connection already committed an earlier step",
     () =>
@@ -295,7 +304,7 @@ describe("migration runner concurrency and guards", () => {
     );
     // Migrations that intentionally touch large tables only via selective indexed lookups
     // (or create empty initial tables in 1..5).
-    const indexedOrInitialAllowlist = new Set([1, 2, 3, 4, 5, 77]);
+    const indexedOrInitialAllowlist = new Set([1, 2, 3, 4, 5, 77, 140]);
     const heavyStatementPattern =
       /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|UPDATE|DELETE\s+FROM|INSERT\s+INTO[^;`]*?SELECT)\b[^;`]*\b(?:(?:orchestration_events|projection_thread_activities|projection_thread_messages|orchestration_command_receipts|checkpoint_diff_blobs)\b|(?:idx_orch_|idx_projection_thread_activities_|idx_projection_thread_messages_)\w+)/i;
 

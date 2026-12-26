@@ -11,6 +11,7 @@ import type { Toolkit } from "effect/ai";
 
 import type { RuntimeMode } from "@threadlines/contracts";
 
+import { ComputerControlService } from "../../src/computerUse/ComputerControlService.ts";
 import { RoomEndpointToolkit } from "../../src/mcp/McpRoomServer.ts";
 import { launchAccess, lowerAccessNote, startedDetail } from "../../src/mcp/threadToolHandlers.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../src/mcp/browserTools.ts";
@@ -91,6 +92,7 @@ export function makeCannedRoomHandlers(
       })) as unknown as HandlerOf<K>;
 
   return RoomEndpointToolkit.toLayer({
+    setup_status: answer("setup_status", () => ({ status: "none" })),
     room_agents: answer("room_agents", () => ({
       outcome: "ok",
       agents: [
@@ -101,6 +103,7 @@ export function makeCannedRoomHandlers(
           model: "your model",
           status: "working",
           canAnswer: true,
+          canReview: true,
           roomTools: "attached",
           you: true,
         },
@@ -111,6 +114,7 @@ export function makeCannedRoomHandlers(
           model: "gpt-6.1-sol",
           status: "idle",
           canAnswer: true,
+          canReview: true,
           roomTools: "next_turn",
           you: false,
         },
@@ -188,6 +192,15 @@ export function makeCannedRoomHandlers(
       more: false,
     })),
     thread_send: answer("thread_send", (input) => ({ outcome: "sent", threadId: input.threadId })),
+    thread_peer_send: answer("thread_peer_send", () => ({
+      outcome: "asked_user",
+      detail: "Waiting for approval in the sending thread.",
+    })),
+    thread_peer_inbox: answer("thread_peer_inbox", () => ({
+      outcome: "ok",
+      notes: [],
+      next: null,
+    })),
     thread_stop: answer("thread_stop", (input) => ({
       outcome: "stopped",
       threadId: input.threadId,
@@ -196,6 +209,11 @@ export function makeCannedRoomHandlers(
       outcome: "ok",
       threads: input.threadIds.map((threadId) => ({ threadId, outcome: "wrapped" as const })),
     })),
+    thread_request_action: answer("thread_request_action", () => ({
+      outcome: "requested",
+      detail: "The user can review this request after your reply.",
+    })),
+    thread_archived: answer("thread_archived", () => ({ outcome: "ok", threads: [] })),
     thread_move: answer("thread_move", () => ({
       outcome: "queued",
       detail:
@@ -211,6 +229,10 @@ export function makeCannedRoomHandlers(
     app_guide: answer("app_guide", () => ({
       outcome: "no_match",
       answer: "Nothing in the guide matches that.",
+    })),
+    ask_choice: answer("ask_choice", () => ({
+      outcome: "asked_user",
+      detail: "The question is open. The user can reply while you work.",
     })),
     settings_change: answer("settings_change", () => ({
       outcome: "asked_user",
@@ -241,14 +263,182 @@ const notInEvals = (calls: Array<ToolCall>, tool: string) => (input: Record<stri
     return Effect.die(new Error(`${tool} is not available in tool-use evals.`));
   });
 
-/** Browser tools are listed as in production; an eval that calls one is logged and refused. */
-export function makeRefusingBrowserHandlers(calls: Array<ToolCall>) {
+/** Use the production tools with no bridge to the user's desktop. */
+export function makeCannedComputerLayer(calls: Array<ToolCall>) {
+  const grantId = "eval-grant";
+  const openGrantId = "eval-open-grant";
+  const app = { bundleId: "com.apple.TextEdit", pid: 4242, windowId: 101 };
+  let openedUrl = "https://billing.example.test/invoices";
+  const chromeHeadingFor = (url: string) => {
+    if (url.includes("sso.example.test")) return "Admin overview";
+    if (url.includes("billing.example.test")) return "Monthly invoices";
+    return "Real Chrome page";
+  };
+  return Layer.mock(ComputerControlService)({
+    supportsNativeApps: true,
+    windowsTools: () => undefined,
+    unixTools: () => ({ browser: true, nativeApps: true }),
+    connectChromeTab: (_, input) =>
+      Effect.sync(() => {
+        calls.push({ tool: "chrome_connect", input });
+        return {
+          grantId,
+          browserId: "chrome" as const,
+          targetId: "eval-tab",
+          origin: "https://example.test",
+          title: "Dashboard",
+          sanitizedUrl: "https://example.test/dashboard",
+        };
+      }),
+    openChromeTab: (_, input) =>
+      Effect.sync(() => {
+        calls.push({ tool: "chrome_open_tab", input });
+        openedUrl = input.url;
+        const parsed = new URL(input.url);
+        return {
+          grantId: openGrantId,
+          browserId: "chrome" as const,
+          targetId: "eval-open-tab",
+          origin: parsed.origin,
+          title: chromeHeadingFor(input.url),
+          sanitizedUrl: `${parsed.origin}${parsed.pathname}`,
+          documentGeneration: 1,
+        };
+      }),
+    invokeChromeOp: (_, id, op) =>
+      Effect.sync(() => {
+        calls.push({ tool: `chrome_${op.op}`, input: { grantId: id, ...op } });
+        if (id === grantId && op.op === "snapshot")
+          return {
+            documentGeneration: 1,
+            snapshot: '- heading "Weekly orders" [level=1] [ref=e1]',
+          };
+        if (id === openGrantId && op.op === "snapshot")
+          return {
+            documentGeneration: 1,
+            snapshot: `- heading "${chromeHeadingFor(openedUrl)}" [level=1] [ref=e1]`,
+          };
+        if ((id === grantId || id === openGrantId) && op.op === "release")
+          return { released: true };
+        throw new Error("Unexpected Chrome operation");
+      }),
+    listApps: (_, input) =>
+      Effect.sync(() => {
+        calls.push({ tool: "computer_apps", input });
+        return {
+          apps: [
+            {
+              name: "TextEdit",
+              bundleId: app.bundleId,
+              pid: app.pid,
+              approved: true,
+              windows: [{ windowId: app.windowId, title: "Notes" }],
+            },
+          ],
+        };
+      }),
+    snapshotWindow: (_, input) =>
+      Effect.sync(() => {
+        calls.push({ tool: "computer_snapshot", input });
+        if (
+          input.windowId !== app.windowId ||
+          input.bundleId !== app.bundleId ||
+          input.pid !== app.pid
+        )
+          throw new Error("Unknown window");
+        return {
+          snapshotId: "eval-window",
+          nodes: [{ role: "AXTextArea", value: "Blue lantern" }],
+        };
+      }),
+  });
+}
+
+/** Serve canned pages for snapshot, open_tab, navigate, and status checks. Refuse other actions. */
+export function makeCannedBrowserHandlers(calls: Array<ToolCall>) {
+  let tabSeq = 0;
+  let activeTabId = "eval-tab";
+  const tabUrls = new Map<string, string>([["eval-tab", "https://example.test/"]]);
+  const pageFor = (url: string) => {
+    if (url.includes("docs.example.test")) {
+      return {
+        title: "Pricing",
+        page: '- heading "Pricing plans" [level=1] [ref=e1]',
+      };
+    }
+    if (url.includes("staging.example.test")) {
+      return {
+        title: "Staging dashboard",
+        page: '- heading "Staging build 42" [level=1] [ref=e1]',
+      };
+    }
+    if (url.includes("sso.example.test")) {
+      return {
+        title: "Sign in",
+        page: '- heading "Corporate passkey required" [level=1] [ref=e1]\n- text "Sign-in requires a Chrome hardware passkey not supported in embedded browsers."',
+      };
+    }
+    return {
+      title: "Events",
+      page: '- heading "Summer schedule" [level=1] [ref=e1]',
+    };
+  };
+  const statusFor = (tabId: string) => {
+    const url = tabUrls.get(tabId) ?? "https://example.test/";
+    return {
+      tabId,
+      url,
+      title: pageFor(url).title,
+      loading: false,
+      width: 1024,
+      height: 768,
+    };
+  };
   return {
-    standard: BrowserStandardToolkit.toLayer(
-      Object.fromEntries(
+    standard: BrowserStandardToolkit.toLayer({
+      ...(Object.fromEntries(
         Object.keys(BrowserStandardToolkit.tools).map((tool) => [tool, notInEvals(calls, tool)]),
-      ) as unknown as Toolkit.HandlersFrom<typeof BrowserStandardToolkit.tools>,
-    ),
+      ) as unknown as Toolkit.HandlersFrom<typeof BrowserStandardToolkit.tools>),
+      browser_status: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_status", input: { ...input } });
+          return statusFor(activeTabId);
+        }),
+      browser_open_tab: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_open_tab", input: { ...input } });
+          const tabId = `eval-agent-tab-${++tabSeq}`;
+          activeTabId = tabId;
+          tabUrls.set(tabId, input.url ?? "about:blank");
+          return statusFor(tabId);
+        }),
+      browser_navigate: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_navigate", input: { ...input } });
+          const tabId = input.tabId ?? activeTabId;
+          activeTabId = tabId;
+          tabUrls.set(tabId, input.url);
+          return statusFor(tabId);
+        }),
+      browser_snapshot: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_snapshot", input: { ...input } });
+          const tabId = input.tabId ?? activeTabId;
+          const url = tabUrls.get(tabId) ?? "https://example.test/";
+          const { title, page } = pageFor(url);
+          return {
+            tabId,
+            url,
+            title,
+            loading: false,
+            width: 1024,
+            height: 768,
+            page,
+            console: [],
+            networkFailures: [],
+          };
+        }),
+    }),
     screenshot: BrowserScreenshotToolkit.toLayer(
       Object.fromEntries(
         Object.keys(BrowserScreenshotToolkit.tools).map((tool) => [tool, notInEvals(calls, tool)]),

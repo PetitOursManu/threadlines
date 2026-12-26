@@ -1,6 +1,6 @@
 /**
- * Room tools: the decider's side of requests one room agent makes of another
- * (docs/design/rooms-slice-2.md, Part B). Each function returns the events to
+ * Room tools: the decider's side of requests one room agent makes of another.
+ * Each function returns the events to
  * plan, or a refusal to report. The rules for who may ask live in
  * `@threadlines/shared/roomAgentRequests`, shared with the room MCP server.
  */
@@ -113,6 +113,9 @@ const settledEvent = (
     requestId: request.requestId,
     requestMessageId: request.requestMessageId,
     outcome,
+    ...(request.kind === "hand_off" && (request.status === "pending" || request.status === "queued")
+      ? { notSent: true as const }
+      : {}),
     ...(error !== undefined ? { error } : {}),
     settledAt,
   },
@@ -217,6 +220,7 @@ export function decideAgentRequestSubmit(
         requestMessageId: command.message.messageId,
         ...(command.sideTurnId !== undefined ? { sideTurnId: command.sideTurnId } : {}),
         ...(command.batchId !== undefined ? { batchId: command.batchId } : {}),
+        ...(command.kind === "review" && command.replyAsMessage ? { replyAsMessage: true } : {}),
         ...(command.waitDeadlineAt !== undefined ? { waitDeadlineAt: command.waitDeadlineAt } : {}),
         createdAt: command.createdAt,
       },
@@ -269,7 +273,7 @@ function missingAnswerReplyText(error: string | undefined): string {
 
 /**
  * An agent asks the user to bring in an agent the thread does not have, for
- * an independent review (docs/design/rooms-agent-invites.md). The agent is
+ * an independent review. The agent is
  * recorded as a guest in the same step, so its review keeps an author. The
  * invite waits for the user, unless `autoChoice` (the "without asking"
  * setting) decides it now.
@@ -893,7 +897,7 @@ export function settleAgentRequestForSideTurn(
         ? "failed"
         : "stopped";
   const settled = settledEvent(base, thread, request, mapped, settledAt, error);
-  // Nobody waits on a call for an invite's review, or for an answer that
+  // A background review, an invite's review, or an answer that
   // outran its call: it comes back to the caller as its next message, like a
   // hand-off's reply, unless Stop came since or it left. A failure (a crash
   // included) comes back too, so a caller told to expect an answer is not
@@ -912,7 +916,20 @@ export function settleAgentRequestForSideTurn(
   }
   const text =
     mapped === "answered" ? sideAnswerReplyText(answer?.text) : missingAnswerReplyText(error);
-  return [settled, ...replyEvents(base, thread, request, replyId, text, settledAt)];
+  const pending =
+    request.batchId === undefined
+      ? 0
+      : thread.agentRequests.open.filter(
+          (other) => other.requestId !== request.requestId && other.batchId === request.batchId,
+        ).length;
+  const reply = pending
+    ? text +
+      "\n\n" +
+      (pending === 1
+        ? "One other review is still pending."
+        : pending + " other reviews are still pending.")
+    : text;
+  return [settled, ...replyEvents(base, thread, request, replyId, reply, settledAt)];
 }
 
 /**

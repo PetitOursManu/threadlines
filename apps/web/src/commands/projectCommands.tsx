@@ -39,6 +39,7 @@ import {
 } from "../lib/chatThreadActions";
 import { readComputerConfig } from "../newThreadDefaults";
 import { projectBriefLocation, useProjectBriefSupport } from "../projectBrief";
+import { sortByName } from "../lib/nameSort";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { useServerProviders } from "../rpc/serverState";
 import { selectProjectsAcrossEnvironments, selectThreadByRef, useStore } from "../store";
@@ -51,7 +52,8 @@ export function useProjectCommands(): void {
   const composerHandleRef = useComposerHandleContext();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread, routeThreadRef } =
     useHandleNewThread();
-  const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
+  const allProjects = useStore(useShallow(selectProjectsAcrossEnvironments));
+  const projects = useMemo(() => sortByName(allProjects), [allProjects]);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryServerProviders = useServerProviders();
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((state) => state.byId);
@@ -165,7 +167,7 @@ export function useProjectCommands(): void {
     [projects],
   );
 
-  // Lead chats (docs/design/lead-chat.md): one "Go to" per project that has
+  // Lead chats: one "Go to" per project that has
   // one, and "New lead chat" for the project in scope when it has none.
   const leadChatItems: CommandListItem[] = [];
   for (const project of projects) {

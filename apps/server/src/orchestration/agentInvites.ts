@@ -1,5 +1,5 @@
 /**
- * Agent invites on the server (docs/design/rooms-agent-invites.md): which
+ * Agent invites on the server: which
  * providers an agent may invite, how each is paid for, and the checks the
  * user's answer passes before it reaches the decider.
  *
@@ -11,50 +11,33 @@
  */
 import {
   type AgentInvitesMode,
-  isProviderAvailable,
   type OrchestrationThread,
   type RoomAgentInviteBilling,
   type RoomAgentInviteChoice,
   type RoomAgentRequestId,
   type ServerProvider,
 } from "@threadlines/contracts";
+import { roomReviewAccess } from "@threadlines/shared/sideTurns";
 import { offersSelectedReasoning } from "@threadlines/shared/model";
+import { hasPerUseBilling } from "@threadlines/shared/usageLimits";
 
 /**
- * Drivers an agent can invite: only Codex and Claude run the locked-down
- * review runtime an invited reviewer uses.
+ * Drivers that support a locked-down review on every computer.
  */
 export const INVITABLE_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
-
-/**
- * Sign-ins billed per use rather than by a plan's limits, as `perUseAuthType`
- * spells them: providers write "apiKey", "api_key" and "gemini-api-key".
- */
-const PER_USE_AUTH_TYPES: ReadonlySet<string> = new Set([
-  "apikey",
-  "amazonbedrock",
-  "geminiapikey",
-  "agentplatform",
-]);
-
-const perUseAuthType = (type: string | undefined): string =>
-  (type ?? "").toLowerCase().replace(/[\s_-]+/gu, "");
 
 const DRIVER_NAMES: Readonly<Record<string, string>> = {
   codex: "Codex",
   claudeAgent: "Claude",
 };
 
-/** A provider an agent may invite from: on, installed, signed in, able to review. */
+// Additional review modes apply only to agents already in the room.
+// Preserve the set of providers an agent can spend quota to invite.
 export function isInvitableProvider(provider: ServerProvider): boolean {
   return (
-    provider.enabled &&
-    provider.installed &&
-    isProviderAvailable(provider) &&
-    provider.status !== "error" &&
-    provider.status !== "disabled" &&
+    INVITABLE_DRIVERS.has(provider.driver) &&
     provider.auth.status === "authenticated" &&
-    INVITABLE_DRIVERS.has(provider.driver)
+    roomReviewAccess(provider) !== undefined
   );
 }
 
@@ -68,7 +51,7 @@ export function inviteBilling(provider: ServerProvider): RoomAgentInviteBilling 
   return {
     instanceId: provider.instanceId,
     label: provider.auth.label !== undefined ? `${name} · ${provider.auth.label}` : name,
-    perUse: PER_USE_AUTH_TYPES.has(perUseAuthType(provider.auth.type)),
+    perUse: hasPerUseBilling(provider),
   };
 }
 

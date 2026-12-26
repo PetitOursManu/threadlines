@@ -1,5 +1,5 @@
 /**
- * The room tools, described to a model (docs/design/rooms-slice-2.md, Part B).
+ * The room tools, described to a model.
  *
  * As with the browser tools, these sentences are the whole interface. Each
  * says what the tool does and what the other agent sees, because that is the
@@ -11,7 +11,11 @@
  * decides (busy, the limit, a refusal): those are answers an agent can act
  * on. Agents are named by participant id, key, or an unambiguous name.
  */
-import { MAX_LIVE_SIDE_TURNS } from "@threadlines/contracts";
+import {
+  MAX_LIVE_SIDE_TURNS,
+  OrchestrationAgentRequestStatus,
+  RoomAgentRequestOutcome,
+} from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
@@ -95,8 +99,10 @@ export const RoomAgentsResult = Schema.Struct({
       name: Schema.String,
       model: Schema.String,
       status: Schema.Literals(["working", "answering", "idle"]),
-      /** Can answer an ask or a review on the side (see provider/sideAnswerDrivers.ts). */
+      /** Can answer a question from its own conversation on the side. */
       canAnswer: Schema.Boolean,
+      canReview: Schema.Boolean,
+      reviewAccess: Schema.optional(Schema.Literals(["checkout", "snapshot"])),
       /**
        * Whether it can use the room tools itself: `attached`, `unavailable`
        * (its provider cannot reach them from where it runs), or `next_turn`
@@ -121,9 +127,13 @@ export const RoomHistoryResult = Schema.Struct({
       to: Schema.optional(Schema.String),
       origin: Schema.Literals(["user", "agent"]),
       requestKind: Schema.optional(Schema.String),
+      requestStatus: Schema.optional(OrchestrationAgentRequestStatus),
+      requestOutcome: Schema.optional(RoomAgentRequestOutcome),
+      notSent: Schema.optional(Schema.Boolean),
       onTheSide: Schema.optional(Schema.Boolean),
       text: Schema.String,
       clipped: Schema.optional(Schema.Boolean),
+      nextOffset: Schema.optional(Schema.Number),
       streaming: Schema.optional(Schema.Boolean),
       attachments: Schema.optional(
         Schema.Array(
@@ -222,7 +232,7 @@ export const RoomAgentsTool = loadedUpFront(
   readsRoom(
     Tool.make("room_agents", {
       description:
-        "List agents in this room: key, name, model, status, whether it can answer on the side, and which is you.",
+        "List room agents and who can answer or review. Snapshot reviewers can only inspect the supplied diff.",
       success: RoomAgentsResult,
     }).annotate(Tool.Title, "List the room's agents"),
   ),
@@ -246,7 +256,7 @@ export const RoomReviewTool = loadedOnDemand(
   asksAgent(
     Tool.make("room_review", {
       description:
-        "Request a fresh, independent code review from one agent (`agent`) or 2-3 agents in parallel (`agents`, returning `reviews`). Reviewer sees no room history, only `request` and code; omit your conclusions. `basis` defaults to uncommitted changes or `{ base }` for base..HEAD. Long reviews return `continuing` and arrive later.",
+        "Request a fresh, independent code review from one agent (`agent`) or 2-3 agents in parallel (`agents`, returning `reviews`). Reviewer sees no room history, only `request` and code; omit your conclusions. `basis` defaults to uncommitted changes or `{ base }` for base..HEAD. Returns immediately. Each review arrives as a message when ready. Check reviews for unavailable agents. Set wait to true to wait here instead.",
       parameters: Schema.Struct({
         agent: Schema.optionalKey(AgentName),
         agents: Schema.optionalKey(
@@ -257,6 +267,7 @@ export const RoomReviewTool = loadedOnDemand(
         request: Schema.String.annotate({
           description: "Goal, requirements, and what to check (omit conclusions).",
         }),
+        wait: Schema.optionalKey(Schema.Boolean),
         basis: Schema.optionalKey(RoomReviewBasisParameter),
       }),
       success: RoomAnswerResult,
@@ -281,11 +292,13 @@ export const RoomHandOffTool = loadedOnDemand(
 export const RoomHistoryTool = loadedUpFront(
   readsRoom(
     Tool.make("room_history", {
-      description: `Read earlier room messages oldest-first (including side exchanges). Pass \`before\` for older pages, \`limit\` (max ${ROOM_HISTORY_MAX_LIMIT}), or \`query\` to filter text.`,
+      description: `Room messages oldest first, including side answers. Use before, limit (max ${ROOM_HISTORY_MAX_LIMIT}) or query. For full text use messageId alone, then repeat with offset=nextOffset until absent.`,
       parameters: Schema.Struct({
         before: Schema.optionalKey(Schema.Finite),
         limit: Schema.optionalKey(Schema.Finite),
         query: Schema.optionalKey(Schema.String),
+        messageId: Schema.optionalKey(Schema.String),
+        offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
       }),
       success: RoomHistoryResult,
     }).annotate(Tool.Title, "Read earlier room messages"),
@@ -350,6 +363,19 @@ export const RoomInviteTool = loadedOnDemand(
 );
 
 export const RoomToolkit = Toolkit.make(
+  loadedOnDemand(
+    readsRoom(
+      Tool.make("setup_status", {
+        description:
+          "Check this worktree's setup script before installing dependencies. Returns the exit code and recent output on failure.",
+        success: Schema.Struct({
+          status: Schema.String,
+          exitCode: Schema.optional(Schema.Number),
+          detail: Schema.optional(Schema.String),
+        }),
+      }).annotate(Tool.Title, "Check worktree setup"),
+    ),
+  ),
   RoomAgentsTool,
   RoomAskTool,
   RoomReviewTool,

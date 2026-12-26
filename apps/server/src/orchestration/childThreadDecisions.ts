@@ -1,7 +1,7 @@
 /**
  * Child threads: the decider's side of threads an agent starts, the answers
- * they owe it, and the family they form (docs/design/child-threads.md), on
- * this computer or on a linked one (docs/design/fleet.md, Part 2). A child on
+ * they owe it, and the family they form, on
+ * this computer or on a linked one. A child on
  * a linked computer is not in this read model: its requests carry `remote`,
  * the parent keeps it in `childRequests.remoteChildren`, and every decision
  * about it writes only the parent; what that computer must hear goes into the
@@ -12,9 +12,12 @@
  * `baseFor`. The rules for who may ask live in `@threadlines/shared/childThreads`,
  * shared with the room MCP server.
  */
+import { waitsForUsage } from "@threadlines/shared/usageLimits";
+import { CHILD_REPORT_MESSAGE_ID_PREFIX } from "../persistence/activityPayloadCompaction.ts";
 import { holdsRuntimeCheckBack } from "@threadlines/shared/checkBacks";
 import { hasLiveCommandRun } from "@threadlines/shared/commandRuns";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
+import { isVerificationLive } from "@threadlines/shared/threadVerification";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import {
   ChildRequestBatchId,
@@ -110,9 +113,9 @@ export function clampLaunchToCeiling<
 /**
  * Whether a thread.create (or a bootstrap's createThread) claims lineage only
  * the server may give: another thread's child (an agent's thread_start), one
- * a linked computer's agent asked for (the link handler, docs/design/fleet.md
- * "Fence"), a scheduled task's run (the scheduler), or one an outside agent
- * started (`/mcp/connect`, docs/design/outside-agents.md). Every path that
+ * a linked computer's agent asked for (the link handler),
+ * a scheduled task's run (the scheduler), or one an outside agent
+ * started (`/mcp/connect`). Every path that
  * takes a create from a client refuses these.
  */
 export function claimsServerLineage(fields: {
@@ -141,8 +144,8 @@ export function claimsServerLineage(fields: {
 
 /**
  * The parent's request that is still setting a child on this computer up,
- * if any. The child only exists once its start commits, with its first turn
- * (docs/design/thread-setup-state.md), so until then the request is all
+ * if any. The child only exists once its start commits, with its first turn,
+ * so until then the request is all
  * there is of it; an older build made the thread first, so one may exist.
  */
 export function pendingChildRequest(
@@ -555,7 +558,7 @@ export function decideChildRespond(
 
 /**
  * Why a parent's message can't go to `child` now, or null: a child frozen
- * for its move takes nothing here (docs/design/fleet.md, Part 3f, (h)), as a
+ * for its move takes nothing here, as a
  * message written now would never reach it. Nor does one whose move is
  * stopping it (`quiescing`): its queue no longer drains, so the move would
  * wait on the message and the parent on its answer. For a parent here
@@ -729,7 +732,7 @@ export function decideChildSend(
 
 /**
  * The lead chat passes a message to a thread it did not start
- * (`thread.lead.pass`, docs/design/lead-chat.md, "A pass"). One-way: the
+ * (`thread.lead.pass`). One-way: the
  * message is queued in the target as the lead's, with the lead's access as
  * its ceiling, and only the lead's send count is recorded. The tool handler
  * checked the same rules first.
@@ -924,9 +927,11 @@ export function decideChildRequestUpdate(
   ];
 }
 
+export { CHILD_REPORT_MESSAGE_ID_PREFIX };
+
 /** The id of the report a request's answer is delivered as, so routing it twice finds it sent. */
 export const childReportMessageId = (requestId: ChildRequestId) =>
-  MessageId.make(`child-report:${requestId}`);
+  MessageId.make(`${CHILD_REPORT_MESSAGE_ID_PREFIX}${requestId}`);
 
 /**
  * A request is over (`thread.child-request.settle`). An answer (or a failure
@@ -1439,8 +1444,8 @@ export function decideParentAttachmentSet(
 export const MovedAloneActivityKind = "thread.moved-alone";
 
 /**
- * A child that moved to another computer without its parent
- * (docs/design/fleet.md, Part 3f, (h)), on the computer it left, in the
+ * A child that moved to another computer without its parent,
+ * on the computer it left, in the
  * decision that records the move. Its copy here leaves the family, so the
  * parent never counts it as a child here; the parent's requests for it
  * settle as cancelled, with a note for its agent. When that computer kept it
@@ -1550,8 +1555,8 @@ export function movedAloneEvents(
 }
 
 /**
- * A thread this computer's agent started on another computer, back home
- * (docs/design/fleet.md, Part 3f, (h)), on the parent, in the decision that
+ * A thread this computer's agent started on another computer, back home,
+ * on the parent, in the decision that
  * imports it as the parent's child here: the record of it on that computer
  * goes, and the requests still open for it there settle as cancelled (that
  * computer settles its side when the thread leaves it).
@@ -1577,7 +1582,7 @@ export function cameHomeEvents(
 /**
  * Threads a moved parent's agent started on the computer it moved to, which
  * that computer took back as the parent's children there (`adopted` on the
- * move's answer, docs/design/fleet.md, Part 3f, (g)), on the parent's
+ * move's answer), on the parent's
  * read-only copy here, in the decision that records the move: their records
  * go, and the requests still open for them settle as cancelled.
  */
@@ -1640,8 +1645,8 @@ function remoteChildGoneEvents(
 export const ParentMovedAwayActivityKind = "thread.parent-moved-away";
 
 /**
- * A child that stays on this computer when its parent moves to another one
- * (docs/design/fleet.md, Part 3f, (g)): it becomes its own thread, as a
+ * A child that stays on this computer when its parent moves to another one:
+ * it becomes its own thread, as a
  * separation makes it, and its timeline says why ("Its parent thread moved
  * to Windows PC, so this is its own thread now."). The parent can't reach it
  * from there.
@@ -1749,6 +1754,7 @@ export function childHasLiveWork(
     (running && hasLiveCommandRun(thread.commandRuns)) ||
     (thread.queuedFollowUps ?? []).length > 0 ||
     hasLiveSideTurn(thread) ||
+    isVerificationLive(thread.verification) ||
     thread.childRequests.open.length > 0
   );
 }
@@ -1782,8 +1788,9 @@ export function threadIsStillGoing(thread: OrchestrationThread): boolean {
       awaitingInvite(thread.agentRequests) !== undefined,
     backgroundWork: hasBackgroundWork(session, "any"),
     openRequestCount: thread.childRequests.open.length,
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
+    verificationRunning: isVerificationLive(thread.verification),
     checkBacks: thread.checkBacks,
   });
 }
@@ -2057,7 +2064,7 @@ export function decideChildDeliveriesStop(
         `${why} ${quotedList(titles)} ${titles.length === 1 ? "keeps" : "keep"} running unless stopped, but no answer will come back to you.`,
     ),
     // Threads on linked computers are told too, and stopped there: nothing
-    // here shows them working (docs/design/fleet.md, "Stop and wrap").
+    // here shows them working.
     ...remoteCancelEvents(baseFor, parent, open, createdAt, true),
     ...(unqueueReports ? unqueueReportsFrom(baseFor, parent, null, createdAt) : []),
   ];
@@ -2324,9 +2331,12 @@ export function isStaleReport(
  * decides; a child that was never made has only the epoch to go by.
  */
 export function isCancelledReport(
-  parent: OrchestrationThread,
+  parent: Pick<OrchestrationThread, "id" | "childRequests">,
   origin: NonNullable<OrchestrationQueuedFollowUp["fromThread"]>,
-  child: OrchestrationThread | null,
+  child: Pick<
+    OrchestrationThread,
+    "deletedAt" | "parentThreadId" | "attachedToParent" | "parentAttachmentEpoch"
+  > | null,
 ): boolean {
   if (origin.environmentId !== undefined) {
     return isStaleRemoteReport(parent, origin);
@@ -2353,7 +2363,7 @@ export function isCancelledReport(
  * child decides, since the child isn't here.
  */
 function isStaleRemoteReport(
-  parent: OrchestrationThread,
+  parent: Pick<OrchestrationThread, "childRequests">,
   origin: NonNullable<OrchestrationQueuedFollowUp["fromThread"]>,
 ): boolean {
   const remoteChild = remoteChildOf(parent.childRequests, origin.threadId);

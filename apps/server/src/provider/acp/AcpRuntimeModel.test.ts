@@ -4,6 +4,7 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 
 import {
   extractModelConfigId,
+  mergeCompactionState,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionModeState,
@@ -11,6 +12,14 @@ import {
 } from "./AcpRuntimeModel.ts";
 
 describe("AcpRuntimeModel", () => {
+  it("distinguishes a cleared title from an omitted one", () => {
+    const events = (update: EffectAcpSchema.SessionUpdate) =>
+      parseSessionUpdateEvent({ sessionId: "s", update }).events;
+    expect(events({ sessionUpdate: "session_info_update" })).toEqual([]);
+    expect(events({ sessionUpdate: "session_info_update", title: null })).toEqual([
+      { _tag: "SessionTitle", title: null },
+    ]);
+  });
   it("parses session mode state from typed ACP session setup responses", () => {
     const modeState = parseSessionModeState({
       sessionId: "session-1",
@@ -38,6 +47,7 @@ describe("AcpRuntimeModel", () => {
       sessionId: "session-1",
       update: {
         sessionUpdate: "session_info_update",
+        title: " Updated title ",
         _meta: {
           fx: {
             modelResponseRecovery: {
@@ -52,6 +62,7 @@ describe("AcpRuntimeModel", () => {
     } as unknown as EffectAcpSchema.SessionNotification);
 
     expect(parsed.events).toEqual([
+      { _tag: "SessionTitle", title: "Updated title" },
       { _tag: "SessionStatus", message: "⚠ Rate limited · retrying (attempt 2/10)" },
     ]);
   });
@@ -527,12 +538,147 @@ describe("AcpRuntimeModel", () => {
       }),
     ]);
 
-    // Empty suggestions list withdraws any active suggestion.
+    // Empty suggestions list is an explicit withdrawal.
     expect(parseSuggestions([])).toEqual([
       expect.objectContaining({
         _tag: "PromptSuggestionsUpdated",
         suggestion: null,
+        explicitWithdrawal: true,
       }),
     ]);
+
+    // Non-empty list whose candidates are all unusable is NOT an explicit withdrawal
+    // and preserves the first filter reason for tracing.
+    expect(
+      parseSuggestions([
+        { prompt: [{ type: "text", text: "Thanks!" }] },
+        { prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "evaluative-filler",
+      }),
+    ]);
+    expect(
+      parseSuggestions([{ prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] }]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "unsupported-block",
+      }),
+    ]);
+  });
+
+  it("parses and merges ACP compaction_update and compaction_summary_chunk events", () => {
+    // Summary chunk arriving before compaction_update starts an in_progress state.
+    const chunkFirst = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_summary_chunk",
+        compactionId: "cmp-1",
+        content: { type: "text", text: "Kept design decisions. " },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    expect(chunkFirst.events).toHaveLength(1);
+    const firstEvent = chunkFirst.events[0];
+    expect(firstEvent?._tag).toBe("CompactionUpdated");
+    if (firstEvent?._tag !== "CompactionUpdated") return;
+
+    const s1 = mergeCompactionState(undefined, firstEvent.compaction, firstEvent.patch);
+    expect(s1).toEqual({
+      compactionId: "cmp-1",
+      status: "inProgress",
+      summary: "Kept design decisions. ",
+    });
+
+    const chunkSecond = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_summary_chunk",
+        compactionId: "cmp-1",
+        content: { type: "text", text: "Dropped verbose tool logs." },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const secondEvent = chunkSecond.events[0];
+    if (secondEvent?._tag !== "CompactionUpdated") return;
+    const s2 = mergeCompactionState(s1, secondEvent.compaction, secondEvent.patch);
+    expect(s2.summary).toBe("Kept design decisions. Dropped verbose tool logs.");
+
+    const completed = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-1",
+        status: "completed",
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const completedEvent = completed.events[0];
+    if (completedEvent?._tag !== "CompactionUpdated") return;
+    const s3 = mergeCompactionState(s2, completedEvent.compaction, completedEvent.patch);
+    expect(s3).toEqual({
+      compactionId: "cmp-1",
+      status: "completed",
+      summary: "Kept design decisions. Dropped verbose tool logs.",
+    });
+
+    // Terminal failure preserves trimmed error and bounds oversized summaries.
+    const hugeChunk = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_summary_chunk",
+        compactionId: "cmp-2",
+        content: { type: "text", text: "a".repeat(5_000) },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const hugeEvent = hugeChunk.events[0];
+    if (hugeEvent?._tag !== "CompactionUpdated") return;
+    const bounded = mergeCompactionState(undefined, hugeEvent.compaction, hugeEvent.patch);
+    expect(bounded.summary?.length).toBeLessThanOrEqual(4_000);
+
+    const failed = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-2",
+        status: "failed",
+        error: "  Upstream summarizer unavailable  ",
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const failedEvent = failed.events[0];
+    if (failedEvent?._tag !== "CompactionUpdated") return;
+    const failedState = mergeCompactionState(bounded, failedEvent.compaction, failedEvent.patch);
+    expect(failedState.status).toBe("failed");
+    expect(failedState.error).toBe("Upstream summarizer unavailable");
+
+    // In-progress replacement summary preserves trailing whitespace for subsequent chunks.
+    const replaceInProgress = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-3",
+        status: "in_progress",
+        summary: [{ type: "text", text: "First " }],
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const r1Event = replaceInProgress.events[0];
+    if (r1Event?._tag !== "CompactionUpdated") return;
+    const r1 = mergeCompactionState(undefined, r1Event.compaction, r1Event.patch);
+    const r2Chunk = parseSessionUpdateEvent({
+      sessionId: "s",
+      update: {
+        sessionUpdate: "compaction_summary_chunk",
+        compactionId: "cmp-3",
+        content: { type: "text", text: "second" },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+    const r2Event = r2Chunk.events[0];
+    if (r2Event?._tag !== "CompactionUpdated") return;
+    const r2 = mergeCompactionState(r1, r2Event.compaction, r2Event.patch);
+    expect(r2.summary).toBe("First second");
   });
 });

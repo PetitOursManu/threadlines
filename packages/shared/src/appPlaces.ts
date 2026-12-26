@@ -1,6 +1,6 @@
 /**
  * Places in the app: every page, settings section and settings row a user can
- * be sent to (docs/design/app-guide.md). One catalog serves three readers:
+ * be sent to. One catalog serves three readers:
  *
  * - the settings screens take their titles (and default descriptions) from it,
  *   so the words agents use are the words on screen;
@@ -133,8 +133,8 @@ interface AppPlaceSpec {
   /** Gives agents more reach: the guide says only the user can change it. */
   readonly widensAgents?: true;
   /**
-   * An agent may ask to change it, on a card the user accepts
-   * (docs/design/agent-settings-changes.md). Absent: agents can't. This is the
+   * An agent may ask to change it, on a card the user accepts.
+   * Absent: agents can't. This is the
    * whole allowlist.
    */
   readonly edit?: AppPlaceEdit;
@@ -611,18 +611,9 @@ const PAGES = [
     id: "settings.computer",
     kind: "page",
     title: "Computer & Chrome",
-    about:
-      "Whether agents can control Mac apps and a tab in your real Chrome, the macOS permissions that needs, and which apps they may use.",
+    about: "Choose which apps and Chrome tabs agents can use on Windows or macOS.",
     route: { to: "/settings/computer" },
-    keywords: [
-      "computer use",
-      "mac apps",
-      "chrome",
-      "accessibility",
-      "screen recording",
-      "remote debugging",
-      "automation",
-    ],
+    keywords: ["computer use", "chrome", "remote debugging", "automation"],
   },
   {
     id: "settings.keybindings",
@@ -791,6 +782,16 @@ const SECTIONS = [
     parent: "settings.browser",
     title: "Sites and sign-ins",
     about: "Which sites agents may open, how sign-ins are kept, and clearing them.",
+  },
+  {
+    id: "browser.storage",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Browser storage",
+    about:
+      "How much space cached pages, offline files and other browser data use on this computer.",
+    keywords: ["disk space", "site data", "service workers"],
+    appliesWhen: "desktop",
   },
   // Appearance
   {
@@ -1164,9 +1165,18 @@ const SECTIONS = [
     parent: "settings.connections",
     title: "Assistants",
     about:
-      "Always-on assistants (Grok Bot, dots, Muse, Claude Duet) using this computer from their own cloud, through the relay. Each can see threads, start threads or work with all threads, as far as you allow.",
+      "Assistants (Claude, Grok Bot, dots, Muse) using this computer from their own cloud, through the relay. Each can see threads, start threads or work with all threads, as far as you allow.",
     route: { to: "/settings/connections", search: { section: "assistants" } },
-    keywords: ["grok bot", "dots", "muse", "claude duet", "connector", "always-on", "mcp"],
+    keywords: [
+      "claude",
+      "grok bot",
+      "dots",
+      "muse",
+      "claude duet",
+      "connector",
+      "always-on",
+      "mcp",
+    ],
     widensAgents: true,
   },
   {
@@ -1229,12 +1239,19 @@ const SECTIONS = [
   },
   // Computer & Chrome
   {
+    id: "computer.windows",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Windows apps",
+    about: "Choose what agents can do in each window.",
+    keywords: ["inspect", "screenshot"],
+  },
+  {
     id: "computer.mac",
     kind: "section",
     parent: "settings.computer",
     title: "Mac apps",
-    about:
-      "Whether agents can see and control Mac apps you approve, and the two macOS permissions that takes.",
+    about: "Choose how agents access Mac apps and check the required macOS permissions.",
     keywords: ["accessibility", "screen recording", "permissions", "computer use"],
   },
   {
@@ -1242,8 +1259,7 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.computer",
     title: "Real Chrome",
-    about:
-      "Whether agents can use one tab you pick in Chrome, Brave or Edge, through the browser's own remote debugging switch.",
+    about: "Choose how agents use tabs in Chrome, Brave or Edge through remote debugging.",
     keywords: ["chrome", "brave", "edge", "remote debugging", "tab", "browser"],
   },
   {
@@ -1274,6 +1290,14 @@ const SECTIONS = [
     widensAgents: true,
   },
   {
+    id: "fleet.software",
+    kind: "section",
+    parent: "fleet",
+    title: "Software",
+    about: "Check the Threadlines version and update coding agents on this computer.",
+    keywords: ["updates", "version", "agents"],
+  },
+  {
     id: "fleet.sourceControl",
     kind: "section",
     parent: "fleet",
@@ -1297,7 +1321,7 @@ const SECTIONS = [
     kind: "section",
     parent: "fleet",
     title: "Devices",
-    about: "How many devices can use the computer; managed in Settings › Connections.",
+    about: "The owner can rename devices and remove their access to this computer.",
   },
   {
     id: "fleet.thisApp",
@@ -1750,6 +1774,15 @@ const ROWS = [
     keywords: ["cookies", "sign out"],
     appliesWhen: "desktop",
   },
+  {
+    id: "browser.clearCachedFiles",
+    kind: "row",
+    parent: "browser.storage",
+    title: "Clear cached files",
+    about: "You stay signed in. Sites may need to download files again.",
+    keywords: ["clear cache", "offline files", "free up space"],
+    appliesWhen: "desktop",
+  },
   // General › Privacy & about (on a phone, Usage analytics sits under This computer)
   {
     id: "general.version",
@@ -1978,7 +2011,7 @@ const ROWS = [
     parent: "providers.suggestions",
     title: "Codex suggestions",
     about:
-      "In Codex's Configuration tab. After a reply to your message, Codex suggests what you might send next until a usage limit is reached.",
+      "Use one extra request per reply to suggest your next message on personal ChatGPT plans.",
     keywords: ["autocomplete", "prompt suggestions", "codex"],
     ...editableServerSwitch("codexSuggestions"),
   },
@@ -1998,9 +2031,78 @@ const ROWS = [
     parent: "providers.suggestions",
     title: "OpenCode suggestions",
     about:
-      "In OpenCode's Configuration tab. After a reply to your message, OpenCode suggests what you might send next using the thread's cached context until a usage limit is reached.",
+      "Use one extra request per reply to suggest your next message on OpenCode Go and free Zen models.",
     keywords: ["autocomplete", "prompt suggestions", "opencode"],
     ...editableServerSwitch("opencodeSuggestions"),
+  },
+  {
+    id: "providers.piSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Pi suggestions",
+    about:
+      "Pi uses the current model for one extra request per reply. Your provider may charge for it.",
+    keywords: ["autocomplete", "prompt suggestions", "pi"],
+    ...editableServerSwitch("piSuggestions"),
+  },
+  {
+    id: "providers.museSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Muse suggestions",
+    about:
+      "Muse uses an experimental model request to pick a suggested next step. This can count toward your usage.",
+    keywords: ["autocomplete", "prompt suggestions", "muse"],
+    ...editableServerSwitch("museSuggestions"),
+  },
+  {
+    id: "providers.fxSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "fx suggestions",
+    about: "Show suggested next messages from fx. Turn this on before starting a session.",
+    keywords: ["autocomplete", "prompt suggestions", "fx"],
+    ...editableServerSwitch("fxSuggestions"),
+  },
+  {
+    id: "providers.acpRegistrySuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Community agent suggestions",
+    about:
+      "Show suggestions from community agents that support them. Turn this on before starting a session.",
+    keywords: ["autocomplete", "prompt suggestions", "acpRegistry"],
+    ...editableServerSwitch("acpRegistrySuggestions"),
+  },
+  {
+    id: "providers.codexMeteredSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Allow metered requests for Codex",
+    about:
+      "Allow extra requests on workspaces, API keys, gateways and unrecognized plans. Charges may apply.",
+    keywords: ["autocomplete", "prompt suggestions", "codex"],
+    ...editableServerSwitch("codexMeteredSuggestions"),
+  },
+  {
+    id: "providers.opencodeMeteredSuggestions",
+    kind: "row",
+    parent: "providers.suggestions",
+    title: "Allow metered requests for OpenCode",
+    about: "Allow extra requests on other OpenCode models. Charges may apply.",
+    keywords: ["autocomplete", "prompt suggestions", "opencode"],
+    ...editableServerSwitch("opencodeMeteredSuggestions"),
+  },
+  {
+    id: "threads.usageSwitchAccounts",
+    kind: "row",
+    parent: "threads.keepingGoing",
+    title: "Switch accounts automatically",
+    about:
+      "Before sending or when you hit a usage limit, Threadlines picks the eligible account whose weekly limit resets first.",
+    keywords: ["account switching", "usage cap", "reserve", "weekly reset", "model family"],
+    scope: "computer",
+    widensAgents: true,
   },
   {
     id: "threads.continueAfterUsageLimits",
@@ -2340,6 +2442,35 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "sourceControl.worktreeStorage",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Thread worktrees",
+    about:
+      "Free space from clean, merged Git worktrees and restore them on the next message. Threads and branches stay available.",
+    keywords: ["worktree", "cleanup", "automatic", "storage", "disk space", "restore"],
+    value: {
+      kind: "summary",
+      read: (settings) =>
+        settings.worktreeStorageMode === "automatic"
+          ? "Automatic"
+          : settings.worktreeStorageMode === "save-space"
+            ? "Save space"
+            : "Manual",
+    },
+  },
+  {
+    id: "sourceControl.rebuildDependencies",
+    kind: "row",
+    parent: "worktrees.cleanup",
+    title: "Clear packages and build files",
+    about:
+      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept.",
+    keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
+    value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
+    widensAgents: true,
+  },
+  {
     id: "sourceControl.autoCleanupWorktrees",
     kind: "row",
     parent: "worktrees.cleanup",
@@ -2630,7 +2761,8 @@ const ROWS = [
     kind: "row",
     parent: "connections.assistants",
     title: "Address for assistants",
-    about: "The address to paste into an assistant as a custom connector.",
+    about:
+      "The address to paste into an assistant as a custom connector (Claude has a connector in its directory).",
     widensAgents: true,
   },
   {
@@ -2718,14 +2850,53 @@ const ROWS = [
     value: onOff((settings) => settings.agentDeviceAccess),
     widensAgents: true,
   },
-  // Computer & Chrome › Mac apps
+  // Computer & Chrome
+  {
+    id: "computer.enableWindows",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Inspect Windows apps",
+    about: "Agents can read text and controls and take screenshots of app windows.",
+    keywords: ["Windows", "inspection", "computer_snapshot", "screenshot"],
+    value: onOff((s) => s.enableWindowsAppInspection),
+    widensAgents: true,
+  },
+  {
+    id: "computer.enableWindowsLaunch",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Launch Windows apps",
+    about: "Agents can open verified, signed apps installed on this PC.",
+    keywords: ["Windows", "launch", "open installed apps", "computer_app"],
+    value: onOff((s) => s.enableWindowsAppLaunch),
+    widensAgents: true,
+  },
+  {
+    id: "computer.enableWindowsInteraction",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Interact with Windows apps",
+    about: "Agents can click, type and scroll in one window without taking focus.",
+    keywords: ["Windows", "interaction", "computer_click", "computer_type", "computer_scroll"],
+    value: onOff((s) => s.enableWindowsAppInteraction),
+    widensAgents: true,
+  },
+  {
+    id: "computer.enableWindowsForeground",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Use mouse and keyboard in Windows apps",
+    about: "Agents can bring a window forward and use your mouse and keyboard.",
+    keywords: ["Windows", "foreground", "computer_press", "computer_drag", "computer_app"],
+    value: onOff((s) => s.enableWindowsForegroundControl),
+    widensAgents: true,
+  },
   {
     id: "computer.enableMac",
     kind: "row",
     parent: "computer.mac",
     title: "Control Mac apps",
-    about:
-      "Agents can ask to see and control a Mac app. Each app needs your OK the first time, and new sessions get the tools.",
+    about: "Agents can see and control Mac apps in new sessions.",
     keywords: ["computer use", "computer_click", "mac", "apps", "turn on"],
     value: onOff((settings) => settings.enableComputerUse),
     widensAgents: true,
@@ -2736,10 +2907,39 @@ const ROWS = [
     kind: "row",
     parent: "computer.chrome",
     title: "Control real Chrome",
-    about:
-      "Agents can ask to use one tab in your everyday browser. You pick the tab, and they can't see the others.",
+    about: "Agents can use tabs in your everyday browser, including sites where you're signed in.",
     keywords: ["chrome_connect", "chrome", "brave", "edge", "tab", "turn on"],
     value: onOff((settings) => settings.enableChromeControl),
+    widensAgents: true,
+  },
+  {
+    id: "computer.windowsApprovals",
+    kind: "row",
+    parent: "computer.windows",
+    title: "App approvals",
+    about:
+      "Always allow lets agents use the Windows controls you enable in any eligible app, including unsigned apps, without asking.",
+    keywords: ["windows", "always allow", "ask", "approval", "prompts"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.macApprovals",
+    kind: "row",
+    parent: "computer.mac",
+    title: "App approvals",
+    about:
+      "Always allow lets agents use any eligible app without asking. Blocked apps stay blocked.",
+    keywords: ["mac", "always allow", "ask", "approval", "prompts"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.chromeApprovals",
+    kind: "row",
+    parent: "computer.chrome",
+    title: "Chrome approvals",
+    about:
+      "Always allow lets agents use the active or only eligible tab, open new tabs and follow redirects without asking. Chrome still asks for remote debugging access once per connection.",
+    keywords: ["chrome", "always allow", "ask", "approval", "prompts"],
     widensAgents: true,
   },
   // Computer & Chrome › App permissions
@@ -2760,6 +2960,14 @@ const ROWS = [
     title: "Blocked",
     about: "Agents can never use these apps.",
     keywords: ["block list", "deny", "blocked apps", "bundle id"],
+  },
+  // Fleet › Software
+  {
+    id: "fleet.threadlines",
+    kind: "row",
+    parent: "fleet.software",
+    title: "Threadlines",
+    about: "Check the installed version and update Threadlines on this computer.",
   },
   // Fleet › This app
   {

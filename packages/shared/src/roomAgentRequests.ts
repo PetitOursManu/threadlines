@@ -1,6 +1,6 @@
 /**
- * Room tools: when one room agent may make a request of another
- * (docs/design/rooms-slice-2.md, Part B). The decider enforces these rules;
+ * Room tools: when one room agent may make a request of another.
+ * The decider enforces these rules;
  * the room MCP server reads the same ones first so a refused call gets a
  * precise outcome instead of a bare command rejection.
  */
@@ -269,7 +269,7 @@ export const withInviteChoice = (
  * Whether an agent wrote or queued this, not the user: a room agent's request
  * or routed reply (`fromAgent`), another thread's request or report
  * (`fromThread`, child threads), or an agent running outside Threadlines
- * (`fromOutside`, docs/design/outside-agents.md). Every "is this the user's"
+ * (`fromOutside`). Every "is this the user's"
  * question asks this one, so the user's messages keep their priority, their
  * place in the inbox order and their power to reset the agents' limits.
  */
@@ -285,7 +285,7 @@ export const isAgentOrigin = (entry: {
 /**
  * A message an agent queued (a reply, or a child thread's report or request)
  * that was taken back before it was sent: it stays in the chat, marked
- * cancelled, and never started a turn. A lead chat's pass (`fromThread.ceiling`)
+ * cancelled, and never started a turn. A room message or lead chat's pass
  * taken back is also `notSent`, which keeps it out of every history an agent
  * is given (`reachedAgent`). The projections and the web store all apply it
  * through this.
@@ -311,7 +311,9 @@ export const withUnqueuedAgentMessage = <
     return message;
   }
   const outcome = message.requestOutcome === undefined;
-  const notSent = message.fromThread?.ceiling !== undefined && message.notSent !== true;
+  const notSent =
+    (message.fromAgent !== undefined || message.fromThread?.ceiling !== undefined) &&
+    message.notSent !== true;
   return outcome || notSent
     ? {
         ...message,

@@ -118,6 +118,25 @@ describe("pushAlertActionsForEvent", () => {
     }
   });
 
+  it("cancels the pending peer approval when a decision is recorded", () => {
+    expect(
+      pushAlertActionsForEvent(
+        event("thread.peer-message-resolved", {
+          threadId: THREAD,
+          receipt: { proposal: { requestId: "peer-1" }, decision: "deny" },
+        }),
+      ),
+    ).toEqual([{ type: "cancel", alertId: "peer-message:peer-1" }]);
+    expect(
+      pushAlertActionsForEvent(
+        event("thread.peer-message-received", {
+          threadId: THREAD,
+          incoming: { requestId: "quiet-1" },
+        }),
+      ),
+    ).toEqual([]);
+  });
+
   it("holds a finished turn, sends a failed one sooner, and never alerts a turn the user stopped", () => {
     const completed = (turnId: string, state: string) =>
       pushAlertActionsForEvent(
@@ -271,11 +290,15 @@ describe("alertPayload", () => {
       detail: "x".repeat(10_000),
       computerLabel: "Studio Mac",
       navigate: "https://nightly.app.threadlines.dev/env-1/thread-1",
+      alertId: "alert-key-1",
     });
     expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(MAX_ALERT_PLAINTEXT_BYTES);
     const parsed = JSON.parse(text);
-    expect(parsed.web_push).toBe(8030);
+    // Standard Web Push shape (no immutable web_push: 8030) so iOS 18.4+
+    // routes through push-sw.js for tag replacement and in-app navigation.
+    expect(parsed.web_push).toBeUndefined();
     expect(parsed.notification.navigate).toBe("https://nightly.app.threadlines.dev/env-1/thread-1");
+    expect(parsed.notification.alertId).toBe("alert-key-1");
     expect(parsed.notification.body).toBe(
       `Stopped with an error: ${"x".repeat(139)}… · Studio Mac`,
     );

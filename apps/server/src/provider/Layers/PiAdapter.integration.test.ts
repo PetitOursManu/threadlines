@@ -12,10 +12,12 @@ import { it } from "@effect/vitest";
 import {
   MessageId,
   ProviderInstanceId,
+  ProviderDriverKind,
   type ProviderRuntimeEvent,
   type RuntimeMode,
   ThreadId,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -24,6 +26,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
+import { suggestionPageFixture } from "../promptSuggestionPages.test-helper.ts";
 import { ServerConfig } from "../../config.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { parsePiResumeCursor } from "../pi/PiCursor.ts";
@@ -60,6 +63,7 @@ const setupWith = (withoutEnv: ReadonlyArray<string>) =>
     const environment = testPiEnvironment(home.agentDir);
     for (const name of withoutEnv) delete environment[name];
     const adapter = yield* makePiAdapter({
+      promptSuggestions: Effect.succeed(true),
       instanceId: INSTANCE_ID,
       settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
       launch: Effect.succeed({ command: process.execPath, prefixArgs: [piCli!] }),
@@ -125,6 +129,78 @@ const run = <A, E, R extends Layer.Success<typeof testLayer> | Scope.Scope>(
 ) => Effect.scoped(body).pipe(Effect.provide(testLayer));
 
 describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
+  it.live(
+    "suggests a next message only after an eligible idle Pi turn",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const fixture = yield* suggestionPageFixture;
+          const { adapter, turnEnd, nextEvent, model } = yield* setup.pipe(
+            Effect.provide(fixture.layer),
+          );
+          const pagesReady = yield* Deferred.make<boolean>();
+          const threadId = ThreadId.make("pi-suggestion");
+          yield* adapter.startSession({
+            threadId,
+            cwd: folder(),
+            runtimeMode: "full-access",
+            contextSeed: {
+              version: 1,
+              fromProvider: ProviderDriverKind.make("codex"),
+              entries: [
+                { kind: "tool", text: "preview_page: unpublished draft" },
+                { kind: "tool", text: "show_page: failed attempt" },
+              ],
+            },
+          });
+          const turn = yield* adapter.sendTurn({
+            threadId,
+            input: "fix this\nREPLY pnpm test",
+            suggestNextMessage: true,
+            suggestionReady: Deferred.await(pagesReady),
+          });
+          yield* fixture.publish(threadId, turn.turnId, "## Before\n\n## After", {
+            kind: "markdown",
+          });
+          yield* Deferred.succeed(pagesReady, true);
+          yield* turnEnd(threadId);
+          const event = yield* nextEvent((e) => e.type === "turn.prompt-suggestion.updated");
+          expect(event).toMatchObject({
+            turnId: turn.turnId,
+            payload: { suggestion: "pnpm test" },
+          });
+          expect(model.requests).toHaveLength(2);
+          const prediction = JSON.stringify(model.requests[1]?.messages);
+          expect(prediction).toContain("Usage popover hierarchy | Before | After");
+          expect(prediction).not.toMatch(/unpublished draft|failed attempt/);
+          yield* adapter.sendTurn({
+            threadId,
+            input: "next",
+            suggestNextMessage: true,
+            suggestionReady: Effect.succeed(false),
+          });
+          yield* turnEnd(threadId);
+          const last = yield* adapter.sendTurn({
+            threadId,
+            input: "last",
+            suggestNextMessage: true,
+          });
+          yield* turnEnd(threadId);
+          yield* nextEvent(
+            (e) => e.type === "turn.prompt-suggestion.updated" && e.turnId === last.turnId,
+          );
+          expect(model.requests).toHaveLength(5);
+          expect(JSON.stringify(model.requests[4]?.messages)).toMatch(
+            /Usage popover hierarchy.*user: next.*user: last/,
+          );
+          expect(JSON.stringify(model.requests[3]?.messages)).not.toContain(
+            "Usage popover hierarchy",
+          );
+        }),
+      ),
+    45_000,
+  );
+
   it.live(
     "streams a turn, asks before a command, and remembers where the session lives",
     () =>

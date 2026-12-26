@@ -1,0 +1,220 @@
+---
+/**
+ * The app preview on comparison pages: shows real screenshots of Threadlines
+ * in Default Light and Default Dark (crossfading smoothly when the visitor
+ * toggles the site's appearance), with a quiet switch in the caption to view
+ * an optional frosted-glass live-art theme.
+ */
+interface Props {
+  darkSrc?: string;
+  lightSrc?: string;
+  liveArtSrc?: string;
+  defaultAlt?: string;
+  liveArtAlt?: string;
+}
+
+const {
+  darkSrc = "/Screenshots/app/child-threads-dark.webp",
+  lightSrc = "/Screenshots/app/child-threads-light.webp",
+  liveArtSrc = "/Screenshots/app/child-threads-live.webp",
+  defaultAlt = "Threadlines in its default theme, showing Opus 5.5 coordinating three child threads across Claude and Codex hanging off the thread rail with agent faces.",
+  liveArtAlt = "Threadlines wearing an optional frosted-glass live-art theme, showing Opus 5.5 coordinating three child threads across Claude and Codex hanging off the thread rail with agent faces.",
+} = Astro.props;
+---
+
+<figure class="k-shot k-rise hero-shot cw" data-compare-preview data-mode="default" style="--d: 240ms">
+  <div
+    class="cw-stage"
+    role="img"
+    aria-label={defaultAlt}
+    data-default-label={defaultAlt}
+    data-live-label={liveArtAlt}
+  >
+    <img
+      class="cw-shot cw-shot-light"
+      src={lightSrc}
+      alt=""
+      width="2400"
+      height="1401"
+      decoding="async"
+      fetchpriority="high"
+    />
+    <img
+      class="cw-shot cw-shot-dark"
+      src={darkSrc}
+      alt=""
+      width="2400"
+      height="1401"
+      decoding="async"
+      fetchpriority="high"
+    />
+    <img
+      class="cw-shot cw-shot-live"
+      data-src={liveArtSrc}
+      alt=""
+      width="2400"
+      height="1401"
+      decoding="async"
+    />
+  </div>
+
+  <figcaption class="k-cap cw-bar">
+    <span class="cw-cap-text" data-cap="default">
+      Three child threads running in parallel across Claude and Codex on the default theme, hanging off the thread rail with agent faces.
+    </span>
+    <span class="cw-cap-text" data-cap="live-art" hidden>
+      Optional frosted-glass live-art theme. Pick a starter with /theme or ask your agent to build one.
+    </span>
+    <fieldset class="cw-toggle">
+      <legend class="sr-only">Preview theme</legend>
+      <label><input type="radio" name="compare-preview-theme" value="default" checked /><span>Default</span></label>
+      <label><input type="radio" name="compare-preview-theme" value="live-art" /><span>Live-art theme</span></label>
+    </fieldset>
+  </figcaption>
+</figure>
+
+<script>
+  for (const figure of document.querySelectorAll<HTMLElement>("[data-compare-preview]")) {
+    const stage = figure.querySelector<HTMLElement>(".cw-stage");
+    const liveImg = figure.querySelector<HTMLImageElement>(".cw-shot-live[data-src]");
+    const caps = figure.querySelectorAll<HTMLElement>("[data-cap]");
+    const radios = figure.querySelectorAll<HTMLInputElement>('input[name="compare-preview-theme"]');
+
+    const loadLiveImage = () => {
+      if (liveImg?.dataset.src && !liveImg.getAttribute("src")) liveImg.src = liveImg.dataset.src;
+    };
+
+    const setMode = (mode: "default" | "live-art") => {
+      if (mode === "live-art") loadLiveImage();
+      figure.dataset.mode = mode;
+      const nextLabel = mode === "live-art" ? stage?.dataset.liveLabel : stage?.dataset.defaultLabel;
+      if (stage && nextLabel) stage.setAttribute("aria-label", nextLabel);
+      for (const cap of caps) cap.hidden = cap.dataset.cap !== mode;
+    };
+
+    for (const radio of radios) {
+      radio.addEventListener("change", () => {
+        if (radio.checked) setMode(radio.value === "live-art" ? "live-art" : "default");
+      });
+      if (radio.value === "live-art") {
+        radio.closest("label")?.addEventListener("pointerenter", loadLiveImage, { once: true });
+      }
+    }
+  }
+</script>
+
+<style>
+  .cw-stage {
+    position: relative;
+    aspect-ratio: 2400 / 1401;
+    border-radius: 12px;
+    overflow: hidden;
+    background: light-dark(#f2f2f2, #18181b);
+    box-shadow:
+      0 0 0 1px var(--frame-edge),
+      0 2px 4px light-dark(rgba(13, 16, 23, 0.04), rgba(0, 0, 0, 0.28)),
+      0 30px 70px -34px light-dark(rgba(13, 16, 23, 0.32), rgba(0, 0, 0, 0.75));
+  }
+
+  .cw-shot {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    transition: opacity 240ms var(--ease);
+  }
+
+  /* Default mode follows the page's active appearance (explicit choice or system). */
+  .cw[data-mode="default"] .cw-shot-light {
+    opacity: 1;
+  }
+
+  :global(html[data-theme="dark"]) .cw[data-mode="default"] .cw-shot-light {
+    opacity: 0;
+  }
+
+  :global(html[data-theme="dark"]) .cw[data-mode="default"] .cw-shot-dark {
+    opacity: 1;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :global(html:not([data-theme="light"])) .cw[data-mode="default"] .cw-shot-light {
+      opacity: 0;
+    }
+
+    :global(html:not([data-theme="light"])) .cw[data-mode="default"] .cw-shot-dark {
+      opacity: 1;
+    }
+  }
+
+  /* Optional live-art theme overrides the default screenshot cleanly. */
+  .cw[data-mode="live-art"] .cw-shot-live {
+    opacity: 1;
+  }
+
+  .cw-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 18px;
+  }
+
+  .cw-cap-text {
+    flex: 1 1 28ch;
+  }
+
+  /* Quiet segmented switch matching the footer's appearance selector. */
+  .cw-toggle {
+    display: inline-flex;
+    flex: none;
+    gap: 2px;
+    padding: 2px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--surface-hover);
+  }
+
+  .cw-toggle label {
+    position: relative;
+    display: inline-flex;
+    cursor: pointer;
+  }
+
+  .cw-toggle input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .cw-toggle span {
+    padding: 4px 11px;
+    border-radius: 7px;
+    font-size: 0.8125rem;
+    color: var(--fg-dim);
+    white-space: nowrap;
+    transition:
+      background-color 0.16s var(--ease),
+      color 0.16s var(--ease);
+  }
+
+  .cw-toggle label:hover span {
+    color: var(--fg);
+  }
+
+  .cw-toggle input:checked + span {
+    background: var(--bg);
+    color: var(--fg);
+    box-shadow: 0 0 0 1px var(--border);
+  }
+
+  .cw-toggle input:focus-visible + span {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+</style>

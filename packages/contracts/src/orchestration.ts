@@ -40,6 +40,7 @@ import {
   ThreadParticipantId,
   TrimmedNonEmptyString,
   TurnId,
+  VerificationRunId,
 } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
@@ -60,6 +61,7 @@ export const ORCHESTRATION_WS_METHODS = {
   readChatMedia: "orchestration.readChatMedia",
   getRevertPlan: "orchestration.getRevertPlan",
   searchThreads: "orchestration.searchThreads",
+  readArchivedThread: "orchestration.readArchivedThread",
   getTurnActivities: "orchestration.getTurnActivities",
   replayEvents: "orchestration.replayEvents",
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
@@ -67,6 +69,8 @@ export const ORCHESTRATION_WS_METHODS = {
   measureDeletedThreadRecovery: "orchestration.measureDeletedThreadRecovery",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  subscribeChoiceDraft: "orchestration.subscribeChoiceDraft",
+  setChoiceDraft: "orchestration.setChoiceDraft",
   warmUpTurn: "orchestration.warmUpTurn",
   warmUpStandby: "orchestration.warmUpStandby",
 } as const;
@@ -351,6 +355,7 @@ export const ChatAttachmentListLenient = Schema.Array(Schema.Unknown).pipe(
  * route is unreachable for them; this is their transport for previews.
  */
 export const ChatAttachmentReadInput = Schema.Struct({
+  offset: Schema.optionalKey(NonNegativeInt),
   attachmentId: ChatAttachmentId,
 });
 export type ChatAttachmentReadInput = typeof ChatAttachmentReadInput.Type;
@@ -413,12 +418,43 @@ export const ProjectScriptIcon = Schema.Literals([
 ]);
 export type ProjectScriptIcon = typeof ProjectScriptIcon.Type;
 
+export const DEFAULT_VERIFY_MAX_RETRIES = 2;
+export const MAX_VERIFY_MAX_RETRIES = 5;
+export const DEFAULT_VERIFY_TIMEOUT_SECONDS = 120;
+export const MIN_VERIFY_TIMEOUT_SECONDS = 10;
+export const MAX_VERIFY_TIMEOUT_SECONDS = 600;
+
 export const ProjectScript = Schema.Struct({
   id: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   command: TrimmedNonEmptyString,
   icon: ProjectScriptIcon,
   runOnWorktreeCreate: Schema.Boolean,
+  /**
+   * Run this script automatically after an agent turn edits files.
+   * At most one script per project has this enabled (enforced in decider.ts).
+   * Absent on older rows means false.
+   */
+  verifyOnTurnEnd: Schema.optional(Schema.Boolean),
+  /**
+   * Automatic fix-and-recheck retry cap after a failed verification
+   * (0 reports without retrying, default 2, max 5).
+   */
+  verifyMaxRetries: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MAX_VERIFY_MAX_RETRIES })),
+  ),
+  /**
+   * Per-run timeout in seconds before terminating the process tree
+   * (default 120, range 10..600).
+   */
+  verifyTimeoutSeconds: Schema.optional(
+    Schema.Int.check(
+      Schema.isBetween({
+        minimum: MIN_VERIFY_TIMEOUT_SECONDS,
+        maximum: MAX_VERIFY_TIMEOUT_SECONDS,
+      }),
+    ),
+  ),
 });
 export type ProjectScript = typeof ProjectScript.Type;
 
@@ -447,7 +483,7 @@ export const OrchestrationProject = Schema.Struct({
   /** This project's threads send no phone alerts. Absent means they do. */
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
   /**
-   * The project's lead chat (docs/design/lead-chat.md). Absent or null: none.
+   * The project's lead chat. Absent or null: none.
    * Read it through `projectLeadThreadId` (@threadlines/shared/projectLead),
    * which treats a pointer at an archived or missing thread as none.
    */
@@ -470,7 +506,7 @@ export const OrchestrationProjectCatalogEntry = Schema.Struct({
   kind: ProjectKind.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROJECT_KIND))),
   title: TrimmedNonEmptyString,
   workspaceRoot: TrimmedNonEmptyString,
-  /** The project's lead chat, when it has an open one (docs/design/lead-chat.md). */
+  /** The project's lead chat, when it has an open one. */
   leadThreadId: Schema.optional(ThreadId),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -486,11 +522,11 @@ export const OrchestrationProjectCatalogSnapshot = Schema.Struct({
 export type OrchestrationProjectCatalogSnapshot = typeof OrchestrationProjectCatalogSnapshot.Type;
 
 /**
- * Room tools: requests one room agent makes of another (docs/design/rooms-slice-2.md,
- * Part B). `ask` and `review` are answered read-only on the side; `hand_off`
+ * Room tools: requests one room agent makes of another.
+ * `ask` and `review` are answered read-only on the side; `hand_off`
  * gives the target the next working turn, and its reply comes back. `invite`
- * asks the user to bring in an agent the thread does not have, for a review
- * (docs/design/rooms-agent-invites.md); its review's answer comes back as a
+ * asks the user to bring in an agent the thread does not have, for a review;
+ * its review's answer comes back as a
  * reply.
  */
 export const RoomAgentRequestKind = Schema.Literals(["ask", "review", "hand_off", "invite"]);
@@ -534,6 +570,12 @@ export type RoomAgentRef = typeof RoomAgentRef.Type;
 export const MessageAgentModel = Schema.Struct({
   /** Its model, options (reasoning and the like) included. */
   modelSelection: ModelSelection,
+  /** The account whose failed or interrupted turn this automatic switch continues. */
+  automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
+  /** The user also chose to retry at reset. An unsent switch can still wait for it. */
+  resetAfterSwitch: Schema.optionalKey(IsoDateTime),
+  /** An added agent's handle at the time. Its number survives a model switch. */
+  handle: Schema.optional(TrimmedNonEmptyString),
   /**
    * Its place among the agents then on that model, in the order they joined,
    * the thread's own agent first: 1 goes by the model's name alone, 2 is
@@ -562,6 +604,8 @@ export type RoomReviewBasis = typeof RoomReviewBasis.Type;
  * after the review is over.
  */
 export const RoomReviewInput = Schema.Struct({
+  /** Reviews started together share this id, including after a reload. */
+  batchId: Schema.optional(CommandId),
   basis: RoomReviewBasis,
   /** The captured diff, bounded. */
   diff: Schema.String,
@@ -610,16 +654,16 @@ export const AgentInvitesMode = Schema.Literals(["off", "ask", "auto"]);
 export type AgentInvitesMode = typeof AgentInvitesMode.Type;
 
 /**
- * Whether the thread's agents may start threads of their own (child threads,
- * docs/design/child-threads.md): `off`, `ask` the user each time, or `auto`,
+ * Whether the thread's agents may start threads of their own (child threads):
+ * `off`, `ask` the user each time, or `auto`,
  * without asking. A server setting, like AgentInvitesMode.
  */
 export const AgentThreadsMode = Schema.Literals(["off", "ask", "auto"]);
 export type AgentThreadsMode = typeof AgentThreadsMode.Type;
 
 /**
- * The most a lead chat's pass may run with (docs/design/lead-chat.md,
- * "Access"): the lead's access and interaction mode when it passed it.
+ * The most a lead chat's pass may run with:
+ * the lead's access and interaction mode when it passed it.
  */
 export const LeadPassCeiling = Schema.Struct({
   runtimeMode: RuntimeMode,
@@ -637,14 +681,23 @@ export type LeadPassCeiling = typeof LeadPassCeiling.Type;
  * then. A continue (a usage limit reset, a restart, an account switch) copies
  * it from the message that started the turn it continues. `passBlocked`: the
  * sender was working on a lead chat's pass, so the turn this starts blocks
- * the receiver from starting threads too (docs/design/lead-chat.md, "No
- * fan-out"). Absent: no ceiling (the user's own messages, and work queued
+ * the receiver from starting threads too.
+ * Absent: no ceiling (the user's own messages, and work queued
  * before the ceiling existed, which gets one when its turn starts).
  */
 export const MessageAccessFields = {
   requestCeiling: Schema.optional(LeadPassCeiling),
   passBlocked: Schema.optional(Schema.Literal(true)),
 };
+
+/** Project IDs bind the approval. Titles are labels captured for the two participants. */
+export const PeerMessageCrossProject = Schema.Struct({
+  senderProjectId: ProjectId,
+  targetProjectId: ProjectId,
+  senderProjectTitle: Schema.String,
+  targetProjectTitle: Schema.String,
+});
+export type PeerMessageCrossProject = typeof PeerMessageCrossProject.Type;
 
 /**
  * A message that crossed between a thread and one it started: a `request` its
@@ -655,6 +708,8 @@ export const MessageAccessFields = {
  * wrapping the parent, separating the child) is never sent.
  */
 export const ThreadMessageOrigin = Schema.Struct({
+  /** The sender started this thread without requesting a report. */
+  noReport: Schema.optional(Schema.Literal(true)),
   threadId: ThreadId,
   requestId: ChildRequestId,
   kind: Schema.Literals(["request", "report"]),
@@ -662,17 +717,17 @@ export const ThreadMessageOrigin = Schema.Struct({
   attachmentEpoch: Schema.optional(NonNegativeInt),
   /**
    * The computer `threadId` lives on, when it is another one (a linked
-   * computer, docs/design/fleet.md). Absent: this computer.
+   * computer). Absent: this computer.
    */
   environmentId: Schema.optional(EnvironmentId),
   /**
    * A report about a thread that was never made: its setup failed before the
-   * thread existed (a thread is made last, docs/design/thread-setup-state.md).
+   * thread existed (a thread is made last).
    * With no child to check, only Stop or a wrap (the delivery epoch) cancels it.
    */
   neverMade: Schema.optional(Schema.Boolean),
   /**
-   * A pass (docs/design/lead-chat.md): the project's lead chat passed this
+   * A pass: the project's lead chat passed this
    * message into a thread it did not start. The lead's access and interaction
    * mode when it passed it, kept on the message for good: every decision that
    * starts a turn from it refuses when the thread has more access by then.
@@ -680,6 +735,13 @@ export const ThreadMessageOrigin = Schema.Struct({
    * Only a pass carries it.
    */
   ceiling: Schema.optional(LeadPassCeiling),
+  /** A user-approved message from a peer instead of an assignment from a project lead. */
+  peer: Schema.optional(Schema.Literal(true)),
+  crossProject: Schema.optional(PeerMessageCrossProject),
+  /** Where an unsuccessful peer delivery may leave a status, even after its receipt ages out. */
+  peerSender: Schema.optional(
+    Schema.Struct({ sessionKey: TrimmedNonEmptyString, runtimeAgentId: TrimmedNonEmptyString }),
+  ),
   /** A pass: the lead's agent that passed it (a room's agent), for its notes. Absent: its own. */
   passedBy: Schema.optional(ThreadParticipantId),
   /**
@@ -693,13 +755,12 @@ export const ThreadMessageOrigin = Schema.Struct({
 export type ThreadMessageOrigin = typeof ThreadMessageOrigin.Type;
 
 /**
- * A thread another computer's agent started here over a computer link
- * (docs/design/fleet.md, "Fence"): which link asked, and the asking thread on
+ * A thread another computer's agent started here over a computer link:
+ * which link asked, and the asking thread on
  * that computer. Set at creation, and only by the server's link handler; such
  * a thread gets no Threadlines agent tools. Cleared in one case only, by this
  * computer: the asking thread moved here over that same link and took the
- * thread back as its own child (ThreadAdoptedFromLink, docs/design/fleet.md,
- * Part 3f, (g)).
+ * thread back as its own child (ThreadAdoptedFromLink).
  */
 export const ThreadRemoteOrigin = Schema.Struct({
   /** The asking computer's device id on this server (its link). */
@@ -741,7 +802,7 @@ export const ThreadAdoptedFromLink = Schema.Struct({
 export type ThreadAdoptedFromLink = typeof ThreadAdoptedFromLink.Type;
 
 /**
- * A thread a scheduled task's run started (docs/design/fleet.md, Part 6):
+ * A thread a scheduled task's run started:
  * "Scheduled · <task>" on its inbox row. Set once, at creation, and only by
  * the server's scheduler. `taskName` is the name when the run started; the
  * task may be renamed or deleted since.
@@ -750,7 +811,7 @@ export const ThreadScheduledRun = Schema.Struct({
   taskId: ScheduledTaskId,
   taskName: TrimmedNonEmptyString,
   slotUtc: IsoDateTime,
-  /** An event task's run (docs/design/event-tasks.md): "Event · <task>". */
+  /** An event task's run: "Event · <task>". */
   event: Schema.optionalKey(Schema.Boolean),
 });
 export type ThreadScheduledRun = typeof ThreadScheduledRun.Type;
@@ -764,10 +825,9 @@ export type ThreadScheduledRun = typeof ThreadScheduledRun.Type;
  * when the thread moves to another checkout.
  *
  * - `thread`: another thread's, which the agent steering both pointed this
- *   one at (thread_start and thread_send `checkout`,
- *   docs/design/child-threads.md, "Workspaces").
+ *  one at (thread_start and thread_send `checkout`).
  * - `existing`: one the repository already had, made outside Threadlines,
- *   that the user picked up (docs/design/worktree-pickup.md).
+ *  that the user picked up.
  */
 export const ThreadWorktreeOrigin = Schema.Union([
   Schema.Struct({
@@ -789,7 +849,7 @@ export const KnownAssistant = Schema.Literals(["grok-bot", "chatgpt", "claude", 
 export type KnownAssistant = typeof KnownAssistant.Type;
 
 /**
- * An outside agent (docs/design/outside-agents.md): a coding agent running
+ * An outside agent: a coding agent running
  * outside Threadlines that signed in to this computer's `/mcp/connect`. On a
  * thread it started (`outsideOrigin`, set once at creation) and on each
  * message it wrote (`fromOutside`); only the `/mcp/connect` handler sets
@@ -854,7 +914,7 @@ export const OrchestrationOutsideWork = Schema.Struct({
 });
 export type OrchestrationOutsideWork = typeof OrchestrationOutsideWork.Type;
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3): how far
+ * Moving a thread to a linked computer: how far
  * it got. `awaiting_approval`: its user is asked first; when it took every
  * byte already (`sentBytes` equals `totalBytes`), only their Allow is left.
  *
@@ -904,7 +964,7 @@ export const OrchestrationCheckBack = Schema.Struct({
   /**
    * What the agent will be told when it comes back, as it wrote it, clipped
    * at CHECK_BACK_PROMPT_MAX_CHARS: what a moved thread's agent is told to
-   * set again on the computer it moved to (docs/design/fleet.md, Part 3e).
+   * set again on the computer it moved to.
    */
   prompt: Schema.optional(TrimmedNonEmptyString),
   /** The schedule as a cron expression, when the agent gave one. */
@@ -922,8 +982,8 @@ export const OrchestrationCheckBack = Schema.Struct({
 export type OrchestrationCheckBack = typeof OrchestrationCheckBack.Type;
 
 /**
- * What the other computer takes beyond a plain thread (docs/design/fleet.md,
- * Part 3e), as it said when the move was checked: `threadState`, a goal,
+ * What the other computer takes beyond a plain thread,
+ * as it said when the move was checked: `threadState`, a goal,
  * check-backs, pull request switches, queued messages and plans;
  * `generalChats`, a thread with no git checkout. Absent fields: it doesn't.
  * The decider can't see links, so the answer travels on the move's commands.
@@ -932,8 +992,7 @@ export const ThreadMoveTakes = Schema.Struct({
   threadState: Schema.optional(Schema.Literal(true)),
   generalChats: Schema.optional(Schema.Literal(true)),
   /**
-   * A thread with more than one agent, its agents' sessions and records
-   * (docs/design/fleet.md, Part 3f, (i)).
+   * A thread with more than one agent, its agents' sessions and records.
    */
   rooms: Schema.optional(Schema.Literal(true)),
   /**
@@ -942,20 +1001,22 @@ export const ThreadMoveTakes = Schema.Struct({
    */
   outsideWork: Schema.optional(Schema.Literal(true)),
   /**
-   * A thread that started threads (docs/design/fleet.md, Part 3f, (g)): it
+   * A thread that started threads: it
    * moves with the children picked to come, lands before them, and the rest
    * stay here as their own threads.
    */
   families: Schema.optional(Schema.Literal(true)),
   /**
-   * A thread moving across the link its work came over (docs/design/fleet.md,
-   * Part 3f, (h)): a child without its parent, which stays its parent's child
+   * A thread moving across the link its work came over:
+   * a child without its parent, which stays its parent's child
    * there, and a thread another computer's agent started, going back home.
    */
   linkLineage: Schema.optional(Schema.Literal(true)),
+  /** Keeps a peer wake's author in moved history without accepting it as a new request. */
+  peerMessageHistory: Schema.optional(Schema.Literal(true)),
   /**
-   * A thread that started threads on that computer (docs/design/fleet.md,
-   * Part 3f, (g)): those threads become its children there again
+   * A thread that started threads on that computer:
+   * those threads become its children there again
    * (PeerMoveManifest.startedThere).
    */
   adoptsChildren: Schema.optional(Schema.Literal(true)),
@@ -963,8 +1024,8 @@ export const ThreadMoveTakes = Schema.Struct({
 export type ThreadMoveTakes = typeof ThreadMoveTakes.Type;
 
 /**
- * A parent and the children that move with it (docs/design/fleet.md, Part
- * 3f, (g)), as each member's move records it: the family's id, and on a
+ * A parent and the children that move with it,
+ * as each member's move records it: the family's id, and on a
  * child, its parent. A child's move is only ever queued while its parent
  * holds a move with the same id, and the other computer lands the parent
  * first. Absent on a move: it moves on its own.
@@ -977,8 +1038,8 @@ export const ThreadMoveFamily = Schema.Struct({
 export type ThreadMoveFamily = typeof ThreadMoveFamily.Type;
 
 /**
- * Which of the other computer's agents a room agent moves as
- * (docs/design/fleet.md, Part 3f, (i)): one of its agents by its own
+ * Which of the other computer's agents a room agent moves as:
+ * one of its agents by its own
  * instance id, or null to leave the agent out (it arrives as having left).
  * An agent of the room not listed takes the agent that computer suggests.
  */
@@ -989,8 +1050,8 @@ export const ThreadMoveRoomAgentChoice = Schema.Struct({
 export type ThreadMoveRoomAgentChoice = typeof ThreadMoveRoomAgentChoice.Type;
 
 /**
- * What a move's stop took from the thread (docs/design/fleet.md, Part 3e,
- * "What the stop takes"): its goal was working (`goalActive`), and the
+ * What a move's stop took from the thread:
+ * its goal was working (`goalActive`), and the
  * check-backs its agent had set, which end with its session. Recorded by the
  * decision that plans the stop, and only ever added to, so the thread gets
  * them back if the move doesn't happen and the other computer picks them up
@@ -1001,7 +1062,7 @@ export const ThreadMoveInterrupted = Schema.Struct({
   checkBacks: Schema.optional(Schema.Array(OrchestrationCheckBack)),
   /**
    * "Stop and move now" ended the thread's waiting on this many threads it
-   * started, as Stop does (docs/design/fleet.md, Part 3f, (g)): the "Moved
+   * started, as Stop does: the "Moved
    * here" line says so. Absent: none.
    */
   childRequestsStopped: Schema.optional(PositiveInt),
@@ -1009,8 +1070,8 @@ export const ThreadMoveInterrupted = Schema.Struct({
 export type ThreadMoveInterrupted = typeof ThreadMoveInterrupted.Type;
 
 /**
- * What a move that didn't happen owes the thread back (docs/design/fleet.md,
- * Part 3e, "Put back"): what its stop took (`interrupted`), and a send of the
+ * What a move that didn't happen owes the thread back:
+ * what its stop took (`interrupted`), and a send of the
  * queued messages that waited for the move. Recorded by the decision that
  * ends the move without moving it, and cleared once the server paid it, so a
  * restart in between still pays it.
@@ -1083,7 +1144,7 @@ export const OrchestrationThreadMove = Schema.Struct({
 export type OrchestrationThreadMove = typeof OrchestrationThreadMove.Type;
 
 /**
- * What a queued move waits for (docs/design/fleet.md, Part 3b). Each goes
+ * What a queued move waits for. Each goes
  * away on its own: the turn ends, the user answers, the background work
  * finishes. `words` finish "Moves to <computer> …", e.g. "when this turn ends".
  */
@@ -1141,7 +1202,7 @@ export const ThreadMoveHold = Schema.Struct({
 export type ThreadMoveHold = typeof ThreadMoveHold.Type;
 
 /**
- * A move waiting for the thread to be free (docs/design/fleet.md, Part 3b).
+ * A move waiting for the thread to be free.
  * While one waits the thread takes no new work (approvals and answers the
  * running turn needs still go through); once the thread is free the move
  * becomes an ordinary move (OrchestrationThreadMove) in the same decision.
@@ -1205,8 +1266,8 @@ export const ThreadMoveNotStartedPayload = Schema.Struct({
 export type ThreadMoveNotStartedPayload = typeof ThreadMoveNotStartedPayload.Type;
 
 /**
- * A moved thread's agent session, when the move carried it (docs/design/fleet.md,
- * Part 3d): `carried`, it arrived with the thread and hasn't proven itself yet;
+ * A moved thread's agent session, when the move carried it:
+ * `carried`, it arrived with the thread and hasn't proven itself yet;
  * `resumed`, a turn succeeded on it; `fell_back`, it couldn't be used here,
  * so the agent got a summary of the conversation instead. Absent: the move
  * carried no session (the summary), or the thread didn't move here. Only
@@ -1242,7 +1303,7 @@ export const ThreadMovedFrom = Schema.Struct({
    * `environmentId` is the computer the link it came over was made for
    * (pinned by the invite this server made), not only what the sending
    * computer said. Absent: unconfirmed, so while it is fenced it moves
-   * nowhere (docs/design/fleet.md, Part 3f, (h)).
+   * nowhere.
    */
   environmentPinned: Schema.optional(Schema.Literal(true)),
   label: TrimmedNonEmptyString,
@@ -1251,8 +1312,8 @@ export const ThreadMovedFrom = Schema.Struct({
   /**
    * What it carried came from another computer, so it works fenced, as a
    * thread another computer's agent started here does (ThreadRemoteOrigin):
-   * no Threadlines tools, until a message the user sends here starts a turn
-   * (docs/design/fleet.md, Part 3e). Absent: not fenced (anymore).
+   * no Threadlines tools, until a message the user sends here starts a turn.
+   * Absent: not fenced (anymore).
    */
   fenced: Schema.optional(Schema.Literal(true)),
   /**
@@ -1261,7 +1322,7 @@ export const ThreadMovedFrom = Schema.Struct({
    */
   seenThrough: Schema.optional(MessageId),
   /**
-   * It moved with its family (docs/design/fleet.md, Part 3f, (g)): the
+   * It moved with its family: the
    * family as this computer names it, from the link it came over. A child
    * that arrives later is put under its parent only when both carry the same
    * key. Absent: it moved on its own.
@@ -1291,8 +1352,8 @@ export const ThreadMovedFrom = Schema.Struct({
 export type ThreadMovedFrom = typeof ThreadMovedFrom.Type;
 
 /**
- * How the thread's last move went, as far as this computer can tell
- * (docs/design/fleet.md, Part 3c). `moved`: it lives on the other computer
+ * How the thread's last move went, as far as this computer can tell.
+ * `moved`: it lives on the other computer
  * now. `not_moved`: it stays here (cancelled, blocked, refused, dropped
  * there), with why in `words`. `awaiting_approval`: the other computer has
  * every byte and waits for its user's Allow; this copy stays frozen until it
@@ -1371,8 +1432,9 @@ export type MessageComposer = typeof MessageComposer.Type;
 /**
  * Why Threadlines wrote a user message the user didn't type. After a usage
  * limit stopped the thread's agent: `usageLimitReset`, the server sent it once
- * the limit reset ("Continue at reset"); `accountSwitch`, the user moved the
- * thread to another account of the same agent from the limit notice.
+ * the limit reset. `accountSwitch` moves the thread to another account of
+ * the same agent, either from the limit notice or automatically (marked
+ * `automaticSwitchFrom` on the primary model). Older clients understand both triggers.
  * `serverRestart`: the server restarted while the agent worked, and sent it at
  * startup so the agent picks its turn back up (RESTART_CONTINUE_MESSAGE).
  * Absent on every other message.
@@ -1381,6 +1443,7 @@ export const MessageTrigger = Schema.Literals([
   "usageLimitReset",
   "accountSwitch",
   "serverRestart",
+  "verificationRetry",
 ]);
 export type MessageTrigger = typeof MessageTrigger.Type;
 
@@ -1493,8 +1556,8 @@ export const OrchestrationMessage = Schema.Struct({
   imported: Schema.optional(Schema.Literal(true)),
   /**
    * Threadlines wrote it for the agent when the thread moved here, or when a
-   * move didn't happen (docs/design/fleet.md, Part 3e, "The arrival
-   * message"): shown as a quiet system-written row. Not a MessageTrigger, a
+   * move didn't happen:
+   * shown as a quiet system-written row. Not a MessageTrigger, a
    * closed list older clients decode; an older client shows it as the user's.
    */
   afterMove: Schema.optional(Schema.Literal(true)),
@@ -1570,8 +1633,8 @@ export const ThreadCheckoutMovedActivityKind = "thread.checkout.moved";
 
 /**
  * A lead chat's pass that never ran here: its turn would have started with
- * more access than the lead had when it passed it (docs/design/lead-chat.md,
- * "Access"). Payload `{ messageId }`; the summary is the line the chat shows.
+ * more access than the lead had when it passed it.
+ * Payload `{ messageId }`; the summary is the line the chat shows.
  */
 export const LEAD_PASS_NOT_RUN_ACTIVITY_KIND = "lead-chat.pass-not-run";
 export const ThreadCheckoutMovedPayload = Schema.Struct({
@@ -1649,8 +1712,8 @@ export const OrchestrationProposedPlan = Schema.Struct({
 export type OrchestrationProposedPlan = typeof OrchestrationProposedPlan.Type;
 
 /**
- * What a page holds. `theme`: a theme an agent offered with `show_theme`
- * (docs/design/custom-themes.md); its stored version is the theme file, and
+ * What a page holds. `theme`: a theme an agent offered with `show_theme`;
+ * its stored version is the theme file, and
  * the chat shows it as a theme row with Try it, not as a framed page.
  */
 export const AgentPageKind = Schema.Literals(["html", "markdown", "theme"]);
@@ -1661,7 +1724,7 @@ export const AgentPageHeights = Schema.Array(Schema.Tuple([PositiveInt, Positive
 export type AgentPageHeights = typeof AgentPageHeights.Type;
 
 /**
- * What an agent published with `show_page` (docs/agent-pages.md): one
+ * What an agent published with `show_page`: one
  * version of a page, shown in the turn that published it. The content lives
  * on the server, read with `pages.read`.
  */
@@ -1743,7 +1806,7 @@ export const AgentPageViewerThemeInput = Schema.Struct({
 export type AgentPageViewerThemeInput = typeof AgentPageViewerThemeInput.Type;
 
 /**
- * Suggested shell commands (docs/terminal-command-runs.md). The shell family a
+ * Suggested shell commands. The shell family a
  * command is written for: POSIX shells (zsh, bash, sh) or PowerShell.
  */
 export const CommandDialect = Schema.Literals(["posix", "powershell"]);
@@ -1776,7 +1839,7 @@ export type OrchestrationCommandRequest = typeof OrchestrationCommandRequest.Typ
 export const SettingsChangeValue = Schema.Union([Schema.Boolean, Schema.String, Schema.Number]);
 export type SettingsChangeValue = typeof SettingsChangeValue.Type;
 
-/** One setting on a card (docs/design/agent-settings-changes.md). */
+/** One setting on a card. */
 export const SettingsChangeItem = Schema.Struct({
   /** A place id from the catalog (packages/shared/src/appPlaces.ts) agents may change. */
   place: TrimmedNonEmptyString,
@@ -1822,6 +1885,109 @@ export const SettingsChangeClaim = Schema.Struct({
 });
 export type SettingsChangeClaim = typeof SettingsChangeClaim.Type;
 
+/** The exact request the user reviews on the sending thread. */
+export const PeerMessageProposal = Schema.Struct({
+  crossProject: Schema.optional(PeerMessageCrossProject),
+  runtimeAgentId: TrimmedNonEmptyString,
+  requestId: TrimmedNonEmptyString,
+  senderThreadId: ThreadId,
+  targetThreadId: ThreadId,
+  targetTitle: Schema.String,
+  message: TrimmedNonEmptyString,
+  mode: Schema.Literals(["wake", "quiet"]),
+  turnId: TurnId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  sessionKey: TrimmedNonEmptyString,
+  canRemember: Schema.Boolean,
+  ceiling: LeadPassCeiling,
+  createdAt: IsoDateTime,
+});
+export type PeerMessageProposal = typeof PeerMessageProposal.Type;
+
+export const PeerMessageReceipt = Schema.Struct({
+  proposal: PeerMessageProposal,
+  decision: Schema.Literals(["allowOnce", "allowSession", "deny", "remembered"]),
+  /** A lifecycle change closed the request. Older clients correctly treat it as denied. */
+  expired: Schema.optional(Schema.Literal(true)),
+  /** Saved on an explicit session grant. Older receipts record only the access at proposal time. */
+  approvedCeiling: Schema.optional(LeadPassCeiling),
+  /** A grant for this sender session and this exact foreign chat. */
+  destinationGrantCeiling: Schema.optional(LeadPassCeiling),
+  createdAt: IsoDateTime,
+});
+export type PeerMessageReceipt = typeof PeerMessageReceipt.Type;
+
+/** Visible in the recipient's inbox without starting a provider turn. */
+export const PeerMessageIncoming = Schema.Struct({
+  crossProject: Schema.optional(PeerMessageCrossProject),
+  requestId: TrimmedNonEmptyString,
+  senderThreadId: ThreadId,
+  senderTitle: Schema.String,
+  targetThreadId: ThreadId,
+  message: TrimmedNonEmptyString,
+  mode: Schema.Literal("quiet"),
+  /**
+   * The most access the sender approved for. A turn above it gets a withheld
+   * notice instead. Absent on notes recorded before ceilings were kept: those
+   * count as the least access there is.
+   */
+  ceiling: Schema.optional(LeadPassCeiling),
+  createdAt: IsoDateTime,
+});
+export type PeerMessageIncoming = typeof PeerMessageIncoming.Type;
+
+/** A delivery status for the originating agent. No message body or user-supplied title. */
+export const PeerMessageFeedback = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  targetThreadId: ThreadId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  sessionKey: TrimmedNonEmptyString,
+  runtimeAgentId: TrimmedNonEmptyString,
+  outcome: Schema.Literals(["denied", "expired", "cancelled", "failed", "ceiling"]),
+});
+export type PeerMessageFeedback = typeof PeerMessageFeedback.Type;
+const PeerFeedbackAcknowledgement = Schema.Struct({
+  sessionKey: TrimmedNonEmptyString,
+  requestIds: Schema.Array(TrimmedNonEmptyString),
+});
+
+export const PeerMessageState = Schema.Struct({
+  pending: Schema.Array(PeerMessageProposal),
+  destinationGrants: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        sessionKey: TrimmedNonEmptyString,
+        senderProjectId: ProjectId,
+        targetProjectId: ProjectId,
+        targetThreadId: ThreadId,
+        ceiling: LeadPassCeiling,
+      }),
+    ),
+  ),
+  receipts: Schema.Array(PeerMessageReceipt),
+  grants: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        sessionKey: TrimmedNonEmptyString,
+        ceiling: LeadPassCeiling,
+      }),
+    ),
+  ),
+  /** Decisions whose full receipts aged out while their originating turn could still retry. */
+  turnDecisions: Schema.optional(
+    Schema.Struct({
+      turnId: TurnId,
+      outcomes: Schema.Record(Schema.String, Schema.Literals(["delivered", "denied", "expired"])),
+    }),
+  ),
+  inbox: Schema.Array(PeerMessageIncoming),
+  feedback: Schema.optional(Schema.Array(PeerMessageFeedback)),
+  /** Number of entries from the front of the inbox already sent to its agent. */
+  deliveredCount: Schema.optional(NonNegativeInt),
+});
+export type PeerMessageState = typeof PeerMessageState.Type;
+export const EMPTY_PEER_MESSAGE_STATE: PeerMessageState = { pending: [], receipts: [], inbox: [] };
+
 /** An agent's settings change on its thread, from the card to the note it gets back. */
 export const OrchestrationSettingsChangeRequest = Schema.Struct({
   requestId: SettingsChangeRequestId,
@@ -1852,7 +2018,7 @@ export const SettingsChangeEnding = Schema.Literals([
 export type SettingsChangeEnding = typeof SettingsChangeEnding.Type;
 
 /**
- * Where a key an agent asked for goes (docs/design/secret-requests.md, "Uses").
+ * Where a key an agent asked for goes.
  * `env_file`: a `NAME=value` line in a git-ignored env file in the thread's
  * folder. `commands`: a private file for the agent's shell commands, removed
  * after 24 hours. Bound when asked; the value goes only there.
@@ -2098,10 +2264,11 @@ export class CommandRunError extends Schema.TaggedError<CommandRunError>()("Comm
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-const SourceProposedPlanReference = Schema.Struct({
+export const SourceProposedPlanReference = Schema.Struct({
   threadId: ThreadId,
   planId: OrchestrationProposedPlanId,
 });
+export type SourceProposedPlanReference = typeof SourceProposedPlanReference.Type;
 
 export const OrchestrationSessionStatus = Schema.Literals([
   "idle",
@@ -2165,6 +2332,10 @@ export type OrchestrationSessionStartup = typeof OrchestrationSessionStartup.Typ
 export const OrchestrationUsageLimitWindow = Schema.Literals(["session", "weekly", "other"]);
 export type OrchestrationUsageLimitWindow = typeof OrchestrationUsageLimitWindow.Type;
 
+/** Falling back to a reset requires separate consent to wait for it. */
+export const UsageSwitchMode = Schema.Literals(["only", "orReset"]);
+export type UsageSwitchMode = typeof UsageSwitchMode.Type;
+
 /**
  * A failure that is the user's plan usage limit, as opposed to a brief rate
  * limit. `resetsAt` is when the agent said the limit resets, null when it
@@ -2173,6 +2344,10 @@ export type OrchestrationUsageLimitWindow = typeof OrchestrationUsageLimitWindow
 export const OrchestrationSessionUsageLimit = Schema.Struct({
   window: OrchestrationUsageLimitWindow,
   resetsAt: Schema.NullOr(IsoDateTime),
+  /** Server-owned. Never put a switch in continueAtReset: older servers would retry the spent account. */
+  pendingSwitch: Schema.optionalKey(UsageSwitchMode),
+  /** Server-owned. The reset can belong to the previous account after an unsent switch. */
+  retryInstanceId: Schema.optionalKey(ProviderInstanceId),
 });
 export type OrchestrationSessionUsageLimit = typeof OrchestrationSessionUsageLimit.Type;
 
@@ -2264,7 +2439,7 @@ export const OrchestrationSession = Schema.Struct({
    * The turn the user asked to stop (`thread.turn.interrupt` or
    * `thread.session.stop` while it ran), kept until the next turn starts. A
    * usage limit failure that lands after Stop never arms "Continue at reset"
-   * for it (docs/design/lead-chat.md, "Rulings after the third review").
+   * for it.
    * The projections own it; a writer's copy is ignored.
    */
   stopRequestedTurnId: Schema.optional(Schema.NullOr(TurnId)),
@@ -2314,7 +2489,7 @@ export const OrchestrationThreadGoal = Schema.Struct({
   provider: Schema.optional(ProviderDriverKind),
   /**
    * Threadlines pauses a goal while the thread waits on a card or on threads
-   * it started, and resumes it when that wait ends (docs/design/goal-wait-pause.md).
+   * it started, and resumes it when that wait ends.
    * `paused`: paused for the wait. `resuming`: the resume went out, not yet
    * confirmed. `user`: the user acted on it during the wait, so nothing
    * automatic happens until the wait is over.
@@ -2401,6 +2576,74 @@ export const OrchestrationCheckpointSummary = Schema.Struct({
   completedAt: IsoDateTime,
 });
 export type OrchestrationCheckpointSummary = typeof OrchestrationCheckpointSummary.Type;
+
+export const VerificationRunTrigger = Schema.Literals(["auto", "manual"]);
+export type VerificationRunTrigger = typeof VerificationRunTrigger.Type;
+
+export const VerificationRunStatus = Schema.Literals([
+  "running",
+  "passed",
+  "failed",
+  "cancelled",
+  "skipped",
+]);
+export type VerificationRunStatus = typeof VerificationRunStatus.Type;
+
+export const VerificationExhaustedReason = Schema.Literals([
+  "max_retries",
+  "no_changes",
+  "manual",
+  "provider_failed",
+  "timeout",
+  "cancelled",
+  "server_restart",
+]);
+export type VerificationExhaustedReason = typeof VerificationExhaustedReason.Type;
+
+export const SidebarVerificationStatus = Schema.Literals(["running", "passed", "failed"]);
+export type SidebarVerificationStatus = typeof SidebarVerificationStatus.Type;
+
+export const OrchestrationVerificationRun = Schema.Struct({
+  runId: VerificationRunId,
+  /** The turn this run checked, or null for a manual run on an empty thread. */
+  turnId: Schema.NullOr(TurnId),
+  /** Root turn that started this retry chain (same as turnId on attempt 0). */
+  rootTurnId: Schema.NullOr(TurnId),
+  scriptId: TrimmedNonEmptyString,
+  scriptName: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  trigger: VerificationRunTrigger,
+  status: VerificationRunStatus,
+  /** 0 for the initial check, 1..maxRetries for rechecks after retry turns. */
+  attempt: NonNegativeInt,
+  maxRetries: NonNegativeInt,
+  /** The agent in a room that made the edit (target for retry turns). */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
+  startedAt: IsoDateTime,
+  finishedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  exitCode: Schema.optional(Schema.NullOr(Schema.Int)),
+  timedOut: Schema.optional(Schema.Boolean),
+  /** Secret-scrubbed tail of combined stdout/stderr (capped at 16 KB). */
+  outputTail: Schema.optional(Schema.NullOr(Schema.String)),
+  /** True while a failed check has an automatic retry turn in flight. */
+  willRetry: Schema.optional(Schema.Boolean),
+  /** The user-role messageId dispatched for the retry turn. */
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  /** Why no further retry will happen (when failed or cancelled). */
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  /** Why a turn-end check was skipped (e.g. "no_edits", "paused", "plan_mode"). */
+  skipReason: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type OrchestrationVerificationRun = typeof OrchestrationVerificationRun.Type;
+
+export const OrchestrationThreadVerificationState = Schema.Struct({
+  /** When true, automatic turn-end verification is skipped on this thread. */
+  paused: Schema.Boolean,
+  /** Recent verification runs (capped at last 20), oldest first. */
+  runs: Schema.Array(OrchestrationVerificationRun),
+});
+export type OrchestrationThreadVerificationState = typeof OrchestrationThreadVerificationState.Type;
 
 export const OrchestrationThreadActivityTone = Schema.Literals([
   "info",
@@ -2562,14 +2805,14 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
   /** See MessageSentFrom: kept so the message is written with it when sent. */
   sentFrom: Schema.optional(MessageSentFrom),
   /**
-   * Queued by a scheduled task's run (docs/design/fleet.md, Part 6). When it
+   * Queued by a scheduled task's run. When it
    * starts its turn it may lower the thread's access but never raise it, and
    * it runs in the thread's own interaction mode.
    */
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   /**
-   * Sent by an outside agent while a turn ran (docs/design/outside-agents.md,
-   * "Queued sends"). Never the user's: it waits behind their queued messages,
+   * Sent by an outside agent while a turn ran.
+   * Never the user's: it waits behind their queued messages,
    * is taken back by Stop or a turn that doesn't finish, and when it goes it
    * is checked again against the connection's grant as it is then, and runs
    * with the thread's own settings.
@@ -2592,7 +2835,7 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
    */
   putBack: Schema.optional(Schema.Literal(true)),
   /**
-   * Carried from another computer by a move (docs/design/fleet.md, Part 3e):
+   * Carried from another computer by a move:
    * written by the user there, not here, so sending it doesn't lift the
    * thread's fence (ThreadMovedFrom.fenced).
    */
@@ -2628,6 +2871,8 @@ export const OrchestrationThreadParticipant = Schema.Struct({
   /** See RoomAgentRole. Absent: none. */
   role: Schema.optional(RoomAgentRole),
   modelSelection: ModelSelection,
+  /** A manual limit switch can prepare this runtime before the provider accepts the turn. */
+  pendingUsageSwitch: Schema.optional(ProviderInstanceId),
   joinedAt: IsoDateTime,
   /**
    * Set when the agent was taken out of the thread. It stays listed so its
@@ -2641,8 +2886,8 @@ export const OrchestrationThreadParticipant = Schema.Struct({
    */
   guest: Schema.optional(Schema.Boolean),
   /**
-   * It came with the thread when the thread moved here (docs/design/fleet.md,
-   * Part 3f, (i)): until its conversation is caught up here (a room context
+   * It came with the thread when the thread moved here:
+   * until its conversation is caught up here (a room context
    * cursor), its first send carries the whole conversation, unless it
    * reopened its carried session. Absent: it joined here.
    */
@@ -2663,8 +2908,7 @@ export type OrchestrationSideTurnStatus = typeof OrchestrationSideTurnStatus.Typ
 /**
  * A side answer in progress: a room agent answering read-only, in its own
  * locked-down runtime, while another agent holds the thread. A thread runs at
- * most MAX_LIVE_SIDE_TURNS at once, one per agent. See
- * docs/design/rooms-slice-2.md.
+ * most MAX_LIVE_SIDE_TURNS at once, one per agent.
  */
 export const OrchestrationSideTurn = Schema.Struct({
   sideTurnId: SideTurnId,
@@ -2726,9 +2970,8 @@ export const OrchestrationAgentRequest = Schema.Struct({
   /** A review asked of several agents in one call: its requests share this. */
   batchId: Schema.optional(RoomAgentBatchId),
   /**
-   * An ask or review whose caller stopped waiting for it (the call ran out of
-   * time, or the user wrote to the caller): its answer comes back to the caller
-   * as a reply message, like an invite's review.
+   * A background review, or a call that stopped waiting. Its answer comes
+   * back to the caller as a reply message, like an invite's review.
    */
   replyAsMessage: Schema.optional(Schema.Boolean),
   /**
@@ -2773,7 +3016,7 @@ export const EMPTY_AGENT_REQUEST_STATE: OrchestrationAgentRequestState = {
 };
 
 /**
- * Child threads (docs/design/child-threads.md). A child request is one piece
+ * Child threads. A child request is one piece
  * of work a thread's agent asked of a thread it started: its first task
  * (`start`) or a later message (`send`). The child turn its message starts
  * answers it, and the answer comes back to the agent that asked.
@@ -2850,7 +3093,7 @@ export const ChildThreadCheckout = Schema.Struct({
 });
 export type ChildThreadCheckout = typeof ChildThreadCheckout.Type;
 
-/** The linked computer a child runs on (docs/design/fleet.md, Part 2). */
+/** The linked computer a child runs on. */
 export const ChildThreadTarget = Schema.Struct({
   environmentId: EnvironmentId,
   label: TrimmedNonEmptyString,
@@ -2914,8 +3157,8 @@ export type RemoteChildRequest = typeof RemoteChildRequest.Type;
 /**
  * What a linked computer says about a thread it runs for a parent on another
  * computer: the facts its own sidebar files that thread by, so the parent's
- * computer files it the same way (docs/design/fleet.md, "Filing a child on
- * another computer"). Sent with every change, and again whenever the parent's
+ * computer files it the same way.
+ * Sent with every change, and again whenever the parent's
  * computer starts listening.
  */
 export const RemoteThreadFiling = Schema.Struct({
@@ -3008,7 +3251,7 @@ export type RemoteChildStart = typeof RemoteChildStart.Type;
 /**
  * A child a parent's agent started on this computer, while its start request
  * is open: being set up (its thread is made with its first turn, once its
- * worktree is ready; docs/design/thread-setup-state.md) or at work. The
+ * worktree is ready) or at work. The
  * sidebar shows one whose thread it doesn't have yet in the parent's family.
  */
 export const LocalChildStart = Schema.Struct({
@@ -3173,7 +3416,7 @@ export const OrchestrationChildRequestState = Schema.Struct({
   remoteCancels: Schema.optional(Schema.Array(RemoteChildCancel)),
   /**
    * A message the lead chat passed on started a turn here since the user
-   * last wrote (docs/design/lead-chat.md, "No fan-out"): the narrowest
+   * last wrote: the narrowest
    * ceiling of those passes. Until the user writes here, this thread's agents
    * can't start threads, and message only their own threads that are within
    * it on this computer. Absent: no pass holds them.
@@ -3413,6 +3656,9 @@ export const OrchestrationThread = Schema.Struct({
     Schema.optional,
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Project verification check state and recent runs for this thread. */
+  verification: Schema.optional(Schema.NullOr(OrchestrationThreadVerificationState)),
+  peerMessages: Schema.optional(PeerMessageState),
   /** Settings changes its agents asked for: see OrchestrationSettingsChangeRequest. */
   settingsRequests: Schema.Array(OrchestrationSettingsChangeRequest).pipe(
     Schema.optional,
@@ -3464,7 +3710,7 @@ export const OrchestrationProjectShell = Schema.Struct({
   /** This project's threads send no phone alerts. Absent means they do. */
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
   /**
-   * The project's lead chat (docs/design/lead-chat.md). Absent or null: none.
+   * The project's lead chat. Absent or null: none.
    * Read it through `projectLeadThreadId` (@threadlines/shared/projectLead),
    * which treats a pointer at an archived or missing thread as none.
    */
@@ -3609,6 +3855,7 @@ export const OrchestrationThreadShell = Schema.Struct({
   pendingChildApproval: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** A settings change its agent asked for is on its card, or being made. */
   pendingSettingsChange: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  pendingPeerMessage: Schema.optional(Schema.Boolean),
   /** A key its agent asked for is on its card, or being saved. */
   pendingSecretRequest: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
@@ -3710,6 +3957,10 @@ export const OrchestrationThreadShell = Schema.Struct({
     Schema.optional,
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Active or latest-turn verification status for sidebar display. */
+  verificationStatus: Schema.optional(Schema.NullOr(SidebarVerificationStatus)),
+  /** True when automatic verification checks are paused for this thread. */
+  verificationPaused: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
@@ -3753,6 +4004,37 @@ export const OrchestrationShellStreamItem = Schema.Union([
   OrchestrationShellStreamEvent,
 ]);
 export type OrchestrationShellStreamItem = typeof OrchestrationShellStreamItem.Type;
+
+/** Drafts live only on the host. They never enter the thread event log. */
+export const ChoiceDraftKey = Schema.Struct({
+  threadId: ThreadId,
+  requestId: ApprovalRequestId,
+});
+export type ChoiceDraftKey = typeof ChoiceDraftKey.Type;
+
+export const ChoiceDraftAnswer = Schema.Struct({
+  // Keep the full card text, including whitespace while the user is typing.
+  customAnswer: Schema.optionalKey(Schema.String),
+  selectedOptionLabels: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(12)),
+  ),
+  skipped: Schema.optionalKey(Schema.Boolean),
+});
+export type ChoiceDraftAnswer = typeof ChoiceDraftAnswer.Type;
+
+export const SetChoiceDraftInput = Schema.Struct({
+  ...ChoiceDraftKey.fields,
+  questionId: TrimmedNonEmptyString,
+  answer: ChoiceDraftAnswer,
+});
+export type SetChoiceDraftInput = typeof SetChoiceDraftInput.Type;
+
+/** Each update replaces one question. Subscribers always receive the whole card. */
+export const ChoiceDraftSnapshot = Schema.Struct({
+  revision: NonNegativeInt,
+  answers: Schema.Record(Schema.String, ChoiceDraftAnswer),
+});
+export type ChoiceDraftSnapshot = typeof ChoiceDraftSnapshot.Type;
 
 export const OrchestrationSubscribeThreadInput = Schema.Struct({
   threadId: ThreadId,
@@ -3993,6 +4275,28 @@ const ThreadUnarchiveCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+/** Server only. A room tool may propose an action, never approve one. */
+const ThreadActionRequestCommand = Schema.Struct({
+  type: Schema.Literal("thread.action.request"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  targetThreadId: ThreadId,
+  action: Schema.Literals(["archive", "unarchive", "delete"]),
+  callerTurnId: TurnId,
+  from: RoomAgentRef,
+  createdAt: IsoDateTime,
+});
+
+/** An app user's answer. The named target and action must match the saved card. */
+const ThreadActionRespondCommand = Schema.Struct({
+  type: Schema.Literal("thread.action.respond"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  sourceThreadId: ThreadId,
+  activityId: EventId,
+  action: Schema.Literals(["archive", "unarchive", "delete", "dismiss"]),
+});
+
 const ThreadPinCommand = Schema.Struct({
   type: Schema.Literal("thread.pin"),
   commandId: CommandId,
@@ -4150,12 +4454,25 @@ const ThreadParticipantUpdateCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+export const RoomQueueDecision = Schema.Struct({
+  messageIds: Schema.Array(MessageId),
+  action: Schema.Union([
+    Schema.Struct({ type: Schema.Literal("cancel") }),
+    Schema.Struct({
+      type: Schema.Literal("redirect"),
+      participantId: Schema.NullOr(ThreadParticipantId),
+    }),
+  ]),
+});
+export type RoomQueueDecision = typeof RoomQueueDecision.Type;
+
 /** Take an added agent out of a thread. Its provider session is stopped. */
 const ThreadParticipantRemoveCommand = Schema.Struct({
   type: Schema.Literal("thread.participant.remove"),
   commandId: CommandId,
   threadId: ThreadId,
   participantId: ThreadParticipantId,
+  queue: Schema.optional(RoomQueueDecision),
   createdAt: IsoDateTime,
 });
 
@@ -4278,7 +4595,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
    */
   fromOutside: Schema.optional(OutsideTurnOrigin),
   /**
-   * Server only: this outside turn carries the answer to the open question
+   * Server only: this turn carries the answer to the open question
    * `answering` (a `responseMode: "message"` question), so the decider's
    * busy rule passes over that one question.
    */
@@ -4352,6 +4669,18 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
 /** Take a message out of the thread's queue before it is sent. */
 const ThreadFollowUpUnqueueCommand = Schema.Struct({
   type: Schema.Literal("thread.follow-up.unqueue"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  createdAt: IsoDateTime,
+});
+
+/**
+ * Send a queued user message immediately: steers it into the running turn of
+ * the agent it is for, or starts its turn right away when nothing is running.
+ */
+const ThreadFollowUpSendNowCommand = Schema.Struct({
+  type: Schema.Literal("thread.follow-up.send-now"),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
@@ -4451,7 +4780,34 @@ const ClientThreadSideTurnStartCommand = Schema.Struct({
 
 const ThreadSideTurnStartCommand = Schema.Struct({
   ...ClientThreadSideTurnStartCommand.fields,
+  /** Only the server can supply a captured review. */
+  reviewInput: Schema.optional(RoomReviewInput),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
+  sentFrom: Schema.optional(MessageSentFrom),
+});
+
+const ClientRoomReviewStartCommand = Schema.Struct({
+  type: Schema.Literal("thread.review.start"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  request: TrimmedNonEmptyString,
+  /** Omit for uncommitted changes. */
+  base: Schema.optional(TrimmedNonEmptyString),
+  reviewers: Schema.Array(
+    Schema.Struct({
+      participantId: Schema.NullOr(ThreadParticipantId),
+      modelSelection: ModelSelection,
+      sideTurnId: SideTurnId,
+      messageId: MessageId,
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_LIVE_SIDE_TURNS)),
+  createdAt: IsoDateTime,
+});
+
+const RoomReviewStartCommand = Schema.Struct({
+  ...ClientRoomReviewStartCommand.fields,
+  checkoutCwd: TrimmedNonEmptyString,
+  reviewInput: RoomReviewInput,
   sentFrom: Schema.optional(MessageSentFrom),
 });
 
@@ -4597,6 +4953,17 @@ const ThreadChildRequestRespondCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** The signed-in app answers the exact proposal already recorded on this sending thread. */
+const ThreadPeerMessageRespondCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.respond"),
+  confirmedTargetProjectId: Schema.optional(ProjectId),
+  commandId: CommandId,
+  threadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+  decision: Schema.Literals(["allowOnce", "allowSession", "deny"]),
+  createdAt: IsoDateTime,
+});
+
 /**
  * Child threads: separate a thread from its parent's family ("Make it its own
  * thread"), or put it back. Anything its parent was still owed from it is
@@ -4703,7 +5070,7 @@ const ThreadCheckBacksSetCommand = Schema.Struct({
 
 /**
  * Server-internal: bring the thread's goal in line with what the thread waits
- * on (docs/design/goal-wait-pause.md). The decider pauses an active goal while
+ * on. The decider pauses an active goal while
  * the thread waits, and resumes one it paused when the wait is over; anything
  * else is a no-op. `scheduleAnswerWaiting`: a card asks the user about its
  * agent's scheduled-task change, which the scheduler holds, not the thread.
@@ -4779,6 +5146,34 @@ const ThreadCommandRequestDismissCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** User-triggered manual verification run on the thread's checkout. */
+const ThreadVerificationRunCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.run"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  scriptId: Schema.optional(TrimmedNonEmptyString),
+  createdAt: IsoDateTime,
+});
+
+/** Stop an in-flight verification check (and cancel any pending auto-retry). */
+const ThreadVerificationCancelCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.cancel"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: Schema.optional(VerificationRunId),
+  reason: Schema.optional(Schema.Literals(["cancelled", "server_restart"])),
+  createdAt: IsoDateTime,
+});
+
+/** Pause or resume automatic turn-end verification on this thread. */
+const ThreadVerificationPauseSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.pause.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  paused: Schema.Boolean,
+  createdAt: IsoDateTime,
+});
+
 const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
@@ -4788,6 +5183,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadDeleteCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
+  ThreadActionRespondCommand,
   ThreadPinCommand,
   ThreadUnpinCommand,
   ThreadPullRequestAutomationSetCommand,
@@ -4806,8 +5202,10 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadTurnStartCommand,
   ThreadFollowUpSubmitCommand,
   ThreadFollowUpUnqueueCommand,
+  ThreadFollowUpSendNowCommand,
   ThreadTurnInterruptCommand,
   ThreadSideTurnStartCommand,
+  RoomReviewStartCommand,
   ThreadSideTurnInterruptCommand,
   ThreadRealtimeStartCommand,
   ThreadRealtimeStopCommand,
@@ -4818,6 +5216,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadUserInputRespondCommand,
   ThreadAgentInviteRespondCommand,
   ThreadChildRequestRespondCommand,
+  ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -4829,6 +5228,9 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadCommandRequestDismissCommand,
   ThreadErrorDismissCommand,
   ThreadContinueAtResetSetCommand,
+  ThreadVerificationRunCommand,
+  ThreadVerificationCancelCommand,
+  ThreadVerificationPauseSetCommand,
 ]);
 export type DispatchableClientOrchestrationCommand =
   typeof DispatchableClientOrchestrationCommand.Type;
@@ -4842,6 +5244,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadDeleteCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
+  ThreadActionRespondCommand,
   ThreadPinCommand,
   ThreadUnpinCommand,
   ThreadPullRequestAutomationSetCommand,
@@ -4860,8 +5263,10 @@ export const ClientOrchestrationCommand = Schema.Union([
   ClientThreadTurnStartCommand,
   ClientThreadFollowUpSubmitCommand,
   ThreadFollowUpUnqueueCommand,
+  ThreadFollowUpSendNowCommand,
   ClientThreadTurnInterruptCommand,
   ClientThreadSideTurnStartCommand,
+  ClientRoomReviewStartCommand,
   ThreadSideTurnInterruptCommand,
   ThreadRealtimeStartCommand,
   ThreadRealtimeStopCommand,
@@ -4872,6 +5277,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ClientThreadUserInputRespondCommand,
   ThreadAgentInviteRespondCommand,
   ThreadChildRequestRespondCommand,
+  ThreadPeerMessageRespondCommand,
   ThreadParentAttachmentSetCommand,
   ThreadChildrenStopCommand,
   ThreadCheckpointRevertCommand,
@@ -4883,6 +5289,9 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadCommandRequestDismissCommand,
   ThreadErrorDismissCommand,
   ThreadContinueAtResetSetCommand,
+  ThreadVerificationRunCommand,
+  ThreadVerificationCancelCommand,
+  ThreadVerificationPauseSetCommand,
 ]);
 export type ClientOrchestrationCommand = typeof ClientOrchestrationCommand.Type;
 
@@ -4900,6 +5309,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   continueAfterUsageLimits: Schema.optional(Schema.Boolean),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** Server only. Save a room backup on acceptance if this is still the agent's account. */
+  roomSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /**
    * When true, this update is a runtime observation for a session that must
    * still hold the thread's slot (same participant and provider instance, and
@@ -4913,6 +5324,14 @@ const ThreadSessionSetCommand = Schema.Struct({
    * moved on before `sendTurn` acknowledged it).
    */
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
+  /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
+  peerDelivery: Schema.optional(Schema.Literals(["failed", "retried"])),
+  /**
+   * Server-internal: proposed plan the turn named by `turnStartedBy` is
+   * implementing. Marked implemented on the source plan atomically when the
+   * provider accepts the turn.
+   */
+  sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   createdAt: IsoDateTime,
 });
 
@@ -4964,14 +5383,22 @@ const ThreadRestartContinueCommand = Schema.Struct({
 });
 
 /**
- * Server-internal: the user wrote before this "Continue where you left off."
- * message reached the agent, so it is not sent (OrchestrationMessage.notSent).
+ * Server-internal: the user wrote first or an account switch failed before
+ * dispatch. The continue never reached the agent (OrchestrationMessage.notSent).
  */
 const ThreadContinueAtResetSkipCommand = Schema.Struct({
   type: Schema.Literal("thread.continue-at-reset.skip"),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
+  restoreReset: Schema.optionalKey(
+    Schema.Struct({
+      chainEpoch: NonNegativeInt,
+      detail: TrimmedNonEmptyString,
+      /** Restart cut off preparation before dispatch: re-arm the pending switch instead of skipping to reset. */
+      rearmSwitch: Schema.optionalKey(UsageSwitchMode),
+    }),
+  ),
   createdAt: IsoDateTime,
 });
 
@@ -5082,6 +5509,44 @@ const ThreadCommandRequestCreateCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   request: CommandRequestPublication,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: the peer-message tool has authenticated the source of this proposal. */
+export const PEER_MESSAGE_CHAR_LIMIT = 16_000;
+/** A wake message runs as a normal turn, so it takes as much as a message to a thread (THREAD_PROMPT_CHAR_LIMIT). */
+export const PEER_WAKE_MESSAGE_CHAR_LIMIT = 50_000;
+/** Longest message a peer send may carry: quiet notes share a smaller context budget. */
+export const peerMessageCharLimit = (mode: "wake" | "quiet") =>
+  mode === "quiet" ? PEER_MESSAGE_CHAR_LIMIT : PEER_WAKE_MESSAGE_CHAR_LIMIT;
+/** Why a decision on a peer message was refused: another window or device answered first. */
+export const PEER_MESSAGE_ALREADY_DECIDED = "This request was already decided.";
+/** Why a connected client cannot approve peer messages. */
+export const PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL =
+  "Approve on the host computer’s desktop app or a directly paired phone or tablet in mobile view.";
+const ThreadPeerMessageRequestCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.request"),
+  targetProjectId: Schema.optional(ProjectId),
+  runtimeAgentId: TrimmedNonEmptyString,
+  expectedSessionKey: TrimmedNonEmptyString,
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  participantId: Schema.NullOr(ThreadParticipantId),
+  targetThreadId: ThreadId,
+  requestId: TrimmedNonEmptyString,
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(PEER_WAKE_MESSAGE_CHAR_LIMIT)),
+  mode: Schema.Literals(["wake", "quiet"]),
+  createdAt: IsoDateTime,
+});
+
+/** A turn carrying these quiet messages was accepted by the recipient's provider. */
+const ThreadPeerMessageDeliverNotesCommand = Schema.Struct({
+  type: Schema.Literal("thread.peer-message.deliver-notes"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  through: NonNegativeInt,
+  feedback: Schema.optional(PeerFeedbackAcknowledgement),
   createdAt: IsoDateTime,
 });
 
@@ -5341,6 +5806,8 @@ const ThreadActivityAppendCommand = Schema.Struct({
   type: Schema.Literal("thread.activity.append"),
   commandId: CommandId,
   threadId: ThreadId,
+  /** Tool-posted questions must still belong to the running agent when recorded. */
+  requireActiveQuestionTurn: Schema.optional(Schema.Literal(true)),
   activity: OrchestrationThreadActivity,
   createdAt: IsoDateTime,
 });
@@ -5423,6 +5890,12 @@ const ThreadFollowUpSendQueuedCommand = Schema.Struct({
    * Stop has raised it since, so a send prepared before Stop never runs after.
    */
   ifChainEpoch: Schema.optional(NonNegativeInt),
+  /**
+   * Refused if another turn is already starting or running when this drain
+   * reaches the decider (for example, a concurrent `thread.follow-up.send-now`
+   * started another queued message first).
+   */
+  ifIdle: Schema.optional(Schema.Literal(true)),
   /**
    * An outside agent's queued message: its connection's grant as the server
    * read it just now. Without it, or for another connection, the message is
@@ -5511,6 +5984,8 @@ const ThreadAgentRequestSubmitCommand = Schema.Struct({
   batchId: Schema.optional(RoomAgentBatchId),
   /** Reviews and invites: what the reviewer gets besides the request. */
   reviewInput: Schema.optional(RoomReviewInput),
+  /** Deliver this review as a message even if it finishes during submission. */
+  replyAsMessage: Schema.optional(Schema.Boolean),
   /** Blocking asks and reviews: when the caller's tool-call wait expires. */
   waitDeadlineAt: Schema.optional(IsoDateTime),
   /**
@@ -5624,8 +6099,8 @@ const ThreadChildSendCommand = Schema.Struct({
 });
 
 /**
- * The project's lead chat passes a message into a thread it did not start
- * (docs/design/lead-chat.md, "A pass"). Server only, from `thread_send`.
+ * The project's lead chat passes a message into a thread it did not start.
+ * Server only, from `thread_send`.
  * One-way: the message lands in `targetThreadId` as the lead's, and nothing
  * is recorded on the lead but its send count. `requestId` names the pass
  * (`fromThread.requestId` on the message); `ceiling` is the lead's access.
@@ -5649,9 +6124,9 @@ const ThreadLeadPassCommand = Schema.Struct({
  * history an agent is given carries it. Two kinds of message have no way to
  * be sent again and so are marked: a lead chat's pass (its ceiling was
  * exceeded, or Stop landed, while its turn was prepared; the pass's lead
- * hears, docs/design/lead-chat.md, "Access") and an outside agent's message
- * (refused at its ceiling, or its turn could not start or was stopped,
- * docs/design/outside-agents.md). Anything else is left alone. Server only,
+ * hears) and an outside agent's message
+ * (refused at its ceiling, or its turn could not start or was stopped).
+ * Anything else is left alone. Server only,
  * from the provider reactor.
  */
 const ThreadMessageNotRunCommand = Schema.Struct({
@@ -5832,7 +6307,7 @@ const ProjectGeneralChatsRelocateCommand = Schema.Struct({
 });
 
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), on the
+ * Moving a thread to a linked computer, on the
  * computer it leaves. Only ThreadMoveService dispatches the start, after it
  * checked the link and the target; the rest come from ThreadMoveReactor.
  */
@@ -5856,8 +6331,8 @@ const ThreadMoveStartCommand = Schema.Struct({
 });
 
 /**
- * A move that waits for the thread to be free (docs/design/fleet.md, Part
- * 3b), on the computer it leaves. Only the move queue dispatches these, after
+ * A move that waits for the thread to be free,
+ * on the computer it leaves. Only the move queue dispatches these, after
  * it checked the link (`moves.queue`, or the agent's `thread_move`).
  */
 const ThreadMoveQueueCommand = Schema.Struct({
@@ -6002,7 +6477,7 @@ const ThreadMoveCompleteCommand = Schema.Struct({
   keptParent: Schema.optional(Schema.Literal(true)),
   /**
    * Threads its agent started on that computer that became its children
-   * there (PeerMoveState.adopted, docs/design/fleet.md, Part 3f, (g)): the
+   * there (PeerMoveState.adopted): the
    * copy here stops keeping them as children on that computer. Absent: none.
    */
   adopted: Schema.optional(Schema.Array(ThreadId)),
@@ -6011,7 +6486,7 @@ const ThreadMoveCompleteCommand = Schema.Struct({
 
 /**
  * Server only: put back what a move that didn't happen took
- * (OrchestrationThread.moveRestoreOwed, docs/design/fleet.md, Part 3e): a
+ * (OrchestrationThread.moveRestoreOwed): a
  * goal that was working is on again, the agent is told (`message`, queued
  * ahead of the user's), and the queued messages that waited are sent. One
  * decision, which clears what is owed.
@@ -6060,7 +6535,7 @@ export const ThreadImportMessage = Schema.Struct({
   /** It never reached the agent there (OrchestrationMessage.notSent). */
   notSent: Schema.optional(Schema.Literal(true)),
   /**
-   * A room's (docs/design/fleet.md, Part 3f, (i)), with the receiving
+   * A room's, with the receiving
    * computer's agent ids: the agent it was to or from, the agent that sent
    * it to another, and the request it made or answered and how that ended.
    * Only to a computer that takes rooms.
@@ -6072,7 +6547,7 @@ export const ThreadImportMessage = Schema.Struct({
   requestOutcome: Schema.optional(RoomAgentRequestOutcome),
   requestError: Schema.optional(TrimmedNonEmptyString),
   /**
-   * A family's (docs/design/fleet.md, Part 3f, (g)): a request or report
+   * A family's: a request or report
    * between threads that move together, with the receiving computer's ids.
    * One naming a thread outside the family arrives as a plain message.
    */
@@ -6081,6 +6556,15 @@ export const ThreadImportMessage = Schema.Struct({
       threadId: ThreadId,
       requestId: ChildRequestId,
       kind: Schema.Literals(["request", "report"]),
+    }),
+  ),
+  /** The author of a past peer wake. The source's approval and execution ceiling stay there. */
+  peerAuthor: Schema.optional(
+    Schema.Struct({
+      threadId: ThreadId,
+      requestId: ChildRequestId,
+      /** On a later move, the computer where the peer originally sent it. */
+      environmentId: Schema.optional(EnvironmentId),
     }),
   ),
   createdAt: IsoDateTime,
@@ -6110,8 +6594,8 @@ const ThreadImportCommand = Schema.Struct({
   /** The move carried its agent's session, and this computer's binding holds it. */
   nativeSession: Schema.optional(Schema.Literal("carried")),
   /**
-   * What the thread had going, as it lands here (docs/design/fleet.md, Part
-   * 3e), all with this computer's ids. `goal` is written as it arrives
+   * What the thread had going, as it lands here,
+   * all with this computer's ids. `goal` is written as it arrives
    * (working, paused or finished); the queue is written behind the arrival
    * message and isn't sent by its events (the move's own kick sends it).
    * `pullRequests` links them; their switches are written off whatever they
@@ -6128,7 +6612,7 @@ const ThreadImportCommand = Schema.Struct({
   queuedFollowUps: Schema.optional(Schema.Array(OrchestrationQueuedFollowUp)),
   proposedPlans: Schema.optional(Schema.Array(OrchestrationProposedPlan)),
   /**
-   * A room (docs/design/fleet.md, Part 3f, (i)): its agents with this
+   * A room: its agents with this
    * computer's ids and agents, those that didn't come and guests already
    * marked as having left, and the user's name for the thread's own agent.
    */
@@ -6141,7 +6625,7 @@ const ThreadImportCommand = Schema.Struct({
    */
   outsideWork: Schema.optional(Schema.Array(OrchestrationOutsideWork)),
   /**
-   * A child that moved with its parent (docs/design/fleet.md, Part 3f, (g)):
+   * A child that moved with its parent:
    * it lands as that parent's child here. The parent must be here already,
    * a thread that moved in the same family (`movedFrom.familyKey`), in the
    * same project, and not a child itself; so a linked computer can never put
@@ -6160,16 +6644,16 @@ const ThreadImportCommand = Schema.Struct({
    */
   worktreeOrigin: Schema.optional(ThreadWorktreeOrigin),
   /**
-   * A child that moved without its parent (docs/design/fleet.md, Part 3f,
-   * (h)): it lands as that parent's child across the link, fenced for good,
+   * A child that moved without its parent:
+   * it lands as that parent's child across the link, fenced for good,
    * as a thread that link started here is. Built by the link's move handler
    * from the link the move came over (never from the manifest), only for a
    * link whose computer is pinned, and for the computer it came from.
    */
   remoteOrigin: Schema.optional(ThreadRemoteOrigin),
   /**
-   * A thread this computer's agent started on another computer, coming home
-   * (docs/design/fleet.md, Part 3f, (h)): it lands as `parentThreadId`'s
+   * A thread this computer's agent started on another computer, coming home:
+   * it lands as `parentThreadId`'s
    * child here, and that parent stops keeping it as a child on the computer
    * it came from. Only when the parent here already holds exactly this
    * thread there (`movedFrom`) as its child, or (`completesMoveOf`) when the
@@ -6190,8 +6674,8 @@ const ThreadImportCommand = Schema.Struct({
   ),
   /**
    * Threads here that the moving thread's agent started over this link while
-   * it was on the computer it came from (docs/design/fleet.md, Part 3f, (g),
-   * "Also when the child's computer is the target"), each with the user's
+   * it was on the computer it came from,
+   * each with the user's
    * Wrap up or Reopen given there that this computer may not have yet. Each
    * that still qualifies becomes the arriving thread's child, fenced until
    * the user here sends it a message; one that doesn't stays as it is, and
@@ -6228,8 +6712,8 @@ const ThreadImportCommand = Schema.Struct({
 });
 
 /**
- * A new thread's first work (a send, or a goal), once its worktree is ready
- * (docs/design/thread-setup-state.md): the thread is created (or, one made
+ * A new thread's first work (a send, or a goal), once its worktree is ready:
+ * the thread is created (or, one made
  * earlier without a message, given its checkout), the setup script claimed
  * and the first turn started or goal set in one decision, so no thread exists
  * before it can work where it should. `commandId` and `threadId` are the
@@ -6275,8 +6759,8 @@ const ThreadHistorySeedDeliveredCommand = Schema.Struct({
 });
 
 /**
- * A moved thread's carried agent session can't be used here
- * (docs/design/fleet.md, Part 3d): it is recorded as `fell_back`, and its
+ * A moved thread's carried agent session can't be used here:
+ * it is recorded as `fell_back`, and its
  * conversation stays owed, paid by the next send's summary. Only while it is
  * `carried`, so it happens once. With `resendMessageId`, the reactor drops
  * the carried session and sends that message again on a seeded one.
@@ -6308,7 +6792,60 @@ const ThreadTurnResendCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** Server only: VerificationReactor started running a verification check. */
+const ThreadVerificationStartCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.start"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: VerificationReactor finished a running verification check. */
+const ThreadVerificationFinishCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.finish"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  status: Schema.Literals(["passed", "failed"]),
+  finishedAt: IsoDateTime,
+  durationMs: NonNegativeInt,
+  exitCode: Schema.NullOr(Schema.Int),
+  timedOut: Schema.Boolean,
+  outputTail: Schema.NullOr(Schema.String),
+  willRetry: Schema.Boolean,
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  createdAt: IsoDateTime,
+});
+
+/** Server only: VerificationReactor recorded a terminal skip decision for a turn. */
+const ThreadVerificationSkipCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.skip"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: TurnId,
+  scriptId: TrimmedNonEmptyString,
+  scriptName: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  skipReason: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: a verification retry turn failed to start or was withdrawn. */
+const ThreadVerificationRetryFailCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.retry.fail"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  retryMessageId: MessageId,
+  reason: Schema.Literals(["provider_failed", "cancelled"]),
+  detail: Schema.optional(TrimmedNonEmptyString),
+  createdAt: IsoDateTime,
+});
+
 const InternalOrchestrationCommand = Schema.Union([
+  ThreadActionRequestCommand,
   ThreadTurnResendCommand,
   ProjectGeneralChatsRelocateCommand,
   ThreadMoveStartCommand,
@@ -6358,6 +6895,8 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadProposedPlanUpsertCommand,
   ThreadPagePublishCommand,
   ThreadCommandRequestCreateCommand,
+  ThreadPeerMessageRequestCommand,
+  ThreadPeerMessageDeliverNotesCommand,
   ThreadSettingsChangeRequestCommand,
   ThreadSettingsChangeClaimCommand,
   ThreadSettingsChangeSettleCommand,
@@ -6390,6 +6929,10 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadAgentRequestSettleCommand,
   ThreadRevertCompleteCommand,
   ThreadPullRequestLinkCommand,
+  ThreadVerificationStartCommand,
+  ThreadVerificationFinishCommand,
+  ThreadVerificationSkipCommand,
+  ThreadVerificationRetryFailCommand,
 ]);
 export type InternalOrchestrationCommand = typeof InternalOrchestrationCommand.Type;
 
@@ -6492,6 +7035,10 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.settings-change-settled",
   "thread.settings-change-device-reported",
   "thread.settings-change-notes-delivered",
+  "thread.peer-message-proposed",
+  "thread.peer-message-resolved",
+  "thread.peer-message-received",
+  "thread.peer-message-notes-delivered",
   "thread.secret-request-created",
   "thread.secret-request-claimed",
   "thread.secret-request-settled",
@@ -6507,6 +7054,13 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.diffstat-rebased",
   "thread.activity-appended",
   "thread.workflow-run-recorded",
+  "thread.verification-requested",
+  "thread.verification-started",
+  "thread.verification-finished",
+  "thread.verification-skipped",
+  "thread.verification-cancelled",
+  "thread.verification-retry-failed",
+  "thread.verification-pause-set",
 ]);
 export type OrchestrationEventType = typeof OrchestrationEventType.Type;
 
@@ -6668,6 +7222,8 @@ export const ThreadParticipantUpdatedPayload = Schema.Struct({
   role: Schema.optional(Schema.NullOr(RoomAgentRole)),
   /** An added agent's model with its new options. Absent: unchanged. */
   modelSelection: Schema.optional(ModelSelection),
+  /** The backup being prepared. Null clears it after acceptance or return to the saved account. */
+  pendingUsageSwitch: Schema.optional(Schema.NullOr(ProviderInstanceId)),
   /** An added agent's new name, with a model change. Absent: unchanged. */
   handle: Schema.optional(TrimmedNonEmptyString),
   /** A guest the user added to the thread: it becomes a member. */
@@ -6745,6 +7301,8 @@ export const ThreadAgentRequestSettledPayload = Schema.Struct({
   requestId: RoomAgentRequestId,
   requestMessageId: MessageId,
   outcome: RoomAgentRequestOutcome,
+  /** The hand-off ended before the receiving agent got a turn. */
+  notSent: Schema.optional(Schema.Literal(true)),
   error: Schema.optional(TrimmedNonEmptyString),
   settledAt: IsoDateTime,
 });
@@ -6783,11 +7341,11 @@ export const ThreadChildRequestUpdatedPayload = Schema.Struct({
   remote: Schema.optional(RemoteChildRequest),
   /**
    * The message whose turn now answers the request: a held request rebound
-   * to the continue Threadlines sent after a usage limit reset
-   * (docs/design/lead-chat.md, "Usage limits"). Absent: unchanged.
+   * to the continue Threadlines sent after a usage limit.
+   * Absent: unchanged.
    */
   childMessageId: Schema.optional(MessageId),
-  /** See OrchestrationChildRequest.answeringTurnId. Absent: unchanged. */
+  /** Cleared when changing the child message unless the new answering turn is supplied too. */
   answeringTurnId: Schema.optional(TurnId),
   updatedAt: IsoDateTime,
 });
@@ -6815,8 +7373,8 @@ export const ThreadRemoteChildUpdatedPayload = Schema.Struct({
   threadId: ThreadId,
   child: RemoteChildThread,
   /**
-   * The child left that computer for this one and is a child here again
-   * (docs/design/fleet.md, Part 3f, (h), "Moving back home"): its record goes.
+   * The child left that computer for this one and is a child here again:
+   * its record goes.
    * Absent: the record is written as `child` says.
    */
   removed: Schema.optional(Schema.Literal(true)),
@@ -6988,7 +7546,7 @@ export const ThreadChildRequestsResetPayload = Schema.Struct({
 });
 
 /**
- * The lead chat's passes (docs/design/lead-chat.md, "A pass"). On the lead:
+ * The lead chat's passes. On the lead:
  * `sent` records that one went (it once counted toward a per-message limit,
  * which is gone); `refused` (the
  * passed message could not run, its ceiling was over) leaves `note` for the
@@ -7009,6 +7567,8 @@ export const ThreadLeadPassRecordedPayload = Schema.Struct({
   messageId: MessageId,
   targetThreadId: ThreadId,
   note: Schema.optional(ChildRequestNote),
+  /** A peer's refused delivery is private to its sending session. */
+  peerFeedback: Schema.optional(PeerMessageFeedback),
   /** `started`: the pass's ceiling, which now holds the target (`passCeiling`). */
   ceiling: Schema.optional(LeadPassCeiling),
   createdAt: IsoDateTime,
@@ -7146,6 +7706,15 @@ export const ThreadMessageSentPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
+  /** An automatic account choice never authorizes sending a recap. */
+  requireSharedHistory: Schema.optionalKey(Schema.Literal(true)),
+  /** Both logins and their shared history must still match when dispatching the turn. */
+  usageBinding: Schema.optionalKey(
+    Schema.Struct({
+      sourceInstanceId: ProviderInstanceId,
+      fingerprint: TrimmedNonEmptyString,
+    }),
+  ),
   providerMessageId: Schema.optional(MessageId),
   modelSelection: Schema.optional(ModelSelection),
   /** The agent this turn is for, in a room. Null or absent: the thread's own agent. */
@@ -7229,6 +7798,16 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
    * it back in the queue rather than lose it.
    */
   overtakes: Schema.optional(MessageId),
+  /**
+   * Promoted from `queuedFollowUps` by `thread.follow-up.send-now`: if
+   * steering fails or misses its turn, the reactor puts the message back in
+   * the queue with its saved settings so attachments, skills, and modes are
+   * never lost.
+   */
+  fromQueue: Schema.optional(Schema.Literal(true)),
+  modelSelection: Schema.optional(ModelSelection),
+  runtimeMode: Schema.optional(RuntimeMode),
+  interactionMode: Schema.optional(ProviderInteractionMode),
   createdAt: IsoDateTime,
 });
 
@@ -7237,8 +7816,10 @@ export const ThreadFollowUpAcceptedPayload = ThreadFollowUpSubmittedPayload;
 export const ThreadFollowUpQueuedPayload = Schema.Struct({
   threadId: ThreadId,
   followUp: OrchestrationQueuedFollowUp,
+  /** Only the destination changed. Keep the queue in place, even after Stop. */
+  redirected: Schema.optional(Schema.Literal(true)),
   /**
-   * Written by a moved thread's import (docs/design/fleet.md, Part 3e): the
+   * Written by a moved thread's import: the
    * queue isn't sent on this event; the import's own kick sends its head.
    */
   imported: Schema.optional(Schema.Literal(true)),
@@ -7493,6 +8074,29 @@ export const ThreadSettingsChangeNotesDeliveredPayload = Schema.Struct({
   deliveredAt: IsoDateTime,
 });
 
+export const ThreadPeerMessageProposedPayload = Schema.Struct({
+  threadId: ThreadId,
+  proposal: PeerMessageProposal,
+});
+
+export const ThreadPeerMessageResolvedPayload = Schema.Struct({
+  threadId: ThreadId,
+  receipt: PeerMessageReceipt,
+  /** A card from an earlier turn can be answered while a different turn is running. */
+  activeTurnId: Schema.optional(Schema.NullOr(TurnId)),
+});
+
+export const ThreadPeerMessageNotesDeliveredPayload = Schema.Struct({
+  threadId: ThreadId,
+  through: NonNegativeInt,
+  feedback: Schema.optional(PeerFeedbackAcknowledgement),
+});
+
+export const ThreadPeerMessageReceivedPayload = Schema.Struct({
+  threadId: ThreadId,
+  incoming: PeerMessageIncoming,
+});
+
 /** The new request is waiting; the waiting one with the same name and use is replaced. */
 export const ThreadSecretRequestCreatedPayload = Schema.Struct({
   threadId: ThreadId,
@@ -7558,6 +8162,60 @@ export const ThreadDiffStatRebasedPayload = Schema.Struct({
   threadId: ThreadId,
   baselineTurnCount: NonNegativeInt,
   occurredAt: IsoDateTime,
+});
+
+export const ThreadVerificationRequestedPayload = Schema.Struct({
+  threadId: ThreadId,
+  scriptId: Schema.optional(TrimmedNonEmptyString),
+  requestedAt: IsoDateTime,
+});
+
+export const ThreadVerificationStartedPayload = Schema.Struct({
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+});
+
+export const ThreadVerificationFinishedPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: Schema.NullOr(TurnId),
+  status: Schema.Literals(["passed", "failed"]),
+  finishedAt: IsoDateTime,
+  durationMs: NonNegativeInt,
+  exitCode: Schema.NullOr(Schema.Int),
+  timedOut: Schema.Boolean,
+  outputTail: Schema.NullOr(Schema.String),
+  willRetry: Schema.Boolean,
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+});
+
+export const ThreadVerificationSkippedPayload = Schema.Struct({
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+});
+
+export const ThreadVerificationCancelledPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: Schema.NullOr(VerificationRunId),
+  reason: Schema.Literals(["cancelled", "server_restart"]),
+  cancelledAt: IsoDateTime,
+});
+
+export const ThreadVerificationRetryFailedPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: Schema.NullOr(TurnId),
+  retryMessageId: MessageId,
+  reason: Schema.Literals(["provider_failed", "cancelled"]),
+  detail: Schema.optional(TrimmedNonEmptyString),
+  failedAt: IsoDateTime,
+});
+
+export const ThreadVerificationPauseSetPayload = Schema.Struct({
+  threadId: ThreadId,
+  paused: Schema.Boolean,
+  updatedAt: IsoDateTime,
 });
 
 export const ThreadTurnDiffCompletedPayload = Schema.Struct({
@@ -8085,6 +8743,26 @@ export const OrchestrationEvent = Schema.Union([
   }),
   Schema.Struct({
     ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-proposed"),
+    payload: ThreadPeerMessageProposedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-resolved"),
+    payload: ThreadPeerMessageResolvedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-notes-delivered"),
+    payload: ThreadPeerMessageNotesDeliveredPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.peer-message-received"),
+    payload: ThreadPeerMessageReceivedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
     type: Schema.Literal("thread.secret-request-created"),
     payload: ThreadSecretRequestCreatedPayload,
   }),
@@ -8147,6 +8825,41 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.diffstat-rebased"),
     payload: ThreadDiffStatRebasedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-requested"),
+    payload: ThreadVerificationRequestedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-started"),
+    payload: ThreadVerificationStartedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-finished"),
+    payload: ThreadVerificationFinishedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-skipped"),
+    payload: ThreadVerificationSkippedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-cancelled"),
+    payload: ThreadVerificationCancelledPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-retry-failed"),
+    payload: ThreadVerificationRetryFailedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-pause-set"),
+    payload: ThreadVerificationPauseSetPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,
@@ -8483,6 +9196,8 @@ export const ORCHESTRATION_THREAD_SEARCH_MAX_PROJECTS = 200;
 export const ORCHESTRATION_THREAD_SEARCH_MAX_LIMIT = 100;
 
 export const OrchestrationThreadSearchInput = Schema.Struct({
+  /** The palette also requests archived results, with a separate limit. */
+  includeArchived: Schema.optionalKey(Schema.Boolean),
   query: TrimmedNonEmptyString.check(
     Schema.isMaxLength(ORCHESTRATION_THREAD_SEARCH_MAX_QUERY_CHARS),
   ),
@@ -8506,7 +9221,26 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
 });
 export type OrchestrationThreadSearchMatch = typeof OrchestrationThreadSearchMatch.Type;
 
+export const ArchivedThreadSearchMatch = Schema.Struct({
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: Schema.String,
+  branch: Schema.NullOr(Schema.String),
+  archivedAt: Schema.String,
+  message: Schema.optionalKey(OrchestrationThreadSearchMatch),
+});
+export type ArchivedThreadSearchMatch = typeof ArchivedThreadSearchMatch.Type;
+
+export const OrchestrationReadArchivedThreadInput = Schema.Struct({ threadId: ThreadId });
+export type OrchestrationReadArchivedThreadInput = typeof OrchestrationReadArchivedThreadInput.Type;
+export const OrchestrationReadArchivedThreadResult = Schema.Struct({
+  messages: Schema.Array(OrchestrationMessage),
+});
+export type OrchestrationReadArchivedThreadResult =
+  typeof OrchestrationReadArchivedThreadResult.Type;
+
 export const OrchestrationThreadSearchResult = Schema.Struct({
+  archivedThreads: Schema.optionalKey(Schema.Array(ArchivedThreadSearchMatch)),
   matches: Schema.Array(OrchestrationThreadSearchMatch),
   truncated: Schema.Boolean,
 });
@@ -8535,7 +9269,7 @@ export type OrchestrationGetTurnActivitiesResult = typeof OrchestrationGetTurnAc
 
 /**
  * The user is typing a message for this agent: start its stopped session in
- * the background, as the message would (docs/early-agent-start.md). A hint
+ * the background, as the message would. A hint
  * only: nothing is recorded, and the server ignores it whenever an early
  * start doesn't apply.
  */
@@ -8652,6 +9386,10 @@ export const OrchestrationRpcSchemas = {
     input: OrchestrationGetRevertPlanInput,
     output: OrchestrationGetRevertPlanResult,
   },
+  readArchivedThread: {
+    input: OrchestrationReadArchivedThreadInput,
+    output: OrchestrationReadArchivedThreadResult,
+  },
   searchThreads: {
     input: OrchestrationThreadSearchInput,
     output: OrchestrationThreadSearchResult,
@@ -8696,8 +9434,8 @@ export class OrchestrationGetSnapshotError extends Schema.TaggedError<Orchestrat
 
 /**
  * Why the decider refused a command, for a caller that acts on the reason
- * rather than showing the words. An outside agent's turn
- * (docs/design/outside-agents.md): `thread_busy`, the thread has a turn
+ * rather than showing the words. An outside agent's turn:
+ * `thread_busy`, the thread has a turn
  * running or about to start, or waits on the user; `above_ceiling`, its
  * access is above what the agent may use.
  */
@@ -8705,6 +9443,7 @@ export const OrchestrationCommandRefusal = Schema.Literals([
   "thread_busy",
   "above_ceiling",
   "archive_changed",
+  "usage_routing",
 ]);
 export type OrchestrationCommandRefusal = typeof OrchestrationCommandRefusal.Type;
 

@@ -25,6 +25,7 @@ vi.mock("electron", () => {
       userAgentFallback:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Threadlines/0.9.1 Chrome/156.0.8078.75 Electron/45.2.3 Safari/537.36",
       whenReady: () => Promise.resolve(),
+      getAppMetrics: () => [],
       on: (event: string, listener: (...args: unknown[]) => void) => {
         const list = appListeners.get(event) ?? [];
         list.push(listener);
@@ -58,6 +59,7 @@ vi.mock("electron", () => {
 });
 
 import * as PreviewAutomation from "./PreviewAutomation.ts";
+import { createPreviewClip } from "./PreviewClip.ts";
 import * as PreviewScopes from "./PreviewScopes.ts";
 
 interface FakeGuest {
@@ -96,17 +98,20 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
 
   const contents = Object.assign(new EventEmitter(), {
     id,
+    hostWebContents: null,
     debugger: debuggerEmitter,
     session: {
       storagePath: null,
     },
     isDestroyed: () => false,
     getType: () => "webview",
+    getOSProcessId: () => 1000 + id,
     getURL: () => url,
     getTitle: () => "",
     isLoading: () => false,
     setUserAgent: vi.fn(),
     setBackgroundThrottling: vi.fn(),
+    capturePage: vi.fn(async () => ({})),
   }) as unknown as Electron.WebContents;
 
   return {
@@ -143,6 +148,80 @@ describe("PreviewAutomation", () => {
     }
   });
 
+  it("wakes a stalled screencast once and waits for a live frame", async () => {
+    vi.useFakeTimers();
+    const { contents } = makeFakeGuest(102);
+    const clip = createPreviewClip(contents, "clip", () => {});
+    try {
+      for (let i = 0; i < 2; i++) {
+        const pending = clip.next();
+        vi.advanceTimersByTime(1000);
+        assert.equal(await pending, "");
+      }
+      assert.equal(vi.mocked(contents.capturePage).mock.calls.length, 1);
+      const frame = clip.next();
+      clip.paint({ sessionId: 1, data: "live" });
+      assert.equal(await frame, "live");
+    } finally {
+      clip.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a static page alone after the first screencast frame", async () => {
+    vi.useFakeTimers();
+    const { contents } = makeFakeGuest(102);
+    const clip = createPreviewClip(contents, "clip", () => {});
+    try {
+      clip.paint({ sessionId: 1, data: "first" });
+      assert.equal(await clip.next(), "first");
+      const pending = clip.next();
+      vi.advanceTimersByTime(1000);
+      assert.equal(await pending, "");
+      assert.equal(vi.mocked(contents.capturePage).mock.calls.length, 0);
+    } finally {
+      clip.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.effect("sends shifted text but no shortcut text to the guest", () =>
+    Effect.gen(function* () {
+      const { contents, commands } = makeFakeGuest(103);
+      fakeWebContentsById.set(103, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.press({ webContentsId: 103, key: "k", modifiers: ["Alt"] });
+      yield* automation.press({ webContentsId: 103, key: "Enter", modifiers: ["Shift"] });
+      const keys = commands.filter((cmd) => cmd.method === "Input.dispatchKeyEvent");
+      assert.deepStrictEqual(
+        keys.map(({ params }) => [params?.type, params?.key, params?.text]),
+        [
+          ["keyDown", "k", undefined],
+          ["keyUp", "k", undefined],
+          ["keyDown", "Enter", "\r"],
+          ["keyUp", "Enter", undefined],
+        ],
+      );
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("ends a tab screencast as soon as the user takes control", () =>
+    Effect.gen(function* () {
+      const { contents, commands } = makeFakeGuest(102);
+      fakeWebContentsById.set(102, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      const session = { webContentsId: 102, token: "clip", controlEpoch: 0 };
+      yield* automation.clip({ ...session, action: "start" });
+      contents.debugger.emit("message", {}, "Page.screencastFrame", {
+        sessionId: 1,
+        data: "image",
+      });
+      assert.equal(yield* automation.clip({ ...session, action: "frame" }), "image");
+      contents.emit("before-input-event", {}, { type: "keyDown" });
+      assert.isTrue(commands.some((command) => command.method === "Page.stopScreencast"));
+      assert.isTrue(yield* Effect.isFailure(automation.clip({ ...session, action: "frame" })));
+    }).pipe(Effect.provide(testLayer)),
+  );
   it.effect("sets an opaque white default background on attach and restores it after detach", () =>
     Effect.gen(function* () {
       const guest = makeFakeGuest(101);
@@ -174,5 +253,111 @@ describe("PreviewAutomation", () => {
         params: { color: { r: 255, g: 255, b: 255, a: 1 } },
       });
     }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "skips debugger re-attach on steady-state setLifecycle and reports effective lifecycles in memory",
+    () =>
+      Effect.gen(function* () {
+        const guest = makeFakeGuest(103);
+        fakeWebContentsById.set(103, guest.contents);
+
+        const automation = yield* PreviewAutomation.PreviewAutomation;
+        yield* automation.setLifecycle(103, "frozen");
+
+        const attachSpy = vi.mocked(guest.contents.debugger.attach);
+        assert.strictEqual(attachSpy.mock.calls.length, 1);
+        assert.deepStrictEqual(
+          guest.commands.filter((cmd) => cmd.method === "Page.setWebLifecycleState"),
+          [{ method: "Page.setWebLifecycleState", params: { state: "frozen" } }],
+        );
+
+        const firstMemory = yield* automation.memory;
+        assert.deepStrictEqual(firstMemory.lifecycles, [{ webContentsId: 103, state: "frozen" }]);
+
+        // Repeated steady-state transitions should not re-attach or emit CDP commands.
+        const commandsBeforeRepeat = guest.commands.length;
+        yield* automation.setLifecycle(103, "frozen");
+        assert.strictEqual(attachSpy.mock.calls.length, 1);
+        assert.strictEqual(guest.commands.length, commandsBeforeRepeat);
+
+        // Detaching the debugger drops Chromium's frozen state back to active.
+        guest.simulateDetach();
+        const detachedMemory = yield* automation.memory;
+        assert.deepStrictEqual(detachedMemory.lifecycles, [
+          { webContentsId: 103, state: "active" },
+        ]);
+
+        // Re-freezing after detach re-attaches and re-applies the CDP lifecycle commands.
+        yield* automation.setLifecycle(103, "frozen");
+        assert.strictEqual(attachSpy.mock.calls.length, 2);
+        assert.deepStrictEqual(
+          guest.commands.filter((cmd) => cmd.method === "Page.setWebLifecycleState"),
+          [
+            { method: "Page.setWebLifecycleState", params: { state: "frozen" } },
+            { method: "Page.setWebLifecycleState", params: { state: "frozen" } },
+          ],
+        );
+      }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("restores background throttling when a working guest renderer crashes", () =>
+    Effect.gen(function* () {
+      const guest = makeFakeGuest(104);
+      fakeWebContentsById.set(104, guest.contents);
+
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.setLifecycle(104, "working");
+
+      const throttlingSpy = vi.mocked(guest.contents.setBackgroundThrottling);
+      assert.deepStrictEqual(throttlingSpy.mock.calls, [[false]]);
+
+      guest.contents.emit("render-process-gone", {}, { reason: "crashed" });
+      assert.deepStrictEqual(throttlingSpy.mock.calls, [[false], [true]]);
+
+      const memoryAfterCrash = yield* automation.memory;
+      assert.deepStrictEqual(memoryAfterCrash.lifecycles, [
+        { webContentsId: 104, state: "active" },
+      ]);
+
+      // Settling a detached active guest should not needlessly re-attach the debugger.
+      const attachSpy = vi.mocked(guest.contents.debugger.attach);
+      const attachesBeforeActive = attachSpy.mock.calls.length;
+      yield* automation.setLifecycle(104, "active");
+      assert.strictEqual(attachSpy.mock.calls.length, attachesBeforeActive);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "clears recorded frozen state on debugger detach even when reattached outside setLifecycle",
+    () =>
+      Effect.gen(function* () {
+        const guest = makeFakeGuest(105);
+        fakeWebContentsById.set(105, guest.contents);
+
+        const automation = yield* PreviewAutomation.PreviewAutomation;
+        yield* automation.setLifecycle(105, "frozen");
+        assert.deepStrictEqual((yield* automation.memory).lifecycles, [
+          { webContentsId: 105, state: "frozen" },
+        ]);
+
+        // Detach drops Chromium's frozen override; reattaching via `attach()`
+        // does not re-freeze the page, so memory must report `active` and
+        // `setLifecycle("frozen")` must re-issue `Page.setWebLifecycleState`.
+        guest.simulateDetach();
+        yield* automation.attach(105);
+        assert.deepStrictEqual((yield* automation.memory).lifecycles, [
+          { webContentsId: 105, state: "active" },
+        ]);
+
+        const freezeCountBefore = guest.commands.filter(
+          (cmd) => cmd.method === "Page.setWebLifecycleState" && cmd.params?.state === "frozen",
+        ).length;
+        yield* automation.setLifecycle(105, "frozen");
+        const freezeCountAfter = guest.commands.filter(
+          (cmd) => cmd.method === "Page.setWebLifecycleState" && cmd.params?.state === "frozen",
+        ).length;
+        assert.strictEqual(freezeCountAfter, freezeCountBefore + 1);
+      }).pipe(Effect.provide(testLayer)),
   );
 });

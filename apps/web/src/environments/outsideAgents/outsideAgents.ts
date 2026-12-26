@@ -1,5 +1,5 @@
 /**
- * Agents outside Threadlines (docs/design/outside-agents.md), as this app
+ * Agents outside Threadlines, as this app
  * manages them: this computer's address for agents, its connections and the
  * sign-ins waiting for the user, from its own server's owner-only
  * `outsideAgents.subscribe` stream. Only this computer: an agent signs in to
@@ -38,6 +38,7 @@ import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
+import { sortByName } from "../../lib/nameSort";
 import type { WsRpcClient } from "../../rpc/wsRpcClient";
 import { selectProjectsForEnvironment, useStore } from "../../store";
 import type { Project } from "../../types";
@@ -159,10 +160,7 @@ export function useThisComputerProjects(): ReadonlyArray<Project> {
     useShallow((state) => selectProjectsForEnvironment(state, environmentId)),
   );
   return useMemo(
-    () =>
-      projects
-        .filter((project) => project.kind !== "general-chat")
-        .toSorted((left, right) => left.name.localeCompare(right.name)),
+    () => sortByName(projects.filter((project) => project.kind !== "general-chat")),
     [projects],
   );
 }

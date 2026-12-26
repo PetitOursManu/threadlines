@@ -11,6 +11,7 @@ import {
   type OrchestrationChildRequest,
   type OrchestrationCommand,
   type OrchestrationMessage,
+  type OrchestrationReadModel,
   type OrchestrationThread,
   type OrchestrationThreadShell,
   ProjectId,
@@ -28,8 +29,16 @@ import type { McpInvocationScope } from "./McpSessionRegistry.ts";
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { roomToolsFor, THREAD_TOOL_NAMES } from "./roomToolAccess.ts";
 import { linkThreadId } from "../links/linkIds.ts";
+import { decideThreadActionReview } from "../orchestration/threadActionDecisions.ts";
+import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
+import { derivedUuid } from "../orchestration/childRequestIds.ts";
+import {
+  OrchestrationCommandInvariantError,
+  OrchestrationCommandPreviouslyRejectedError,
+} from "../orchestration/Errors.ts";
 import {
   makeThreadToolHandlers,
+  type ThreadToolDeps,
   type ThreadToolLinks,
   type ThreadToolMoves,
 } from "./threadToolHandlers.ts";
@@ -205,6 +214,11 @@ const mainCaller = (): McpInvocationScope => ({
  * one repository, and a project of threads.
  */
 const makeTools = (options: {
+  readonly engine?: ThreadToolDeps["engine"];
+  readonly providers?: ReadonlyArray<ServerProvider>;
+  readonly dispatchError?: OrchestrationCommandInvariantError;
+  /** A concurrent operation updates the caller between two snapshots. */
+  readonly callerAfterRead?: OrchestrationThread;
   readonly caller?: OrchestrationThread;
   readonly others?: ReadonlyArray<OrchestrationThread>;
   readonly mode?: AgentThreadsMode;
@@ -216,7 +230,9 @@ const makeTools = (options: {
   /** The branch checked out in a folder; any other folder has none. */
   readonly branches?: Readonly<Record<string, string>>;
   readonly moves?: ThreadToolMoves;
-  /** The project's lead chat (docs/design/lead-chat.md). */
+  /** The command queue can refuse even after the tool initially accepted the caller. */
+  readonly archiveUnavailable?: boolean;
+  /** The project's lead chat. */
   readonly leadThreadId?: ThreadId;
 }) =>
   Effect.gen(function* () {
@@ -225,36 +241,43 @@ const makeTools = (options: {
     const dispatched: OrchestrationCommand[] = [];
     const read = (threadId: ThreadId) => (threadId === caller.id ? caller : others.get(threadId));
     const handlers = makeThreadToolHandlers({
-      engine: {
+      engine: options.engine ?? {
         dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command);
-            if (command.type === "thread.child.start") {
-              const open = command.children.map((child): OrchestrationChildRequest => ({
-                requestId: child.requestId,
-                batchId: command.batchId,
-                kind: "start",
-                from: command.from,
-                callerTurnId: command.callerTurnId,
-                deliveryEpoch: 0,
-                status: command.mode === "ask" ? "awaiting_user" : "starting",
-                childThreadId: child.childThreadId,
-                childMessageId: child.childMessageId,
-                launch: child.launch,
-                createdAt: command.createdAt,
-              }));
-              caller = {
-                ...caller,
-                childRequests: {
-                  ...caller.childRequests,
-                  open: [...caller.childRequests.open, ...open],
-                },
-              };
-            }
-            return { sequence: dispatched.length };
-          }),
+          options.dispatchError
+            ? Effect.fail(options.dispatchError)
+            : Effect.sync(() => {
+                dispatched.push(command);
+                if (command.type === "thread.child.start") {
+                  const open = command.children.map((child): OrchestrationChildRequest => ({
+                    requestId: child.requestId,
+                    batchId: command.batchId,
+                    kind: "start",
+                    from: command.from,
+                    callerTurnId: command.callerTurnId,
+                    deliveryEpoch: 0,
+                    status: command.mode === "ask" ? "awaiting_user" : "starting",
+                    childThreadId: child.childThreadId,
+                    childMessageId: child.childMessageId,
+                    launch: child.launch,
+                    createdAt: command.createdAt,
+                  }));
+                  caller = {
+                    ...caller,
+                    childRequests: {
+                      ...caller.childRequests,
+                      open: [...caller.childRequests.open, ...open],
+                    },
+                  };
+                }
+                return { sequence: dispatched.length };
+              }),
       },
-      readThread: (threadId) => Effect.sync(() => read(threadId)),
+      readThread: (threadId) =>
+        Effect.sync(() => {
+          const result = read(threadId);
+          if (threadId === caller.id && options.callerAfterRead) caller = options.callerAfterRead;
+          return result;
+        }),
       readThreadShell: (threadId) =>
         Effect.sync(() => {
           const thread = read(threadId);
@@ -266,13 +289,15 @@ const makeTools = (options: {
             .filter((thread) => thread.projectId === PROJECT)
             .map(shellOf),
         ),
+      listArchiveCandidates: () =>
+        Effect.succeed(options.archiveUnavailable ? null : [...others.values()].map(shellOf)),
       readProject: () =>
         Effect.succeed({
           kind: "workspace" as const,
           workspaceRoot: "/project",
           leadThreadId: options.leadThreadId ?? null,
         }),
-      providers: Effect.succeed(PROVIDERS),
+      providers: Effect.succeed(options.providers ?? PROVIDERS),
       userDefaultModel: Effect.succeed(options.userDefault ?? null),
       threadsMode: Effect.succeed(options.mode ?? "auto"),
       shareWorktrees: Effect.succeed(options.shareWorktrees ?? false),
@@ -323,6 +348,76 @@ const ofType = <T extends OrchestrationCommand["type"]>(
 const oneThread = { threads: [{ title: "Check the migration", prompt: "Is it safe?" }] };
 
 describe("thread tool access", () => {
+  it.effect(
+    "withholds an existing quiet inbox after its recipient becomes attached, gains an outside limit, or is read by another participant",
+    () =>
+      Effect.gen(function* () {
+        const note = {
+          requestId: "note",
+          senderThreadId: STRANGER,
+          targetThreadId: PARENT,
+          senderTitle: "Source",
+          message: "For the original recipient",
+          mode: "quiet" as const,
+          ceiling: { runtimeMode: "full-access" as const, interactionMode: "default" as const },
+          createdAt: AT,
+        };
+        const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox: [note] } });
+        const tools = yield* makeTools({ caller });
+        expect((yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).notes).toEqual([
+          {
+            requestId: note.requestId,
+            senderThreadId: note.senderThreadId,
+            senderTitle: note.senderTitle,
+            message: note.message,
+            createdAt: note.createdAt,
+          },
+        ]);
+        for (const scope of [
+          { ...mainCaller(), participantId: ThreadParticipantId.make("guest") },
+          { ...mainCaller(), outsideLimit: { names: [], projectIds: null } },
+        ]) {
+          expect(yield* tools.handlers.thread_peer_inbox(scope, {})).toMatchObject({
+            outcome: "not_allowed",
+            notes: [],
+          });
+        }
+        tools.setCaller({ ...caller, attachedToParent: true, parentThreadId: STRANGER });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({ ...caller, participants: SOL_ROOM.participants });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+        tools.setCaller({
+          ...caller,
+          outsideWork: [{ participantId: null, connections: [], since: AT, version: 1 }],
+        });
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+          outcome: "not_allowed",
+          notes: [],
+        });
+      }),
+  );
+  it.effect("requires a session-scoped connection for peer requests and inbox reads", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({});
+      const folderScope = { ...mainCaller(), toolDirectory: "/shared-checkout" };
+      expect(
+        (yield* tools.handlers.thread_peer_send(folderScope, {
+          threadId: STRANGER,
+          message: "FYI",
+        })).outcome,
+      ).toBe("not_allowed");
+      expect((yield* tools.handlers.thread_peer_inbox(folderScope, {})).outcome).toBe(
+        "not_allowed",
+      );
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
   it("never lists the thread tools for a side runtime", () => {
     for (const kind of ["ask", "review"] as const) {
       expect(roomToolsFor(kind).some((tool) => tool.startsWith("thread_"))).toBe(false);
@@ -362,6 +457,146 @@ describe("thread tool access", () => {
 });
 
 describe("thread_agents", () => {
+  it.effect("explains why a ready community agent cannot take a child thread", () =>
+    Effect.gen(function* () {
+      const instanceId = "acp_cline";
+      const tools = yield* makeTools({
+        providers: [
+          ...PROVIDERS,
+          provider(instanceId, "acpRegistry", {
+            displayName: "Cline",
+            auth: { status: "unknown" },
+          }),
+        ],
+      });
+      const listed = yield* tools.handlers.thread_agents(mainCaller(), { instanceId });
+      const start = yield* tools.handlers.thread_start(mainCaller(), {
+        threads: [
+          {
+            title: "Check",
+            prompt: "Check the migration.",
+            agent: { instanceId, model: "acp_cline-model" },
+          },
+        ],
+      });
+
+      const reason = "it is ready, but Threadlines can't verify its sign-in";
+      expect(listed.agents).toEqual([]);
+      expect(listed.unavailable).toEqual([{ instanceId, name: "Cline", reason }]);
+      expect(start.outcome).toBe("unavailable_agent");
+      expect(start.detail).toContain(reason);
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect(
+    "reserves the ready explanation for available community agents with unknown sign-in",
+    () =>
+      Effect.gen(function* () {
+        const auth = { status: "unknown" } as const;
+        const tools = yield* makeTools({
+          providers: [
+            provider("verified", "acpRegistry", { auth: { status: "authenticated" } }),
+            provider("signedOut", "acpRegistry", {
+              status: "error",
+              auth: { status: "unauthenticated" },
+            }),
+            provider("unavailable", "acpRegistry", { availability: "unavailable", auth }),
+            provider("broken", "acpRegistry", { runnable: false, auth }),
+            provider("disabled", "acpRegistry", { enabled: false, auth }),
+            provider("codex", "codex", { auth }),
+          ],
+        });
+        const listed = yield* tools.handlers.thread_agents(mainCaller());
+        expect(listed.agents.map((agent) => agent.instanceId)).toEqual(["verified"]);
+        expect(listed.unavailable.map(({ instanceId, reason }) => [instanceId, reason])).toEqual(
+          ["signedOut", "unavailable", "broken", "codex"].map((id) => [
+            id,
+            "it is turned off, not installed or signed out",
+          ]),
+        );
+      }),
+  );
+
+  it.effect("says when an agent is still being checked, timed out or couldn't open a chat", () =>
+    Effect.gen(function* () {
+      const unknown = { status: "warning", auth: { status: "unknown" } } as const;
+      const pending = { ...unknown, statusReason: "provider_probe_pending" } as const;
+      const tools = yield* makeTools({
+        providers: [
+          ...PROVIDERS,
+          provider("checking", "acpRegistry", pending),
+          provider("slow", "claudeAgent", { ...unknown, statusReason: "provider_probe_timeout" }),
+          provider("stuck", "acpRegistry", unknown),
+          provider("off", "claudeAgent", { ...pending, enabled: false }),
+          provider("signedOut", "claudeAgent", {
+            ...pending,
+            auth: { status: "unauthenticated" },
+          }),
+          provider("signedIn", "claudeAgent", {
+            status: "warning",
+            statusReason: "provider_probe_timeout",
+          }),
+          // An earlier sign-in that still shows while a check runs.
+          provider("remembered", "claudeAgent", { statusReason: "provider_probe_pending" }),
+          // Claude, Codex and others count as not installed until checked.
+          provider("starting", "claudeAgent", { ...pending, installed: false }),
+        ],
+      });
+      const start = (instanceId: string) =>
+        tools.handlers.thread_start(mainCaller(), {
+          threads: [
+            {
+              title: "Check",
+              prompt: "Check the migration.",
+              agent: { instanceId, model: `${instanceId}-model` },
+            },
+          ],
+        });
+
+      const checking = "it is still being checked";
+      const timedOut = "its last check timed out";
+      const reasons = {
+        checking,
+        slow: timedOut,
+        stuck: "it couldn't open a chat when Threadlines last checked it",
+        off: "it is turned off, not installed or signed out",
+        signedOut: "it is turned off, not installed or signed out",
+        signedIn: timedOut,
+        remembered: checking,
+        starting: checking,
+      };
+      for (const [instanceId, reason] of Object.entries(reasons)) {
+        const result = yield* start(instanceId);
+        expect(result.outcome).toBe("unavailable_agent");
+        expect(result.detail).toContain(`can't take a thread: ${reason}.`);
+      }
+      const listed = yield* tools.handlers.thread_agents(mainCaller());
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("signedIn");
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("remembered");
+      expect(listed.unavailable).toEqual(
+        expect.arrayContaining([
+          { instanceId: "checking", name: expect.any(String), reason: reasons.checking },
+          { instanceId: "slow", name: expect.any(String), reason: reasons.slow },
+          { instanceId: "stuck", name: expect.any(String), reason: reasons.stuck },
+          { instanceId: "signedIn", name: expect.any(String), reason: reasons.signedIn },
+          { instanceId: "remembered", name: expect.any(String), reason: reasons.remembered },
+          { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
+        ]),
+      );
+      expect(listed.unavailable.map((entry) => entry.instanceId)).not.toContain("off");
+      const startingOnly = yield* tools.handlers.thread_agents(mainCaller(), {
+        instanceId: "starting",
+      });
+      expect(startingOnly.outcome).toBe("ok");
+      expect(startingOnly.agents).toEqual([]);
+      expect(startingOnly.unavailable).toEqual([
+        { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
+      ]);
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
   it.effect("lists ready plan-billed providers and says why the others are out", () =>
     Effect.gen(function* () {
       const tools = yield* makeTools({ caller: makeThread({ interactionMode: "plan" }) });
@@ -632,18 +867,17 @@ describe("thread_send", () => {
 });
 
 describe("thread_send from the project's lead chat", () => {
-  it.effect("passes a message to a thread the user started, one-way", () =>
+  it.effect("requires provider attribution for a lead pass from a folder-scoped connection", () =>
     Effect.gen(function* () {
       const handMade = makeChild({ id: STRANGER, parentThreadId: null, attachedToParent: false });
       const tools = yield* makeTools({ others: [handMade], leadThreadId: PARENT });
-      const result = yield* tools.handlers.thread_send(mainCaller(), {
-        threadId: STRANGER,
-        message: "Fix the flaky test.",
-      });
-      expect(result).toMatchObject({ outcome: "sent", reportsBack: false, threadId: STRANGER });
-      const [passed] = ofType(tools.dispatched, "thread.lead.pass");
-      expect(passed).toMatchObject({ threadId: PARENT, targetThreadId: STRANGER });
-      expect(ofType(tools.dispatched, "thread.child.send")).toHaveLength(0);
+      const result = yield* tools.handlers.thread_send(
+        { ...mainCaller(), toolDirectory: "/shared-checkout" },
+        { threadId: STRANGER, message: "Fix the flaky test." },
+      );
+      expect(result.outcome).toBe("not_allowed");
+      expect(result.detail).toContain("thread_peer_send");
+      expect(tools.dispatched).toHaveLength(0);
     }),
   );
 
@@ -1091,7 +1325,7 @@ describe("thread_list", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Linked computers (docs/design/fleet.md, Part 2)
+// Linked computers
 // ---------------------------------------------------------------------------
 
 const MAC_MINI = EnvironmentId.make("env-mac-mini");
@@ -1474,6 +1708,425 @@ describe("thread tools across linked computers", () => {
   );
 });
 
+describe("thread_request_action and thread_archived", () => {
+  const caller = (patch: Partial<OrchestrationThread> = {}) =>
+    makeThread({
+      deletedAt: null,
+      pinnedAt: null,
+      messages: [
+        {
+          id: MessageId.make("user-1"),
+          role: "user",
+          text: "Clean up old threads",
+          turnId: null,
+          streaming: false,
+          composer: "typed",
+          createdAt: AT,
+          updatedAt: AT,
+        },
+      ],
+      latestTurn: {
+        turnId: TURN,
+        state: "running",
+        requestedAt: AT,
+        startedAt: AT,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+      ...patch,
+    });
+  const self = { threadId: "self", action: "archive" } as const;
+  const removeSelf = { threadId: "self", action: "delete" } as const;
+  const reviewModel = (...threads: OrchestrationThread[]): OrchestrationReadModel => ({
+    snapshotSequence: 0,
+    updatedAt: AT,
+    projects: [
+      {
+        id: PROJECT,
+        kind: "workspace",
+        title: "Project",
+        workspaceRoot: "/project",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: AT,
+        updatedAt: AT,
+        deletedAt: null,
+      },
+    ],
+    threads,
+  });
+
+  it.effect("retries a refused action after work clears in the same turn and requests once", () =>
+    Effect.gen(function* () {
+      let source = caller({ voiceActive: true });
+      const receipts = new Map<string, ReturnType<typeof decideThreadActionReview>>();
+      const tools = yield* makeTools({
+        caller: source,
+        engine: {
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type !== "thread.action.request") throw new Error("Expected a proposal");
+              const receipt = receipts.get(command.commandId);
+              if (receipt) {
+                if ("refusal" in receipt)
+                  return yield* new OrchestrationCommandPreviouslyRejectedError({
+                    commandId: command.commandId,
+                    detail: receipt.refusal,
+                  });
+                return { sequence: 1 };
+              }
+              const decision = decideThreadActionReview(reviewModel(source), command, AT);
+              receipts.set(command.commandId, decision);
+              if ("refusal" in decision)
+                return yield* new OrchestrationCommandInvariantError({
+                  commandType: command.type,
+                  detail: decision.refusal,
+                });
+              const [review] = decision.commands;
+              if (review?.type !== "thread.activity.append") throw new Error("Expected a review");
+              source = { ...source, activities: [...source.activities, review.activity] };
+              return { sequence: 1 };
+            }),
+        },
+      });
+      const ask = tools.handlers.thread_request_action;
+      const scope = mainCaller();
+      expect(yield* ask(scope, self)).toMatchObject({
+        outcome: "refused",
+        detail: expect.stringContaining("pending work"),
+      });
+      expect(source.activities).toHaveLength(0);
+      source = { ...source, voiceActive: false };
+      tools.setCaller(source);
+      expect((yield* ask(scope, self)).outcome).toBe("requested");
+      tools.setCaller(source);
+      expect((yield* ask(scope, { ...self, threadId: PARENT })).outcome).toBe("requested");
+      expect(receipts.size).toBe(2);
+      expect(source.activities).toHaveLength(1);
+      expect(source.archivedAt).toBeNull();
+      expect((yield* ask(scope, removeSelf)).outcome).toBe("refused");
+      expect(source.activities).toHaveLength(1);
+    }),
+  );
+
+  it.effect("proposes one exact target, normalizing self to the caller's id", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({ caller: caller() });
+      const scope = mainCaller();
+      const ask = tools.handlers.thread_request_action;
+      expect((yield* ask(scope, self)).outcome).toBe("requested");
+      expect((yield* ask(scope, { ...self, threadId: PARENT })).outcome).toBe("requested");
+      expect((yield* ask(scope, { ...self, threadId: STRANGER })).outcome).toBe("requested");
+      expect((yield* ask(scope, { action: "unarchive", threadId: STRANGER })).outcome).toBe(
+        "requested",
+      );
+      expect((yield* ask(scope, removeSelf)).outcome).toBe("requested");
+      expect((yield* ask(scope, { ...removeSelf, threadId: PARENT })).outcome).toBe("requested");
+      expect((yield* ask(scope, { ...removeSelf, threadId: STRANGER })).outcome).toBe("requested");
+      const requests = ofType(tools.dispatched, "thread.action.request");
+      expect(tools.dispatched).toEqual(requests);
+      expect(requests).toHaveLength(7);
+      expect(requests[0]).toMatchObject({
+        threadId: PARENT,
+        targetThreadId: PARENT,
+        callerTurnId: TURN,
+        from: { participantId: null },
+        action: "archive",
+      });
+      expect(requests[1]).toMatchObject({ targetThreadId: PARENT, action: "archive" });
+      expect(requests[2]).toMatchObject({ targetThreadId: STRANGER, action: "archive" });
+      expect(requests[3]).toMatchObject({ targetThreadId: STRANGER, action: "unarchive" });
+      expect(requests[4]).toMatchObject({ targetThreadId: PARENT, action: "delete" });
+      expect(requests[5]).toMatchObject({ targetThreadId: PARENT, action: "delete" });
+      expect(requests[6]).toMatchObject({ targetThreadId: STRANGER, action: "delete" });
+      expect(new Set(requests.map((request) => request.commandId)).size).toBe(7);
+    }),
+  );
+
+  it.effect("records only a review for eligible deletes and refuses stale or busy targets", () =>
+    Effect.gen(function* () {
+      const source = caller();
+      const finished = caller({
+        id: STRANGER,
+        session: null,
+        latestTurn: { ...source.latestTurn!, state: "completed", completedAt: AT },
+      });
+      for (const mode of ["auto", "ask"] as const) {
+        const tools = yield* makeTools({ caller: source, mode });
+        const response = yield* tools.handlers.thread_request_action(mainCaller(), {
+          action: "delete",
+          threadId: STRANGER,
+        });
+        expect(response.outcome).toBe("requested");
+        const [request] = ofType(tools.dispatched, "thread.action.request");
+        expect(tools.dispatched).toEqual([request]);
+        if (!request) throw new Error("Expected a review request");
+        const decide = (...targets: OrchestrationThread[]) =>
+          decideThreadActionReview(reviewModel(source, ...targets), request, AT);
+        expect(decide()).toHaveProperty("refusal");
+        expect(decide(caller({ id: STRANGER }))).toHaveProperty("refusal");
+        expect(decide({ ...finished, deletedAt: AT })).toHaveProperty("refusal");
+        expect(decide({ ...finished, projectId: ProjectId.make("elsewhere") })).toHaveProperty(
+          "refusal",
+        );
+        for (const archivedAt of [null, AT]) {
+          expect(decide({ ...finished, archivedAt })).toMatchObject({
+            commands: [
+              {
+                type: "thread.activity.append",
+                threadId: PARENT,
+                activity: { payload: { action: "delete", targetThreadId: STRANGER } },
+              },
+            ],
+          });
+        }
+      }
+    }),
+  );
+
+  it.effect("does not infer an id or restore the current thread by alias or id", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({ caller: caller() });
+      for (const threadId of [" ", "self", PARENT]) {
+        const response = yield* tools.handlers.thread_request_action(mainCaller(), {
+          threadId,
+          action: "unarchive",
+        });
+        expect(response.outcome).toBe("refused");
+      }
+      for (const threadId of ["", " ", " self ", " " + STRANGER]) {
+        const response = yield* tools.handlers.thread_request_action(mainCaller(), {
+          threadId,
+          action: "delete",
+        });
+        expect(response.outcome).toBe("refused");
+      }
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect("keeps a rejected request and an unreadable archive distinct from success", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({
+        caller: caller(),
+        dispatchError: new OrchestrationCommandInvariantError({
+          commandType: "thread.action.request",
+          detail: "Choose an eligible thread.",
+        }),
+        archiveUnavailable: true,
+      });
+      expect(yield* tools.handlers.thread_request_action(mainCaller(), self)).toEqual({
+        outcome: "refused",
+        detail: "Choose an eligible thread.",
+      });
+      expect(yield* tools.handlers.thread_archived(mainCaller(), {})).toMatchObject({
+        outcome: "failed",
+        threads: [],
+      });
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect("denies a guest agent even when it holds the current turn", () =>
+    Effect.gen(function* () {
+      const participantId = ThreadParticipantId.make("guest");
+      const guest = { ...mainCaller(), participantId };
+      const tools = yield* makeTools({
+        caller: caller({ session: { ...caller().session!, participantId } }),
+      });
+      expect((yield* tools.handlers.thread_request_action(guest, self)).outcome).toBe(
+        "not_allowed",
+      );
+      expect((yield* tools.handlers.thread_request_action(guest, removeSelf)).outcome).toBe(
+        "not_allowed",
+      );
+      expect((yield* tools.handlers.thread_archived(guest, {})).outcome).toBe("not_allowed");
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect("does not look up archives or request changes from out-of-scope runtimes", () =>
+    Effect.gen(function* () {
+      const side = { sideTurnId: SideTurnId.make("side"), kind: "ask" } as const;
+      const outsideLimit = { names: ["Example"], projectIds: null };
+      for (const scope of [
+        { ...mainCaller(), side },
+        { ...mainCaller(), outsideLimit },
+        { ...mainCaller(), toolDirectory: "shared" },
+        { ...mainCaller(), roomTools: new Set(roomToolsFor("review")) },
+        { ...mainCaller(), roomTools: new Set(roomToolsFor(undefined, { scheduledRun: true })) },
+        { ...mainCaller(), roomTools: new Set(roomToolsFor(undefined, { guideOnly: true })) },
+      ]) {
+        const tools = yield* makeTools({ caller: caller() });
+        expect((yield* tools.handlers.thread_request_action(scope, self)).outcome).toBe(
+          "not_allowed",
+        );
+        expect((yield* tools.handlers.thread_request_action(scope, removeSelf)).outcome).toBe(
+          "not_allowed",
+        );
+        expect((yield* tools.handlers.thread_archived(scope, {})).outcome).toBe("not_allowed");
+        expect(tools.dispatched).toHaveLength(0);
+      }
+      const scope = mainCaller();
+      const off = yield* makeTools({ caller: caller(), mode: "off" });
+      expect((yield* off.handlers.thread_request_action(scope, self)).outcome).toBe("off");
+      expect((yield* off.handlers.thread_request_action(scope, removeSelf)).outcome).toBe("off");
+      expect((yield* off.handlers.thread_archived(scope, {})).outcome).toBe("off");
+      for (const patch of [
+        { parentThreadId: STRANGER, attachedToParent: true },
+        { archivedAt: AT },
+        { latestTurn: null },
+        { latestTurn: { ...caller().latestTurn!, state: "completed" as const, completedAt: AT } },
+        { scheduledRun: { runId: "run" } as never },
+        {
+          messages: [
+            {
+              id: MessageId.make("scheduled-run:task-1:slot"),
+              role: "user" as const,
+              text: "Scheduled check",
+              turnId: null,
+              streaming: false,
+              createdAt: AT,
+              updatedAt: AT,
+            },
+          ],
+        },
+        { outsideOrigin: { connectionId: "outside" } as never },
+        { movedFrom: { label: "Elsewhere", fenced: true } as never },
+      ]) {
+        const tools = yield* makeTools({ caller: caller(patch) });
+        expect((yield* tools.handlers.thread_request_action(scope, self)).outcome).toBe(
+          "not_allowed",
+        );
+        expect((yield* tools.handlers.thread_request_action(scope, removeSelf)).outcome).toBe(
+          "not_allowed",
+        );
+        expect((yield* tools.handlers.thread_archived(scope, {})).outcome).toBe("not_allowed");
+        expect(tools.dispatched).toHaveLength(0);
+      }
+    }),
+  );
+
+  it.effect("never transfers a request or archive lookup to a new turn", () =>
+    Effect.gen(function* () {
+      const before = caller();
+      const idle = caller({
+        session: { ...before.session!, status: "idle", activeTurnId: null },
+        latestTurn: { ...before.latestTurn!, state: "completed", completedAt: AT },
+      });
+      const starting = caller({
+        session: { ...before.session!, status: "starting", activeTurnId: null },
+      });
+      const nextTurn = TurnId.make("turn-2");
+      const after = caller({
+        session: { ...before.session!, activeTurnId: nextTurn },
+        latestTurn: { ...before.latestTurn!, turnId: nextTurn },
+      });
+      for (const first of [before, idle, starting, { ...starting, latestTurn: null }]) {
+        const setup = () =>
+          makeTools({
+            caller: first,
+            callerAfterRead: after,
+            others: [makeThread({ id: STRANGER, archivedAt: AT })],
+          });
+        const tools = yield* setup();
+        const lookup = yield* setup();
+        const request = yield* tools.handlers.thread_request_action(mainCaller(), removeSelf);
+        const page = yield* lookup.handlers.thread_archived(mainCaller(), {});
+        expect({ request, page, dispatched: tools.dispatched }).toMatchObject({
+          request: { outcome: "refused" },
+          page: { outcome: "refused", threads: [] },
+          dispatched: [],
+        });
+      }
+    }),
+  );
+
+  it.effect("allows a starting session to catch up to the same recorded running turn", () =>
+    Effect.gen(function* () {
+      const running = caller();
+      const setup = () =>
+        makeTools({
+          caller: caller({
+            session: { ...running.session!, status: "starting", activeTurnId: null },
+          }),
+          callerAfterRead: running,
+          others: [makeThread({ id: STRANGER, archivedAt: AT })],
+        });
+      const tools = yield* setup();
+      expect((yield* tools.handlers.thread_request_action(mainCaller(), removeSelf)).outcome).toBe(
+        "requested",
+      );
+      expect(tools.dispatched).toMatchObject([
+        { type: "thread.action.request", callerTurnId: TURN },
+      ]);
+      const lookup = yield* setup();
+      expect(yield* lookup.handlers.thread_archived(mainCaller(), {})).toMatchObject({
+        outcome: "ok",
+        threads: [{ threadId: STRANGER }],
+      });
+    }),
+  );
+
+  it.effect("lists only matching archives in the caller's project, with no thread contents", () =>
+    Effect.gen(function* () {
+      const tools = yield* makeTools({
+        caller: caller(),
+        others: [
+          makeThread({ id: STRANGER, title: "Design", archivedAt: AT }),
+          makeThread({ id: CHILD, title: "Design", archivedAt: null }),
+          makeThread({
+            id: ThreadId.make("remote"),
+            title: "Design",
+            archivedAt: AT,
+            movedFrom: { fenced: true } as never,
+          }),
+          makeThread({
+            id: ThreadId.make("outside"),
+            title: "Design",
+            archivedAt: AT,
+            outsideOrigin: { connectionId: "outside" } as never,
+          }),
+          makeThread({
+            id: ThreadId.make("other"),
+            title: "Design",
+            archivedAt: AT,
+            projectId: ProjectId.make("elsewhere"),
+          }),
+          makeThread({ id: ThreadId.make("old"), title: "Other work", archivedAt: AT }),
+        ],
+      });
+      const result = yield* tools.handlers.thread_archived(mainCaller(), { title: "SIG" });
+      expect(result).toEqual({
+        outcome: "ok",
+        threads: [{ threadId: STRANGER, title: "Design", archivedAt: AT }],
+      });
+      expect(tools.dispatched).toHaveLength(0);
+    }),
+  );
+
+  it.effect("paginates duplicate names, newest archive first", () =>
+    Effect.gen(function* () {
+      const others = Array.from({ length: 31 }, (_, index) =>
+        makeThread({
+          id: ThreadId.make(`archived-${index}`),
+          title: "Build",
+          archivedAt: new Date(Date.parse(AT) + index).toISOString(),
+        }),
+      );
+      const tools = yield* makeTools({ caller: caller(), others });
+      const list = tools.handlers.thread_archived;
+      const first = yield* list(mainCaller(), {});
+      expect(first.nextOffset).toBe(30);
+      expect(first.threads).toHaveLength(30);
+      expect(first.threads[0]?.threadId).toBe("archived-30");
+      const last = yield* list(mainCaller(), { offset: first.nextOffset });
+      expect(last.nextOffset).toBeUndefined();
+      expect(last.threads).toEqual([{ threadId: "archived-0", title: "Build", archivedAt: AT }]);
+    }),
+  );
+});
+
 describe("thread_wrap", () => {
   const remoteChild = (threadId: string, cachedStatus: string) => ({
     environmentId: MAC_MINI,
@@ -1744,5 +2397,297 @@ describe("thread_move", () => {
           ),
         ]).toEqual(["not_allowed", "not_allowed", "not_allowed", "not_allowed"]);
       }),
+  );
+});
+
+describe("thread_peer_send", () => {
+  it.effect(
+    "binds the chosen project to the request and keeps existing same-project retry IDs",
+    () =>
+      Effect.gen(function* () {
+        const tools = yield* makeTools({ caller: makeThread({ deletedAt: null }) });
+        const scope = mainCaller();
+        const input = { threadId: STRANGER, message: "Build passed." };
+        const first = yield* tools.handlers.thread_peer_send(scope, input);
+        const session = peerSenderSession(tools.caller(), scope.agentId).key;
+        expect(first.requestId).toBe(
+          derivedUuid(
+            "peer-message",
+            JSON.stringify([PARENT, null, session, TURN, STRANGER, "wake", input.message]),
+          ),
+        );
+        const sendTo = (targetProjectId: string) =>
+          tools.handlers.thread_peer_send(scope, { ...input, targetProjectId });
+        const copiedLocalAddress = yield* sendTo(PROJECT);
+        expect(copiedLocalAddress.requestId).toBe(first.requestId);
+        const second = yield* sendTo("project-2");
+        const retry = yield* sendTo("project-2");
+        const third = yield* sendTo("project-3");
+        expect(new Set([first.requestId, second.requestId, third.requestId]).size).toBe(3);
+        expect(retry.requestId).toBe(second.requestId);
+        expect((yield* sendTo(" ")).outcome).toBe("refused");
+        const requests = ofType(tools.dispatched, "thread.peer-message.request");
+        expect(requests.map((request) => request.targetProjectId)).toEqual([
+          undefined,
+          PROJECT,
+          "project-2",
+          "project-2",
+          "project-3",
+        ]);
+        for (const request of requests) {
+          expect(request).toMatchObject({
+            threadId: PARENT,
+            targetThreadId: STRANGER,
+            turnId: TURN,
+            expectedSessionKey: session,
+          });
+        }
+      }),
+  );
+});
+
+describe("thread_peer_inbox", () => {
+  it.effect("only exposes notes and cursors addressed to this thread in its current project", () =>
+    Effect.gen(function* () {
+      const otherProject = ProjectId.make("other-project");
+      const note = (requestId: string, targetProjectId = PROJECT, targetThreadId = PARENT) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId,
+        senderTitle: `Sender of ${requestId}`,
+        message: `Message ${requestId}`,
+        mode: "quiet" as const,
+        createdAt: AT,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        crossProject: {
+          senderProjectId: ProjectId.make("source-project"),
+          senderProjectTitle: "Sender project",
+          targetProjectId,
+          targetProjectTitle: "Recipient project",
+        },
+      });
+      const inbox = [
+        note("other-project-note", otherProject),
+        ...["1", "2", "3", "4", "5"].map((id) => note(id)),
+        note("other-thread-note", PROJECT, CHILD),
+        note("6"),
+      ];
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const first = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(first.notes).toMatchObject(
+        ["1", "2", "3", "4", "5"].map((requestId) => ({ requestId })),
+      );
+      expect(first.notes[0]).toMatchObject({
+        senderTitle: "Sender of 1",
+        senderThreadId: STRANGER,
+        senderProjectTitle: "Sender project",
+        message: "Message 1",
+      });
+      expect(first.next).toEqual(expect.any(String));
+      expect(first.next).not.toBe("5");
+      const last = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: first.next! });
+      expect(last.notes).toMatchObject([{ requestId: "6" }]);
+      expect(last.next).toBeNull();
+      const unknown = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "unknown" });
+      expect(unknown.outcome).toBe("refused");
+      for (const id of ["other-project-note", "other-thread-note"]) {
+        expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: id })).toEqual(
+          unknown,
+        );
+        expect(JSON.stringify([first, last])).not.toContain(id);
+      }
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { through: 7 },
+      ]);
+      const wider = { ...caller, runtimeMode: "full-access" as const };
+      for (const snapshots of [
+        { caller: wider },
+        { caller, callerAfterRead: wider },
+        { caller: wider, callerAfterRead: caller },
+      ]) {
+        const restricted = yield* makeTools(snapshots);
+        const page = yield* restricted.handlers.thread_peer_inbox(mainCaller(), {});
+        expect(page.notes).toEqual(
+          Array.from({ length: 5 }, () => ({ message: QUIET_NOTE_WITHHELD })),
+        );
+        expect(page.next).toEqual(first.next);
+      }
+      const moving = yield* makeTools({
+        caller,
+        callerAfterRead: { ...caller, projectId: otherProject },
+      });
+      expect(yield* moving.handlers.thread_peer_inbox(mainCaller(), {})).toMatchObject({
+        outcome: "refused",
+        notes: [],
+        next: null,
+      });
+    }),
+  );
+  it.effect(
+    "returns a page already acknowledged by another reader with the latest access checks",
+    () =>
+      Effect.gen(function* () {
+        const inbox = Array.from({ length: 6 }, (_, index) => ({
+          requestId: String(index),
+          senderThreadId: STRANGER,
+          targetThreadId: PARENT,
+          senderTitle: "Source",
+          message: `Note ${index}`,
+          mode: "quiet" as const,
+          createdAt: AT,
+          ceiling: {
+            runtimeMode: "auto-accept-edits" as const,
+            interactionMode: "default" as const,
+          },
+        }));
+        const state = { pending: [], receipts: [], inbox };
+        const before = makeThread({ peerMessages: state });
+        const after = makeThread({ peerMessages: { ...state, deliveredCount: inbox.length } });
+        const denied = new OrchestrationCommandInvariantError({
+          commandType: "thread.peer-message.deliver-notes",
+          detail: "Already delivered.",
+        });
+        const read = (
+          caller: OrchestrationThread,
+          callerAfterRead: OrchestrationThread,
+          dispatchError?: OrchestrationCommandInvariantError,
+        ) =>
+          makeTools({ caller, callerAfterRead, ...(dispatchError ? { dispatchError } : {}) }).pipe(
+            Effect.flatMap((tools) => tools.handlers.thread_peer_inbox(mainCaller(), {})),
+          );
+        const raced = yield* read(before, after, denied);
+        expect(raced.outcome).toBe("ok");
+        expect(raced.notes.map((note) => note.message)).toEqual(
+          inbox.slice(0, 5).map((note) => note.message),
+        );
+        expect(raced.next).toBe("4");
+        const wider = { ...after, runtimeMode: "full-access" as const };
+        for (const dispatchError of [denied, undefined]) {
+          const widened = yield* read(before, wider, dispatchError);
+          expect(widened.notes.map((note) => note.message)).toEqual(
+            Array(5).fill(QUIET_NOTE_WITHHELD),
+          );
+          const narrowed = yield* read(
+            { ...before, runtimeMode: wider.runtimeMode },
+            after,
+            dispatchError,
+          );
+          expect(narrowed.notes.map((note) => note.message)).toEqual(
+            Array(5).fill(QUIET_NOTE_WITHHELD),
+          );
+          const archived = yield* read(before, { ...after, archivedAt: AT }, dispatchError);
+          expect(archived).toMatchObject({ outcome: "not_allowed", notes: [], next: null });
+        }
+      }),
+  );
+
+  it.effect("does not acknowledge notes when the read position could not be saved", () =>
+    Effect.gen(function* () {
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [
+            {
+              requestId: "unread",
+              senderThreadId: STRANGER,
+              targetThreadId: PARENT,
+              senderTitle: "Source",
+              message: "The review is ready.",
+              mode: "quiet",
+              createdAt: AT,
+            },
+          ],
+        },
+      });
+      const tools = yield* makeTools({
+        caller,
+        dispatchError: new OrchestrationCommandInvariantError({
+          commandType: "thread.peer-message.deliver-notes",
+          detail: "Read position unavailable.",
+        }),
+      });
+      expect(yield* tools.handlers.thread_peer_inbox(mainCaller(), {})).toEqual({
+        outcome: "refused",
+        detail: "Read position unavailable.",
+        notes: [],
+        next: null,
+      });
+    }),
+  );
+
+  it.effect("withholds a note sent with less access and marks what it read as delivered", () =>
+    Effect.gen(function* () {
+      const note = (requestId: string, runtimeMode: "auto-accept-edits" | "approval-required") => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: `From ${requestId}`,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode, interactionMode: "default" as const },
+        createdAt: AT,
+      });
+      // The recipient runs with auto-accept-edits.
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [note("same", "auto-accept-edits"), note("narrower", "approval-required")],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual(["From same", QUIET_NOTE_WITHHELD]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toMatchObject([
+        { threadId: PARENT, through: 2 },
+      ]);
+    }),
+  );
+
+  it.effect("withholds a note with no recorded ceiling from an agent outside plan mode", () =>
+    Effect.gen(function* () {
+      const caller = makeThread({
+        peerMessages: {
+          pending: [],
+          receipts: [],
+          inbox: [
+            {
+              requestId: "older",
+              senderThreadId: STRANGER,
+              targetThreadId: PARENT,
+              senderTitle: "Source",
+              message: "From before ceilings",
+              mode: "quiet",
+              createdAt: AT,
+            },
+          ],
+        },
+      });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), {});
+      expect(read.notes.map((entry) => entry.message)).toEqual([QUIET_NOTE_WITHHELD]);
+    }),
+  );
+
+  it.effect("doesn't mark notes before a cursor as read when they were never delivered", () =>
+    Effect.gen(function* () {
+      const inbox = ["one", "two", "three"].map((requestId) => ({
+        requestId,
+        senderThreadId: STRANGER,
+        targetThreadId: PARENT,
+        senderTitle: "Source",
+        message: requestId,
+        mode: "quiet" as const,
+        ceiling: { runtimeMode: "auto-accept-edits" as const, interactionMode: "default" as const },
+        createdAt: AT,
+      }));
+      const caller = makeThread({ peerMessages: { pending: [], receipts: [], inbox } });
+      const tools = yield* makeTools({ caller });
+      const read = yield* tools.handlers.thread_peer_inbox(mainCaller(), { after: "two" });
+      expect(read.notes.map((entry) => entry.message)).toEqual(["three"]);
+      expect(ofType(tools.dispatched, "thread.peer-message.deliver-notes")).toHaveLength(0);
+    }),
   );
 });

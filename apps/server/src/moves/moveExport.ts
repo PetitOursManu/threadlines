@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Packing a thread to move it to a linked computer (docs/design/fleet.md,
- * Part 3, "Export on A"): what its checkout holds that the other computer
+ * Packing a thread to move it to a linked computer:
+ * what its checkout holds that the other computer
  * can't get from the remote (unpushed commits as a git bundle, tracked
  * changes as a binary diff, untracked files byte for byte), its messages'
  * attachments, and its history, as one payload file with a part table and a
@@ -39,7 +39,7 @@ import type {
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 
-import { resolveAttachmentPath } from "../attachmentStore.ts";
+import { resolveAttachmentPath, threadClipReferences } from "../attachmentStore.ts";
 import type { ThreadMoveCarry } from "../orchestration/threadMoveCarry.ts";
 import { NATIVE_SESSION_MAX_BYTES, type NativeSessionExport } from "../provider/nativeSession.ts";
 import type { GitVcsDriverShape } from "../vcs/GitVcsDriver.ts";
@@ -335,7 +335,7 @@ export function exportThreadHistory(
       ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
       ...(message.notSent === true || queuedIds.has(message.id) ? { notSent: true as const } : {}),
       ...(options.room === true ? roomFieldsOf(message) : {}),
-      ...familyFieldsOf(message, options.familyThreadIds),
+      ...threadAuthorOf(message, options.familyThreadIds),
       createdAt: message.createdAt,
     }));
   const activities = thread.activities
@@ -474,15 +474,23 @@ function extractTrimmedToolOutput(
 }
 
 /**
- * Where a family's message came from (a request or report between members),
- * as the move carries it: only between threads that move together on this
- * computer, never a lead chat's pass or a thread on another computer.
+ * A peer wake keeps its original author as history. Family requests and reports
+ * keep their local relationship only when both threads move together.
  */
-function familyFieldsOf(
+function threadAuthorOf(
   message: OrchestrationThread["messages"][number],
   familyThreadIds: ReadonlySet<string> | undefined,
 ) {
   const origin = message.fromThread;
+  if (origin?.peer === true) {
+    return {
+      peerAuthor: {
+        threadId: origin.threadId,
+        requestId: origin.requestId,
+        ...(origin.environmentId !== undefined ? { environmentId: origin.environmentId } : {}),
+      },
+    };
+  }
   if (
     familyThreadIds === undefined ||
     origin === undefined ||
@@ -567,6 +575,11 @@ export function estimateMoveOtherBytes(input: {
     for (const path of untracked) bytes += yield* sizeOf(NodePath.join(checkout.root, path));
     const seen = new Set<string>();
     for (const message of exportThreadHistory(input.thread).messages) {
+      for (const clip of threadClipReferences(input.thread.id, message.text)) {
+        if (seen.has(clip.id)) continue;
+        seen.add(clip.id);
+        bytes += yield* sizeOf(NodePath.join(input.attachmentsDir, clip.name));
+      }
       for (const attachment of message.attachments ?? []) {
         if (seen.has(attachment.id)) continue;
         seen.add(attachment.id);
@@ -597,7 +610,7 @@ export interface MoveExportInput {
   };
   readonly agent: ModelSelection;
   /**
-   * The agent session to carry (docs/design/fleet.md, Part 3d), when the
+   * The agent session to carry, when the
    * other computer takes it and its agent is the same driver. It goes only
    * within both caps; past either, the move goes without it and says why.
    */
@@ -628,7 +641,7 @@ export interface MoveExportInput {
 }
 
 /**
- * A room as the move carries it (docs/design/fleet.md, Part 3f, (i)), for a
+ * A room as the move carries it, for a
  * computer that takes rooms: its agents' records (with the agent each moves
  * as) and the sessions to carry, one per agent of the same driver there.
  * Its messages keep their room fields.
@@ -807,7 +820,9 @@ export function writeMoveExport(
       room: input.room !== undefined,
       familyThreadIds: input.familyThreadIds,
     });
-    parts.push(...(yield* attachmentParts(history, input.attachmentsDir, input.state)));
+    parts.push(
+      ...(yield* attachmentParts(history, input.thread.id, input.attachmentsDir, input.state)),
+    );
     const otherBytes = parts.reduce((sum, part) => sum + part.size, 0);
     if (otherBytes > MOVE_MAX_BYTES) {
       return yield* fail(
@@ -902,7 +917,9 @@ function writeSharerExport(
       room: input.room !== undefined,
       familyThreadIds: input.familyThreadIds,
     });
-    const parts = [...(yield* attachmentParts(history, input.attachmentsDir, input.state))];
+    const parts = [
+      ...(yield* attachmentParts(history, input.thread.id, input.attachmentsDir, input.state)),
+    ];
     const otherBytes = parts.reduce((sum, part) => sum + part.size, 0);
     if (otherBytes > MOVE_MAX_BYTES) {
       return yield* fail(
@@ -969,11 +986,12 @@ function writeSharerExport(
 
 /**
  * The attachments a move carries, one part each: its history's messages', and
- * its queued messages' (docs/design/fleet.md, Part 3e, (e)). A missing one
+ * its queued messages'. A missing one
  * travels as its name alone.
  */
 function attachmentParts(
   history: ReturnType<typeof exportThreadHistory>,
+  threadId: string,
   attachmentsDir: string,
   state: PeerMoveThreadState | undefined,
 ) {
@@ -982,10 +1000,16 @@ function attachmentParts(
     const seen = new Set<string>();
     const carriers = [...history.messages, ...(state?.queuedFollowUps ?? [])];
     for (const message of carriers) {
-      for (const attachment of message.attachments ?? []) {
-        if (seen.has(attachment.id)) continue;
-        seen.add(attachment.id);
-        const path = resolveAttachmentPath({ attachmentsDir, attachment });
+      const files = (message.attachments ?? []).map((attachment) => ({
+        id: attachment.id,
+        path: resolveAttachmentPath({ attachmentsDir, attachment }),
+      }));
+      for (const clip of threadClipReferences(threadId, message.text)) {
+        files.push({ id: clip.id, path: NodePath.join(attachmentsDir, clip.name) });
+      }
+      for (const { id, path } of files) {
+        if (seen.has(id)) continue;
+        seen.add(id);
         const size =
           path === null
             ? null
@@ -996,7 +1020,7 @@ function attachmentParts(
         if (path !== null && size !== null) {
           parts.push({
             kind: "attachment",
-            attachmentId: attachment.id,
+            attachmentId: id,
             size,
             read: () => NodeFs.readFile(path),
           });
@@ -1177,8 +1201,8 @@ interface ScratchEntry {
 }
 
 /**
- * Every file under a general chat's folder (docs/design/fleet.md, Part 3e,
- * (d)), with Part 3's rules for new files: regular files keep their
+ * Every file under a general chat's folder,
+ * with Part 3's rules for new files: regular files keep their
  * executable bit, symbolic links go as their text, anything else refuses the
  * move. A folder that was never made has no files.
  */
@@ -1329,7 +1353,7 @@ function roomManifestOf(
 }
 
 /**
- * Packs a General Chats thread (docs/design/fleet.md, Part 3e, (d)): every
+ * Packs a General Chats thread: every
  * file in its folder, its attachments and its history, and its session. No
  * bundle and no diff. The folder is listed before and after packing (path,
  * size, time); a change means it packs once more, then gives up.
@@ -1365,7 +1389,9 @@ export function writeScratchExport(
       room: input.room !== undefined,
       familyThreadIds: input.familyThreadIds,
     });
-    parts.push(...(yield* attachmentParts(history, input.attachmentsDir, input.state)));
+    parts.push(
+      ...(yield* attachmentParts(history, input.thread.id, input.attachmentsDir, input.state)),
+    );
     const otherBytes = parts.reduce((sum, part) => sum + part.size, 0);
     if (otherBytes > MOVE_MAX_BYTES) {
       return yield* fail(

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Moving a thread to a linked computer, on the computer it leaves
- * (docs/design/fleet.md, Part 3). `preview` says where it could go and what
+ * Moving a thread to a linked computer, on the computer it leaves.
+ * `preview` says where it could go and what
  * would go with it; `start` checks the target again and freezes the thread
  * (`thread.move.start`); `cancel` asks to stop. The reactor then runs each
  * move to its end: pack it, offer it, wait for the other computer's user
@@ -11,7 +11,7 @@
  * A computer busy with other moves is offered the move again later while the
  * thread waits frozen (`waitingForTarget`); one that asks first takes the
  * bytes before its user answers (`staged_awaiting_approval`), which counts as
- * done for quitting (docs/design/fleet.md, Part 3c).
+ * done for quitting.
  * A restart picks every unfinished move up again from the other computer's
  * answer to `peer.move.status`.
  */
@@ -53,6 +53,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -80,6 +81,7 @@ import {
   holdsFamily,
   fencedMoveRefusal,
   moveWaitsOf,
+  peerMessageMoveRefusal,
   remoteOriginElsewhereWords,
   threadMoveRefusal,
   threadMoveRefusals,
@@ -156,7 +158,7 @@ export interface DescribedTarget {
 export interface ThreadMovesShape {
   readonly preview: (threadId: ThreadId) => Effect.Effect<ThreadMovePreview, ThreadMoveError>;
   /**
-   * Several threads at once (docs/design/fleet.md, Part 3c): the same checks
+   * Several threads at once: the same checks
    * as `preview`, with each linked computer described once and no change
    * summary. A thread that can't be read is refused, not an error.
    */
@@ -169,7 +171,7 @@ export interface ThreadMovesShape {
     input: ThreadMoveStartInput,
   ) => Effect.Effect<{ readonly transferId: ThreadMoveId }, ThreadMoveError>;
   /**
-   * Checks a move to queue (docs/design/fleet.md, Part 3b): the link, and,
+   * Checks a move to queue: the link, and,
    * when the target can be reached, its project and agent. An unreachable
    * target is allowed: the queued move waits for it. Returns the target's
    * name, or why it can't be queued.
@@ -199,7 +201,7 @@ export interface ThreadMovesShape {
     ThreadMoveError
   >;
   /**
-   * Before the move's stop (docs/design/fleet.md, Part 3e, "Put back"):
+   * Before the move's stop:
    * whether the target takes what the thread carries. `ok` when it carries
    * nothing to ask about; `unreachable` when the target doesn't answer;
    * `blocked` (with words) when it answered that it doesn't, so the move
@@ -262,7 +264,7 @@ function suggestAgent(
 
 /**
  * What moving to `peer` with its agent `instanceId` does with the thread's
- * own agent session (docs/design/fleet.md, Part 3d): it carries when there
+ * own agent session: it carries when there
  * is one, that computer takes sessions, and its agent is the same driver;
  * a session past 50 MB, or one that would take the move past its 100 MB
  * with the `otherBytes` it carries besides, stays behind (`too_large`).
@@ -297,6 +299,7 @@ export function takesOf(peer: PeerDescriptor): ThreadMoveTakes {
     ...(peer.moveOutsideWork === true ? { outsideWork: true as const } : {}),
     ...(peer.moveFamilies === true ? { families: true as const } : {}),
     ...(peer.moveLinkLineage === true ? { linkLineage: true as const } : {}),
+    ...(peer.movePeerMessageHistory === true ? { peerMessageHistory: true as const } : {}),
     ...(peer.moveAdoptsChildren === true ? { adoptsChildren: true as const } : {}),
   };
 }
@@ -308,8 +311,8 @@ const OWN_SESSION = "own";
 const GENERAL_CHATS_NAME = "General chats";
 
 /**
- * What won't work on `peer` as it did here, for a thread carrying `carry`
- * (docs/design/fleet.md, Part 3e, "What the user sees"), in the server's
+ * What won't work on `peer` as it did here, for a thread carrying `carry`,
+ * in the server's
  * words; a note about some of its agents names them (`instanceIds`).
  */
 export function targetNotesOf(
@@ -632,8 +635,8 @@ export const busyRetryDelay = (attempt: number) =>
 const BUSY_CANCEL_CHECK = Duration.seconds(2);
 
 /**
- * Offers a move until the other computer takes it or answers for good
- * (docs/design/fleet.md, Part 3c). A `busy` answer (it takes as many moves as
+ * Offers a move until the other computer takes it or answers for good.
+ * A `busy` answer (it takes as many moves as
  * it takes at once) recorded nothing there: the thread stays frozen, the
  * move says it waits for that computer (`waiting`, once), and it is offered
  * again with backoff. A Cancel meanwhile ends it here; a move that's no
@@ -752,9 +755,11 @@ const make = Effect.gen(function* () {
         })),
       ),
     );
-  const readModel = snapshots
-    .getCommandReadModel()
-    .pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
+  const readModel = (
+    snapshots.getCommandReadModelShell
+      ? snapshots.getCommandReadModelShell()
+      : snapshots.getCommandReadModel()
+  ).pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
 
   /** Where the thread's code lives and how its project is known everywhere. */
   const whereFrom = (thread: OrchestrationThread, workspaceRoot: string) =>
@@ -830,8 +835,8 @@ const make = Effect.gen(function* () {
       if (context === null) return yield* moveError("That thread doesn't exist.");
       const { thread, view } = context;
       const project = view.projects.find((entry) => entry.id === thread.projectId);
-      // As if the other computer took everything (docs/design/fleet.md, Part
-      // 3e): one that doesn't says so as its own refusal.
+      // As if the other computer took everything:
+      // one that doesn't says so as its own refusal.
       const withParent =
         thread.parentThreadId !== null &&
         thread.attachedToParent &&
@@ -976,8 +981,8 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * A family as the move dialog shows it (docs/design/fleet.md, Part 3f,
-   * (g)): a parent's children here, each with why it can't come when it
+   * A family as the move dialog shows it:
+   * a parent's children here, each with why it can't come when it
    * can't (then it stays as its own thread), and the threads its agent
    * started on other computers, which stay there; a child's parent. None for
    * a thread with neither.
@@ -1629,8 +1634,8 @@ const make = Effect.gen(function* () {
         return yield* new ThreadMoveFailure({ reason: "This thread's project is gone." });
       }
       const nativeSession = yield* sessionToCarry(threadId, targetEnvironmentId, agent);
-      // What it had going, for a computer that takes it (docs/design/fleet.md,
-      // Part 3e); one that doesn't never gets it, and couldn't have been
+      // What it had going, for a computer that takes it;
+      // one that doesn't never gets it, and couldn't have been
       // offered a thread that needs it.
       const takes = detail.value.move?.targetTakes;
       const withRoom = takes?.rooms === true;
@@ -1752,7 +1757,7 @@ const make = Effect.gen(function* () {
 
   /**
    * The thread's own agent session to pack, read while the thread is
-   * quiesced (docs/design/fleet.md, Part 3d): only for a target that takes
+   * quiesced: only for a target that takes
    * sessions (an older one refuses the part kind) and an agent there of the
    * same driver. A target that doesn't answer gets none; the move goes on
    * with the summary.
@@ -1957,7 +1962,35 @@ const make = Effect.gen(function* () {
         peer["peer.move.status"]({ transferId }),
       );
       let state: PeerMoveState | null = known;
-      if (known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined) {
+      const unoffered =
+        known.status === "aborted" && known.bytesReceived === 0 && known.reason === undefined;
+      // A previous version could have frozen and packed this thread without checking
+      // its peer messages. Check before offering or resuming any cancellable transfer.
+      if (
+        move.targetTakes?.peerMessageHistory !== true &&
+        (unoffered ||
+          known.status === "receiving" ||
+          known.status === "awaiting_approval" ||
+          known.status === "staged_awaiting_approval")
+      ) {
+        const detail = yield* snapshots
+          .getThreadDetailById(threadId, { includeArchived: true })
+          .pipe(Effect.mapError(() => moveError("This thread couldn't be read.")));
+        if (Option.isNone(detail)) return;
+        const refusal = peerMessageMoveRefusal(detail.value, move.targetTakes);
+        if (refusal !== null) {
+          if (unoffered) {
+            yield* settle(threadId, transferId, known, refusal);
+            return;
+          }
+          if (yield* drop(environmentId, refusal)) return;
+          // Import may have won the race with cancellation. Use the receiver's current state.
+          state = yield* peerCall(threadId, transferId, environmentId, (peer) =>
+            peer["peer.move.status"]({ transferId }),
+          );
+        }
+      }
+      if (unoffered) {
         // Never offered (or the offer never arrived): pack it and offer it.
         if (move.cancelRequested) {
           yield* dispatchStep(threadId, transferId, {
@@ -1972,7 +2005,7 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(() => moveError("This computer's threads couldn't be read.")));
         if (Option.isNone(threadRow)) return;
         // Nothing of the thread may still run while it's packed: its agent's
-        // processes must be proven gone (docs/design/fleet.md, Part 3b). Not
+        // processes must be proven gone. Not
         // proven, this attempt stops and the worker tries again; the thread
         // stays frozen, and Cancel still works.
         const quiesced = yield* providers.quiesceThread(threadId);
@@ -2175,10 +2208,10 @@ const make = Effect.gen(function* () {
     preview,
     previewMany,
     describeTargets,
-    start,
+    start: restartAdmission.guardCritical(start),
     checkQueue,
     checkCarry,
-    startQueued,
+    startQueued: restartAdmission.guardCritical(startQueued),
     cancel,
     startReactor,
   });

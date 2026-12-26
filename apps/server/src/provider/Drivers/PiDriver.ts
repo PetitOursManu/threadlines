@@ -1,5 +1,5 @@
 /**
- * PiDriver — `ProviderDriver` for Pi (docs/providers/pi-plan.md).
+ * PiDriver — `ProviderDriver` for Pi.
  *
  * Each thread runs its own `pi --mode rpc` with the Threadlines extension
  * (see PiAdapter); status checks, titles and the sign-in terminal start
@@ -14,6 +14,7 @@
  *
  * @module provider/Drivers/PiDriver
  */
+import { withSnapshotReviews } from "../snapshotReview.ts";
 import { homedir } from "node:os";
 import * as NodePath from "node:path";
 
@@ -38,6 +39,7 @@ import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
 import { resolveCommandPath } from "@threadlines/shared/shell";
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { makePiTextGeneration } from "../../textGeneration/PiTextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -87,6 +89,7 @@ export type PiDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 const withInstanceIdentity =
@@ -98,6 +101,7 @@ const withInstanceIdentity =
   }) =>
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
+    roomReviewAccess: "snapshot",
     instanceId: input.instanceId,
     driver: PI_DRIVER_KIND,
     ...(input.displayName ? { displayName: input.displayName } : {}),
@@ -125,6 +129,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
   create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig;
+      const serverSettings = yield* ServerSettingsService;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
@@ -257,6 +262,10 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
       let defaultModel: PiProbeFacts["defaultModel"];
 
       const adapter = yield* makePiAdapter({
+        promptSuggestions: serverSettings.readStored.pipe(
+          Effect.map((current) => current.piSuggestions),
+          Effect.orElseSucceed(() => false),
+        ),
         instanceId,
         settings,
         launch,
@@ -452,7 +461,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv> = {
         accentColor,
         enabled,
         snapshot,
-        adapter,
+        adapter: yield* withSnapshotReviews(adapter, instanceId, textGeneration.generateReview),
         textGeneration,
         authFlows: {
           flows: ["login"],

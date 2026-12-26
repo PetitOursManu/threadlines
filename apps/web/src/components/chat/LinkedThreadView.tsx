@@ -1,7 +1,6 @@
 /**
- * A child on a computer this app can't see, read through the link
- * (docs/design/child-threads.md, "Opening a child on a computer the app
- * can't see"). The parent's computer reads it from the computer it runs on
+ * A child on a computer this app can't see, read through the link.
+ * The parent's computer reads it from the computer it runs on
  * (`links.readThread`), so its family's tab and its sidebar row open it even
  * where this app has no connection there. It shows the messages as the
  * thread tools read them: what was asked and what the agent answered, without
@@ -324,7 +323,7 @@ function LinkedThreadMessages({
         </div>
       </div>
       {/* Where the message box would be: why there is none, and the way to one. */}
-      <div className="page-gutters pb-[calc(var(--safe-area-bottom)+1rem)] [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]">
+      <div className="page-gutters pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]">
         <div className="mx-auto w-full max-w-4xl">
           <div
             data-testid="linked-thread-notice"

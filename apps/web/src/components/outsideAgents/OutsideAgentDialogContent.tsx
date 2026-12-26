@@ -1,6 +1,6 @@
 /**
- * The body of the dialog an agent outside Threadlines is approved in
- * (docs/design/outside-agents.md, "The dialog"), and changed in later; and
+ * The body of the dialog an agent outside Threadlines is approved in,
+ * and changed in later; and
  * the same for assistants in their makers' clouds (docs/design/assistants.md).
  *
  * For a sign-in it shows who asks and what it would replace: a local agent's
@@ -154,7 +154,8 @@ export function OutsideAgentDialogContent({
  * the linked computer it comes through), and when the change lands.
  */
 function describeChange(connection: OutsideAgentConnection, givenName: string | null): string {
-  const lands = "It gets the change on its next call.";
+  const lands =
+    "Changes apply on its next call. Newly allowed tools show up once it refreshes its tool list.";
   if (connection.via !== null) {
     return `It's connected to Threadlines on ${connection.via.computer}. ${lands}`;
   }

@@ -402,6 +402,7 @@ function makeSnapshotQuery(input: {
   readonly projects: readonly OrchestrationProjectShell[];
   /** Told of every read of the whole shell, which is what a sweep lists its threads from. */
   readonly onShellSnapshot: () => void;
+  readonly projectReads: ProjectId[];
   /** Told of every read of one thread, which is how a look starts. */
   readonly onThreadRead: () => void;
 }): ProjectionSnapshotQueryShape {
@@ -409,7 +410,7 @@ function makeSnapshotQuery(input: {
     input.onShellSnapshot();
     return {
       snapshotSequence: 1,
-      projects: [...input.projects],
+      projects: input.projects.map((project) => ({ ...project, repositoryIdentity: null })),
       threads: [...input.readThreads()],
       updatedAt: NOW_ISO,
     };
@@ -420,16 +421,21 @@ function makeSnapshotQuery(input: {
     getSnapshot: () => Effect.die("unused"),
     listRunningWorkflowRuns: () => Effect.succeed([]),
     listArchivedThreadsLiveState: () => Effect.succeed([]),
-    getShellSnapshot: () => Effect.sync(shellSnapshot),
+    getShellSnapshot: (options) => {
+      expect(options?.includeRepositoryIdentities).toBe(false);
+      return Effect.sync(shellSnapshot);
+    },
     getArchivedShellSnapshot: () => Effect.die("unused"),
     getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 1 }),
     getCounts: () => Effect.die("unused"),
     getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
     isProjectPhoneAlertsMuted: () => Effect.succeed(false),
+    listProjectShells: () => Effect.die("unused"),
     getProjectShellById: (projectId) =>
-      Effect.sync(() =>
-        Option.fromUndefinedOr(input.projects.find((project) => project.id === projectId)),
-      ),
+      Effect.sync(() => {
+        input.projectReads.push(projectId);
+        return Option.fromUndefinedOr(input.projects.find((project) => project.id === projectId));
+      }),
     getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
     getThreadCheckpointContext: () => Effect.succeed(Option.none()),
     getFullThreadDiffContext: () => Effect.succeed(Option.none()),
@@ -482,6 +488,7 @@ describe("PullRequestAutomationWatcher", () => {
     let script = input.script;
     let detailFailed = false;
     let threads = input.threads;
+    const projectReads: ProjectId[] = [];
     let snapshotReads = 0;
     let threadReads = 0;
     // The checkout of every status read, in order: one per look at a thread.
@@ -634,6 +641,7 @@ describe("PullRequestAutomationWatcher", () => {
           ProjectionSnapshotQuery,
           makeSnapshotQuery({
             readThreads: () => threads,
+            projectReads,
             onShellSnapshot: () => {
               snapshotReads += 1;
             },
@@ -684,12 +692,41 @@ describe("PullRequestAutomationWatcher", () => {
       setScript,
       setThreads,
       snapshotReads: () => snapshotReads,
+      projectReads,
       start,
       statusReads,
       sweep,
       threadReads: () => threadReads,
     };
   }
+
+  it("resolves identity once per selected project and skips unwatched projects", async () => {
+    const other = project({ id: ProjectId.make("other"), workspaceRoot: "/repos/other" });
+    const off = thread({ projectId: other.id, pullRequestAutoFix: false });
+    const { projectReads, setThreads, sweep, statusReads } = await createHarness({
+      projects: [project(), other],
+      threads: [off],
+      script: { remote: OPEN_PULL_REQUEST, detail: detail([]), activity: activity([]) },
+    });
+    await sweep();
+    expect(projectReads).toEqual([]);
+    setThreads([off, threadIn("one"), threadIn("two")]);
+    await sweep();
+    expect(projectReads).toEqual([PROJECT_ID]);
+    expect(statusReads).toEqual([worktree("one"), worktree("two")]);
+  });
+
+  it("skips individual thread reads for a watched project without a repository identity", async () => {
+    const { projectReads, sweep, threadReads, statusReads } = await createHarness({
+      projects: [project({ repositoryIdentity: null })],
+      threads: [threadIn("one"), threadIn("two")],
+      script: { remote: OPEN_PULL_REQUEST, detail: detail([]), activity: activity([]) },
+    });
+    await sweep();
+    expect(projectReads).toEqual([PROJECT_ID]);
+    expect(threadReads()).toBe(0);
+    expect(statusReads).toEqual([]);
+  });
 
   it("records a baseline on first sight and starts nothing", async () => {
     const { dispatched, sweep } = await createHarness({
@@ -2094,7 +2131,13 @@ describe("PullRequestAutomationWatcher", () => {
 
     it("counts a place in the merge queue as handed over, not as a failed merge", async () => {
       // A base with a merge queue answers the merge by queueing the pull request.
-      const waiting = { ...mergeable([PASSING_CHECK]), mergeQueue: { position: null } };
+      const waiting = {
+        ...mergeable([PASSING_CHECK]),
+        mergeGate: "behind" as const,
+        baseComparison: "behind" as const,
+        requiresUpToDateBranch: true,
+        mergeQueue: { position: null },
+      };
       const { actions, commands, sweep } = await createHarness({
         threads: [armed],
         script: {

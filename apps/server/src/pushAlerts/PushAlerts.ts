@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Phone alerts (docs/design/push-alerts.md): which paired phones want alerts
+ * Phone alerts: which paired phones want alerts
  * from this computer, what is worth one, and getting it there.
  *
  * Alerts are found by reading the orchestration event log from a saved
@@ -202,13 +202,26 @@ const make = Effect.gen(function* () {
       yield* repo.deleteRegistration(deviceId).pipe(Effect.mapError(storageFailed));
     });
 
-  /** Registrations of phones that still have access; the others are forgotten on the way. */
+  /**
+   * Registrations of phones that still have access; the others are forgotten on
+   * the way. Rows are ordered newest-first, so if an older database still holds
+   * two paired devices for the same push subscription, only the newest stays.
+   */
   const activeRegistrations = Effect.gen(function* () {
     const rows = yield* repo.listRegistrations;
     const active: PushRegistrationRow[] = [];
+    const seenRegistrationIds = new Set<string>();
+    const seenKeyPairs = new Set<string>();
     for (const row of rows) {
-      if (yield* relayHost.isActiveClientDevice(row.deviceId)) active.push(row);
-      else yield* repo.deleteRegistration(row.deviceId, row.registrationId);
+      const keyPair = `${row.p256dh}\n${row.auth}`;
+      const isActive = yield* relayHost.isActiveClientDevice(row.deviceId);
+      if (!isActive || seenRegistrationIds.has(row.registrationId) || seenKeyPairs.has(keyPair)) {
+        yield* repo.deleteRegistration(row.deviceId, row.registrationId);
+        continue;
+      }
+      seenRegistrationIds.add(row.registrationId);
+      seenKeyPairs.add(keyPair);
+      active.push(row);
     }
     return active;
   });
@@ -286,6 +299,26 @@ const make = Effect.gen(function* () {
 
   // ----- finding alerts ----------------------------------------------------------
 
+  const releasedFinishedThreadIdForEvent = (event: {
+    readonly type: string;
+    readonly payload: unknown;
+  }): ThreadId | null => {
+    if (
+      event.type === "thread.verification-skipped" ||
+      event.type === "thread.verification-cancelled"
+    ) {
+      return (event.payload as { readonly threadId: ThreadId }).threadId;
+    }
+    if (event.type === "thread.verification-finished") {
+      const payload = event.payload as {
+        readonly threadId: ThreadId;
+        readonly status: string;
+      };
+      return payload.status === "passed" ? payload.threadId : null;
+    }
+    return null;
+  };
+
   /** One pass through the event log; true when more is waiting. */
   const discoverOnce = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
@@ -302,7 +335,12 @@ const make = Effect.gen(function* () {
     if (!last) return false;
     const anyPhone = (yield* repo.listRegistrations).length > 0;
     const actions: PushAlertAction[] = [];
+    const releasedFinishedThreads = new Set<ThreadId>();
     for (const event of events) {
+      const releasedThreadId = releasedFinishedThreadIdForEvent(event);
+      if (releasedThreadId !== null) {
+        releasedFinishedThreads.add(releasedThreadId);
+      }
       const fresh = now - Date.parse(event.occurredAt) <= ALERT_EVENT_MAX_AGE_MS;
       // A turn's alert says "finished" until it goes out, when a plan it left
       // makes it "needs you". A plan on screen is still waiting, so seeing the
@@ -324,7 +362,12 @@ const make = Effect.gen(function* () {
       }
     }
     yield* repo.applyActions({ actions, cursor: last.sequence, now });
-    if (actions.some((action) => action.type === "add")) yield* Queue.offer(senderBell, undefined);
+    for (const threadId of releasedFinishedThreads) {
+      yield* repo.releaseFinishedAlerts(threadId, iso(now));
+    }
+    if (actions.some((action) => action.type === "add") || releasedFinishedThreads.size > 0) {
+      yield* Queue.offer(senderBell, undefined);
+    }
     return events.length === EVENT_BATCH;
   });
 
@@ -405,7 +448,11 @@ const make = Effect.gen(function* () {
       const verdict = yield* evaluate(alert, now);
       if (verdict.type === "drop") return yield* repo.finishAlert(alert.alertId, "dropped");
       if (verdict.type === "defer")
-        return yield* repo.deferAlert(alert.alertId, iso(verdict.untilMs));
+        return yield* repo.deferAlert(
+          alert.alertId,
+          iso(verdict.untilMs),
+          verdict.extendExpiryMs !== undefined ? iso(verdict.extendExpiryMs) : undefined,
+        );
       if (verdict.kind !== alert.kind || verdict.reason !== alert.reason) {
         yield* repo.retypeAlert(alert.alertId, verdict.kind, verdict.reason);
       }
@@ -419,14 +466,11 @@ const make = Effect.gen(function* () {
       let nextTry: number | null = null;
       let held = false;
       const computerInUse = presence.computerInUse(now);
+      const sentRegistrations = new Set(
+        deliveries.filter((row) => row.state === "sent").map((row) => row.registrationId),
+      );
       for (const delivery of deliveries) {
         if (delivery.state !== "pending") continue;
-        const dueAt = Date.parse(delivery.nextAttemptAt);
-        if (dueAt > now) {
-          nextTry = Math.min(nextTry ?? dueAt, dueAt);
-          continue;
-        }
-        const registration = registrations.find((row) => row.deviceId === delivery.deviceId);
         const settle = (state: "sent" | "dropped", attempts = delivery.attempts + 1) =>
           repo.updateDelivery({
             alertId: alert.alertId,
@@ -435,6 +479,16 @@ const make = Effect.gen(function* () {
             attempts,
             nextAttemptAt: iso(now),
           });
+        if (sentRegistrations.has(delivery.registrationId)) {
+          yield* settle("dropped", delivery.attempts);
+          continue;
+        }
+        const dueAt = Date.parse(delivery.nextAttemptAt);
+        if (dueAt > now) {
+          nextTry = Math.min(nextTry ?? dueAt, dueAt);
+          continue;
+        }
+        const registration = registrations.find((row) => row.deviceId === delivery.deviceId);
         if (!registration || registration.registrationId !== delivery.registrationId) {
           yield* settle("dropped", delivery.attempts);
           continue;
@@ -458,19 +512,21 @@ const make = Effect.gen(function* () {
           yield* settle("dropped", delivery.attempts);
           continue;
         }
+        const key = alertKey(alert.alertId);
         const text = alertPayload({
           threadTitle: verdict.thread.title,
           reason: verdict.reason,
           detail: alert.detail,
           computerLabel: label,
           navigate: `${registration.appOrigin}/${environmentId}/${alert.threadId}`,
+          alertId: key,
         });
         const outcome: RelayDeviceAlertResult = yield* sealAndSend(registration, text, {
           kind: verdict.kind,
           ttlSeconds: Math.max(0, Math.min(3600, Math.floor((expiresAt - now) / 1000))),
           urgency: verdict.kind === "needs_you" ? "high" : "normal",
           topic: alertTopic(alert.threadId),
-          alertKey: alertKey(alert.alertId),
+          alertKey: key,
         }).pipe(Effect.orElseSucceed(() => ({ outcome: "retry" as const })));
         if (outcome.outcome === "retry") {
           const attempts = delivery.attempts + 1;
@@ -488,6 +544,9 @@ const make = Effect.gen(function* () {
             nextTry = Math.min(nextTry ?? retryAt, retryAt);
           }
           continue;
+        }
+        if (outcome.outcome === "sent") {
+          sentRegistrations.add(delivery.registrationId);
         }
         yield* settle(outcome.outcome === "sent" ? "sent" : "dropped");
       }
@@ -564,7 +623,8 @@ const make = Effect.gen(function* () {
       // cursor. The idle wake moves the cursor past the rest.
       yield* Effect.forkScoped(
         Stream.runForEach(engine.streamDomainEvents, (event) =>
-          pushAlertActionsForEvent(event).length > 0
+          pushAlertActionsForEvent(event).length > 0 ||
+          releasedFinishedThreadIdForEvent(event) !== null
             ? Queue.offer(discoveryBell, undefined)
             : Effect.void,
         ),

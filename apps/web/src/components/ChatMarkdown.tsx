@@ -19,6 +19,7 @@ import React, {
   useContext,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,6 +28,7 @@ import React, {
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import { VscodeEntryIcon } from "./chat/VscodeEntryIcon";
+import { BrowserClipPlayer } from "./chat/BrowserClipPlayer";
 import { MarkdownCodeBlock } from "./chat/MarkdownCodeBlock";
 import {
   type InlineMarkdownContext,
@@ -36,6 +38,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { failureNotice, toastManager } from "./ui/toast";
 import { copyWithNotice } from "./ui/copyWithNotice";
+import { useStreamingRevealSync } from "../hooks/useStreamingTextReveal";
 import { openInPreferredEditor } from "../editorPreferences";
 import {
   isPathWithinCwd,
@@ -118,6 +121,7 @@ import { parseCodexInlineVisualizations } from "../lib/codexInlineVisualization"
 import {
   buildFileLinkLabel,
   CHAT_MARKDOWN_REMARK_PLUGINS,
+  browserClipId,
   chatMarkdownUrlTransform,
   indexWrittenFilePathsByBasename,
   isFileNameMention,
@@ -413,6 +417,7 @@ interface ChatCodeBlockProps {
  */
 function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
   const { isStreaming, themeName } = useContext(MarkdownDocumentContext);
+  const syncReveal = useStreamingRevealSync();
   const language = extractFenceLanguage(className);
   const cacheKey = createHighlightCacheKey(code, language, themeName);
   const [highlighted, setHighlighted] = useState<{ cacheKey: string; html: string } | null>(null);
@@ -506,6 +511,10 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
     },
     [],
   );
+
+  useLayoutEffect(() => {
+    syncReveal?.();
+  });
 
   if (highlightedHtml !== null) {
     return (
@@ -736,6 +745,17 @@ function MarkdownImage({ node: _node, src, alt, ...props }: MarkdownRendererProp
   const documentContext = useContext(MarkdownDocumentContext);
   const { cwd, searchHighlightQuery } = documentContext;
   const source = typeof src === "string" ? src : undefined;
+  const clip = source && browserClipId(source);
+  if (clip && documentContext.environmentId) {
+    return (
+      <BrowserClipPlayer
+        key={documentContext.environmentId + source}
+        environmentId={documentContext.environmentId}
+        attachmentId={clip}
+        name={alt || "Browser recording"}
+      />
+    );
+  }
   const fileLinkMeta =
     source && !searchHighlightQuery?.trim() ? resolveMarkdownFileLinkMeta(source, cwd) : null;
   if (!fileLinkMeta || !isImageFilePath(fileLinkMeta.filePath)) {
@@ -965,11 +985,7 @@ function MarkdownCode({
   if (localhostUrl) {
     return (
       <code {...props} className={className}>
-        <ChatWebLink
-          href={localhostUrl}
-          threadRef={threadRef}
-          className={CLICKABLE_INLINE_CODE_CLASS_NAME}
-        >
+        <ChatWebLink href={localhostUrl} threadRef={threadRef}>
           {renderedChildren}
         </ChatWebLink>
       </code>
@@ -1804,6 +1820,12 @@ const MarkdownBlock = memo(function MarkdownBlock({
   // (older CPUs) instead of parsing every 50ms server flush. A settled block's
   // text never changes, so deferring it costs nothing.
   const deferredText = useDeferredValue(text);
+  const syncReveal = useStreamingRevealSync();
+  // Mask deferred markdown commits in the same commit's layout phase so the
+  // virtual list never measures an unrevealed tail ahead of the observer.
+  useLayoutEffect(() => {
+    syncReveal?.();
+  });
   // Math in any of the forms models write it becomes the `$$` the parser
   // reads (once per settled block); then a streaming tail's open markers close.
   const renderedText = useMemo(() => {

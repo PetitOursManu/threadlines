@@ -9,6 +9,8 @@ import {
   type VcsStatusResult,
   type VcsStatusStreamEvent,
   type LocalApi,
+  type EnvironmentApi,
+  type PullRequestListResult,
   ORCHESTRATION_WS_METHODS,
   type ProviderStartReviewInput,
   type ProviderExternalThreadImportInput,
@@ -49,6 +51,7 @@ interface StreamSubscriptionOptions {
 }
 
 /** How long a polled read of a command's output may take. */
+const LIST_REQUEST_TIMEOUT = Option.some("40 seconds" as const);
 const OUTPUT_READ_TIMEOUT = Option.some("5 seconds" as const);
 /** An MCP app card's load or tool call (see loadMcpApp). */
 const MCP_APP_REQUEST_TIMEOUT = Option.some("2 minutes" as const);
@@ -257,6 +260,7 @@ export interface WsRpcClient {
    */
   readonly pullRequests: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.pullRequestsList>;
+    readonly streamList: NonNullable<EnvironmentApi["pullRequests"]["streamList"]>;
     readonly lookup: RpcUnaryMethod<typeof WS_METHODS.pullRequestsLookup>;
     readonly detail: RpcUnaryMethod<typeof WS_METHODS.pullRequestsDetail>;
     readonly activity: RpcUnaryMethod<typeof WS_METHODS.pullRequestsActivity>;
@@ -334,6 +338,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverConsumeProviderRateLimitResetCredit
     >;
     readonly setProviderDataSharing: RpcUnaryMethod<typeof WS_METHODS.serverSetProviderDataSharing>;
+    readonly fleetUpdate: RpcUnaryMethod<typeof WS_METHODS.serverFleetUpdate>;
     readonly updateProvider: RpcUnaryMethod<typeof WS_METHODS.serverUpdateProvider>;
     readonly addProviderAccount: RpcUnaryMethod<typeof WS_METHODS.serverAddProviderAccount>;
     readonly removeProviderAccount: RpcUnaryMethod<typeof WS_METHODS.serverRemoveProviderAccount>;
@@ -393,6 +398,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverGetRepositoryStarStatus
     >;
     readonly starRepository: RpcUnaryMethod<typeof WS_METHODS.serverStarRepository>;
+    readonly recordSetupEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordSetupEvent>;
     readonly recordGitHubStarEvent: RpcUnaryMethod<typeof WS_METHODS.serverRecordGitHubStarEvent>;
     readonly getTraceDiagnostics: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetTraceDiagnostics>;
     readonly getProcessDiagnostics: RpcUnaryNoArgMethod<
@@ -499,7 +505,7 @@ export interface WsRpcClient {
     readonly submitJoin: RpcUnaryMethod<typeof WS_METHODS.relaySubmitJoin>;
     readonly directRoutes: RpcUnaryNoArgMethod<typeof WS_METHODS.relayDirectRoutes>;
   };
-  /** Phone alerts (docs/design/push-alerts.md): this phone's registration with the computer. */
+  /** Phone alerts: this phone's registration with the computer. */
   readonly push: {
     readonly register: RpcUnaryMethod<typeof WS_METHODS.pushRegister>;
     readonly unregister: RpcUnaryNoArgMethod<typeof WS_METHODS.pushUnregister>;
@@ -507,10 +513,11 @@ export interface WsRpcClient {
   };
   /** The thread this connection shows, so the computer keeps it quiet. */
   readonly presence: {
+    readonly suggestionRetry: RpcInputStreamMethod<typeof WS_METHODS.presenceSuggestionRetry>;
     readonly setViewing: RpcUnaryMethod<typeof WS_METHODS.presenceSetViewing>;
     readonly noteActive: RpcUnaryMethod<typeof WS_METHODS.presenceNoteActive>;
   };
-  /** This computer's theme library (docs/design/custom-themes.md), on servers reporting `themes`. */
+  /** This computer's theme library, on servers reporting `themes`. */
   readonly themes: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.themesSubscribe>;
     readonly read: RpcUnaryMethod<typeof WS_METHODS.themesRead>;
@@ -524,7 +531,7 @@ export interface WsRpcClient {
     readonly pick: RpcUnaryMethod<typeof WS_METHODS.themesPick>;
     readonly mergePick: RpcUnaryMethod<typeof WS_METHODS.themesMergePick>;
   };
-  /** The Showcase (docs/design/custom-themes.md), on servers reporting `themeShowcase`. */
+  /** The Showcase, on servers reporting `themeShowcase`. */
   readonly themeShowcase: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.themeShowcaseList>;
     readonly picture: RpcUnaryMethod<typeof WS_METHODS.themeShowcasePicture>;
@@ -551,7 +558,7 @@ export interface WsRpcClient {
     readonly updateAppList: RpcUnaryMethod<typeof WS_METHODS.computerUpdateAppList>;
     readonly disconnectChrome: RpcUnaryMethod<typeof WS_METHODS.computerDisconnectChrome>;
   };
-  /** Simulators and emulators (docs/design/devices.md), on servers reporting `devices`. */
+  /** Simulators and emulators, on servers reporting `devices`. */
   readonly device: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.deviceList>;
     readonly updateTool: RpcUnaryMethod<typeof WS_METHODS.deviceUpdateTool>;
@@ -566,14 +573,14 @@ export interface WsRpcClient {
     readonly channelSend: RpcUnaryMethod<typeof WS_METHODS.deviceChannelSend>;
     readonly channelCredit: RpcUnaryMethod<typeof WS_METHODS.deviceChannelCredit>;
   };
-  /** This computer's project briefs and notes (docs/design/project-brief-notes.md), on servers reporting `projectContext`. */
+  /** This computer's project briefs and notes, on servers reporting `projectContext`. */
   readonly projectContext: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.projectContextSubscribe>;
     readonly setBrief: RpcUnaryMethod<typeof WS_METHODS.projectContextSetBrief>;
     readonly readNote: RpcUnaryMethod<typeof WS_METHODS.projectContextReadNote>;
     readonly changeNote: RpcUnaryMethod<typeof WS_METHODS.projectContextChangeNote>;
   };
-  /** This computer's scheduled tasks (docs/design/fleet.md, Part 6). */
+  /** This computer's scheduled tasks. */
   readonly scheduledTasks: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.scheduledTasksSubscribe>;
     readonly listRuns: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksListRuns>;
@@ -582,7 +589,7 @@ export interface WsRpcClient {
     readonly remove: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksDelete>;
     readonly runNow: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksRunNow>;
     readonly respondRequest: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksRespondRequest>;
-    /** Event tasks (docs/design/event-tasks.md), on servers reporting `eventTasks`. */
+    /** Event tasks, on servers reporting `eventTasks`. */
     readonly webhookAddress: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksWebhookAddress>;
     readonly rotateWebhookAddress: RpcUnaryMethod<
       typeof WS_METHODS.scheduledTasksRotateWebhookAddress
@@ -607,7 +614,7 @@ export interface WsRpcClient {
     >;
   };
   /**
-   * Agents' settings changes (docs/design/agent-settings-changes.md), answered
+   * Agents' settings changes, answered
    * on the thread's own computer: the card's answer, and the claiming app's
    * report of the device changes it made.
    */
@@ -616,7 +623,7 @@ export interface WsRpcClient {
     readonly reportDevice: RpcUnaryMethod<typeof WS_METHODS.settingsChangeReportDevice>;
   };
   /**
-   * Agents' requests for keys (docs/design/secret-requests.md), answered on
+   * Agents' requests for keys, answered on
    * the thread's own computer: the card's Save or Not now (the value goes
    * wrapped in Redacted, never logged), and Remove now on a saved row.
    */
@@ -625,7 +632,7 @@ export interface WsRpcClient {
     readonly remove: RpcUnaryMethod<typeof WS_METHODS.secretRequestRemove>;
   };
   /**
-   * Agents outside Threadlines (docs/design/outside-agents.md): owner only,
+   * Agents outside Threadlines: owner only,
    * on servers whose descriptor reports `outsideAgents`.
    */
   readonly outsideAgents: {
@@ -655,7 +662,7 @@ export interface WsRpcClient {
     readonly alertTargetSecret: RpcUnaryMethod<typeof WS_METHODS.outsideAgentsAlertTargetSecret>;
   };
   /**
-   * Computer links (docs/design/fleet.md): owner and client sessions alike,
+   * Computer links: owner and client sessions alike,
    * on servers whose descriptor reports `computerLinks`.
    */
   readonly links: {
@@ -671,7 +678,7 @@ export interface WsRpcClient {
     readonly noteFleetViewed: RpcUnaryNoArgMethod<typeof WS_METHODS.linksNoteFleetViewed>;
   };
   /**
-   * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), on
+   * Moving a thread to a linked computer, on
    * servers whose descriptor reports `threadMove`.
    */
   readonly moves: {
@@ -696,7 +703,7 @@ export interface WsRpcClient {
     readonly respondMany: RpcUnaryMethod<typeof WS_METHODS.movesRespondMany>;
   };
   /**
-   * Setting up a project on another computer (docs/design/fleet.md, Part 8),
+   * Setting up a project on another computer,
    * on servers whose descriptor reports `projectSetup`: `source` and
    * `readFiles` on the computer that has the project, the rest on the one
    * that gets a copy.
@@ -713,6 +720,10 @@ export interface WsRpcClient {
   readonly orchestration: {
     readonly dispatchCommand: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.dispatchCommand>;
     readonly warmUpTurn: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpTurn>;
+    readonly setChoiceDraft: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.setChoiceDraft>;
+    readonly subscribeChoiceDraft: RpcInputStreamMethod<
+      typeof ORCHESTRATION_WS_METHODS.subscribeChoiceDraft
+    >;
     readonly warmUpStandby: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpStandby>;
     readonly getTurnDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnDiff>;
     readonly getFullThreadDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getFullThreadDiff>;
@@ -720,6 +731,7 @@ export interface WsRpcClient {
     readonly listProjectMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.listProjectMedia>;
     readonly readChatMedia: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readChatMedia>;
     readonly getRevertPlan: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getRevertPlan>;
+    readonly readArchivedThread: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.readArchivedThread>;
     readonly searchThreads: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.searchThreads>;
     readonly getTurnActivities: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnActivities>;
     readonly getArchivedShellSnapshot: RpcUnaryNoArgMethod<
@@ -1104,7 +1116,33 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.gitApplyAuthRemediation](input)),
     },
     pullRequests: {
-      list: (input) => transport.request((client) => client[WS_METHODS.pullRequestsList](input)),
+      list: (input) =>
+        transport.request((client) => client[WS_METHODS.pullRequestsList](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
+      streamList: async (input, onProgress) => {
+        const projects: Array<PullRequestListResult["entries"]> = [];
+        let result: PullRequestListResult | undefined;
+        await transport.requestStream(
+          (client) => client[WS_METHODS.pullRequestsStreamList](input),
+          (event) => {
+            if (event.kind === "project") {
+              projects[event.index] = event.entries;
+              onProgress({ viewer: event.viewer, entries: projects.flat(), errors: [] });
+            } else {
+              result =
+                projects.length === 0
+                  ? event.result
+                  : {
+                      ...event.result,
+                      entries: [...projects.flat(), ...event.result.entries],
+                    };
+            }
+          },
+        );
+        if (!result) throw new Error("Pull request stream ended without a final result.");
+        return result;
+      },
       lookup: (input) =>
         transport.request((client) => client[WS_METHODS.pullRequestsLookup](input)),
       subscribeObservations: (listener, options) =>
@@ -1142,7 +1180,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.pullRequestsRequestReviewers](input)),
     },
     issues: {
-      list: (input) => transport.request((client) => client[WS_METHODS.issuesList](input)),
+      list: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesList](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
       detail: (input) => transport.request((client) => client[WS_METHODS.issuesDetail](input)),
       comments: (input) => transport.request((client) => client[WS_METHODS.issuesComments](input)),
       candidates: (input) =>
@@ -1211,6 +1252,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         ),
       setProviderDataSharing: (input) =>
         transport.request((client) => client[WS_METHODS.serverSetProviderDataSharing](input)),
+      fleetUpdate: (input) =>
+        transport.request((client) => client[WS_METHODS.serverFleetUpdate](input)),
       updateProvider: (input) =>
         transport.request((client) => client[WS_METHODS.serverUpdateProvider](input)),
       addProviderAccount: (input) =>
@@ -1274,6 +1317,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.serverGetRepositoryStarStatus]({})),
       starRepository: (input) =>
         transport.request((client) => client[WS_METHODS.serverStarRepository](input)),
+      recordSetupEvent: (input) =>
+        transport.request((client) => client[WS_METHODS.serverRecordSetupEvent](input)),
       recordGitHubStarEvent: (input) =>
         transport.request((client) => client[WS_METHODS.serverRecordGitHubStarEvent](input)),
       getTraceDiagnostics: () =>
@@ -1535,6 +1580,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       sendTest: () => transport.request((client) => client[WS_METHODS.pushSendTest]({})),
     },
     presence: {
+      suggestionRetry: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[WS_METHODS.presenceSuggestionRetry](input),
+          listener,
+          { ...options, tag: WS_METHODS.presenceSuggestionRetry },
+        ),
       setViewing: (input) =>
         transport.request((client) => client[WS_METHODS.presenceSetViewing](input)),
       noteActive: (input) =>
@@ -1852,6 +1903,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       // one would only start an agent nobody is typing to anymore.
       warmUpTurn: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpTurn](input)),
+      setChoiceDraft: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.setChoiceDraft](input)),
+      subscribeChoiceDraft: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[ORCHESTRATION_WS_METHODS.subscribeChoiceDraft](input),
+          listener,
+          { ...options, tag: ORCHESTRATION_WS_METHODS.subscribeChoiceDraft },
+        ),
       warmUpStandby: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpStandby](input)),
       getTurnDiff: (input) =>
@@ -1866,6 +1925,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.readChatMedia](input)),
       getRevertPlan: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getRevertPlan](input)),
+      readArchivedThread: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.readArchivedThread](input)),
       searchThreads: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.searchThreads](input)),
       getTurnActivities: (input) =>

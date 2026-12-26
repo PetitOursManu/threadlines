@@ -32,6 +32,7 @@ import type { PtyProcess } from "./PTY.ts";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 export {
   TerminalCwdError,
@@ -84,12 +85,13 @@ export interface TerminalStartInput extends TerminalOpenInput {
 export class TerminalCommandRunError extends Schema.TaggedError<TerminalCommandRunError>()(
   "TerminalCommandRunError",
   {
+    unsupportedShell: Schema.optional(Schema.Boolean),
     message: Schema.String,
   },
 ) {}
 
 /**
- * A suggested command for a terminal tab (docs/terminal-command-runs.md).
+ * A suggested command for a terminal tab.
  * `run` spawns it as its own tracked process; `insert` types it at an idle
  * shell's prompt (or starts a fresh shell if none is idle) and leaves Enter to
  * the user. It reuses the first suitable tab of `reuseTerminalIds`, or opens
@@ -102,6 +104,7 @@ export interface TerminalCommandRunInput {
   readonly runId: string;
   readonly mode: "run" | "insert";
   readonly dialect: "posix" | "powershell";
+  readonly requirePreferredShell?: boolean;
   readonly command: string;
   readonly cwd: string;
   readonly worktreePath?: string | null;
@@ -202,9 +205,22 @@ export interface TerminalManagerShape {
   /**
    * Close an active terminal session.
    *
-   * When `terminalId` is omitted, closes all sessions for the thread.
+   * When `terminalId` is omitted, closes all sessions for the thread. Only
+   * the deletion reactor passes the command that owns a pending deletion.
    */
-  readonly close: (input: TerminalCloseInput) => Effect.Effect<void, TerminalError>;
+  readonly close: (
+    input: TerminalCloseInput,
+    deletedBy?: string | null,
+  ) => Effect.Effect<void, TerminalError>;
+
+  /**
+   * Refuse busy threads, otherwise keep new calls out until the review ends.
+   * After a successful delete the target stays held until its terminals close.
+   */
+  readonly reserveForThreadAction: (
+    ids: ReadonlySet<string>,
+    deletion?: { readonly threadId: string; readonly commandId: string },
+  ) => Effect.Effect<boolean, never, Scope.Scope>;
 
   /**
    * Settle the command a restart stopped in a tab, on every device: type it
@@ -284,6 +300,9 @@ export interface TerminalManagerShape {
   readonly listShells: Effect.Effect<
     ReadonlyArray<{ readonly threadId: string; readonly pid: number }>
   >;
+
+  /** Active terminals for which a fresh probe could not confirm an idle prompt. */
+  readonly restartBlockerCount?: Effect.Effect<number>;
 
   /**
    * Every starting or running terminal session's checkout metadata and PID,

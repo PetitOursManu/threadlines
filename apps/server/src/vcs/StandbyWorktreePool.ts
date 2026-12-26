@@ -47,6 +47,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { worktreeCheckoutWorkerArgs, type WorktreeCheckoutHost } from "./GitVcsDriverCore.ts";
 import { ServerConfig } from "../config.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -57,13 +58,14 @@ import {
   type StandbyWorktreeRecord,
 } from "../persistence/Services/StandbyWorktrees.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
+import { makeScratchIndexes } from "./scratchIndex.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import {
   GIT_ADDING_LOCK_REASON,
   GitVcsDriver,
   STANDBY_WORKTREE_LOCK_PREFIX,
 } from "./GitVcsDriver.ts";
-import { writeWorktreeOriginMarker } from "./worktreeRoots.ts";
+import { isSameFolderIdentity, writeWorktreeOriginMarker } from "./worktreeRoots.ts";
 import { findNearestVcsMarkerSync, resolveJjWorkspaceLayoutSync } from "./jjLayout.ts";
 import { readRepoRootConfiguredVcsKindSync } from "./VcsProjectConfig.ts";
 
@@ -82,6 +84,7 @@ export interface StandbyWorktreeLease {
 }
 
 export interface StandbyWorktreePoolOptions {
+  readonly checkoutHost?: WorktreeCheckoutHost;
   readonly maxServerStandbys?: number;
   readonly idleMs?: number;
   readonly maxTrackedFiles?: number;
@@ -177,7 +180,7 @@ function parseWorktreeRegistrations(stdout: string): ReadonlyArray<ParsedWorktre
     const branchLine = lines.find((line) => line.startsWith("branch refs/heads/"));
     const lockLine = lines.find((line) => line === "locked" || line.startsWith("locked "));
     registrations.push({
-      path: header.slice("worktree ".length),
+      path: NodePath.normalize(header.slice("worktree ".length)),
       branch: branchLine?.slice("branch refs/heads/".length) ?? null,
       lockReason: lockLine === undefined ? null : lockLine.slice("locked".length).trim(),
       prunable: lines.some((line) => line === "prunable" || line.startsWith("prunable ")),
@@ -424,6 +427,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const providerServiceOption = yield* Effect.serviceOption(ProviderService);
     const orchestrationEngineOption = yield* Effect.serviceOption(OrchestrationEngineService);
     const fastRefs = yield* makeGitFastRefs;
+    const scratchIndexes = yield* makeScratchIndexes;
 
     const maxServerStandbys = Math.max(
       1,
@@ -595,7 +599,10 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
       return readRepoRootConfiguredVcsKindSync(configRoot) !== "git";
     };
 
-    const checkRepoEligible = (repoRoot: string, baseCommitSha: string): Effect.Effect<boolean> =>
+    const checkRepoEligible = (
+      repoRoot: string,
+      baseCommitSha: string,
+    ): Effect.Effect<false | { readonly checkoutWorkersConfigured: boolean }> =>
       Effect.gen(function* () {
         if (isJujutsuManagedRepo(repoRoot)) {
           return false;
@@ -783,8 +790,10 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           }
         }
 
-        return true;
-      }).pipe(Effect.catch(() => Effect.succeed(false)));
+        return {
+          checkoutWorkersConfigured: configResult.stdoutTruncated || config.has("checkout.workers"),
+        };
+      }).pipe(Effect.catch(() => Effect.succeed(false as const)));
 
     const verifyStandbyOwnershipAndClean = (
       record: StandbyWorktreeRecord,
@@ -845,7 +854,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           const currentIdentity = yield* Effect.promise(() =>
             readFolderIdentity(record.worktreePath),
           );
-          if (currentIdentity !== record.dirIdentity) {
+          if (!isSameFolderIdentity(record.dirIdentity, currentIdentity)) {
             return {
               kind: "disown",
               hasExactOurLock: false,
@@ -1190,7 +1199,14 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
                     allowNonZeroExit: true,
                     timeoutMs: GIT_QUICK_TIMEOUT_MS,
                   })
-                  .pipe(Effect.ignore),
+                  .pipe(
+                    Effect.flatMap((result) =>
+                      result.exitCode === 0
+                        ? scratchIndexes.standbyIndexRefreshed(entry.realPath)
+                        : Effect.void,
+                    ),
+                    Effect.ignore,
+                  ),
               );
             }),
           ),
@@ -1278,8 +1294,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
       readonly worktreePath: string;
       readonly baseCommitSha: string;
       readonly lockReason: string;
+      readonly checkoutWorkersConfigured: boolean;
     }): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        const workerArgs = input.checkoutWorkersConfigured
+          ? []
+          : worktreeCheckoutWorkerArgs(options?.checkoutHost);
         const addWithReason = yield* git
           .execute({
             operation: "StandbyWorktreePool.create.addLocked",
@@ -1287,6 +1307,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             args: [
               "-c",
               "core.longpaths=true",
+              ...workerArgs,
               "worktree",
               "add",
               "--detach",
@@ -1316,6 +1337,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             args: [
               "-c",
               "core.longpaths=true",
+              ...workerArgs,
               "worktree",
               "add",
               "--detach",
@@ -1411,7 +1433,8 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               return { kind: "none" as const };
             }
 
-            if (!(yield* checkRepoEligible(input.repoRoot, input.baseCommitSha))) {
+            const eligibility = yield* checkRepoEligible(input.repoRoot, input.baseCommitSha);
+            if (!eligibility) {
               return { kind: "none" as const };
             }
 
@@ -1473,7 +1496,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               cancelled: false,
             };
             creatingBySlot.set(slotKey, inFlight);
-            return { kind: "create" as const, record, commonDir, inFlight };
+            return { kind: "create" as const, record, commonDir, inFlight, eligibility };
           }),
         );
 
@@ -1503,6 +1526,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         let createdEntry: LiveStandbyEntry | null = null;
         return yield* Effect.gen(function* () {
           const created = yield* createDetachedLockedWorktree({
+            checkoutWorkersConfigured: preparation.eligibility.checkoutWorkersConfigured,
             repoRoot: record.repoRoot,
             worktreePath: record.worktreePath,
             baseCommitSha: record.baseCommitSha,
@@ -1513,24 +1537,39 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             return null;
           }
 
-          const [dirIdentity, realPath, headCheck, indexSha256] = yield* Effect.all([
-            Effect.promise(() => readFolderIdentity(record.worktreePath)),
-            Effect.promise(() => realPathOrResolve(record.worktreePath)),
-            git
-              .execute({
-                operation: "StandbyWorktreePool.create.verifyHead",
-                cwd: record.worktreePath,
-                args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                allowNonZeroExit: true,
-                timeoutMs: GIT_QUICK_TIMEOUT_MS,
-              })
-              .pipe(Effect.catch(() => Effect.succeed(null))),
-            Effect.promise(() =>
-              hashFileSha256(
-                NodePath.join(commonDir, "worktrees", record.expectedEntryName, "index"),
+          const [dirIdentity, realPath, headCheck, indexSha256] = yield* Effect.all(
+            [
+              Effect.promise(() => readFolderIdentity(record.worktreePath)),
+              Effect.promise(() => realPathOrResolve(record.worktreePath)),
+              git
+                .execute({
+                  operation: "StandbyWorktreePool.create.verifyHead",
+                  cwd: record.worktreePath,
+                  args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                  allowNonZeroExit: true,
+                  timeoutMs: GIT_QUICK_TIMEOUT_MS,
+                })
+                .pipe(Effect.catch(() => Effect.succeed(null))),
+              Effect.promise(() =>
+                hashFileSha256(
+                  NodePath.join(commonDir, "worktrees", record.expectedEntryName, "index"),
+                ),
               ),
-            ),
-          ]);
+              // Detached standbys bypass GitVcsDriver.createWorktree. Record the
+              // fresh index before anyone can warm it or claim the checkout.
+              scratchIndexes.recordCheckout(record.worktreePath, (args, env, options) =>
+                git.execute({
+                  operation: "StandbyWorktreePool.create.recordCheckout",
+                  cwd: record.worktreePath,
+                  args,
+                  env,
+                  ...options,
+                  timeoutMs: 5_000,
+                }),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
 
           const updatedAt = yield* nowIso;
           const readyRecord: StandbyWorktreeRecord = {
@@ -1656,14 +1695,19 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
 
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
-        if (shuttingDown) return null;
+        if (shuttingDown || (readyBySlot.size === 0 && creatingBySlot.size === 0)) return null;
+        const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
+        if (
+          !Array.from(readyBySlot.values()).some((entry) => entry.repoKey === repoKey) &&
+          !Array.from(creatingBySlot.values()).some((entry) => entry.repoKey === repoKey)
+        )
+          return null;
         if (isJujutsuManagedRepo(input.repoRoot)) {
           return null;
         }
         if (yield* hasCustomWorktreeSetup(input.repoRoot, input.expectedBaseCommitSha)) {
           return null;
         }
-        const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
 
         // Join an in-flight creation if it is already building the exact commit we need.
         const matchingInFlight = (() => {

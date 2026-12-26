@@ -691,8 +691,12 @@ function FileViewerTree({
             {entriesQuery.isPending ? (
               <FileTreeSkeleton />
             ) : entriesQuery.isError ? (
-              <p className="px-3 py-2 text-xs text-muted-foreground/75">
-                Unable to list project files.
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                Unable to list files in this folder.
+              </p>
+            ) : tree.length === 0 && outsideTabs.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-muted-foreground">
+                No files in this folder yet.
               </p>
             ) : (
               tree.map((node) => (
@@ -844,11 +848,15 @@ function usePierreHighlighterReady(path: string | null, themeName: string): bool
 function FileViewerImage(props: {
   readonly src: string;
   readonly name: string;
+  readonly path: string;
   /** A control in the corner (an SVG's "Show source"). */
   readonly action?: React.ReactNode;
 }) {
   const expand = () => {
-    openExpandedImagePreview({ images: [{ src: props.src, name: props.name }], index: 0 });
+    openExpandedImagePreview({
+      images: [{ src: props.src, name: props.name, path: props.path }],
+      index: 0,
+    });
   };
   const pinchRef = usePinchToExpand(expand);
   return (
@@ -1166,6 +1174,7 @@ function FileViewerPreview({
       <FileViewerImage
         src={`data:${file.mimeType};base64,${file.base64}`}
         name={basenameOf(activePath)}
+        path={activePath}
         action={
           isSvg ? (
             <Button size="xs" variant="outline" onClick={() => setSvgSourcePath(activePath)}>

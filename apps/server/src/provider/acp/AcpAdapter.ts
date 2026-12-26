@@ -8,6 +8,7 @@
  *
  * @module provider/acp/AcpAdapter
  */
+import { computerStandbyKey } from "../../computerUse/platform.ts";
 import {
   ApprovalRequestId,
   EventId,
@@ -80,6 +81,10 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { mergeTurnAttachments } from "../contextAttachments.ts";
 import { ServerConfig } from "../../config.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
@@ -111,6 +116,7 @@ import {
   roomSideKindOf,
 } from "../../mcp/roomToolAccess.ts";
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
@@ -133,10 +139,10 @@ import {
 } from "../Errors.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import {
+  inspectPromptSuggestion,
   PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE,
   PROMPT_SUGGESTION_MAX_MESSAGES,
   type PromptSuggestionMessage,
-  sanitizePromptSuggestion,
 } from "../promptSuggestions.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "../Layers/EventNdjsonLogger.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
@@ -144,6 +150,7 @@ import {
   acpAvailableDecisions,
   acpPermissionOptionId,
   isAcpAuthRequiredError,
+  isAcpOverloadedError,
   isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
@@ -370,7 +377,7 @@ export function buildAcpSystemPromptAppend(input: {
         ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
         ...projectInstructionsSection,
       ];
-  return parts.join("\n\n");
+  return parts.filter((part) => part.length > 0).join("\n\n");
 }
 function isPlainJsonObject(value: unknown): value is Readonly<Record<string, Schema.Json>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -430,6 +437,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
   readonly nativeEventLogger?: EventNdjsonLogger;
   /** Selections are honored when `modelSelection.instanceId` matches this value. */
   readonly instanceId?: ProviderInstanceId;
+  /** Public registry id for community agents, for anonymous token telemetry only. */
+  readonly communityAgentId?: string | undefined;
   /**
    * Optional per-session settings resolver. Production binds settings to the
    * instance scope (the hydration layer rebuilds the adapter on config
@@ -441,6 +450,7 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
    * ledger), for agents that keep no usage of their own on disk. Never fails.
    */
   readonly recordTurnUsage?: (entry: UsageLedgerEntry) => Effect.Effect<void>;
+  readonly onQuotaStatus?: (snapshot: EffectAcpSchema.QuotaStatusResponse) => Effect.Effect<void>;
   /**
    * For `agentCommands` descriptors: a session's own command list changed
    * (`undefined`: the session ended). The driver puts it on the provider
@@ -452,6 +462,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
   ) => Effect.Effect<void>;
   /** The skills the provider status lists, by name: a typed `/name` runs one. */
   readonly skillNames?: Effect.Effect<ReadonlySet<string>>;
+  /** Native-only providers can turn off ACP updates without a fallback sampler. */
+  readonly nativeSuggestionsEnabled?: Effect.Effect<boolean>;
   /**
    * Optional next-message prompt suggestion sampler (gray composer hint, taken
    * with Tab). Run asynchronously after completed user-originated turns, never
@@ -465,7 +477,9 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
      */
     readonly nativeEnabled?: Effect.Effect<boolean>;
     readonly shouldSuggest: (model: string | undefined) => Effect.Effect<boolean>;
+    readonly hasEmptyComposer?: (threadId: ThreadId, turnId: TurnId) => boolean;
     readonly sample: (input: {
+      readonly retryIf: Effect.Effect<boolean>;
       readonly cwd: string;
       readonly model: string | undefined;
       readonly messages: ReadonlyArray<PromptSuggestionMessage>;
@@ -547,11 +561,21 @@ interface AcpSessionContext {
   /** Captured text emitted during a suppressed control prompt. */
   activeControlReplyText: string;
   /** Rolling recent user and assistant messages, for isolated prompt suggestions. */
-  readonly recentMessages: Array<PromptSuggestionMessage>;
+  readonly recentMessages: Array<PromptSuggestionMessage & { readonly turnId?: TurnId }>;
   /** Whether prompt suggestions are allowed for this session (not lockdown and not suppressed). */
   readonly promptSuggestionsAllowed: boolean;
   /** Whether the currently running turn qualifies for a follow-up prompt suggestion. */
   activeTurnSuggestNextMessage: boolean;
+  /**
+   * Suggestion eligibility carried forward from the session's last user-facing
+   * turn to agent-started wake-up continuations. Cleared on plan/automated turns,
+   * explicit interrupts, rollbacks, and silent goal control prompts.
+   */
+  continuationSuggestion:
+    | {
+        readonly ready?: Effect.Effect<boolean> | undefined;
+      }
+    | undefined;
   /** Native ACP `prompt_suggestions_update` buffered while a turn is still active. */
   pendingNativeSuggestion:
     | {
@@ -567,6 +591,7 @@ interface AcpSessionContext {
         readonly turnId: TurnId;
         readonly generation: number;
         readonly model: string | undefined;
+        readonly ready: Effect.Effect<boolean>;
         emittedSuggestion: boolean;
         nativeReceived: boolean;
       }
@@ -579,6 +604,24 @@ interface AcpSessionContext {
   lastProviderStatus: string | undefined;
   /** Last context fill reported, so repeated identical `usage_update`s stay quiet. */
   lastContextUsageKey: string | undefined;
+  /** True once this ACP session has emitted a live compaction update. */
+  observedCompaction: boolean;
+  /** In-flight ACP compactions, keyed by ACP `compactionId`. */
+  readonly activeCompactions: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+    }
+  >;
+  /** All seen ACP compaction identities (bounded), so post-completion patches update in place. */
+  readonly compactionRecords: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+    }
+  >;
   /** The agent's session id, as its usage is recorded under. */
   readonly acpSessionId: string;
   /** Attached Threadlines MCP servers pre-approved without asking (room, pages, commands, device). */
@@ -640,7 +683,15 @@ interface AcpSessionContext {
   /** Held while a turn starts, so concurrent sends queue instead of racing. */
   readonly turnStartLock: Semaphore.Semaphore;
   /** The active turn is one the agent started itself; settled when it ends. */
-  agentTurn: { readonly turnId: TurnId; readonly ended: Deferred.Deferred<void> } | undefined;
+  agentTurn:
+    | {
+        readonly turnId: TurnId;
+        readonly ended: Deferred.Deferred<void>;
+        suggestNextMessage: boolean;
+        suggestionReady?: Effect.Effect<boolean> | undefined;
+        readonly suggestionGeneration: number;
+      }
+    | undefined;
   /** When the agent's own turn last produced anything (ms since epoch). */
   agentTurnLastActivityMs: number;
   /**
@@ -671,6 +722,8 @@ interface AcpSessionContext {
         readonly turnId: TurnId;
         readonly drained: Deferred.Deferred<void>;
         readonly closed: Deferred.Deferred<void>;
+        suggestNextMessage: boolean;
+        suggestionReady?: Effect.Effect<boolean> | undefined;
       }
     | undefined;
   /** The newest position the agent has listed, so a later prompt is placed after it. */
@@ -722,6 +775,8 @@ interface AcpMachinePromptSent extends AcpMachinePrompt {
   readonly turnId: TurnId;
   /** Its place in the turn: 1 for the turn's first, then each steer's. */
   readonly index: number;
+  /** Live telemetry consent snapshot taken when this prompt was dispatched. */
+  readonly consentSnapshot: TokenUsageConsentSnapshot;
   /** Set by the prompt's fiber before it reports the prompt sent, or answered. */
   watch: AcpPromptOutcomeWatch | undefined;
   exit: Exit.Exit<EffectAcpSchema.PromptResponse, unknown> | undefined;
@@ -742,6 +797,7 @@ interface AcpMachineSession {
       readonly messageId?: string;
       readonly userMessageText?: string;
       readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
       readonly planMode: AcpPromptPlanMode | undefined;
       readonly reply: Deferred.Deferred<AcpMachineReply>;
     }
@@ -764,7 +820,8 @@ interface AcpMachineSession {
       readonly planMode: AcpPromptPlanMode | undefined;
       /** Set when the turn's opening prompt failed before being written to the agent. */
       setupFailed?: Cause.Cause<unknown>;
-      readonly suggestNextMessage: boolean;
+      suggestNextMessage: boolean;
+      suggestionReady?: Effect.Effect<boolean> | undefined;
       readonly suggestionGeneration: number;
     }
   >;
@@ -1115,6 +1172,13 @@ function isQuotaExceededFailure(error: unknown): boolean {
   return isAcpQuotaExceededError(error) || isAcpQuotaExceededError(wrapped);
 }
 
+/** An ACP overloaded error (`-32004`), as thrown or as the cause of the adapter's wrapper. */
+function isOverloadedFailure(error: unknown): boolean {
+  const wrapped =
+    typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
+  return isAcpOverloadedError(error) || isAcpOverloadedError(wrapped);
+}
+
 export function makeAcpAdapter<Settings extends AcpProviderSettings>(
   descriptor: AcpProviderDescriptor<Settings>,
   settings: Settings,
@@ -1130,6 +1194,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const path = yield* Path.Path;
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const serverConfig = yield* Effect.service(ServerConfig);
+    const readSuggestionPages = yield* makeSuggestionPageReader(serverConfig.pagesDir);
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const nativeEventLogger =
       options?.nativeEventLogger ??
       (options?.nativeEventLogPath !== undefined
@@ -1235,6 +1301,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         readonly scheduleTools: boolean;
         readonly runsInManagedWorktree: boolean;
         readonly projectInstructions: string | undefined;
+        readonly projectInstructionsWithoutNoteTools: string | undefined;
         readonly legacyProjectBriefHash: string | undefined;
         readonly preloadedMcpServerNames: ReadonlySet<string>;
       }): NonNullable<AcpSessionRuntimeOptions["resolveSessionSetup"]> =>
@@ -1282,9 +1349,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pagesAttached &&
             pageAssets !== undefined &&
             sessionPageAssetsDir !== undefined &&
-            pageAssets !== setup.cwd &&
-            pageAssets !== setup.realCwd &&
-            sessionPageAssetsDir !== setup.sessionCwd
+            !areFilesystemPathsEqual(pageAssets, setup.cwd) &&
+            !areFilesystemPathsEqual(pageAssets, setup.realCwd) &&
+            !areFilesystemPathsEqual(sessionPageAssetsDir, setup.sessionCwd)
               ? [sessionPageAssetsDir]
               : undefined;
           const attachedEagerMcpServerNames =
@@ -1331,7 +1398,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ? (() => {
                           const sessionProjectInstructions = roomAttached
                             ? setup.projectInstructions
-                            : withoutProjectNoteWriteInstruction(setup.projectInstructions);
+                            : (setup.projectInstructionsWithoutNoteTools ??
+                              withoutProjectNoteWriteInstruction(setup.projectInstructions));
                           return sessionProjectInstructions !== undefined
                             ? { projectInstructions: sessionProjectInstructions }
                             : {};
@@ -1419,6 +1487,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
     };
 
+    const trimHistory = (ctx: AcpSessionContext, index: number) => {
+      const removed = new Set(ctx.history.splice(index).map((entry) => entry.turnId));
+      for (let i = ctx.turns.length - 1; i >= 0; i--) {
+        if (removed.has(ctx.turns[i]!.id)) ctx.turns.splice(i, 1);
+      }
+      ctx.recentMessages.length = 0;
+      ctx.newestPosition = ctx.history.at(-1)?.position;
+      if (ctx.projectBriefCarrier && removed.has(ctx.projectBriefCarrier.turnId))
+        requeueProjectBrief(ctx);
+      recordHistory(ctx);
+    };
+
     /**
      * Asks the agent where the prompt this turn sent sits in its history,
      * once the turn has ended, for a later revert or fork to rewind to.
@@ -1459,7 +1539,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               }).pipe(Effect.as(undefined)),
             ),
           );
-        if (placed === undefined) return;
+        if (placed === undefined || ctx.history[index] !== entry) return;
         if (placed.newest !== undefined) {
           ctx.newestPosition = Math.max(ctx.newestPosition ?? placed.newest, placed.newest);
         }
@@ -1644,22 +1724,29 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     };
 
     const isNativePromptSuggestionsEnabled =
-      options?.promptSuggestions?.nativeEnabled ?? Effect.succeed(true);
+      options?.nativeSuggestionsEnabled ??
+      options?.promptSuggestions?.nativeEnabled ??
+      Effect.succeed(true);
 
     const pushRecentMessage = (
       ctx: AcpSessionContext,
       role: PromptSuggestionMessage["role"],
       rawText: string,
+      turnId?: TurnId,
     ) => {
       const trimmed = rawText.trim();
-      if (trimmed.length === 0) return;
+      if (trimmed.length === 0 && turnId === undefined) return;
       const text =
         trimmed.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
           ? trimmed
           : trimmed.slice(trimmed.length - PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE);
-      ctx.recentMessages.push({ role, text });
-      if (ctx.recentMessages.length > PROMPT_SUGGESTION_MAX_MESSAGES) {
-        ctx.recentMessages.splice(0, ctx.recentMessages.length - PROMPT_SUGGESTION_MAX_MESSAGES);
+      ctx.recentMessages.push({ role, text, ...(turnId !== undefined ? { turnId } : {}) });
+      // Keep possible page-only turns separately counted until we can check publication.
+      // An empty reply without a page must not evict one of the eight actual messages.
+      const sameKind = (message: PromptSuggestionMessage) =>
+        Boolean(message.text) === Boolean(text);
+      if (ctx.recentMessages.filter(sameKind).length > PROMPT_SUGGESTION_MAX_MESSAGES) {
+        ctx.recentMessages.splice(ctx.recentMessages.findIndex(sameKind), 1);
       }
     };
 
@@ -1712,43 +1799,72 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     ) =>
       Effect.gen(function* () {
         yield* cancelFallbackSuggestion(ctx);
-        if (ctx.stopped || !ctx.promptSuggestionsAllowed || ctx.recentMessages.length === 0) return;
+        if (ctx.stopped || ctx.lockdown !== undefined || ctx.recentMessages.length === 0) return;
         const generation = target.generation;
         const messages = [...ctx.recentMessages];
+        const current = () =>
+          !ctx.stopped &&
+          ctx.suggestionGeneration === generation &&
+          ctx.lastSuggestionTarget === target &&
+          !target.nativeReceived;
+        const threadId = parseSessionKey(ctx.threadId).threadId;
+        const empty = () => promptSuggestions.hasEmptyComposer?.(threadId, target.turnId) === true;
+        const record = (outcome: string) =>
+          Effect.annotateCurrentSpan("suggestion.outcome", outcome);
         const fiber = yield* Effect.gen(function* () {
-          if (!(yield* promptSuggestions.shouldSuggest(target.model))) return;
-          if (
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived
-          ) {
-            return;
-          }
+          yield* Effect.annotateCurrentSpan("suggestion.provider", PROVIDER);
+          // Give asynchronous ACP updates a chance to replace the extra request.
+          if (ctx.promptSuggestionsAllowed) yield* Effect.sleep(Duration.millis(100));
+          if (!(yield* promptSuggestions.shouldSuggest(target.model)))
+            return yield* record("provider-ineligible");
+          if (!(yield* target.ready)) return yield* record("thread-ineligible");
+          if (!current()) return yield* record("superseded");
+          const pages = yield* readSuggestionPages(
+            ctx.threadId,
+            messages.flatMap((message) => (message.turnId ? [message.turnId] : [])),
+          );
+          if (!current()) return yield* record("superseded");
+          // A turn may have several seeded assistant segments. Annotate only its last one.
+          const transcript = messages
+            .map(({ role, text, turnId }, index) => {
+              const shown =
+                turnId && !messages.slice(index + 1).some((next) => next.turnId === turnId)
+                  ? pages.get(turnId)
+                  : undefined;
+              return {
+                role,
+                text: shown
+                  ? [text, shown]
+                      .filter(Boolean)
+                      .join("\n")
+                      .slice(-PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE)
+                  : text,
+              };
+            })
+            .filter((message) => message.text.length > 0)
+            .slice(-PROMPT_SUGGESTION_MAX_MESSAGES);
+          let retrying = false;
           const sampled = yield* promptSuggestions.sample({
             cwd: ctx.session.cwd ?? ctx.cwdRoots[0] ?? process.cwd(),
             model: target.model,
-            messages,
+            messages: transcript,
+            retryIf: Effect.gen(function* () {
+              retrying = true;
+              return current() && empty() && (yield* target.ready) && current() && empty();
+            }),
           });
-          const suggestion = sanitizePromptSuggestion(sampled);
-          if (
-            suggestion === undefined ||
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived ||
-            !(yield* promptSuggestions.shouldSuggest(target.model))
-          ) {
-            return;
+          if (sampled === undefined) return yield* record("no-result");
+          const inspected = inspectPromptSuggestion(sampled);
+          if (!inspected.accepted) {
+            yield* Effect.annotateCurrentSpan("suggestion.filter_reason", inspected.reason);
+            return yield* record("filtered");
           }
-          if (
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived
-          ) {
-            return;
-          }
+          const suggestion = inspected.suggestion;
+          if (!(yield* promptSuggestions.shouldSuggest(target.model)))
+            return yield* record("provider-ineligible");
+          if (retrying && (!(yield* target.ready) || !empty()))
+            return yield* record("retry-ineligible");
+          if (!current()) return yield* record("superseded");
           target.emittedSuggestion = true;
           yield* offerRuntimeEvent({
             type: "turn.prompt-suggestion.updated",
@@ -1759,15 +1875,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             turnId: target.turnId,
             payload: { suggestion },
           });
+          yield* record("emitted");
         }).pipe(
-          Effect.withSpan("AcpAdapter.suggestNextMessage"),
           Effect.catchCause((cause) =>
-            Effect.logDebug("ACP made no prompt suggestion", {
-              provider: PROVIDER,
-              threadId: ctx.threadId,
-              cause,
-            }),
+            Cause.hasInterruptsOnly(cause) ? Effect.interrupt : record("error"),
           ),
+          Effect.withSpan("AcpAdapter.suggestNextMessage"),
           Effect.forkIn(ctx.scope),
         );
         ctx.suggestionFiber = fiber;
@@ -1786,13 +1899,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         readonly model: string | undefined;
         readonly completedEventId: EventId;
         readonly suggestNextMessage: boolean;
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly turnSuggestionGeneration: number;
       },
     ) =>
       Effect.gen(function* () {
         if (
           ctx.stopped ||
-          !ctx.promptSuggestionsAllowed ||
+          ctx.lockdown !== undefined ||
+          (!ctx.promptSuggestionsAllowed && options?.promptSuggestions === undefined) ||
           !input.suggestNextMessage ||
           ctx.suggestionGeneration !== input.turnSuggestionGeneration
         ) {
@@ -1805,6 +1920,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           turnId: input.turnId,
           generation: input.turnSuggestionGeneration,
           model: input.model,
+          ready: input.suggestionReady ?? Effect.succeed(true),
           emittedSuggestion: false,
           nativeReceived: false,
         };
@@ -1815,7 +1931,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           buffered.generation === input.turnSuggestionGeneration
         ) {
           target.nativeReceived = true;
-          if (buffered.suggestion !== null && (yield* isNativePromptSuggestionsEnabled)) {
+          if (
+            buffered.suggestion !== null &&
+            (yield* isNativePromptSuggestionsEnabled) &&
+            (yield* target.ready)
+          ) {
             if (
               ctx.stopped ||
               ctx.lastSuggestionTarget !== target ||
@@ -1913,12 +2033,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       Effect.gen(function* () {
         if (ctx.stopped || ctx.activeTurnId !== undefined) return;
         yield* dropSuggestion(ctx);
+        const inherited = ctx.continuationSuggestion;
+        const suggestNextMessage = inherited !== undefined;
         ctx.activeTurnId = turnId;
-        ctx.agentTurn = { turnId, ended: yield* Deferred.make<void>() };
+        ctx.agentTurn = {
+          turnId,
+          ended: yield* Deferred.make<void>(),
+          suggestNextMessage,
+          suggestionReady: inherited?.ready,
+          suggestionGeneration: ctx.suggestionGeneration,
+        };
         ctx.agentTurnLastActivityMs = Date.now();
         ctx.history.push({ turnId, agentTurn: true });
         recordHistory(ctx);
         resetTurnState(ctx);
+        ctx.activeTurnSuggestNextMessage = suggestNextMessage;
         ctx.session = { ...ctx.session, activeTurnId: turnId, updatedAt: yield* nowIso };
         yield* offerRuntimeEvent({
           type: "turn.started",
@@ -1985,13 +2114,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.agentTurn !== agentTurn) return;
         }
         yield* closeReasoning(ctx);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === agentTurn.turnId,
+          reason: "Turn ended before context compaction completed.",
+        });
         ctx.agentTurn = undefined;
         if (ctx.agentTurnAhead?.turnId === agentTurn.turnId) ctx.agentTurnAhead = undefined;
         if (ctx.activeTurnId === agentTurn.turnId) ctx.activeTurnId = undefined;
         ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, agentTurn.turnId);
+        const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
           type: "turn.completed",
-          ...(yield* makeEventStamp()),
+          ...stamp,
           provider: PROVIDER,
           threadId: ctx.threadId,
           turnId: agentTurn.turnId,
@@ -2006,6 +2141,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : {}),
           },
         });
+        if (outcome.state === "completed") {
+          yield* completeTurnSuggestions(ctx, {
+            turnId: agentTurn.turnId,
+            model: ctx.session.model,
+            completedEventId: stamp.eventId,
+            suggestNextMessage: agentTurn.suggestNextMessage,
+            suggestionReady: agentTurn.suggestionReady,
+            turnSuggestionGeneration: agentTurn.suggestionGeneration,
+          });
+        } else {
+          ctx.pendingNativeSuggestion = undefined;
+        }
         yield* Deferred.succeed(agentTurn.ended, undefined);
       });
 
@@ -2224,6 +2371,46 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         return skills === undefined ? false : (yield* skills).has(name);
       });
 
+    const settleActiveCompactions = (
+      ctx: AcpSessionContext,
+      input: {
+        readonly match?: (
+          compactionId: string,
+          compaction: {
+            readonly itemId: RuntimeItemId;
+            readonly turnId: TurnId | undefined;
+          },
+        ) => boolean;
+        readonly reason: string;
+      },
+    ) =>
+      Effect.gen(function* () {
+        for (const [compactionId, compaction] of Array.from(ctx.activeCompactions.entries())) {
+          if (input.match !== undefined && !input.match(compactionId, compaction)) {
+            continue;
+          }
+          ctx.activeCompactions.delete(compactionId);
+          yield* offerRuntimeEvent({
+            type: "item.completed",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            ...(compaction.turnId !== undefined ? { turnId: compaction.turnId } : {}),
+            itemId: compaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: input.reason,
+              data: {
+                trigger: "auto",
+                error: input.reason,
+              },
+            },
+          });
+        }
+      });
+
     const stopSessionInternal = (
       ctx: AcpSessionContext,
       exitKind: "graceful" | "error" = "graceful",
@@ -2236,6 +2423,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* dropSuggestion(ctx);
           yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
           yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+          yield* settleActiveCompactions(ctx, {
+            reason: "Session stopped during context compaction.",
+          });
           // The agent's process takes its subagents with it.
           if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
           if (ctx.promptFiber) {
@@ -2408,7 +2598,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const sideRuntime = lockdown === undefined ? undefined : descriptor.sideRuntime;
           if (
             lockdown !== undefined &&
-            (sideRuntime === undefined || !driverAnswersOnTheSide(descriptor.driverKind))
+            (sideRuntime === undefined ||
+              (!driverAnswersOnTheSide(descriptor.driverKind) &&
+                !(lockdown === "side-review" && descriptor.supportsReview?.(settings))))
           ) {
             return yield* new ProviderAdapterValidationError({
               provider: PROVIDER,
@@ -2735,7 +2927,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const advertisePromptSuggestions =
             promptSuggestionsAllowed && (yield* isNativePromptSuggestionsEnabled);
           const poolInfo =
-            lockdown === undefined && input.promptSuggestions !== false
+            lockdown === undefined
               ? resolveStandbyPoolInfo({
                   effectiveSettings,
                   runtimeMode: input.runtimeMode,
@@ -2746,13 +2938,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 })
               : undefined;
           const standbyFingerprint =
-            poolInfo === undefined &&
-            descriptor.standbyWarmUp === true &&
-            lockdown === undefined &&
-            input.promptSuggestions !== false &&
-            resumeSessionId === undefined &&
-            standardForkSession === undefined &&
-            forkSession === undefined
+            poolInfo === undefined && descriptor.standbyWarmUp === true && lockdown === undefined
               ? JSON.stringify({
                   cwd,
                   runtimeMode: input.runtimeMode,
@@ -2767,7 +2953,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   agentPagesRequested,
                   commandRequestsRequested,
                   deviceToolsRequested,
-                  computerToolsRequested,
+                  computerToolsRequested: computerStandbyKey(computerToolsRequested),
                   projectInstructions: input.projectInstructions ?? "",
                   runsInManagedWorktree,
                   preloadedMcp: [...preloadedUserMcpServers].sort((a, b) =>
@@ -2986,7 +3172,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       }),
                   ),
                 );
-          const sessionCwd = descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd;
+          const sessionCwd =
+            side?.sessionCwd ??
+            (descriptor.resolveSessionCwd ? descriptor.resolveSessionCwd(cwd) : cwd);
           const sessionPageAssetsDir =
             pageAssets !== undefined
               ? descriptor.resolveSessionCwd
@@ -3024,6 +3212,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             scheduleTools: input.scheduleTools === true,
             runsInManagedWorktree,
             projectInstructions: input.projectInstructions,
+            projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
             legacyProjectBriefHash:
               resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined,
             preloadedMcpServerNames,
@@ -3034,7 +3223,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 settings: effectiveSettings,
                 ...(options?.environment ? { environment: options.environment } : {}),
                 childProcessSpawner,
-                cwd,
+                cwd: side?.sessionCwd ?? cwd,
                 ...(standardForkSession !== undefined
                   ? { standardForkSession }
                   : forkSession !== undefined
@@ -3052,6 +3241,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mcpServers: sessionMcpServers,
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
                 ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
+                ...(lockdown === undefined ? { advertiseCompaction: true } : {}),
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 resolveSessionSetup,
                 runtimeMode: input.runtimeMode,
@@ -3568,12 +3758,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
               return Effect.gen(function* () {
                 yield* logNative(input.threadId, "session/request_permission", params);
-                // A side runtime never shows a request. It is answered once,
-                // as its descriptor says (AcpSideRuntime.approvals): declined,
-                // or allowed where the agent's own sandbox keeps it read-only.
-                // Never "always", and never `cancelled`, which ends the turn.
+                // Never persist a side session grant or answer a question on the user's behalf.
                 if (side !== undefined) {
-                  const kind = side.approvals === "approve-once" ? "allow_once" : "reject_once";
+                  const allowed =
+                    side.approvals !== "decline" &&
+                    !descriptor.classifyPermissionRequest?.(params) &&
+                    (yield* side.approvals(params.toolCall));
+                  const kind = allowed ? "allow_once" : "reject_once";
                   const once = params.options.find(
                     (option) => option.kind === kind && option.optionId.trim() !== "",
                   );
@@ -4079,10 +4270,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
             });
             const startedSession =
-              adoptedStandby?.value.pooled === true
+              adoptedStandby !== undefined
                 ? yield* acp.start({
-                    cwd: sessionCwd,
-                    mcpServers: sessionMcpServers,
+                    ...(adoptedStandby.value.pooled
+                      ? {
+                          cwd: sessionCwd,
+                          mcpServers: sessionMcpServers,
+                          ...acpNativeLoggers,
+                          reportRevisedToolCalls: (toolCallId) =>
+                            openApprovals.has(toolCallId) ||
+                            pendingPermissionToolCalls.has(toolCallId),
+                        }
+                      : {}),
                     resolveSessionSetup,
                     ...(standardForkSession !== undefined
                       ? { standardForkSession }
@@ -4097,9 +4296,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                             }
                           : {}),
                     ...(onInitialized !== undefined ? { onInitialized } : {}),
-                    ...acpNativeLoggers,
-                    reportRevisedToolCalls: (toolCallId) =>
-                      openApprovals.has(toolCallId) || pendingPermissionToolCalls.has(toolCallId),
                   })
                 : yield* acp.start();
             // Up, but not trusted yet: the descriptor checks the agent really
@@ -4185,7 +4381,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const projectBriefHash = keepsHistory ? resumed.projectBriefHash : undefined;
           const effectiveProjectInstructions = roomEndpointAttached
             ? input.projectInstructions
-            : withoutProjectNoteWriteInstruction(input.projectInstructions);
+            : (input.projectInstructionsWithoutNoteTools ??
+              withoutProjectNoteWriteInstruction(input.projectInstructions));
           const projectBrief: ProjectBriefPreface =
             lockdown !== undefined || started.systemPromptApplied === true
               ? { text: undefined, hash: projectBriefHash }
@@ -4259,7 +4456,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             suppressControlTurnOutput: false,
             activeControlReplyText: "",
             recentMessages: (input.contextSeed?.entries ?? [])
-              .flatMap((entry): ReadonlyArray<PromptSuggestionMessage> => {
+              .flatMap((entry): AcpSessionContext["recentMessages"] => {
                 if (
                   entry.kind !== "message" ||
                   (entry.role !== "user" && entry.role !== "assistant")
@@ -4271,6 +4468,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 return [
                   {
                     role: entry.role,
+                    ...(entry.role === "assistant" && entry.turnId ? { turnId: entry.turnId } : {}),
                     text:
                       text.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
                         ? text
@@ -4281,12 +4479,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               .slice(-PROMPT_SUGGESTION_MAX_MESSAGES),
             promptSuggestionsAllowed,
             activeTurnSuggestNextMessage: false,
+            continuationSuggestion: undefined,
             pendingNativeSuggestion: undefined,
             lastSuggestionTarget: undefined,
             suggestionFiber: undefined,
             suggestionGeneration: 0,
             lastProviderStatus: undefined,
             lastContextUsageKey: undefined,
+            observedCompaction: false,
+            activeCompactions: new Map(),
+            compactionRecords: new Map(),
             acpSessionId: started.sessionId,
             preapprovedMcpServers,
             sessionApprovalGrants: new Set(),
@@ -4363,11 +4565,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             closed: yield* Deferred.make<void>(),
           };
 
+          let receivedQuotaUpdate = false;
           const notificationFiber = yield* Stream.runDrain(
             Stream.mapEffect(acp.getEvents(), (event) =>
               Effect.gen(function* () {
                 if (
                   ctx.suppressControlTurnOutput &&
+                  event._tag !== "QuotaStatus" &&
+                  event._tag !== "SessionTitle" &&
                   event._tag !== "EventStreamBarrier" &&
                   event._tag !== "InOrder" &&
                   event._tag !== "PromptSent" &&
@@ -4403,6 +4608,217 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     yield* answerMachinePrompt(ctx, event.key);
                     return;
                   }
+                  case "QuotaStatus":
+                    receivedQuotaUpdate = true;
+                    if (options?.onQuotaStatus) yield* options.onQuotaStatus(event.snapshot);
+                    return;
+                  case "SessionTitle":
+                    yield* offerRuntimeEvent({
+                      type: "thread.metadata.updated",
+                      ...(yield* makeEventStamp()),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      payload: { metadata: { title: event.title } },
+                    });
+                    return;
+                  case "CompactionUpdated": {
+                    ctx.observedCompaction = true;
+                    const { compaction } = event;
+                    const existingRecord = ctx.compactionRecords.get(compaction.compactionId);
+                    const wasActive = ctx.activeCompactions.has(compaction.compactionId);
+                    const isTerminal =
+                      compaction.status === "completed" ||
+                      compaction.status === "failed" ||
+                      compaction.status === "cancelled";
+                    const failed = compaction.status !== "completed";
+                    const error = failed
+                      ? compaction.error ||
+                        (compaction.status === "cancelled"
+                          ? "Context compaction cancelled."
+                          : undefined)
+                      : undefined;
+                    const data = {
+                      trigger: "auto",
+                      ...(compaction.summary !== undefined ? { summary: compaction.summary } : {}),
+                      ...(error !== undefined ? { error } : {}),
+                    };
+                    if (existingRecord === undefined) {
+                      const itemId = RuntimeItemId.make(`acp-compaction:${yield* randomUUIDv4}`);
+                      const turnId = ctx.activeTurnId;
+                      const record = {
+                        itemId,
+                        turnId,
+                      };
+                      ctx.compactionRecords.set(compaction.compactionId, record);
+                      if (ctx.compactionRecords.size > 200) {
+                        for (const candidateId of ctx.compactionRecords.keys()) {
+                          if (
+                            candidateId !== compaction.compactionId &&
+                            !ctx.activeCompactions.has(candidateId)
+                          ) {
+                            ctx.compactionRecords.delete(candidateId);
+                            if (ctx.compactionRecords.size <= 200) {
+                              break;
+                            }
+                          }
+                        }
+                      }
+                      if (isTerminal) {
+                        yield* offerRuntimeEvent({
+                          type: "item.completed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          ...(turnId !== undefined ? { turnId } : {}),
+                          itemId,
+                          payload: {
+                            itemType: "context_compaction",
+                            status: failed ? "failed" : "completed",
+                            ...(failed ? { title: "Context compaction failed" } : {}),
+                            ...(error !== undefined ? { detail: error } : {}),
+                            data,
+                          },
+                          raw: {
+                            source: "acp.jsonrpc",
+                            method: "session/update",
+                            payload: event.rawPayload,
+                          },
+                        });
+                        return;
+                      }
+                      ctx.activeCompactions.set(compaction.compactionId, record);
+                      if (turnId === undefined && !ctx.stopped && ctx.session.status !== "closed") {
+                        ctx.session = {
+                          ...ctx.session,
+                          updatedAt: yield* nowIso,
+                        };
+                        yield* offerRuntimeEvent({
+                          type: "session.state.changed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          payload: {
+                            state: "waiting",
+                            reason: "status:compacting",
+                            detail: { trigger: "auto", projectedByItem: true },
+                          },
+                        });
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.started",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(turnId !== undefined ? { turnId } : {}),
+                        itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
+                      });
+                      return;
+                    }
+                    if (!isTerminal) {
+                      if (!wasActive) {
+                        ctx.activeCompactions.set(compaction.compactionId, existingRecord);
+                        if (
+                          existingRecord.turnId === undefined &&
+                          ctx.activeTurnId === undefined &&
+                          !ctx.stopped &&
+                          ctx.session.status !== "closed"
+                        ) {
+                          ctx.session = {
+                            ...ctx.session,
+                            updatedAt: yield* nowIso,
+                          };
+                          yield* offerRuntimeEvent({
+                            type: "session.state.changed",
+                            ...(yield* makeEventStamp()),
+                            provider: PROVIDER,
+                            threadId: ctx.threadId,
+                            payload: {
+                              state: "waiting",
+                              reason: "status:compacting",
+                              detail: { trigger: "auto", projectedByItem: true },
+                            },
+                          });
+                        }
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.updated",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(existingRecord.turnId !== undefined
+                          ? { turnId: existingRecord.turnId }
+                          : {}),
+                        itemId: existingRecord.itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
+                      });
+                      return;
+                    }
+                    ctx.activeCompactions.delete(compaction.compactionId);
+                    yield* offerRuntimeEvent({
+                      type: "item.completed",
+                      ...(yield* makeEventStamp()),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      ...(existingRecord.turnId !== undefined
+                        ? { turnId: existingRecord.turnId }
+                        : {}),
+                      itemId: existingRecord.itemId,
+                      payload: {
+                        itemType: "context_compaction",
+                        status: failed ? "failed" : "completed",
+                        ...(failed ? { title: "Context compaction failed" } : {}),
+                        ...(error !== undefined ? { detail: error } : {}),
+                        data,
+                      },
+                      raw: {
+                        source: "acp.jsonrpc",
+                        method: "session/update",
+                        payload: event.rawPayload,
+                      },
+                    });
+                    if (
+                      wasActive &&
+                      ctx.activeTurnId === undefined &&
+                      ctx.activeCompactions.size === 0 &&
+                      !ctx.stopped &&
+                      ctx.session.status !== "closed"
+                    ) {
+                      ctx.session = {
+                        ...ctx.session,
+                        updatedAt: yield* nowIso,
+                      };
+                      yield* offerRuntimeEvent({
+                        type: "session.state.changed",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        payload: {
+                          state: "ready",
+                          reason: failed ? "status:compact_failed" : "status:compacted",
+                        },
+                      });
+                    }
+                    return;
+                  }
                   case "SessionStatus":
                     if (event.message === ctx.lastProviderStatus) {
                       return;
@@ -4428,7 +4844,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     // Drives the composer's context meter, same event Codex
                     // and Claude send. Not gated on a prompt: the fill after a
                     // resumed session's replay is still the right reading.
-                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}`;
+                    const compactsAutomatically =
+                      descriptor.compactsAutomatically === true || ctx.observedCompaction;
+                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}/${compactsAutomatically ? "auto" : ""}`;
                     if (usageKey === ctx.lastContextUsageKey) {
                       return;
                     }
@@ -4443,6 +4861,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         usage: {
                           usedTokens: event.usedTokens,
                           ...(event.maxTokens !== undefined ? { maxTokens: event.maxTokens } : {}),
+                          ...(compactsAutomatically ? { compactsAutomatically: true } : {}),
                         },
                       },
                     });
@@ -4459,6 +4878,24 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   }
                   case "PromptSuggestionsUpdated": {
                     if (ctx.stopped || !ctx.promptSuggestionsAllowed) {
+                      return;
+                    }
+                    // A non-empty update whose candidates were all locally
+                    // unsupported or rejected is not an explicit withdrawal:
+                    // record the filter rule, clear any buffered suggestion
+                    // from earlier in the turn, and leave fallback free to run.
+                    if (event.suggestion === null && !event.explicitWithdrawal) {
+                      yield* Effect.annotateCurrentSpan({
+                        "suggestion.provider": PROVIDER,
+                        "suggestion.source": "native",
+                        "suggestion.outcome": "filtered",
+                        ...(event.filterReason !== undefined
+                          ? { "suggestion.filter_reason": event.filterReason }
+                          : {}),
+                      }).pipe(Effect.withSpan("AcpAdapter.nativePromptSuggestionFiltered"));
+                      if (ctx.activeTurnId !== undefined) {
+                        ctx.pendingNativeSuggestion = undefined;
+                      }
                       return;
                     }
                     const generationBefore = ctx.suggestionGeneration;
@@ -4514,6 +4951,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           payload: event.rawPayload,
                         },
                       });
+                      return;
+                    }
+                    if (!(yield* target.ready)) {
+                      return;
+                    }
+                    if (
+                      ctx.stopped ||
+                      ctx.lastSuggestionTarget !== target ||
+                      ctx.suggestionGeneration !== generationBefore
+                    ) {
                       return;
                     }
                     target.emittedSuggestion = true;
@@ -4743,6 +5190,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ).pipe(Effect.forkIn(sessionScope));
 
           ctx.notificationFiber = notificationFiber;
+          const publishQuota = options?.onQuotaStatus;
+          if (publishQuota && started.initializeResult.agentCapabilities?.quota != null) {
+            yield* acp.quotaStatus.pipe(
+              Effect.flatMap((snapshot) =>
+                snapshot && !receivedQuotaUpdate ? publishQuota(snapshot) : Effect.void,
+              ),
+              Effect.timeoutOption("3 seconds"),
+              Effect.ignore,
+              Effect.forkIn(sessionScope),
+            );
+          }
           if (ctx.machine !== undefined) {
             ctx.machine.senderFiber = yield* runPromptSender(ctx, ctx.machine).pipe(
               Effect.forkIn(sessionScope),
@@ -4802,7 +5260,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               },
             });
           }
-          if (descriptor.onSessionConfigOptions) {
+          if (lockdown === undefined && descriptor.onSessionConfigOptions) {
             const onSessionConfigOptions = descriptor.onSessionConfigOptions;
             const reopenedExistingSession =
               (resumeSessionId !== undefined || isFork) && resumeFailure === undefined;
@@ -4994,7 +5452,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ? ("auth" as const)
           : isQuotaExceededFailure(failure)
             ? ("rate_limit" as const)
-            : undefined);
+            : isOverloadedFailure(failure)
+              ? ("overloaded" as const)
+              : undefined);
       const detail = reportedFailure
         ? reportedFailure
         : failure instanceof Error
@@ -5296,10 +5756,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
         if (exit !== undefined && Exit.isSuccess(exit)) {
           const result = exit.value;
-          ctx.turns.push({
-            id: sent.turnId,
-            items: [{ prompt: compactPromptPartsForHistory(sent.parts), result }],
-          });
+          if (ctx.history.some((entry) => entry.turnId === sent.turnId))
+            ctx.turns.push({
+              id: sent.turnId,
+              items: [{ prompt: compactPromptPartsForHistory(sent.parts), result }],
+            });
           ctx.session = {
             ...ctx.session,
             updatedAt: yield* nowIso,
@@ -5342,7 +5803,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             yield* dropSuggestion(ctx);
             ctx.activeTurnId = turnId;
             resetTurnState(ctx);
-            ctx.activeTurnSuggestNextMessage = caller?.suggestNextMessage === true;
+            const suggestNextMessage =
+              caller !== undefined
+                ? caller.suggestNextMessage === true
+                : ctx.continuationSuggestion !== undefined;
+            const suggestionReady =
+              caller !== undefined ? caller.suggestionReady : ctx.continuationSuggestion?.ready;
+            if (caller !== undefined) {
+              ctx.continuationSuggestion = suggestNextMessage
+                ? { ready: caller.suggestionReady }
+                : undefined;
+            }
+            ctx.activeTurnSuggestNextMessage = suggestNextMessage;
             if (caller?.userMessageText) {
               pushRecentMessage(ctx, "user", caller.userMessageText);
             }
@@ -5359,7 +5831,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               model: caller?.prompt.model ?? ctx.session.model,
               resolvedModel: caller?.prompt.resolvedModel ?? resolveModelId(ctx.session.model),
               planMode: caller?.planMode,
-              suggestNextMessage: caller?.suggestNextMessage === true,
+              suggestNextMessage,
+              suggestionReady,
               suggestionGeneration: ctx.suggestionGeneration,
             });
             yield* offerRuntimeEvent({
@@ -5387,6 +5860,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               turnId: TurnId.make(command.turnId),
               // Its place in the turn: a steer's prompt has a usage line of its own.
               index: turnPrompts.indexOf(command.prompt) + 1,
+              consentSnapshot: Option.isSome(tokenTelemetry)
+                ? tokenTelemetry.value.captureConsent()
+                : null,
               model: caller.prompt.model ?? turn?.model,
               resolvedModel: caller.prompt.resolvedModel ?? turn?.resolvedModel,
               watch: undefined,
@@ -5423,6 +5899,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ctx.pendingNativeSuggestion = undefined;
               if (caller.userMessageText) {
                 pushRecentMessage(ctx, "user", caller.userMessageText);
+              }
+              if (caller.suggestNextMessage === true) {
+                ctx.activeTurnSuggestNextMessage = true;
+                ctx.continuationSuggestion = { ready: caller.suggestionReady };
+                const turn = machine.turns.get(command.turnId);
+                if (turn !== undefined) {
+                  turn.suggestNextMessage = true;
+                  turn.suggestionReady = caller.suggestionReady;
+                }
               }
             }
             yield* Deferred.succeed(
@@ -5662,6 +6147,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     ) =>
       Effect.gen(function* () {
         const costUsd = takeReportedCost(ctx);
+        if (Option.isSome(tokenTelemetry) && totals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: PROVIDER,
+              ...(options?.communityAgentId !== undefined
+                ? { communityAgentId: options.communityAgentId }
+                : {}),
+              model: sent.resolvedModel ?? ctx.session.model,
+              totals,
+            },
+            sent.consentSnapshot,
+          );
+        }
         const record = options?.recordTurnUsage;
         if (!record || (totals === null && costUsd === null)) return;
         yield* record({
@@ -5745,10 +6243,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       stopReason: null,
                       errorMessage: `${descriptor.presentation.displayName} stopped before its work finished.`,
                     };
-        if (ctx.activeTurnReplyTail.trim().length > 0) {
-          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-        }
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, id);
         yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === id,
+          reason: "Turn ended before context compaction completed.",
+        });
         if (completedPayload === undefined) {
           yield* offerRuntimeEvent({
             type: "turn.aborted",
@@ -5773,6 +6273,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               model: data?.model,
               completedEventId: stamp.eventId,
               suggestNextMessage: data?.suggestNextMessage === true,
+              suggestionReady: data?.suggestionReady,
               turnSuggestionGeneration: data?.suggestionGeneration ?? -1,
             });
           } else {
@@ -5832,7 +6333,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           },
           ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
           ...(userMessageText.length > 0 ? { userMessageText } : {}),
-          suggestNextMessage: input.suggestNextMessage === true,
+          suggestNextMessage: input.suggestNextMessage === true && input.interactionMode !== "plan",
+          suggestionReady: input.suggestionReady,
           planMode: prepared.planMode,
           reply,
         });
@@ -5880,6 +6382,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           );
         }
         const text = input.input?.trim() ?? "";
+        const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
         const parts = yield* promptContent(
           ctx,
           text.length > 0 ? text : undefined,
@@ -5898,7 +6401,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             preamble: undefined,
             delivered,
           },
-          ...(text.length > 0 ? { userMessageText: text } : {}),
+          ...(userMessageText.length > 0 ? { userMessageText } : {}),
+          ...(input.suggestNextMessage === true ? { suggestNextMessage: true } : {}),
+          ...(input.suggestionReady !== undefined
+            ? { suggestionReady: input.suggestionReady }
+            : {}),
           planMode: undefined,
           reply,
         });
@@ -6021,11 +6528,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           : mergeTurnAttachments(input.attachments, input.contextAttachments);
         const promptParts = yield* promptContent(
           ctx,
-          seededText.length > 0 || planMode
-            ? planMode
-              ? `${planMode.promptPrefix}${seededText}`
-              : seededText
-            : undefined,
+          ctx.lockdown === "side-review" && descriptor.supportsReview
+            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}. The current directory is temporary. Use only read_file with absolute paths and room_diff. Review the changes yourself without shell commands or subagents.`
+            : seededText.length > 0 || planMode
+              ? planMode
+                ? `${planMode.promptPrefix}${seededText}`
+                : seededText
+              : undefined,
           turnAttachments,
           "session/prompt",
         );
@@ -6183,15 +6692,22 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         yield* prepared.configure;
         yield* dropSuggestion(ctx);
         const turnSuggestionGeneration = ctx.suggestionGeneration;
+        const suggestNextMessage =
+          input.suggestNextMessage === true && input.interactionMode !== "plan";
         ctx.activeTurnId = turnId;
         const prompt = {
           turnId,
           drained: yield* Deferred.make<void>(),
           closed: yield* Deferred.make<void>(),
+          suggestNextMessage,
+          suggestionReady: input.suggestionReady,
         };
         ctx.openPrompt = prompt;
         resetTurnState(ctx);
-        ctx.activeTurnSuggestNextMessage = input.suggestNextMessage === true;
+        ctx.activeTurnSuggestNextMessage = suggestNextMessage;
+        ctx.continuationSuggestion = suggestNextMessage
+          ? { ready: input.suggestionReady }
+          : undefined;
         const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
         if (userMessageText.length > 0) {
           pushRecentMessage(ctx, "user", userMessageText);
@@ -6222,6 +6738,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
         const runPrompt = Effect.gen(function* () {
           ctx.awaitingFirstTurn = false;
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const promptMeta = descriptor.promptMeta?.(turnId);
           const exit = yield* Effect.exit(
             ctx.acp.prompt({
@@ -6246,10 +6765,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           }
           if (Exit.isSuccess(exit)) {
             const result = exit.value;
-            ctx.turns.push({
-              id: turnId,
-              items: [{ prompt: compactPromptPartsForHistory(promptParts), result }],
-            });
+            if (ctx.history.some((entry) => entry.turnId === turnId))
+              ctx.turns.push({
+                id: turnId,
+                items: [{ prompt: compactPromptPartsForHistory(promptParts), result }],
+              });
             const planMarkdown = planMode ? ctx.planMarkdown?.trim() : undefined;
             if (planMarkdown && result.stopReason !== "cancelled") {
               yield* offerRuntimeEvent({
@@ -6266,9 +6786,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               updatedAt: yield* nowIso,
               ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
             };
-            if (ctx.activeTurnReplyTail.trim().length > 0) {
-              pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-            }
+            pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, turnId);
             const completedStamp = yield* makeEventStamp();
             const completedPayload = answeredTurnPayload(
               result.stopReason,
@@ -6278,6 +6796,24 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             if (ctx.activeTurnId === turnId) {
               ctx.activeTurnId = undefined;
               ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
+            }
+            yield* settleActiveCompactions(ctx, {
+              match: (_id, compaction) => compaction.turnId === turnId,
+              reason: "Turn ended before context compaction completed.",
+            });
+            const usageTotals = usageTotalsOf(result.usage);
+            if (Option.isSome(tokenTelemetry) && usageTotals !== null) {
+              tokenTelemetry.value.record(
+                {
+                  provider: PROVIDER,
+                  ...(options?.communityAgentId !== undefined
+                    ? { communityAgentId: options.communityAgentId }
+                    : {}),
+                  model: resolvedModel ?? ctx.session.model,
+                  totals: usageTotals,
+                },
+                consentSnapshot,
+              );
             }
             yield* offerRuntimeEvent({
               type: "turn.completed",
@@ -6292,13 +6828,14 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 turnId,
                 model,
                 completedEventId: completedStamp.eventId,
-                suggestNextMessage: input.suggestNextMessage === true,
+                suggestNextMessage: prompt.suggestNextMessage,
+                suggestionReady: prompt.suggestionReady,
                 turnSuggestionGeneration,
               });
             } else {
               ctx.pendingNativeSuggestion = undefined;
             }
-            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotalsOf(result.usage));
+            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotals);
             yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
             return;
           }
@@ -6309,6 +6846,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.projectBriefCarrier?.turnId === turnId) requeueProjectBrief(ctx);
           const failure = Cause.squash(exit.cause);
           yield* notifyAuthRequired(failure);
+          yield* settleActiveCompactions(ctx, {
+            match: (_id, compaction) => compaction.turnId === turnId,
+            reason: "Turn failed before context compaction completed.",
+          });
           yield* offerRuntimeEvent({
             type: "turn.completed",
             ...(yield* makeEventStamp()),
@@ -6380,6 +6921,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const interruptTurn: AcpAdapterShape["interruptTurn"] = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
         const turnId = ctx.activeTurnId;
         const promptFiber = ctx.promptFiber;
@@ -6442,6 +6984,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
             }
             const text = input.input?.trim() ?? "";
+            const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
             const content = yield* promptContent(
               ctx,
               text.length > 0 ? text : undefined,
@@ -6458,6 +7001,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mapAcpToAdapterError(PROVIDER, input.threadId, "turn/steer", cause),
               ),
             );
+            if (userMessageText.length > 0) {
+              pushRecentMessage(ctx, "user", userMessageText);
+            }
+            if (input.suggestNextMessage === true) {
+              ctx.activeTurnSuggestNextMessage = true;
+              ctx.continuationSuggestion = { ready: input.suggestionReady };
+              if (ctx.openPrompt?.turnId === turnId) {
+                ctx.openPrompt.suggestNextMessage = true;
+                ctx.openPrompt.suggestionReady = input.suggestionReady;
+              }
+              if (ctx.agentTurn?.turnId === turnId) {
+                ctx.agentTurn.suggestNextMessage = true;
+                ctx.agentTurn.suggestionReady = input.suggestionReady;
+              }
+            }
             return { threadId: input.threadId, turnId, resumeCursor: ctx.session.resumeCursor };
           })
       : descriptor.turnMachine?.steer === true
@@ -6530,9 +7088,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             issue: "numTurns must be an integer >= 1.",
           });
         }
+        ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
-        ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         const conversationHistory = descriptor.conversationHistory;
+        ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         if (conversationHistory === undefined && descriptor.rollbackByNewSession === true) {
           yield* withThreadLock(
             threadId,
@@ -6575,16 +7134,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ),
           );
         if (rewound) {
-          ctx.history.splice(index);
-          // The agent now lists only the prompts before this one.
+          trimHistory(ctx, index);
           ctx.newestPosition = position > 0 ? position - 1 : undefined;
-          const carrier = ctx.projectBriefCarrier;
-          if (
-            carrier !== undefined &&
-            !ctx.history.some((entry) => entry.turnId === carrier.turnId)
-          ) {
-            requeueProjectBrief(ctx);
-          }
           recordHistory(ctx);
         }
         return { threadId, turns: ctx.turns, conversationRolledBack: rewound };
@@ -6648,7 +7199,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const pendingBackgroundTaskCount =
             (c.subagentRoster?.liveBackgroundCount() ?? 0) + (c.machine?.state.running.length ?? 0);
           const status =
-            c.activeTurnId !== undefined && c.session.status === "ready"
+            (c.activeTurnId !== undefined || c.activeCompactions.size > 0) &&
+            c.session.status === "ready"
               ? ("running" as const)
               : c.session.status;
           const extensionsStale =
@@ -6870,6 +7422,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
             }
           }
+          ctx.continuationSuggestion = undefined;
           yield* dropSuggestion(ctx, { withdrawEmitted: true });
           ctx.suppressControlTurnOutput = true;
           ctx.activeControlReplyText = "";
@@ -7080,7 +7633,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (descriptor.standbyWarmUp !== true) return;
         if (options?.launchGate?.busy) return;
         if (input.lockdown !== undefined) return;
-        if (input.promptSuggestions === false) return;
         if (input.poolOnly !== true && sessions.has(input.threadId)) return;
         const rawCwd = input.cwd?.trim();
         const cwd = rawCwd ? path.resolve(rawCwd) : undefined;
@@ -7092,7 +7644,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const effectiveSettings = options?.resolveSettings
           ? yield* options.resolveSettings
           : settings;
-        const advertisePromptSuggestions = yield* isNativePromptSuggestionsEnabled;
+        const advertisePromptSuggestions =
+          input.promptSuggestions !== false && (yield* isNativePromptSuggestionsEnabled);
         const poolInfo = resolveStandbyPoolInfo({
           effectiveSettings,
           runtimeMode: input.runtimeMode,
@@ -7123,6 +7676,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 cwd: poolInfo.spawnCwd,
                 lazyAuthenticate: false,
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
+                advertiseCompaction: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 runtimeMode: input.runtimeMode,
                 ...(descriptor.agentTurns || descriptor.turnMachine
@@ -7139,13 +7693,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           );
           return;
         }
-        if (
-          input.poolOnly === true ||
-          input.resumeCursor !== undefined ||
-          input.forkFrom !== undefined ||
-          cwd === undefined ||
-          realCwd === undefined
-        ) {
+        if (input.poolOnly === true || cwd === undefined || realCwd === undefined) {
           return;
         }
         const reachesHost = descriptor.reachesHostLoopback?.(process.platform) !== false;
@@ -7202,7 +7750,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           agentPagesRequested,
           commandRequestsRequested,
           deviceToolsRequested,
-          computerToolsRequested,
+          computerToolsRequested: computerStandbyKey(computerToolsRequested),
           projectInstructions: input.projectInstructions ?? "",
           runsInManagedWorktree,
           preloadedMcp: [...preloadedUserMcpServers].sort((a, b) => a.name.localeCompare(b.name)),
@@ -7348,6 +7896,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
+              advertiseCompaction: true,
               ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
               resolveSessionSetup: makeResolveSessionSetup({
                 threadId: input.threadId,
@@ -7369,6 +7918,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 scheduleTools: input.scheduleTools === true,
                 runsInManagedWorktree,
                 projectInstructions: input.projectInstructions,
+                projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
                 legacyProjectBriefHash: undefined,
                 preloadedMcpServerNames,
               }),

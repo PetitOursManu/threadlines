@@ -1,4 +1,6 @@
 import {
+  ChildRequestId,
+  EventId,
   ORCHESTRATION_WS_METHODS,
   MessageId,
   type OrchestrationReadModel,
@@ -36,6 +38,7 @@ import {
   THREAD_KEY,
   NOW_ISO,
   fixture,
+  rpcHarness,
   wsRequests,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
@@ -49,6 +52,7 @@ import {
   setDraftThreadWithoutWorktree,
   CLAUDE_TEST_PROVIDER,
   createSnapshotWithPromptSuggestion,
+  withPrimaryCapabilities,
   waitForLayout,
   waitForElement,
   waitForURL,
@@ -1121,6 +1125,60 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("offers a suggestion retry only while the Antigravity composer is empty", async () => {
+    const base = createSnapshotWithPromptSuggestion("unused");
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                modelSelection: { instanceId, model: "gemini-4-neon" },
+                activities: [],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (nextFixture) => {
+        withPrimaryCapabilities(nextFixture, { suggestionRetry: true });
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("antigravity"),
+              instanceId,
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const subscriptions = () =>
+        [...rpcHarness.activeStreams].filter(
+          (request) => request._tag === WS_METHODS.presenceSuggestionRetry,
+        );
+      const expected = {
+        _tag: WS_METHODS.presenceSuggestionRetry,
+        threadId: THREAD_ID,
+        turnId: "turn-prompt-suggestion",
+      };
+      await waitForComposerEditor();
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
+      await page.getByTestId("composer-editor").fill("private draft");
+      await waitForComposerText("private draft");
+      await vi.waitFor(() => expect(subscriptions()).toHaveLength(0));
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   // Mount a Claude thread that ended with a prompt suggestion and wait for
   // the composer to show it in place of the hint.
   const mountPromptSuggestion = async (suggestion: string) => {
@@ -1236,6 +1294,74 @@ describe("ChatView (full app): composer", () => {
       await waitForSuggestionGone("The suggestion stayed drawn over the text Tab filled in.");
       // Focus stays in the composer instead of tabbing out to the toolbar.
       expect(document.activeElement).toBe(composerEditor);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("accepts the prompt suggestion and prefix completion with Right Arrow without interfering with caret movement or modifiers", async () => {
+    const suggestion = "Commit this and open the PR";
+    const { mounted, composerEditor } = await mountPromptSuggestion(suggestion);
+    try {
+      // Modifier chords on Right Arrow do not accept.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowRight",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await waitForLayout();
+      expect(composerEditor.textContent?.trim()).toBe("");
+
+      // Plain Right Arrow in an empty box accepts the full suggestion.
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (composerEditor.textContent?.trim() === suggestion ? composerEditor : null),
+        () =>
+          `Right Arrow never moved the suggestion into the composer; it holds "${
+            composerEditor.textContent ?? ""
+          }".`,
+      );
+      await waitForSuggestionGone(
+        "The suggestion stayed drawn over the text Right Arrow filled in.",
+      );
+
+      // With typed text matching the start of the suggestion, moving the caret
+      // left hides completion so Right Arrow moves the caret instead of accepting.
+      await page.getByTestId("composer-editor").fill("commit this");
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-remainder="true"]'),
+        "Typing the suggestion's first words dropped the rest of it.",
+      );
+      await userEvent.keyboard("{ArrowLeft}");
+      await waitForSuggestionGone("Moving the caret back left the completion visible.");
+      await userEvent.keyboard("{ArrowRight}");
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-remainder="true"]'),
+        "Moving the caret back to the end did not restore the completion.",
+      );
+      expect(composerEditor.textContent?.trim()).toBe("commit this");
+
+      // Once at the end with completion visible, plain Right Arrow finishes it.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () =>
+          composerEditor.textContent?.trim() === "commit this and open the PR"
+            ? composerEditor
+            : null,
+        () =>
+          `Right Arrow never finished the suggestion; the composer holds "${
+            composerEditor.textContent ?? ""
+          }".`,
+      );
     } finally {
       await mounted.cleanup();
     }
@@ -1556,6 +1682,156 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("keeps showing the addressed room agent's suggestion after another agent answers a child report", async () => {
+    const astraId = "4d3c2b1a-9f8e-4d7c-8b6a-5f4e3d2c1b0a" as ThreadParticipantId;
+    const ownTurnId = "turn-prompt-suggestion" as TurnId;
+    const astraTurnId = "turn-astra-child-report" as TurnId;
+    const base = createSnapshotWithPromptSuggestion("Open a PR for this branch");
+    // Pin the composer to the thread's own agent while Astra holds the latest turn.
+    useRoomRecipientStore.getState().choose(THREAD_REF, null);
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: astraId,
+                    handle: "GPT-6.3-Astra",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-5.3-codex",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: MessageId.make("msg-own-reply"),
+                    role: "assistant" as const,
+                    text: "The changes are uncommitted. Let me know if you want a PR opened.",
+                    turnId: ownTurnId,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:00:10.000Z",
+                    updatedAt: "2026-02-23T00:00:10.000Z",
+                  },
+                  {
+                    id: MessageId.make("msg-child-report"),
+                    role: "user" as const,
+                    text: "Windows verification passed.",
+                    participantId: astraId,
+                    fromThread: {
+                      threadId: "thread-child-windows" as ThreadId,
+                      requestId: ChildRequestId.make("req-child-windows"),
+                      kind: "report" as const,
+                    },
+                    turnId: null,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:01:00.000Z",
+                    updatedAt: "2026-02-23T00:01:00.000Z",
+                  },
+                  {
+                    id: MessageId.make("msg-astra-reply"),
+                    role: "assistant" as const,
+                    text: "Final Windows verification passed.",
+                    participantId: astraId,
+                    turnId: astraTurnId,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:01:03.000Z",
+                    updatedAt: "2026-02-23T00:01:03.000Z",
+                  },
+                ],
+                latestTurn: {
+                  turnId: astraTurnId,
+                  state: "completed" as const,
+                  requestedAt: "2026-02-23T00:01:00.000Z",
+                  startedAt: "2026-02-23T00:01:01.000Z",
+                  completedAt: "2026-02-23T00:01:03.000Z",
+                  assistantMessageId: MessageId.make("msg-astra-reply"),
+                },
+                session: {
+                  ...thread.session!,
+                  participantId: astraId,
+                  providerName: "codex",
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  status: "ready" as const,
+                  activeTurnId: null,
+                  updatedAt: "2026-02-23T00:01:03.000Z",
+                },
+                activities: [
+                  ...thread.activities,
+                  {
+                    id: EventId.make("activity-astra-suggestion"),
+                    tone: "info" as const,
+                    kind: "prompt-suggestion.updated",
+                    summary: "Prompt suggestion updated",
+                    payload: { suggestion: "Run the Windows smoke suite", provider: "codex" },
+                    turnId: astraTurnId,
+                    participantId: astraId,
+                    createdAt: "2026-02-23T00:01:04.000Z",
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [...nextFixture.serverConfig.providers, CLAUDE_TEST_PROVIDER],
+        };
+      },
+    });
+
+    try {
+      const suggestionText = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-text="true"]'),
+        "Unable to find the addressed room agent's fallback prompt suggestion.",
+      );
+      expect(suggestionText.textContent).toBe("Open a PR for this branch");
+
+      // Escape dismisses the fallback turn's suggestion specifically.
+      const composerEditor = await waitForComposerEditor();
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (document.querySelector('[data-prompt-suggestion="true"]') ? null : document.body),
+        "Pressing Escape did not dismiss the fallback prompt suggestion.",
+      );
+
+      // Switching to Astra still shows Astra's own suggestion on the latest turn.
+      useRoomRecipientStore.getState().choose(THREAD_REF, astraId);
+      const astraSuggestion = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-text="true"]'),
+        "Unable to find Astra's prompt suggestion after switching recipients.",
+      );
+      expect(astraSuggestion.textContent).toBe("Run the Windows smoke suite");
+
+      // Dismissing Astra's suggestion and switching back must not resurrect Gemini's.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (document.querySelector('[data-prompt-suggestion="true"]') ? null : document.body),
+        "Pressing Escape did not dismiss Astra's prompt suggestion.",
+      );
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await waitForLayout();
+      expect(document.querySelector('[data-prompt-suggestion="true"]')).toBeNull();
+    } finally {
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps the slash-command menu visible above the composer", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -1591,6 +1867,65 @@ describe("ChatView (full app): composer", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("inserts /compact from the active fx session", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-fx" as MessageId,
+      targetText: "fx commands",
+    });
+    const instanceId = ProviderInstanceId.make("fx");
+    const model = "gemini-4-hydrogen";
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          modelSelection: { instanceId, model },
+          session: thread.session && { ...thread.session, providerName: "fx" },
+        })),
+      },
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("fx"),
+              instanceId,
+              version: "0.0.20",
+              models: [
+                {
+                  slug: model,
+                  name: model,
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              sessionCommands: [
+                {
+                  sessions: [THREAD_ID],
+                  commands: [
+                    { name: "compact", description: "Summarize context into a fresh window" },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      },
+    });
+    try {
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("/comp");
+      const item = await waitForComposerMenuItem("provider-slash-command:fx:compact");
+      await item.click();
+      await waitForComposerText("/compact ");
     } finally {
       await mounted.cleanup();
     }
@@ -1891,6 +2226,65 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("offers enabled Codex plugins in the mention menu", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-plugin" as MessageId,
+        targetText: "Find changes",
+      }),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.serverGetProviderExtensions
+          ? {
+              cwd: "/repo/project",
+              generatedAt: NOW_ISO,
+              providers: [
+                {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  status: "ready",
+                  plugins: [
+                    {
+                      id: "github@openai",
+                      name: "github",
+                      displayName: "GitHub",
+                      enabled: true,
+                      installed: true,
+                      marketplaceName: "OpenAI",
+                    },
+                    { id: "gitlab@local", name: "gitlab", enabled: false, installed: true },
+                    { id: "git@store", name: "git", enabled: true, installed: false },
+                  ],
+                  skills: [],
+                  marketplaces: [],
+                  mcpServers: [],
+                  apps: [],
+                },
+              ],
+              instructionFiles: [],
+            }
+          : undefined,
+    });
+    try {
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("Check @git");
+      const plugin = await waitForComposerMenuItem("plugin:github@openai");
+      expect(plugin.textContent).toContain("GitHub");
+      expect(document.querySelectorAll('[data-composer-item-id^="plugin:"]')).toHaveLength(1);
+      plugin.click();
+      await waitForComposerText('Check @"plugin://github@openai" ');
+      await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("Check GitHub");
+      await (await waitForSendButton()).click();
+      await vi.waitFor(() => {
+        expect(wsRequests.find((request) => request.type === "thread.turn.start")).toMatchObject({
+          message: { text: "Check [@github](plugin://github@openai)" },
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("shows a tooltip with the skill description when hovering a skill pill", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
@@ -1985,6 +2379,52 @@ describe("ChatView (full app): composer", () => {
         .toBeInTheDocument();
       expect(document.querySelector('[aria-label="Preview Brief.docx"]')).toBeNull();
       expect(document.body.textContent).not.toContain("Unsupported file type");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("puts a drawing on a pasted picture in that picture's place", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-draw-on-picture" as MessageId,
+        targetText: "draw on it",
+      }),
+    });
+    const draftNow = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+
+    try {
+      const input = await waitForElement(
+        () =>
+          document.querySelector<HTMLInputElement>('input[type="file"][multiple]:not([accept])'),
+        "The attach-files picker did not render.",
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 200;
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([blob!], "login.png", { type: "image/png" }));
+      transfer.items.add(new File([blob!], "other.png", { type: "image/png" }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+
+      await page.getByRole("button", { name: "Preview login.png" }).click();
+      await page.getByRole("button", { name: "Draw on this picture" }).click();
+      await page.getByLabelText("Drawing area").click();
+      await page.getByLabelText("Note for the agent").fill("move this up");
+      await page.getByRole("button", { name: "Attach to chat" }).click();
+
+      await vi.waitFor(() => {
+        expect(draftNow()?.attachments.map((entry) => entry.name)).toEqual(["other.png"]);
+        expect(draftNow()?.drawingContexts).toEqual([
+          expect.objectContaining({ note: "move this up", url: "picture:login.png" }),
+        ]);
+      });
+      await expect
+        .element(page.getByRole("button", { name: "Draw on this picture" }))
+        .not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

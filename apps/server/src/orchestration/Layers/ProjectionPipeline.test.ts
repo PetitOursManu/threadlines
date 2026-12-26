@@ -21,12 +21,15 @@ import {
   TurnId,
   ProviderInstanceId,
   EnvironmentId,
+  DEFAULT_PROVIDER_INTERACTION_MODE,
+  type PeerMessageProposal,
   ThreadMoveBatchId,
   ThreadMoveRequestId,
   type OrchestrationThread,
   type OrchestrationWorkflowRunPatch,
 } from "@threadlines/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { PEER_MESSAGE_RECEIPTS_KEPT } from "@threadlines/shared/peerMessageState";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -687,6 +690,8 @@ it.layer(
       const { attachmentsDir } = yield* ServerConfig;
       const now = "2026-01-01T00:00:00.000Z";
       const threadId = ThreadId.make("Thread Revert.Files");
+      const clipName = "thread-revert-files-00000000-0000-4000-8000-000000000005.mp4";
+      const clipPath = path.join(attachmentsDir, clipName);
       const keepAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000001";
       const removeAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000002";
       const keepFileAttachmentId = "thread-revert-files-00000000-0000-4000-8000-000000000004";
@@ -783,7 +788,7 @@ it.layer(
           threadId,
           messageId: MessageId.make("message-keep"),
           role: "assistant",
-          text: "Keep",
+          text: "Keep ![Demo](/attachments/" + clipName + ")",
           attachments: [
             {
               type: "image",
@@ -868,6 +873,7 @@ it.layer(
       const removePath = path.join(attachmentsDir, `${removeAttachmentId}.png`);
       yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
       yield* fileSystem.writeFileString(keepPath, "keep");
+      yield* fileSystem.writeFileString(clipPath, "video");
       yield* fileSystem.writeFileString(keepFilePath, "keep");
       yield* fileSystem.writeFileString(removePath, "remove");
       const otherThreadPath = path.join(attachmentsDir, `${otherThreadAttachmentId}.png`);
@@ -894,6 +900,7 @@ it.layer(
 
       assert.isTrue(yield* exists(keepPath));
       // A file attached to a kept turn keeps its bytes too.
+      assert.isTrue(yield* exists(clipPath));
       assert.isTrue(yield* exists(keepFilePath));
       assert.isFalse(yield* exists(removePath));
       assert.isTrue(yield* exists(otherThreadPath));
@@ -3320,6 +3327,7 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
       const astraAsAsked = {
         [astraId]: {
           modelSelection: { instanceId: "codex", model: "gpt-6-astra" },
+          handle: "astra",
           nameIndex: 1,
         },
       };
@@ -4952,4 +4960,269 @@ it.effect("keeps first transcript event order after clock rollback, updates, and
       ),
     ),
   ),
+);
+
+it.effect(
+  "restores peer approval cards, session grants and quiet inboxes after reopening SQLite",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* ServerConfig;
+      const makeLayer = () =>
+        Layer.mergeAll(
+          OrchestrationProjectionPipelineLive,
+          OrchestrationProjectionSnapshotQueryLive,
+        ).pipe(
+          Layer.provideMerge(OrchestrationEventStoreLive),
+          Layer.provide(RepositoryIdentityResolverLive),
+          Layer.provideMerge(makeSqlitePersistenceLive(dbPath)),
+        );
+      const sender = ThreadId.make("peer-sender");
+      const target = ThreadId.make("peer-target");
+      const projectId = ProjectId.make("project-peer");
+      const foreignProjectId = ProjectId.make("project-peer-foreign");
+      const foreignTarget = ThreadId.make("peer-foreign-target");
+      const createdAt = "2026-08-01T00:00:00.000Z";
+      const envelope = (id: string, threadId: ThreadId) => ({
+        eventId: EventId.make(id),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+      });
+      const proposal: PeerMessageProposal = {
+        requestId: "one",
+        senderThreadId: sender,
+        targetThreadId: target,
+        targetTitle: "Target",
+        mode: "quiet",
+        message: "First note",
+        turnId: TurnId.make("first-turn"),
+        participantId: null,
+        runtimeAgentId: "main",
+        sessionKey: "sender-session",
+        canRemember: true,
+        ceiling: {
+          runtimeMode: "approval-required",
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        },
+        createdAt,
+      };
+      const waiting = { ...proposal, requestId: "two", message: "Another note" };
+      const peerFeedback = {
+        requestId: "late-failure",
+        targetThreadId: target,
+        participantId: null,
+        runtimeAgentId: proposal.runtimeAgentId,
+        sessionKey: proposal.sessionKey,
+        outcome: "failed" as const,
+      };
+      const receipt = {
+        proposal,
+        decision: "allowSession" as const,
+        approvedCeiling: proposal.ceiling,
+        createdAt,
+      };
+      const foreignProposal = {
+        ...proposal,
+        requestId: "foreign",
+        targetThreadId: foreignTarget,
+        crossProject: {
+          senderProjectId: projectId,
+          targetProjectId: foreignProjectId,
+          senderProjectTitle: "Messaging",
+          targetProjectTitle: "Design",
+        },
+      };
+      const laterReceipts = Array.from({ length: PEER_MESSAGE_RECEIPTS_KEPT }, (_, index) => ({
+        proposal: { ...proposal, requestId: `later-${index}` },
+        decision: "remembered" as const,
+        createdAt,
+      }));
+      const incoming = {
+        senderThreadId: sender,
+        targetThreadId: target,
+        senderTitle: "Sender",
+        requestId: proposal.requestId,
+        message: proposal.message,
+        mode: "quiet" as const,
+        ceiling: proposal.ceiling,
+        createdAt,
+      };
+
+      yield* Effect.gen(function* () {
+        const store = yield* OrchestrationEventStore;
+        yield* store.append({
+          ...envelope("project", sender),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          type: "project.created",
+          payload: {
+            projectId,
+            title: "Messaging",
+            workspaceRoot: "/tmp/messaging",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        yield* store.append({
+          ...envelope("foreign-project", foreignTarget),
+          aggregateKind: "project",
+          aggregateId: foreignProjectId,
+          type: "project.created",
+          payload: {
+            projectId: foreignProjectId,
+            title: "Design",
+            workspaceRoot: "/tmp/design",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+        for (const threadId of [sender, target, foreignTarget]) {
+          yield* store.append({
+            ...envelope(threadId, threadId),
+            type: "thread.created",
+            payload: {
+              threadId,
+              projectId: threadId === foreignTarget ? foreignProjectId : projectId,
+              title: threadId,
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+              runtimeMode: "approval-required",
+              branch: null,
+              worktreePath: null,
+              createdAt,
+              updatedAt: createdAt,
+            },
+          });
+        }
+        yield* store.append({
+          ...envelope("asked", sender),
+          type: "thread.peer-message-proposed",
+          payload: { threadId: sender, proposal },
+        });
+        yield* store.append({
+          ...envelope("resolved", sender),
+          type: "thread.peer-message-resolved",
+          payload: { threadId: sender, receipt, activeTurnId: proposal.turnId },
+        });
+        yield* store.append({
+          ...envelope("foreign-resolved", sender),
+          type: "thread.peer-message-resolved",
+          payload: {
+            threadId: sender,
+            activeTurnId: proposal.turnId,
+            receipt: {
+              proposal: foreignProposal,
+              decision: "allowOnce",
+              destinationGrantCeiling: proposal.ceiling,
+              createdAt,
+            },
+          },
+        });
+        for (const later of laterReceipts) {
+          yield* store.append({
+            ...envelope(later.proposal.requestId, sender),
+            type: "thread.peer-message-resolved",
+            payload: { threadId: sender, receipt: later, activeTurnId: proposal.turnId },
+          });
+        }
+        yield* store.append({
+          ...envelope("quiet", target),
+          type: "thread.peer-message-received",
+          payload: { threadId: target, incoming },
+        });
+        yield* store.append({
+          ...envelope("peeked", target),
+          type: "thread.peer-message-notes-delivered",
+          payload: { threadId: target, through: 1 },
+        });
+        yield* store.append({
+          ...envelope("peer-failure", sender),
+          type: "thread.lead-pass-recorded",
+          payload: {
+            threadId: sender,
+            messageId: MessageId.make("peer-wake"),
+            kind: "refused",
+            targetThreadId: target,
+            peerFeedback,
+            createdAt,
+          },
+        });
+        yield* store.append({
+          ...envelope("another", sender),
+          type: "thread.peer-message-proposed",
+          payload: { threadId: sender, proposal: waiting },
+        });
+        yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+      }).pipe(Effect.provide(makeLayer()));
+
+      yield* Effect.gen(function* () {
+        yield* (yield* OrchestrationProjectionPipeline).bootstrap;
+        const query = yield* ProjectionSnapshotQuery;
+        const store = yield* OrchestrationEventStore;
+        let replay = createEmptyReadModel(createdAt);
+        for (const event of yield* Stream.runCollect(store.readAll())) {
+          replay = yield* projectEvent(replay, event);
+        }
+        const details = [
+          ...Option.toArray(yield* query.getThreadDetailById(sender)),
+          ...Option.toArray(yield* query.getThreadDetailById(target)),
+        ];
+        for (const threads of [
+          replay.threads,
+          (yield* query.getSnapshot()).threads,
+          (yield* query.getCommandReadModel()).threads,
+          details,
+        ]) {
+          assert.deepStrictEqual(threads.find((thread) => thread.id === sender)?.peerMessages, {
+            pending: [waiting],
+            feedback: [peerFeedback],
+            receipts: laterReceipts,
+            grants: [{ sessionKey: proposal.sessionKey, ceiling: proposal.ceiling }],
+            destinationGrants: [
+              {
+                sessionKey: proposal.sessionKey,
+                targetThreadId: foreignTarget,
+                senderProjectId: projectId,
+                targetProjectId: foreignProjectId,
+                ceiling: proposal.ceiling,
+              },
+            ],
+            turnDecisions: {
+              turnId: proposal.turnId,
+              outcomes: {
+                [proposal.requestId]: "delivered",
+                [foreignProposal.requestId]: "delivered",
+              },
+            },
+            inbox: [],
+          });
+          const recipient = threads.find((thread) => thread.id === target);
+          assert.deepStrictEqual(recipient?.peerMessages, {
+            pending: [],
+            receipts: [],
+            inbox: [incoming],
+            deliveredCount: 1,
+          });
+          assert.deepStrictEqual(recipient?.messages, []);
+          assert.deepStrictEqual(recipient?.queuedFollowUps, []);
+        }
+        const shell = yield* query.getShellSnapshot();
+        assert.isTrue(shell.threads.find((row) => row.id === sender)?.pendingPeerMessage);
+        assert.isFalse(shell.threads.find((row) => row.id === target)?.hasPendingApprovals);
+      }).pipe(Effect.provide(makeLayer()));
+    }).pipe(
+      Effect.provide(
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "threadlines-peer-restart-" }),
+          NodeServices.layer,
+        ),
+      ),
+    ),
 );

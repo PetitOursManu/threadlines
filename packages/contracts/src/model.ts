@@ -188,7 +188,7 @@ export const DEFAULT_FX_MODEL = "moonshotai/kimi-k3";
  * default model yet. Normal UI selection should prefer the model marked
  * `isDefault` by the active Codex instance.
  */
-export const DEFAULT_MODEL = "gpt-5.6-sol";
+export const DEFAULT_MODEL = "gpt-6.3-astra";
 
 /**
  * Default model for generated text (thread titles, branch names, commit
@@ -240,6 +240,10 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
   Record<ProviderDriverKind, Record<string, string>>
 > = {
   [CODEX_DRIVER_KIND]: {
+    "6.3": "gpt-6.3-astra",
+    "gpt-6.3": "gpt-6.3-astra",
+    astra: "gpt-6.3-astra",
+    "6.3-astra": "gpt-6.3-astra",
     "5.6": "gpt-5.6-sol",
     "gpt-5.6": "gpt-5.6-sol",
     sol: "gpt-5.6-sol",
@@ -268,6 +272,7 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
     "claude-fable-5.1": "claude-fable-5-1",
     "claude-fable-5-1[1m]": "claude-fable-5-1",
     "fable-5": "claude-fable-5",
+    "claude-opus-5-6[1m]": "claude-opus-5-6",
     "opus-5.5": "claude-opus-5-5",
     "claude-opus-5.5": "claude-opus-5-5",
     "claude-opus-5-5[1m]": "claude-opus-5-5",
@@ -280,6 +285,7 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
     "opus-4.6": "claude-opus-4-6",
     "claude-opus-4.6": "claude-opus-4-6",
     "claude-opus-4-6-20251117": "claude-opus-4-6",
+    "claude-sonnet-5-6[1m]": "claude-sonnet-5-6",
     "sonnet-5.5": "claude-sonnet-5-5",
     "claude-sonnet-5.5": "claude-sonnet-5-5",
     "claude-sonnet-5-5[1m]": "claude-sonnet-5-5",

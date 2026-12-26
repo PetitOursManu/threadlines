@@ -6,6 +6,7 @@
  * Kept free of Electron and Node process imports so every security boundary
  * and concurrency invariant can be exhaustively verified in unit tests.
  */
+import { type ComputerApprovalMode, windowsAccessAllows } from "@threadlines/contracts";
 import { randomBytes } from "node:crypto";
 
 export const DEFAULT_GRANT_LEASE_MS = 15_000;
@@ -82,7 +83,20 @@ export interface ComputerCallerIdentity {
   readonly agentId: string;
 }
 
+export interface WindowInspection {
+  readonly blockId: string;
+  readonly windowId: number;
+  readonly pid: number;
+  readonly unified?: boolean;
+  operation: "snapshot" | "screenshot" | "interact" | "foreground";
+  readonly once: boolean;
+}
 export interface ComputerGrantRecord {
+  readonly automatic?: boolean;
+  readonly inspection?: WindowInspection;
+  consumed?: boolean;
+  pauseEpoch?: number;
+  readonly startByMs?: number;
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
   readonly caller: ComputerCallerIdentity;
@@ -98,6 +112,15 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly computerAppApprovalMode?: ComputerApprovalMode;
+  readonly chromeApprovalMode?: ComputerApprovalMode;
+  readonly computerBlockedApps?: readonly string[];
+  readonly blockedBrowserIds?: readonly string[];
+  readonly enableWindowsAppLaunch?: boolean;
+  readonly enableWindowsForegroundControl?: boolean;
+  readonly enableWindowsAppInteraction?: boolean;
+  readonly enableWindowsAppInspection?: boolean;
+  readonly windowsBlockedApps?: readonly string[];
   readonly enableComputerUse: boolean;
   readonly enableChromeControl: boolean;
 }
@@ -134,6 +157,7 @@ interface QueuedMutation {
 }
 
 interface ForegroundWaiter {
+  readonly shared: boolean;
   readonly grantId: string;
   readonly resolve: (acquired: boolean) => void;
   cancelled: boolean;
@@ -148,33 +172,41 @@ interface ForegroundWaiter {
  * steal focus from each other mid-keystroke.
  */
 export class ForegroundInputMutex {
+  private readers = new Set<string>();
   private holderGrantId: string | null = null;
   private readonly waiters: ForegroundWaiter[] = [];
+
+  isIdle() {
+    return !this.holderGrantId && !this.readers.size && !this.waiters.length;
+  }
 
   currentHolder(): string | null {
     return this.holderGrantId;
   }
 
-  acquire(grantId: string): Promise<boolean> {
-    if (this.holderGrantId === null) {
-      this.holderGrantId = grantId;
-      return Promise.resolve(true);
-    }
-    return new Promise<boolean>((resolve) => {
-      this.waiters.push({ grantId, resolve, cancelled: false });
+  acquire(grantId: string, shared = false): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.waiters.push({ grantId, shared, resolve, cancelled: false });
+      this.drain();
     });
   }
 
-  release(grantId: string): void {
-    if (this.holderGrantId !== grantId) return;
-    this.holderGrantId = null;
-    while (this.waiters.length > 0) {
-      const next = this.waiters.shift();
-      if (next === undefined || next.cancelled) continue;
-      this.holderGrantId = next.grantId;
+  // A queued writer prevents new readers from starving it.
+  private drain() {
+    while (!this.holderGrantId && this.waiters.length) {
+      const next = this.waiters[0]!;
+      if (!next.cancelled && !next.shared && this.readers.size) return;
+      this.waiters.shift();
+      if (next.cancelled) continue;
+      if (next.shared) this.readers.add(next.grantId);
+      else this.holderGrantId = next.grantId;
       next.resolve(true);
-      return;
     }
+  }
+  release(grantId: string) {
+    this.readers.delete(grantId);
+    if (this.holderGrantId === grantId) this.holderGrantId = null;
+    this.drain();
   }
 
   cancelWaitersForGrant(grantId: string): void {
@@ -184,6 +216,7 @@ export class ForegroundInputMutex {
         waiter.resolve(false);
       }
     }
+    this.drain();
   }
 
   cancelAllWaiters(): void {
@@ -201,13 +234,19 @@ export interface ComputerGrantRegistryCallbacks {
   readonly onActiveGrantsChanged?: (activeCount: number) => void;
   readonly onGrantRevoked?: (grant: ComputerGrantRecord, reason: string) => void;
   readonly onGrantPausedChanged?: (grant: ComputerGrantRecord) => void;
-  readonly onAbortInFlightNeeded?: (reason: string) => void;
+  readonly onAbortInFlightNeeded?: (
+    reason: string,
+    grant: ComputerGrantRecord,
+    foreground: boolean,
+  ) => void;
 }
 
 export class ComputerGrantRegistry {
   private readonly grants = new Map<string, ComputerGrantRecord>();
   private readonly inFlightByGrant = new Map<string, QueuedMutation>();
   private readonly queueByGrant = new Map<string, QueuedMutation[]>();
+  // Window IDs belong to individual workers. Serialize by process across threads.
+  private readonly windowsLocks = new Map<number, ForegroundInputMutex>();
   readonly foregroundMutex = new ForegroundInputMutex();
 
   private flags: ComputerControlFeatureFlags;
@@ -239,6 +278,41 @@ export class ComputerGrantRegistry {
   setFeatureFlags(next: ComputerControlFeatureFlags): void {
     const prev = this.flags;
     this.flags = next;
+    for (const g of this.grants.values()) {
+      if (g.status !== "revoked" && g.automatic && !this.permitsAutomatic(g.kind, g.bundleId)) {
+        this.revokeGrant(g.grantId, "APPROVAL_CHANGED");
+        continue;
+      }
+      const w = g.inspection;
+      if (
+        w?.unified &&
+        g.status !== "revoked" &&
+        next.enableWindowsAppInspection &&
+        !next.windowsBlockedApps?.includes(w.blockId)
+      ) {
+        const reduced = !next.enableWindowsAppInteraction
+          ? "snapshot"
+          : w.operation === "foreground" && !next.enableWindowsForegroundControl
+            ? "interact"
+            : w.operation;
+        if (w.operation !== reduced) {
+          w.operation = reduced;
+          const task = this.inFlightByGrant.get(g.grantId);
+          if (task?.started && (task.isForeground || reduced === "snapshot"))
+            this.callbacks.onAbortInFlightNeeded?.("INTERACTION_DISABLED", g, task.isForeground);
+        }
+        continue;
+      }
+      if (
+        g.inspection &&
+        (!next.enableWindowsAppInspection ||
+          ((g.inspection.operation === "interact" || g.inspection.operation === "foreground") &&
+            !next.enableWindowsAppInteraction) ||
+          (g.inspection.operation === "foreground" && !next.enableWindowsForegroundControl) ||
+          next.windowsBlockedApps?.includes(g.inspection.blockId))
+      )
+        this.revokeGrant(g.grantId, "INSPECTION_DISABLED");
+    }
     if (prev.enableComputerUse && !next.enableComputerUse) {
       for (const grant of this.grants.values()) {
         if (grant.status !== "revoked" && grant.kind === "app") {
@@ -291,7 +365,20 @@ export class ComputerGrantRegistry {
     return out;
   }
 
+  private permitsAutomatic(kind: ComputerGrantKind, bundleId?: string) {
+    if (kind === "chrome_tab") return this.flags.chromeApprovalMode === "always";
+    return (
+      this.flags.computerAppApprovalMode === "always" &&
+      !!bundleId &&
+      !isBrowserBundle(bundleId) &&
+      !this.flags.computerBlockedApps?.includes(bundleId.trim().toLowerCase()) &&
+      !this.flags.windowsBlockedApps?.includes(bundleId)
+    );
+  }
+
   registerGrant(input: {
+    readonly automatic?: boolean;
+    readonly inspection?: WindowInspection;
     readonly kind: ComputerGrantKind;
     readonly caller: ComputerCallerIdentity;
     readonly agentLabel: string;
@@ -304,8 +391,41 @@ export class ComputerGrantRegistry {
   }):
     | { readonly ok: true; readonly grant: ComputerGrantRecord }
     | { readonly ok: false; readonly error: ComputerPolicyError } {
+    if (input.automatic && !this.permitsAutomatic(input.kind, input.bundleId)) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_APPROVAL_DECISION",
+          message: "Automatic approval is unavailable.",
+          retryable: false,
+        },
+      };
+    }
     if (input.kind === "app") {
-      if (!this.flags.enableComputerUse) {
+      if (
+        input.inspection &&
+        (!input.bundleId?.startsWith("win:") ||
+          this.flags.windowsBlockedApps?.includes(input.inspection.blockId))
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "TARGET_BLOCKED",
+            message: "App inspection is blocked.",
+            retryable: false,
+          },
+        };
+      }
+      if (
+        !(input.inspection
+          ? this.flags.enableWindowsAppInspection &&
+            (input.inspection.operation === "foreground"
+              ? (input.inspection.unified || input.inspection.once) &&
+                this.flags.enableWindowsAppInteraction &&
+                this.flags.enableWindowsForegroundControl
+              : input.inspection.operation !== "interact" || this.flags.enableWindowsAppInteraction)
+          : this.flags.enableComputerUse)
+      ) {
         return {
           ok: false,
           error: {
@@ -387,6 +507,8 @@ export class ComputerGrantRegistry {
     // Cap lease duration at the registry's maximum lease TTL so callers cannot defeat heartbeat expiry.
     const ttl = Math.min(this.leaseMs, Math.max(2_000, input.leaseMs ?? this.leaseMs));
     const record: ComputerGrantRecord = {
+      ...(input.automatic ? { automatic: true } : {}),
+      ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId,
       kind: input.kind,
       caller: input.caller,
@@ -396,7 +518,13 @@ export class ComputerGrantRegistry {
       ...(input.chromeTargetId !== undefined ? { chromeTargetId: input.chromeTargetId } : {}),
       ...(input.approvedOrigin !== undefined ? { approvedOrigin: input.approvedOrigin } : {}),
       allowWholeWindowBrowser: input.allowWholeWindowBrowser === true,
-      expiresAtMs: this.now() + ttl,
+      expiresAtMs:
+        this.now() + (input.inspection?.operation === "foreground" ? Math.min(ttl, 25_000) : ttl),
+      // A foreground request may wait behind one 20s UIA call. Heartbeats
+      // keep the lease alive but cannot extend the deadline for starting it.
+      ...(input.inspection?.operation === "foreground" && input.inspection.once
+        ? { startByMs: this.now() + 25_000 }
+        : {}),
       status: "active",
       revokedReason: null,
     };
@@ -442,11 +570,15 @@ export class ComputerGrantRegistry {
       };
     }
     const ttl = Math.min(this.leaseMs, Math.max(2_000, leaseMs ?? this.leaseMs));
-    record.expiresAtMs = this.now() + ttl;
+    record.expiresAtMs =
+      record.startByMs !== undefined && !record.consumed
+        ? Math.min(this.now() + ttl, record.startByMs)
+        : this.now() + ttl;
     return { ok: true, expiresAtMs: record.expiresAtMs };
   }
 
   authorizeCall(input: {
+    readonly inspection?: { pid: unknown; windowId: unknown; operation: string };
     readonly grantId: string;
     readonly caller: ComputerCallerIdentity;
     readonly expectedKind?: ComputerGrantKind | undefined;
@@ -510,6 +642,34 @@ export class ComputerGrantRegistry {
       };
     }
     if (record.kind === "app") {
+      if (record.inspection || input.inspection) {
+        const w = record.inspection;
+        if (
+          !this.flags.enableWindowsAppInspection ||
+          ((w?.operation === "interact" || w?.operation === "foreground") &&
+            !this.flags.enableWindowsAppInteraction) ||
+          (w?.operation === "foreground" && !this.flags.enableWindowsForegroundControl) ||
+          !w ||
+          !input.inspection ||
+          w.pid !== input.inspection.pid ||
+          w.windowId !== input.inspection.windowId ||
+          (w.unified && w.operation !== "screenshot"
+            ? !windowsAccessAllows(w.operation, input.inspection.operation)
+            : w.operation !== input.inspection.operation) ||
+          input.expectedBundleId !== record.bundleId ||
+          record.consumed
+        ) {
+          return {
+            ok: false,
+            error: {
+              code: "TARGET_MISMATCH",
+              message: "The window or operation was not approved.",
+              retryable: false,
+            },
+          };
+        }
+        return { ok: true, grant: record };
+      }
       if (!this.flags.enableComputerUse) {
         this.revokeGrant(record.grantId, "COMPUTER_USE_DISABLED");
         return {
@@ -575,11 +735,24 @@ export class ComputerGrantRegistry {
     return { ok: true, grant: record };
   }
 
-  /**
-   * Serializes mutations per grant and acquires the single desktop-wide
-   * foreground mutex when `isForeground` is true.
-   */
+  cancelQueuedForeground() {
+    for (const grant of this.grants.values()) {
+      if (grant.inspection?.unified && grant.inspection.operation === "foreground") {
+        this.setPaused(grant.grantId, true);
+        continue;
+      }
+      if (
+        grant.inspection?.operation === "foreground" &&
+        !this.inFlightByGrant.get(grant.grantId)?.started
+      )
+        this.revokeGrant(grant.grantId, "USER_TOOK_CONTROL");
+    }
+  }
+
+  // Serialize by grant, then by Windows PID. Background UIA calls share
+  // the desktop lock. Foreground input needs it exclusively.
   runSerializedMutation<T>(input: {
+    readonly inspection?: { pid: number; windowId: number; operation: "interact" | "foreground" };
     readonly grantId: string;
     readonly caller: ComputerCallerIdentity;
     readonly expectedKind?: ComputerGrantKind | undefined;
@@ -588,6 +761,7 @@ export class ComputerGrantRegistry {
     readonly execute: (grant: ComputerGrantRecord) => Promise<ComputerOpOutcome<T>>;
   }): Promise<ComputerOpOutcome<T>> {
     const precheck = this.authorizeCall({
+      ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId: input.grantId,
       caller: input.caller,
       expectedKind: input.expectedKind,
@@ -605,6 +779,7 @@ export class ComputerGrantRegistry {
         resolve: resolve as (value: ComputerOpOutcome) => void,
         run: async () => {
           const auth = this.authorizeCall({
+            ...(input.inspection ? { inspection: input.inspection } : {}),
             grantId: input.grantId,
             caller: input.caller,
             expectedKind: input.expectedKind,
@@ -612,11 +787,14 @@ export class ComputerGrantRegistry {
           });
           if (!auth.ok) return auth;
 
-          if (!input.isForeground) {
-            return input.execute(auth.grant);
-          }
-
-          const acquired = await this.foregroundMutex.acquire(input.grantId);
+          if (!input.isForeground && !input.inspection) return input.execute(auth.grant);
+          const pid = input.inspection?.pid;
+          const mutex =
+            pid === undefined
+              ? this.foregroundMutex
+              : (this.windowsLocks.get(pid) ?? new ForegroundInputMutex());
+          if (pid !== undefined) this.windowsLocks.set(pid, mutex);
+          const acquired = await mutex.acquire(input.grantId);
           if (!acquired) {
             const current = this.grants.get(input.grantId);
             return {
@@ -628,17 +806,54 @@ export class ComputerGrantRegistry {
               },
             };
           }
+          let global = false;
           try {
+            if (pid !== undefined) {
+              if (auth.grant.status !== "active")
+                return {
+                  ok: false,
+                  error: {
+                    code: "GRANT_REVOKED",
+                    message: "Window control ended.",
+                    retryable: false,
+                  },
+                };
+              global = await this.foregroundMutex.acquire(
+                input.grantId,
+                input.inspection?.operation !== "foreground",
+              );
+              if (!global)
+                return {
+                  ok: false,
+                  error: {
+                    code: "GRANT_REVOKED",
+                    message: "Window control ended.",
+                    retryable: false,
+                  },
+                };
+            }
             const postLockAuth = this.authorizeCall({
+              ...(input.inspection ? { inspection: input.inspection } : {}),
               grantId: input.grantId,
               caller: input.caller,
               expectedKind: input.expectedKind,
               expectedBundleId: input.expectedBundleId,
             });
             if (!postLockAuth.ok) return postLockAuth;
-            return await input.execute(postLockAuth.grant);
+            task.started = true;
+            const fg = input.inspection?.operation === "foreground";
+            if (fg) {
+              if (postLockAuth.grant.inspection?.once) postLockAuth.grant.consumed = true;
+              postLockAuth.grant.expiresAtMs = this.now() + this.leaseMs;
+            }
+            const result = await input.execute(postLockAuth.grant);
+            if (fg && !result.ok && result.error.code === "USER_TOOK_CONTROL")
+              this.cancelQueuedForeground();
+            return result;
           } finally {
-            this.foregroundMutex.release(input.grantId);
+            if (global) this.foregroundMutex.release(input.grantId);
+            mutex.release(input.grantId);
+            if (pid !== undefined && !mutex.currentHolder()) this.windowsLocks.delete(pid);
           }
         },
       };
@@ -673,7 +888,7 @@ export class ComputerGrantRegistry {
         continue;
       }
 
-      next.started = true;
+      next.started = !grant.inspection;
       this.inFlightByGrant.set(grantId, next);
       try {
         const res = await next.run();
@@ -688,7 +903,9 @@ export class ComputerGrantRegistry {
             ok: false,
             error: {
               code: "OUTCOME_UNKNOWN",
-              message: `Action interrupted (${err instanceof Error ? err.message : String(err)}). Inspect the app state before retrying.`,
+              message: grant.inspection
+                ? "Action interrupted. Inspect before retrying."
+                : `Action interrupted (${err instanceof Error ? err.message : String(err)}). Inspect the app state before retrying.`,
               retryable: false,
               inspectBeforeRetry: true,
             },
@@ -705,14 +922,20 @@ export class ComputerGrantRegistry {
   setPaused(grantId: string, paused: boolean): boolean {
     const record = this.grants.get(grantId);
     if (record === undefined || record.status === "revoked") return false;
+    if (paused && record.inspection && !record.inspection.unified)
+      return this.revokeGrant(grantId, "USER_PAUSED");
     const nextStatus = paused ? "paused" : "active";
     if (record.status === nextStatus) return true;
     record.status = nextStatus;
     if (paused) {
+      record.pauseEpoch = (record.pauseEpoch ?? 0) + 1;
+      if (record.inspection)
+        this.windowsLocks.get(record.inspection.pid)?.cancelWaitersForGrant(grantId);
       this.foregroundMutex.cancelWaitersForGrant(grantId);
       this.cancelQueuedForGrant(grantId, "GRANT_PAUSED", "Control was paused by the user.");
-      if (this.inFlightByGrant.has(grantId)) {
-        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED");
+      const task = this.inFlightByGrant.get(grantId);
+      if (task?.started) {
+        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED", record, task.isForeground);
       }
     }
     this.callbacks.onGrantPausedChanged?.(record);
@@ -745,6 +968,8 @@ export class ComputerGrantRegistry {
     record.revokedReason = reason;
 
     this.foregroundMutex.cancelWaitersForGrant(grantId);
+    if (record.inspection)
+      this.windowsLocks.get(record.inspection.pid)?.cancelWaitersForGrant(grantId);
     this.cancelQueuedForGrant(
       grantId,
       "GRANT_REVOKED",
@@ -754,7 +979,12 @@ export class ComputerGrantRegistry {
     const inFlight = this.inFlightByGrant.get(grantId);
     if (inFlight !== undefined && !inFlight.settled) {
       inFlight.settled = true;
-      if (record.kind === "chrome_tab" && reason === "ORIGIN_CHANGED") {
+      if (record.inspection && !inFlight.started) {
+        inFlight.resolve({
+          ok: false,
+          error: { code: "GRANT_REVOKED", message: "Cancelled before dispatch.", retryable: false },
+        });
+      } else if (record.kind === "chrome_tab" && reason === "ORIGIN_CHANGED") {
         inFlight.resolve({
           ok: false,
           error: {
@@ -784,7 +1014,7 @@ export class ComputerGrantRegistry {
             inspectBeforeRetry: true,
           },
         });
-        this.callbacks.onAbortInFlightNeeded?.(reason);
+        this.callbacks.onAbortInFlightNeeded?.(reason, record, inFlight.isForeground);
       }
     }
 
@@ -819,9 +1049,7 @@ export class ComputerGrantRegistry {
         }
       }
     }
-    if (count > 0) {
-      this.callbacks.onAbortInFlightNeeded?.(reason);
-    }
+
     return count;
   }
 
@@ -852,7 +1080,7 @@ export class ComputerGrantRegistry {
     }
   }
 
-  private callerMatches(a: ComputerCallerIdentity, b: ComputerCallerIdentity): boolean {
+  callerMatches(a: ComputerCallerIdentity, b: ComputerCallerIdentity): boolean {
     return (
       a.desktopLaunchId === b.desktopLaunchId &&
       a.sessionKey === b.sessionKey &&

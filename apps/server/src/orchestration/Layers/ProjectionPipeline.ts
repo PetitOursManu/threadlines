@@ -20,6 +20,11 @@ import {
 } from "@threadlines/shared/transcriptRevert";
 import { childRequestStateOn } from "@threadlines/shared/childThreads";
 import { applySettingsChangeEvent } from "@threadlines/shared/settingsChangeState";
+import { applyPeerMessageEvent } from "@threadlines/shared/peerMessageState";
+import {
+  applyVerificationEvent,
+  pruneVerificationRunsForRevert,
+} from "@threadlines/shared/threadVerification";
 import { applySecretRequestEvent } from "@threadlines/shared/secretRequestState";
 import {
   ApprovalRequestId,
@@ -102,7 +107,9 @@ import {
   OrchestrationProjectionPipeline,
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
+import { activityMayAffectThreadShellSummary } from "../shellStreamCoalescing.ts";
 import {
+  threadClipReferences,
   attachmentRelativePath,
   parseAttachmentIdFromRelativePath,
   parseThreadSegmentFromAttachmentId,
@@ -164,20 +171,6 @@ function extractActivityRequestId(payload: unknown): ApprovalRequestId | null {
   }
   const requestId = (payload as Record<string, unknown>).requestId;
   return typeof requestId === "string" ? ApprovalRequestId.make(requestId) : null;
-}
-
-function activityMayAffectThreadShellSummary(activity: { readonly kind: string }): boolean {
-  switch (activity.kind) {
-    case "approval.requested":
-    case "approval.resolved":
-    case "provider.approval.respond.failed":
-    case "user-input.requested":
-    case "user-input.resolved":
-    case "provider.user-input.respond.failed":
-      return true;
-    default:
-      return false;
-  }
 }
 
 function legacyTurnDiffEventCompletesTurn(input: {
@@ -281,7 +274,9 @@ function retainProjectionProposedPlansAfterRevert(
 
 function collectThreadAttachmentRelativePaths(
   threadId: string,
-  messages: ReadonlyArray<Pick<ProjectionThreadMessage, "attachments">>,
+  messages: ReadonlyArray<
+    Pick<ProjectionThreadMessage, "attachments"> & { readonly text?: string }
+  >,
 ): Set<string> {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) {
@@ -289,6 +284,8 @@ function collectThreadAttachmentRelativePaths(
   }
   const relativePaths = new Set<string>();
   for (const message of messages) {
+    for (const clip of threadClipReferences(threadId, message.text ?? ""))
+      relativePaths.add(clip.name);
     for (const attachment of message.attachments ?? []) {
       const attachmentThreadSegment = parseThreadSegmentFromAttachmentId(attachment.id);
       if (!attachmentThreadSegment || attachmentThreadSegment !== threadSegment) {
@@ -936,6 +933,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             return;
           }
           const state = existingRow.value.childRequests ?? EMPTY_CHILD_REQUEST_STATE;
+          if (event.type === "thread.lead-pass-recorded" && event.payload.peerFeedback) {
+            const peerMessages = applyPeerMessageEvent(existingRow.value.peerMessages, event);
+            yield* projectionThreadRepository.upsert({ ...existingRow.value, peerMessages });
+            return;
+          }
           const childRequests =
             event.type === "thread.child-request-submitted"
               ? childRequestStateOn.submitted(state, event.payload.request)
@@ -986,6 +988,41 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const settingsRequests = applySettingsChangeEvent(requests, event);
           if (settingsRequests !== requests) {
             yield* projectionThreadRepository.upsert({ ...existingRow.value, settingsRequests });
+          }
+          return;
+        }
+
+        case "thread.peer-message-proposed":
+        case "thread.peer-message-resolved":
+        case "thread.peer-message-notes-delivered":
+        case "thread.peer-message-received": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row)) {
+            const peerMessages = applyPeerMessageEvent(row.value.peerMessages, event);
+            if (peerMessages !== row.value.peerMessages) {
+              yield* projectionThreadRepository.upsert({ ...row.value, peerMessages });
+            }
+          }
+          return;
+        }
+
+        case "thread.verification-requested":
+        case "thread.verification-started":
+        case "thread.verification-finished":
+        case "thread.verification-skipped":
+        case "thread.verification-cancelled":
+        case "thread.verification-retry-failed":
+        case "thread.verification-pause-set": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row)) {
+            const verification = applyVerificationEvent(row.value.verification, event);
+            if (verification !== row.value.verification) {
+              yield* projectionThreadRepository.upsert({ ...row.value, verification });
+            }
           }
           return;
         }
@@ -1656,9 +1693,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                   ),
             turnCount: event.payload.turnCount,
           });
+          const retainedTurnIds = new Set(
+            retainedTurns
+              .filter(
+                (turn) =>
+                  turn.turnId !== null &&
+                  turn.checkpointTurnCount !== null &&
+                  turn.checkpointTurnCount <= event.payload.turnCount,
+              )
+              .map((turn) => turn.turnId!),
+          );
+          const verification = pruneVerificationRunsForRevert(
+            existingRow.value.verification,
+            retainedTurnIds,
+          );
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             latestTurnId,
+            ...(verification !== undefined ? { verification } : {}),
             ...(owesSeed ? { historySeedOwed: 1, historySeedMessageId: null } : {}),
             updatedAt: event.occurredAt,
           });
@@ -1754,6 +1806,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             yield* projectionThreadMessageRepository.upsert({
               ...message.value,
               requestOutcome: event.payload.outcome,
+              ...(event.payload.notSent ? { notSent: true as const } : {}),
               ...(event.payload.error !== undefined ? { requestError: event.payload.error } : {}),
             });
           }

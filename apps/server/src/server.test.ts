@@ -1,3 +1,7 @@
+import {
+  AnalyticsService,
+  type AnalyticsServiceShape,
+} from "./telemetry/Services/AnalyticsService.ts";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -5,6 +9,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import {
+  AuthSessionId,
   AgentPageReadError,
   ApprovalRequestId,
   CommandRunError,
@@ -16,14 +21,17 @@ import {
   KeybindingRule,
   MessageId,
   ExternalLauncherError,
+  type OrchestrationThreadActivity,
   type OrchestrationThreadShell,
   TerminalNotRunningError,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ORCHESTRATION_WS_METHODS,
+  PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   ProjectId,
   DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
   ProviderDriverKind,
   ProviderInstanceId,
   ResolvedKeybindingRule,
@@ -54,6 +62,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
@@ -97,6 +107,7 @@ import {
   disableLoopbackWebsocketCompression,
   makeRoutesLayer,
 } from "./server.ts";
+import { suggestionRetryPresence } from "./provider/suggestionRetryPresence.ts";
 import { PushAlerts, type PushAlertsShape } from "./pushAlerts/PushAlerts.ts";
 import { relayDirectRouteLayer } from "./relay/directRoute.ts";
 import { RelayHost, type RelayHostShape } from "./relay/RelayHost.ts";
@@ -142,6 +153,7 @@ import {
   OrchestrationListenerCallbackError,
 } from "./orchestration/Errors.ts";
 import { firstSendWorktreeBranch } from "./orchestration/childRequestIds.ts";
+import { choiceActivityId } from "./orchestration/userInput.ts";
 import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
@@ -202,7 +214,10 @@ import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { IssueService } from "./issue/IssueService.ts";
-import { PullRequestService } from "./pullRequest/PullRequestService.ts";
+import {
+  PullRequestService,
+  type PullRequestServiceShape,
+} from "./pullRequest/PullRequestService.ts";
 import * as PullRequestObservations from "./pullRequest/PullRequestObservations.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
@@ -436,7 +451,10 @@ const browserOtlpTracingLayer = Layer.mergeAll(
 );
 
 const makeAuthTestLayer = () =>
-  ServerAuthLive.pipe(Layer.provide(SqlitePersistenceMemory), Layer.provide(ServerSecretStoreLive));
+  ServerAuthLive.pipe(
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provide(ServerSecretStoreLive),
+  );
 
 const makeBrowserOtlpPayload = (spanName: string) =>
   Effect.gen(function* () {
@@ -537,9 +555,82 @@ const makeBrowserOtlpPayload = (spanName: string) =>
     return JSON.parse(request.body) as OtlpTracer.TraceData;
   });
 
+const serveFleetDesktop = Effect.gen(function* () {
+  const state = {
+    stage: "available",
+    release: "2",
+    deferCheck: null as string | null,
+    unavailable: false,
+  };
+  const actions: string[] = [];
+  const desktop = yield* Effect.acquireRelease(
+    Effect.promise(async () => {
+      const NodeHttp = await import("node:http");
+      const server = NodeHttp.createServer((req, res) => {
+        if (req.headers.authorization !== "Bearer private-secret" || req.url !== "/v1/updates") {
+          res.writeHead(403).end();
+          return;
+        }
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          const {
+            command: { action },
+          } = JSON.parse(body) as { command: { action: string } };
+          const deferred = state.deferCheck === action;
+          if (deferred) state.deferCheck = null;
+          else actions.push(action);
+          if (state.unavailable) {
+            res.writeHead(503).end();
+            return;
+          }
+          // Refuse the install so the test backend remains alive.
+          if (action === "restart" && !deferred) {
+            res.writeHead(400).end();
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              ok: true,
+              result: {
+                currentVersion: "1",
+                channel: "latest",
+                offerId: "offer",
+                version: state.release,
+                ...(deferred ? { deferredByCheck: true, checking: true } : {}),
+                stage: state.stage,
+                percent: 100,
+                downloadedAt: "2026-01-01T00:00:00.000Z",
+                error: null,
+              },
+            }),
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return server;
+    }),
+    (server) => Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+  );
+  const address = desktop.address();
+  if (!address || typeof address === "string") return yield* Effect.die("No loopback server");
+  return {
+    actions,
+    state,
+    config: {
+      desktopControlUrl: `http://127.0.0.1:${address.port}`,
+      desktopControlToken: "private-secret",
+    },
+  };
+});
+
 const buildAppUnderTest = (options?: {
   config?: Partial<ServerConfigShape>;
   layers?: {
+    analytics?: AnalyticsServiceShape;
     keybindings?: Partial<KeybindingsShape>;
     providerRegistry?: Partial<ProviderRegistryShape>;
     providerService?: Partial<ProviderServiceShape>;
@@ -566,6 +657,7 @@ const buildAppUnderTest = (options?: {
     computerLinks?: Partial<ComputerLinksShape>;
     scheduledTasks?: Partial<ScheduledTasksShape>;
     themeLibrary?: Partial<ThemeLibraryShape>;
+    pullRequests?: Partial<PullRequestServiceShape>;
     linkRequests?: Partial<LinkRequestsShape>;
     checkpointDiffQuery?: Partial<CheckpointDiffQueryShape>;
     projectMedia?: Partial<ProjectMediaShape>;
@@ -757,6 +849,9 @@ const buildAppUnderTest = (options?: {
     }).pipe(
       Layer.provide(
         Layer.mergeAll(
+          options?.layers?.analytics
+            ? Layer.succeed(AnalyticsService, options.layers.analytics)
+            : AnalyticsService.layerTest,
           // Claude's `mcp login` RPC spawns through the PTY adapter; this seam never runs it.
           Layer.succeed(PtyAdapter, {
             spawn: () =>
@@ -813,7 +908,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(DeviceService)({}),
           Layer.mock(DeviceChannels)({ releaseConnection: () => Effect.void }),
           // Computer and Chrome control are tested on their own (McpComputerServer.test.ts).
-          Layer.mock(ComputerControlService)({}),
+          Layer.mock(ComputerControlService)({ supportsNativeApps: false }),
           // The watched keys' registry, empty: the routes' doors read it.
           SecretScrubberLive,
           Layer.mock(CommandRuns)({
@@ -1050,7 +1145,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
             ...options?.layers?.sourceControlRepositoryService,
           }),
-          Layer.mock(PullRequestService)({}),
+          Layer.mock(PullRequestService)({ ...options?.layers?.pullRequests }),
           Layer.mock(IssueService)({}),
           PullRequestObservations.layer,
         ),
@@ -1225,7 +1320,11 @@ const buildAppUnderTest = (options?: {
     const app = yield* Layer.build(appLayer);
     // The app's own sign-ins, for a case that needs one no HTTP route makes
     // (a relay device's).
-    return { ...config, sessions: Context.get(app, SessionCredentialService) };
+    return {
+      ...config,
+      sessions: Context.get(app, SessionCredentialService),
+      retryPresence: suggestionRetryPresence(config),
+    };
   });
 
 const parseSessionCookieFromWsUrl = (
@@ -1921,6 +2020,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.deepEqual(body, testEnvironmentDescriptor);
       assert.isNull(response.headers.get(DESKTOP_LAUNCH_ID_HEADER));
+      assert.isNull(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER));
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -1933,6 +2033,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.equal(response.headers.get(DESKTOP_LAUNCH_ID_HEADER), "launch-under-test");
+      // And where its start went, which the desktop app reports.
+      const steps = JSON.parse(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER) ?? "{}");
+      assert.containsAllKeys(steps, ["loadMs", "databaseMs", "chatsMs", "servicesMs"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -2511,6 +2614,547 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("checks activity and the reviewed agent on a Fleet server without a desktop", () =>
+    Effect.gen(function* () {
+      const provider = {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-04-11T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        versionAdvisory: {
+          status: "behind_latest",
+          currentVersion: "1.0.0",
+          latestVersion: "1.1.0",
+          canUpdate: true,
+          canInstall: false,
+          installCommand: null,
+          updateCommand: "update",
+          message: null,
+          checkedAt: null,
+        },
+      } as const;
+      let terminals = 0;
+      let installs = 0;
+      yield* buildAppUnderTest({
+        layers: {
+          terminalManager: { restartBlockerCount: Effect.sync(() => terminals) },
+          providerRegistry: { getProviders: Effect.succeed([provider]) },
+          acpRegistryAgents: {
+            updateProvider: (input) =>
+              Effect.sync(() => {
+                assert.deepEqual(input, {
+                  provider: provider.driver,
+                  instanceId: provider.instanceId,
+                });
+                installs++;
+                return {
+                  providers: [
+                    {
+                      ...provider,
+                      version: "1.1.0",
+                      updateState: {
+                        status: "succeeded" as const,
+                        startedAt: null,
+                        finishedAt: null,
+                        message: null,
+                        output: null,
+                      },
+                    },
+                  ],
+                };
+              }),
+          },
+        },
+      });
+      const environmentId = testEnvironmentDescriptor.environmentId;
+      const url = yield* getWsServerUrl("/ws");
+      yield* Effect.scoped(
+        withWsRpcClient(url, (client) =>
+          Effect.gen(function* () {
+            const call = client[WS_METHODS.serverFleetUpdate];
+            const status = yield* call({ environmentId, command: { action: "inspect" } });
+            assert.isNull(status?.desktop);
+            assert.deepEqual(status?.blockers, []);
+            const reviewId = status!.reviewId!;
+            const command = {
+              action: "agent",
+              provider: provider.driver,
+              instanceId: provider.instanceId,
+              currentVersion: "1.0.0",
+              version: "1.1.0",
+            } as const;
+            yield* Effect.flip(call({ environmentId, command }));
+            yield* Effect.flip(call({ environmentId, reviewId: "different", command }));
+            yield* Effect.flip(
+              call({ environmentId, reviewId, command: { ...command, version: "1.2.0" } }),
+            );
+            terminals = 1;
+            assert.include(yield* Effect.flip(call({ environmentId, reviewId, command })), {
+              refused: true,
+            });
+            assert.equal(installs, 0);
+            terminals = 0;
+            const completed = yield* call({ environmentId, reviewId, command });
+            assert.equal(completed?.agentVersion, "1.1.0");
+            assert.equal(installs, 1);
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "rechecks Fleet update access, offer and terminal activity before stopping a desktop",
+    () =>
+      Effect.gen(function* () {
+        let terminals = 0;
+        const { actions, state, config } = yield* serveFleetDesktop;
+        yield* buildAppUnderTest({
+          config: { host: "0.0.0.0", ...config },
+          layers: { terminalManager: { restartBlockerCount: Effect.sync(() => terminals) } },
+        });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const deviceCookie = yield* getAuthenticatedSessionCookieHeader(credential);
+        const clients = yield* HttpClient.get("/api/auth/clients", {
+          headers: { cookie: ownerCookie },
+        });
+        const rows = (yield* clients.json) as Array<{ current: boolean; sessionId: string }>;
+        const sessionId = AuthSessionId.make(rows.find((row) => !row.current)!.sessionId);
+        const url = yield* getWsServerUrl("/ws", { authenticated: false });
+        const environmentId = testEnvironmentDescriptor.environmentId;
+        const command = {
+          action: "restart",
+          offerId: "offer",
+          version: "2",
+          requestId: "install",
+        } as const;
+        yield* Effect.scoped(
+          withWsRpcClient(appendSessionCookieToWsUrl(url, ownerCookie), (owner) =>
+            withWsRpcClient(appendSessionCookieToWsUrl(url, deviceCookie), (device) =>
+              Effect.gen(function* () {
+                const call = device[WS_METHODS.serverFleetUpdate];
+                const allow = (allowed: boolean) =>
+                  owner[WS_METHODS.serverFleetUpdate]({
+                    environmentId,
+                    command: { action: "access", sessionId, allowed },
+                  });
+                assert.equal(
+                  (yield* call({ environmentId, command: { action: "status" } }))?.allowed,
+                  false,
+                );
+                yield* Effect.flip(call({ environmentId, command }));
+                yield* Effect.flip(
+                  call({ environmentId, command: { action: "access", sessionId, allowed: true } }),
+                );
+                const inspection = yield* call({ environmentId, command: { action: "inspect" } });
+                assert.isFalse(inspection?.allowed);
+                const reviewId = inspection!.reviewId!;
+                assert.isString(reviewId);
+                const download = { action: "download", offerId: "offer", version: "2" } as const;
+                yield* Effect.flip(call({ environmentId, reviewId, command: download }));
+                const schedule = {
+                  action: "schedule",
+                  hours: 1,
+                  target: { kind: "app", offerId: "offer", version: "2", currentVersion: "1" },
+                } as const;
+                yield* Effect.flip(call({ environmentId, command: schedule }));
+                yield* allow(true);
+                const scheduled = yield* call({ environmentId, command: schedule });
+                assert.equal(scheduled?.idleUpdate?.phase, "waiting");
+                const id = scheduled!.idleUpdate!.requestId;
+                const ownerCall = owner[WS_METHODS.serverFleetUpdate];
+                yield* Effect.flip(ownerCall({ environmentId, command: schedule }));
+                yield* Effect.flip(call({ environmentId, command: download, reviewId }));
+                yield* Effect.flip(
+                  call({ environmentId, command: { action: "cancelIdle", requestId: "old" } }),
+                );
+                const canceled = yield* ownerCall({
+                  environmentId,
+                  command: { action: "cancelIdle", requestId: id },
+                });
+                assert.isUndefined(canceled?.idleUpdate);
+                yield* call({ environmentId, command: schedule });
+                yield* allow(false);
+                yield* allow(true);
+                const read = () => call({ environmentId, command: { action: "status" } });
+                assert.equal((yield* read())?.idleUpdate?.phase, "revoked");
+                yield* Effect.flip(
+                  owner[WS_METHODS.serverFleetUpdate]({
+                    environmentId,
+                    reviewId,
+                    command: download,
+                  }),
+                );
+                terminals = 1;
+                const busy = yield* call({
+                  environmentId,
+                  reviewId,
+                  command: { action: "inspect" },
+                });
+                assert.include(busy!.blockers.join(" "), "terminal");
+                assert.include(
+                  yield* Effect.flip(call({ environmentId, reviewId, command: download })),
+                  { refused: true },
+                );
+                assert.isFalse(actions.includes("download"));
+                terminals = 0;
+                yield* call({ environmentId, reviewId, command: download });
+                assert.equal(actions.filter((action) => action === "download").length, 1);
+                state.stage = "downloaded";
+                assert.deepEqual(
+                  (yield* call({ environmentId, command: { action: "status" } }))?.blockers,
+                  [],
+                );
+                yield* Effect.flip(call({ environmentId: EnvironmentId.make("other"), command }));
+                yield* Effect.flip(
+                  call({ environmentId, command: { ...command, offerId: "obsolete" } }),
+                );
+                terminals = 1;
+                assert.include(
+                  (yield* Effect.flip(call({ environmentId, command }))).message,
+                  "terminal",
+                );
+                terminals = 0;
+                state.unavailable = true;
+                const agentsOnly = yield* call({
+                  environmentId,
+                  reviewId,
+                  command: { action: "inspect" },
+                });
+                assert.isNull(agentsOnly?.desktop);
+                assert.equal(agentsOnly?.reviewId, reviewId);
+                assert.deepEqual(agentsOnly?.blockers, []);
+                const down = yield* owner[WS_METHODS.serverFleetUpdate]({
+                  environmentId,
+                  command: { action: "status" },
+                });
+                assert.isNull(down?.desktop);
+                assert.deepEqual(down?.grants, [sessionId]);
+                assert.deepEqual((yield* allow(false))?.grants, []);
+                state.unavailable = false;
+                yield* Effect.flip(call({ environmentId, command }));
+                assert.isFalse(actions.includes("restart"));
+                yield* allow(true);
+                yield* Effect.flip(call({ environmentId, command }));
+                yield* Effect.flip(call({ environmentId, command }));
+                assert.equal(actions.filter((action) => action === "restart").length, 1);
+                const result = yield* call({ environmentId, command: { action: "status" } });
+                assert.isNull(result?.lastRestart);
+
+                // Let the host keep working after the scheduling socket has gone.
+                const advance = (ticks: number) =>
+                  Effect.gen(function* () {
+                    for (let i = 0; i < ticks; i++) {
+                      yield* TestClock.adjust("10 seconds");
+                      // The desktop stub answers over real loopback HTTP.
+                      yield* Effect.sleep("15 millis").pipe(TestClock.withLive);
+                    }
+                  });
+                state.stage = "available";
+                yield* call({ environmentId, command: schedule });
+                state.release = "3";
+                yield* advance(2);
+                assert.equal((yield* read())?.idleUpdate?.phase, "changed");
+                state.release = "2";
+                terminals = 1;
+                yield* Effect.scoped(
+                  withWsRpcClient(appendSessionCookieToWsUrl(url, deviceCookie), (phone) =>
+                    phone[WS_METHODS.serverFleetUpdate]({ environmentId, command: schedule }),
+                  ),
+                );
+                actions.length = 0;
+                yield* advance(5);
+                assert.include((yield* read())?.idleUpdate?.waitingFor ?? "", "terminal");
+                assert.isFalse(actions.includes("download"));
+                terminals = 0;
+                state.unavailable = true;
+                yield* advance(1);
+                state.unavailable = false;
+                assert.equal((yield* read())?.idleUpdate?.phase, "waiting");
+                state.deferCheck = "download";
+                for (let i = 0; i < 14 && !actions.includes("download"); i++) yield* advance(1);
+                assert.equal(actions.filter((action) => action === "download").length, 1);
+                state.stage = "downloaded";
+                terminals = 1;
+                yield* advance(5);
+                const staged = yield* read();
+                assert.equal(staged?.idleUpdate?.phase, "waiting");
+                assert.include(staged?.idleUpdate?.waitingFor ?? "", "terminal");
+                assert.isFalse(actions.includes("restart"));
+                terminals = 0;
+                state.deferCheck = "restart";
+                yield* advance(12);
+                assert.equal(actions.filter((action) => action === "restart").length, 1);
+                assert.equal((yield* read())?.idleUpdate?.phase, "failed");
+              }),
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "covers force restarts under Allow app updates while enforcing hard blockers and continueAfterRestart checks",
+    () =>
+      Effect.gen(function* () {
+        let terminals = 0;
+        let continueAfterRestart = true;
+        let updating = false;
+        let installs = 0;
+        const { actions, state, config } = yield* serveFleetDesktop;
+        const provider = {
+          driver: ProviderDriverKind.make("codex"),
+          instanceId: ProviderInstanceId.make("codex"),
+          enabled: true,
+          installed: true,
+          status: "ready" as const,
+          auth: { status: "authenticated" as const },
+          version: "1.0.0",
+          checkedAt: "2026-01-01T00:00:00.000Z",
+          models: [],
+          skills: [],
+          slashCommands: [],
+          versionAdvisory: {
+            status: "behind_latest" as const,
+            currentVersion: "1.0.0",
+            latestVersion: "1.1.0",
+            checkedAt: "2026-01-01T00:00:00.000Z",
+            message: null,
+            canUpdate: true,
+            updateCommand: "npm i -g @openai/codex@latest",
+            canInstall: false,
+            installCommand: null,
+          },
+        } as const;
+        const currentProviders = () =>
+          updating
+            ? [
+                {
+                  ...provider,
+                  updateState: {
+                    status: "running" as const,
+                    startedAt: null,
+                    finishedAt: null,
+                    message: null,
+                    output: null,
+                  },
+                },
+              ]
+            : [provider];
+        yield* buildAppUnderTest({
+          config: { host: "0.0.0.0", ...config },
+          layers: {
+            terminalManager: { restartBlockerCount: Effect.sync(() => terminals) },
+            providerRegistry: { getProviders: Effect.sync(currentProviders) },
+            providerService: {
+              listSessions: () =>
+                Effect.succeed([
+                  {
+                    provider: ProviderDriverKind.make("codex"),
+                    status: "running" as const,
+                    runtimeMode: "full-access" as const,
+                    threadId: ThreadId.make("active-thread"),
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]),
+            },
+            acpRegistryAgents: {
+              updateProvider: () => {
+                installs += 1;
+                return Effect.succeed({
+                  providers: [
+                    {
+                      ...provider,
+                      version: "1.1.0",
+                      updateState: {
+                        status: "succeeded" as const,
+                        startedAt: null,
+                        finishedAt: null,
+                        message: null,
+                        output: null,
+                      },
+                    },
+                  ],
+                });
+              },
+            },
+            serverSettings: {
+              readStored: Effect.sync(() => ({
+                ...DEFAULT_SERVER_SETTINGS,
+                continueAfterRestart,
+              })),
+            },
+          },
+        });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const deviceCookie = yield* getAuthenticatedSessionCookieHeader(credential);
+        const clients = yield* HttpClient.get("/api/auth/clients", {
+          headers: { cookie: ownerCookie },
+        });
+        const rows = (yield* clients.json) as Array<{ current: boolean; sessionId: string }>;
+        const sessionId = AuthSessionId.make(rows.find((row) => !row.current)!.sessionId);
+        const url = yield* getWsServerUrl("/ws", { authenticated: false });
+        const environmentId = testEnvironmentDescriptor.environmentId;
+        yield* Effect.scoped(
+          withWsRpcClient(appendSessionCookieToWsUrl(url, ownerCookie), (owner) =>
+            withWsRpcClient(appendSessionCookieToWsUrl(url, deviceCookie), (device) =>
+              Effect.gen(function* () {
+                const call = device[WS_METHODS.serverFleetUpdate];
+                const ownerCall = owner[WS_METHODS.serverFleetUpdate];
+                state.stage = "downloaded";
+                const ungranted = yield* call({ environmentId, command: { action: "status" } });
+                assert.isFalse(ungranted?.allowed);
+                assert.isFalse(ungranted?.forceAllowed);
+
+                // Paired device without app update permission is refused even with force: true.
+                const noPerm = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r1" },
+                  }),
+                );
+                assert.include(noPerm, { refused: true });
+                assert.include(noPerm.message, "permission to update");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Granting Allow app updates immediately covers force restarts too.
+                const granted = yield* ownerCall({
+                  environmentId,
+                  command: { action: "access", sessionId, allowed: true },
+                });
+                assert.deepEqual(granted?.grants, [sessionId]);
+                assert.deepEqual(granted?.forceGrants, [sessionId]);
+
+                const status = yield* call({ environmentId, command: { action: "status" } });
+                assert.isTrue(status?.allowed);
+                assert.isTrue(status?.forceAllowed);
+                assert.include(status?.blockers.join(" ") ?? "", "active thread");
+                assert.deepEqual(status?.hardBlockers, []);
+                assert.isTrue(status?.continueAfterRestart);
+
+                // Non-forced restart is still blocked by the active thread.
+                const blocked = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r2" },
+                  }),
+                );
+                assert.include(blocked, { refused: true });
+                assert.include(blocked.message, "active thread");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Turning off continueAfterRestart refuses expectContinueAfterRestart: true.
+                continueAfterRestart = false;
+                const staleSetting = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    expectContinueAfterRestart: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r3" },
+                  }),
+                );
+                assert.include(staleSetting, { refused: true });
+                assert.include(staleSetting.message, "Continue after a restart");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Hard blocker (an agent update) still refuses force: true.
+                updating = true;
+                const hardBlocked = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r4" },
+                  }),
+                );
+                assert.include(hardBlocked, { refused: true });
+                assert.include(hardBlocked.message, "an agent update");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+                updating = false;
+
+                // Forced restart with matching settings reaches desktop bridge over active thread + busy terminal.
+                continueAfterRestart = true;
+                terminals = 1;
+                yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    expectContinueAfterRestart: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r5" },
+                  }),
+                );
+                assert.equal(actions.filter((a) => a === "restart").length, 1);
+
+                // Forced batch download + agent update proceed over active thread + busy terminal.
+                state.stage = "available";
+                const inspected = yield* call({ environmentId, command: { action: "inspect" } });
+                assert.isTrue(inspected?.forceAllowed);
+                assert.deepEqual(inspected?.hardBlockers, []);
+                const reviewId = inspected!.reviewId!;
+                const dlRefused = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    reviewId,
+                    command: { action: "download", offerId: "offer", version: "2" },
+                  }),
+                );
+                assert.include(dlRefused, { refused: true });
+                yield* call({
+                  environmentId,
+                  reviewId,
+                  force: true,
+                  command: { action: "download", offerId: "offer", version: "2" },
+                });
+                assert.equal(actions.filter((a) => a === "download").length, 1);
+                const updated = yield* call({
+                  environmentId,
+                  reviewId,
+                  force: true,
+                  command: {
+                    action: "agent",
+                    provider: provider.driver,
+                    instanceId: provider.instanceId,
+                    currentVersion: "1.0.0",
+                    version: "1.1.0",
+                  },
+                });
+                assert.equal(updated?.agentVersion, "1.1.0");
+                assert.equal(installs, 1);
+
+                // Revoking app updates clears force permission too.
+                yield* ownerCall({
+                  environmentId,
+                  command: { action: "access", sessionId, allowed: false },
+                });
+                const revoked = yield* ownerCall({
+                  environmentId,
+                  command: { action: "status" },
+                });
+                assert.deepEqual(revoked?.grants, []);
+                assert.deepEqual(revoked?.forceGrants, []);
+              }),
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("keeps device access management owner-only over the websocket", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest({
@@ -2625,6 +3269,73 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
       assert.deepEqual(Option.getOrUndefined(snapshot)?.entries, [entry]);
       assert.equal(renamed.name, "Borealis");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("sends each PR once over the list stream and includes all rows on a cache hit", () =>
+    Effect.gen(function* () {
+      const row = {
+        provider: "github",
+        projectId: defaultProjectId,
+        projectTitle: "Example",
+        repository: "octocat/example",
+        number: 1,
+        title: "Update docs",
+        url: "https://github.com/octocat/example/pull/1",
+        author: null,
+        headBranch: "docs",
+        baseBranch: "main",
+        state: "open",
+        isDraft: false,
+        additions: 1,
+        deletions: 0,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        viewerIsAuthor: true,
+        viewerReviewRequested: false,
+        labels: [],
+        origin: "workspace",
+      } as const;
+      const authored = {
+        ...row,
+        origin: "authored" as const,
+        repository: "octocat/other",
+        url: "https://github.com/octocat/other/pull/1",
+      };
+      const result = { viewer: "ada", entries: [row, authored], errors: [] };
+      const received = yield* Deferred.make<void>();
+      let cached = false;
+      yield* buildAppUnderTest({
+        layers: {
+          pullRequests: {
+            list: (_, publish) =>
+              Effect.gen(function* () {
+                if (!cached) {
+                  publish?.({ kind: "project", index: 0, viewer: result.viewer, entries: [row] });
+                  yield* Deferred.await(received);
+                  cached = true;
+                }
+                return result;
+              }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const read = Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.pullRequestsStreamList]({ state: "open" }).pipe(
+            Stream.tap((event) =>
+              event.kind === "project" ? Deferred.succeed(received, undefined) : Effect.void,
+            ),
+            Stream.runCollect,
+          ),
+        ),
+      );
+      assert.deepEqual(yield* read, [
+        { kind: "project", index: 0, viewer: "ada", entries: [row] },
+        { kind: "complete", result: { ...result, entries: [authored] } },
+      ]);
+      assert.deepEqual(yield* read, [{ kind: "complete", result }]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -2750,6 +3461,40 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(response.status, 401);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("records setup telemetry from the owner socket", () =>
+    Effect.gen(function* () {
+      const events: unknown[] = [];
+      yield* buildAppUnderTest({
+        layers: {
+          analytics: {
+            record: (name, properties) =>
+              Effect.sync(() => {
+                events.push({ name, properties });
+              }),
+            flush: Effect.void,
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.serverRecordSetupEvent]({
+            kind: "finished",
+            isFirstRun: true,
+            destination: "general_chat",
+            connectSkipped: true,
+          }),
+        ),
+      );
+      assert.deepEqual(events, [
+        {
+          name: "setup.finished",
+          properties: { isFirstRun: true, destination: "general_chat", connectSkipped: true },
+        },
+      ]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("accepts websocket rpc handshake with a bootstrapped browser session cookie", () =>
@@ -3846,6 +4591,65 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect(
+    "accepts peer decisions from the desktop and refuses raw HTTP and local browser approvals",
+    () =>
+      Effect.gen(function* () {
+        const commands: string[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  commands.push(command.type);
+                  return { sequence: commands.length };
+                }),
+            },
+          },
+        });
+        const decision = {
+          type: "thread.peer-message.respond" as const,
+          requestId: "test-request",
+          decision: "allowOnce" as const,
+          commandId: CommandId.make("test-answer"),
+          threadId: ThreadId.make("sender"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+          headers: { cookie: ownerCookie, "content-type": "application/json" },
+          body: HttpBody.text(JSON.stringify(decision), "application/json"),
+        });
+        assert.equal(raw.status, 403);
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const send = (url: string) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision),
+            ),
+          );
+        const localBrowser = yield* getWsServerUrl("/ws", { credential });
+        const rejected = yield* Effect.result(send(localBrowser));
+        assertTrue(rejected._tag === "Failure");
+        assert.include(rejected.failure.message, PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL);
+        // Deny clears a request from anywhere.
+        yield* Effect.scoped(
+          withWsRpcClient(localBrowser, (client) =>
+            client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+              ...decision,
+              decision: "deny",
+              commandId: CommandId.make("test-deny"),
+            }),
+          ),
+        );
+        yield* send(yield* getWsServerUrl("/ws"));
+        assert.deepEqual(commands, [decision.type, decision.type]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("routes websocket rpc projects.writeFile errors", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -4747,6 +5551,197 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("reads only messages from an archived thread and refuses a stale archive result", () =>
+    Effect.gen(function* () {
+      const thread = makeDefaultOrchestrationReadModel().threads[0]!;
+      const archivedAt = "2026-01-01T00:00:00.000Z";
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadDetailById: (id, options) =>
+              Effect.succeed(
+                Option.some({
+                  ...thread,
+                  archivedAt: id === thread.id && options?.includeArchived ? archivedAt : null,
+                }),
+              ),
+          },
+        },
+      });
+      const url = yield* getWsServerUrl("/ws");
+      const read = (threadId: ThreadId) =>
+        Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            client[ORCHESTRATION_WS_METHODS.readArchivedThread]({ threadId }),
+          ),
+        );
+      assert.deepStrictEqual(yield* read(thread.id), { messages: thread.messages });
+      const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
+      assert.equal(stale._tag, "Failure");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("releases suggestion retry eligibility when the empty composer leaves", () =>
+    Effect.gen(function* () {
+      const { retryPresence } = yield* buildAppUnderTest();
+      const turnId = TurnId.make("empty-composer-turn");
+      const eligible = () => retryPresence.hasEmptyComposer(defaultThreadId, turnId);
+      assert.isFalse(eligible());
+      yield* Effect.scoped(
+        withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+          Effect.gen(function* () {
+            const stream = client[WS_METHODS.presenceSuggestionRetry]({
+              threadId: defaultThreadId,
+              turnId,
+            });
+            const subscription = yield* Stream.runDrain(stream).pipe(Effect.forkScoped);
+            yield* Effect.promise(() => vi.waitFor(() => assert.isTrue(eligible())));
+            assert.isFalse(retryPresence.hasEmptyComposer(defaultThreadId, TurnId.make("other")));
+            yield* Fiber.interrupt(subscription);
+            yield* Effect.promise(() => vi.waitFor(() => assert.isFalse(eligible())));
+          }),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("hands an open Choice draft to a paired device and clears it on resolution", () =>
+    Effect.gen(function* () {
+      const events = yield* PubSub.unbounded<OrchestrationEvent>();
+      const requestId = ApprovalRequestId.make("layout");
+      const card = { threadId: defaultThreadId, requestId };
+      const thread = makeDefaultOrchestrationReadModel().threads[0]!;
+      const requested = {
+        id: choiceActivityId(requestId),
+        tone: "info",
+        kind: "user-input.requested",
+        summary: "User input requested",
+        turnId: TurnId.make("layout-turn"),
+        createdAt: thread.createdAt,
+        payload: {
+          requestId,
+          isBlocking: false,
+          responseMode: "message",
+          canLeaveUnanswered: true,
+          questions: [
+            { id: "choice-1", header: "Title", question: "Which title?", options: [] },
+            {
+              id: "choice-2",
+              header: "Layout",
+              question: "Which layout?",
+              options: ["Portrait", "Landscape"].map((label) => ({ label, description: label })),
+            },
+          ],
+        },
+      } satisfies OrchestrationThreadActivity;
+      const activities: OrchestrationThreadActivity[] = [requested];
+      yield* buildAppUnderTest({
+        config: { host: "0.0.0.0" },
+        layers: {
+          orchestrationEngine: {
+            subscribeDomainEvents: Effect.map(PubSub.subscribe(events), Stream.fromSubscription),
+            streamDomainEvents: Stream.fromPubSub(events),
+          },
+          projectionSnapshotQuery: {
+            getThreadDetailById: () =>
+              Effect.succeed(Option.some({ ...thread, activities: [...activities] })),
+          },
+        },
+      });
+      const cookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", { headers: { cookie } });
+      const { credential } = (yield* pairing.json) as { credential: string };
+      const url = yield* getWsServerUrl("/ws", { authenticated: false });
+      const pairedUrl = yield* getWsServerUrl("/ws", { credential });
+      const { subscribeChoiceDraft: subscribe, setChoiceDraft: edit } = ORCHESTRATION_WS_METHODS;
+      const title = { ...card, questionId: "choice-1", answer: { customAnswer: "Draft " } };
+      const layout = {
+        ...card,
+        questionId: "choice-2",
+        answer: { selectedOptionLabels: ["Landscape"] },
+      };
+
+      yield* Effect.scoped(
+        withWsRpcClient(appendSessionCookieToWsUrl(url, cookie), (desktop) =>
+          withWsRpcClient(pairedUrl, (phone) =>
+            Effect.gen(function* () {
+              const feed = yield* Stream.toQueue(desktop[subscribe](card).pipe(Stream.take(5)), {
+                capacity: 8,
+              });
+              const next = Queue.take(feed);
+              const snapshot = () =>
+                Stream.runHead(phone[subscribe](card)).pipe(Effect.map(Option.getOrUndefined));
+              assert.deepEqual(yield* next, { revision: 0, answers: {} });
+              assert.isNull(yield* phone[edit]({ ...title, questionId: "unknown" }));
+              assert.isNull(
+                yield* phone[edit]({ ...layout, answer: { selectedOptionLabels: ["Unknown"] } }),
+              );
+              assert.equal(yield* desktop[edit](title), 1);
+              const first = { revision: 1, answers: { "choice-1": title.answer } };
+              assert.deepEqual(yield* next, first);
+              assert.deepEqual(yield* snapshot(), first);
+
+              // A rewind can remove a later question but keep this one open.
+              const later = { ...card, requestId: ApprovalRequestId.make("later") };
+              activities.push({
+                ...requested,
+                id: choiceActivityId(later.requestId),
+                turnId: TurnId.make("later-turn"),
+                payload: { ...requested.payload, requestId: later.requestId },
+              });
+              assert.equal(
+                yield* phone[edit]({ ...title, ...later, answer: { skipped: true } }),
+                1,
+              );
+              const laterFeed = yield* Stream.toQueue(
+                phone[subscribe](later).pipe(Stream.take(2)),
+                { capacity: 2 },
+              );
+              assert.deepEqual((yield* Queue.take(laterFeed)).answers, {
+                "choice-1": { skipped: true },
+              });
+              activities.pop();
+              yield* PubSub.publish(events, {
+                ...makeThreadActivityEvent(1),
+                type: "thread.reverted",
+                payload: { threadId: defaultThreadId, turnCount: 1 },
+              });
+              assert.deepEqual((yield* Queue.take(laterFeed)).answers, {});
+              assert.deepEqual(yield* snapshot(), first);
+
+              assert.equal(yield* phone[edit](layout), 2);
+              assert.deepEqual(yield* next, {
+                revision: 2,
+                answers: { ...first.answers, "choice-2": layout.answer },
+              });
+              // The 30,000 character chat-reply limit does not apply to card text.
+              const answer = { customAnswer: ` ${"x".repeat(30_001)} ` };
+              assert.equal(yield* phone[edit]({ ...title, answer }), 3);
+              const latest = {
+                revision: 3,
+                answers: { "choice-1": answer, "choice-2": layout.answer },
+              };
+              assert.deepEqual(yield* next, latest);
+              assert.deepEqual(yield* snapshot(), latest);
+
+              const event = makeThreadActivityEvent(2);
+              const activity = {
+                ...event.payload.activity,
+                kind: "user-input.resolved",
+                payload: { requestId },
+              };
+              activities.push(activity);
+              yield* PubSub.publish(events, { ...event, payload: { ...event.payload, activity } });
+              assert.deepEqual((yield* next).answers, {});
+              assert.isNull(yield* phone[edit](title));
+              assert.deepEqual(yield* snapshot(), { revision: 0, answers: {} });
+            }).pipe(Effect.timeout("10 seconds"), Effect.scoped),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+  );
+
   it.effect("sends repeated payload values once, only to clients that restore them", () =>
     Effect.gen(function* () {
       const screenshot = "iVBORw0KGgo".padEnd(4096, "A");
@@ -5026,6 +6021,215 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           : null,
         repositoryIdentity,
       );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("rechecks a thread action before closing only the approved session", () =>
+    Effect.gen(function* () {
+      const target = ThreadId.make("review-target");
+      const child = ThreadId.make("saved-child");
+      const turnId = TurnId.make("review-turn");
+      const activityId = EventId.make("proposal");
+      const now = "2026-01-01T00:00:00.000Z";
+      const effects: string[] = [];
+      let action: "archive" | "unarchive" | "delete" = "archive";
+      let archivedAt: string | null = null;
+      let childArchivedAt: string | null = now;
+      let held = false;
+      let busy = true;
+      let waiting = false;
+
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "thread.action.respond") {
+                  assert.equal(held, command.action === "archive" || command.action === "delete");
+                  if (command.commandId === "replayed") return { sequence: 1, replayed: true };
+                }
+                effects.push(command.type);
+                return { sequence: effects.length };
+              }),
+          },
+          projectionSnapshotQuery: {
+            listThreadShells: ({ threadIds, includeArchived }) =>
+              Effect.succeed(
+                [
+                  makeDefaultOrchestrationThreadShell({
+                    id: target,
+                    archivedAt,
+                    hasPendingUserInput: waiting,
+                  }),
+                  makeDefaultOrchestrationThreadShell({ id: child, archivedAt: childArchivedAt }),
+                ].filter(
+                  (shell) =>
+                    threadIds?.includes(shell.id) && (shell.archivedAt === null || includeArchived),
+                ),
+              ),
+            getThreadShellById: (id) =>
+              Effect.succeed(
+                id === target && archivedAt !== null
+                  ? Option.none()
+                  : Option.some(
+                      makeDefaultOrchestrationThreadShell({
+                        id,
+                        archivedAt: id === target ? archivedAt : null,
+                        latestTurn: {
+                          turnId,
+                          state: "completed",
+                          requestedAt: now,
+                          startedAt: now,
+                          completedAt: now,
+                          assistantMessageId: MessageId.make("answer"),
+                        },
+                        hasPendingUserInput: waiting && id === target,
+                        session: {
+                          threadId: id,
+                          status: "ready",
+                          providerName: "codex",
+                          runtimeMode: "full-access",
+                          activeTurnId: null,
+                          lastError: null,
+                          updatedAt: now,
+                        },
+                      }),
+                    ),
+              ),
+            getTurnActivities: () =>
+              Effect.succeed([
+                {
+                  id: activityId,
+                  turnId,
+                  createdAt: now,
+                  tone: "info",
+                  kind: "thread.action-requested",
+                  summary: "Review the target",
+                  payload: {
+                    targetThreadId: target,
+                    targetTitle: "Test",
+                    projectTitle: "Example",
+                    action,
+                    ...(action === "delete" ? { targetArchivedAt: now } : {}),
+                    guard: "recorded",
+                    children:
+                      action === "archive"
+                        ? [{ threadId: child, title: "Saved", archived: true }]
+                        : [],
+                  },
+                },
+              ]),
+          },
+          terminalManager: {
+            reserveForThreadAction: (ids, deletion) =>
+              Effect.acquireRelease(
+                Effect.sync(() => {
+                  assert.equal(held, false);
+                  assert.deepEqual(ids, new Set([target]));
+                  assert.equal(deletion?.threadId, action === "delete" ? target : undefined);
+                  held = !busy;
+                  return held;
+                }),
+                () =>
+                  Effect.sync(() => {
+                    held = false;
+                  }),
+              ),
+            close: ({ threadId }) =>
+              Effect.sync(() => {
+                assert.equal(held, true);
+                effects.push("closed " + threadId);
+              }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const decision = (choice: "archive" | "unarchive" | "delete" | "dismiss", id: string) => ({
+        type: "thread.action.respond" as const,
+        threadId: target,
+        sourceThreadId: defaultThreadId,
+        commandId: CommandId.make(id),
+        activityId,
+        action: choice,
+      });
+      const send = (
+        choice: "archive" | "unarchive" | "delete" | "dismiss",
+        id: string,
+        url = wsUrl,
+      ) =>
+        Effect.scoped(
+          withWsRpcClient(url, (client) =>
+            client[ORCHESTRATION_WS_METHODS.dispatchCommand](decision(choice, id)),
+          ),
+        );
+
+      const cookie = yield* getAuthenticatedSessionCookieHeader();
+      const raw = yield* HttpClient.post("/api/orchestration/dispatch", {
+        headers: { cookie, "content-type": "application/json" },
+        body: HttpBody.text(JSON.stringify(decision("delete", "raw")), "application/json"),
+      });
+      assert.equal(raw.status, 403);
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", { headers: { cookie } });
+      const { credential } = (yield* pairing.json) as { credential: string };
+      const localBrowser = yield* getWsServerUrl("/ws", { credential });
+      for (const choice of ["archive", "unarchive", "delete"] as const) {
+        const rejected = yield* Effect.flip(send(choice, "local-" + choice, localBrowser));
+        assert.match(rejected.message, /desktop app/);
+      }
+      assert.deepEqual(effects, []);
+      yield* send("dismiss", "decline", localBrowser);
+      assert.deepEqual(effects, ["thread.action.respond"]);
+      effects.length = 0;
+
+      // The terminal started working, then a question appeared while the card was open.
+      const terminalError = yield* Effect.flip(send("archive", "terminal"));
+      assert.match(terminalError.message, /terminals/);
+      busy = false;
+      waiting = true;
+      const waitError = yield* Effect.flip(send("archive", "question"));
+      assert.match(waitError.message, /pending/);
+      waiting = false;
+      const mismatch = yield* Effect.flip(send("unarchive", "wrong-action"));
+      assert.match(mismatch.message, /no longer current/);
+      childArchivedAt = null;
+      const changedChild = yield* Effect.flip(send("archive", "child-restored"));
+      assert.match(changedChild.message, /no longer current/);
+      childArchivedAt = now;
+      const replayed = yield* Effect.flip(send("archive", "replayed"));
+      assert.match(replayed.message, /no longer current/);
+      assert.equal(held, false);
+      assert.deepEqual(effects, []);
+      yield* send("archive", "ok");
+      assert.equal(held, false);
+      assert.deepEqual(effects, [
+        "thread.action.respond",
+        "thread.session.stop",
+        "closed " + target,
+      ]);
+      // Neither restoring nor dismissing has any runtime cleanup.
+      action = "unarchive";
+      effects.length = 0;
+      yield* send("unarchive", "bring-back");
+      yield* send("dismiss", "leave-alone");
+      assert.deepEqual(effects, ["thread.action.respond", "thread.action.respond"]);
+      // An archived target still needs its original timestamp, an idle terminal
+      // and no pending question. Deletion cleanup belongs to the event reactor.
+      action = "delete";
+      effects.length = 0;
+      const restored = yield* Effect.flip(send("delete", "already-restored"));
+      assert.match(restored.message, /no longer current/);
+      archivedAt = now;
+      busy = true;
+      const working = yield* Effect.flip(send("delete", "busy-archive"));
+      assert.match(working.message, /terminals/);
+      busy = false;
+      waiting = true;
+      const pending = yield* Effect.flip(send("delete", "waiting-archive"));
+      assert.match(pending.message, /pending/);
+      waiting = false;
+      assert.deepEqual(effects, []);
+      yield* send("delete", "confirmed");
+      assert.deepEqual(effects, ["thread.action.respond"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -5808,6 +7012,130 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("captures one checkout diff for a user review with multiple reviewers", () =>
+    Effect.gen(function* () {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const snapshotModel = { instanceId: ProviderInstanceId.make("cursor"), model: "composer" };
+      const thread = {
+        ...makeDefaultOrchestrationReadModel().threads[0]!,
+        effectiveCwd: "/room/checkout",
+        participants: [
+          { ...bootstrapAgent, modelSelection: snapshotModel, joinedAt: createdAt, leftAt: null },
+        ],
+      };
+      const codex = {
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready" as const,
+        auth: { status: "authenticated" as const },
+        checkedAt: "2026-04-11T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+      } as const;
+      const cursor = {
+        ...codex,
+        instanceId: snapshotModel.instanceId,
+        driver: ProviderDriverKind.make("cursor"),
+      };
+      let supportsSnapshot = false;
+      let probePending = false;
+      const commands: Array<OrchestrationCommand> = [];
+      const captures: string[] = [];
+      const diff = "diff --git a/retry.ts b/retry.ts\n+const backoff = 2;";
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getThreadDetailById: () => Effect.succeed(Option.some(thread)),
+            getProjectShellById: () => Effect.succeed(Option.none()),
+          },
+          providerRegistry: {
+            getProviders: Effect.sync(() => [
+              probePending
+                ? {
+                    ...codex,
+                    installed: false,
+                    status: "warning" as const,
+                    statusReason: "provider_probe_pending" as const,
+                    auth: { status: "unknown" as const },
+                  }
+                : codex,
+              supportsSnapshot ? { ...cursor, roomReviewAccess: "snapshot" as const } : cursor,
+            ]),
+          },
+          gitVcsDriver: {
+            execute: () =>
+              Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: "a".repeat(40) + "\n",
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }),
+            workingTreeDiff: ({ cwd }) =>
+              Effect.sync(() => {
+                captures.push(cwd);
+                return { diff };
+              }),
+          },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: commands.length };
+              }),
+            readEvents: () => Stream.empty,
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const commandId = CommandId.make("cmd-review");
+      const start = Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+            type: "thread.review.start",
+            commandId,
+            threadId: thread.id,
+            createdAt,
+            request: "Review the retry logic.",
+            reviewers: [
+              {
+                participantId: null,
+                modelSelection: defaultModelSelection,
+                messageId: MessageId.make("question-1"),
+                sideTurnId: SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f71"),
+              },
+              {
+                participantId: bootstrapAgent.id,
+                modelSelection: snapshotModel,
+                messageId: MessageId.make("question-2"),
+                sideTurnId: SideTurnId.make("0d9e8f7a-6b5c-4d3e-8f1a-2b3c4d5e6f72"),
+              },
+            ],
+          }),
+        ),
+      );
+      // A provider without isolated reviews must not start the rest of the batch.
+      const refusal = yield* Effect.flip(start);
+      assert.match(refusal.message, /cannot review independently/);
+      assert.deepEqual(captures, []);
+      assert.strictEqual(commands.length, 0);
+      supportsSnapshot = true;
+      probePending = true;
+      yield* start;
+      assert.deepEqual(captures, [thread.effectiveCwd]);
+      assert.strictEqual(commands.length, 1);
+      const [command] = commands;
+      assert.ok(command?.type === "thread.review.start");
+      assert.strictEqual(command.reviewInput.diff, diff);
+      assert.strictEqual(command.reviewInput.batchId, commandId);
+      assert.strictEqual(command.reviewers.length, 2);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect(
     "stamps a message with the device its connection signed in as, never one it claims",
     () =>
@@ -6283,7 +7611,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   );
 
   it.effect(
-    "a retried bootstrap turn start joins the run in flight and later retries read the receipt",
+    "a disconnected first send blocks Fleet restarts and retries share the worktree and receipt",
     () =>
       Effect.gen(function* () {
         const dispatchedCommands: Array<OrchestrationCommand> = [];
@@ -6304,9 +7632,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         );
         const createdAt = "2026-01-01T00:00:00.000Z";
         const threadId = ThreadId.make("thread-bootstrap-retry");
+        const desktop = yield* serveFleetDesktop;
+        desktop.state.stage = "downloaded";
 
         yield* buildAppUnderTest({
+          config: desktop.config,
           layers: {
+            terminalManager: { restartBlockerCount: Effect.succeed(0) },
             gitVcsDriver: {
               createWorktree,
               resolveFreshWorktreeBase: (input) =>
@@ -6380,8 +7712,39 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             ),
           );
 
-        const first = yield* Effect.forkChild(dispatch());
+        const disconnected = yield* Effect.forkChild(dispatch());
         yield* Deferred.await(worktreeRequested);
+        yield* Fiber.interrupt(disconnected);
+
+        // The worktree belongs to the server even after the first socket closes.
+        // A second client must see it and a previously reviewed restart must fail.
+        assert.isEmpty(dispatchedCommands);
+        yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            Effect.gen(function* () {
+              const call = client[WS_METHODS.serverFleetUpdate];
+              const environmentId = testEnvironmentDescriptor.environmentId;
+              const status = yield* call({ environmentId, command: { action: "status" } });
+              assert.include(status!.blockers, "new work on this computer");
+              const refusal = yield* Effect.flip(
+                call({
+                  environmentId,
+                  command: {
+                    action: "restart",
+                    offerId: "offer",
+                    version: "2",
+                    requestId: "during-setup",
+                  },
+                }),
+              );
+              assert.include(refusal, { refused: true });
+              assert.include(refusal.message, "Work started");
+              assert.notInclude(desktop.actions, "restart");
+            }),
+          ),
+        );
+
+        const first = yield* Effect.forkChild(dispatch());
         // The client re-sends after a reconnect, so the retry lands on a new
         // socket while the first run is still cutting the worktree.
         const retry = yield* Effect.forkChild(dispatch());
@@ -6406,6 +7769,15 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(lateResponse.sequence, 1);
         assert.equal(dispatchedCommands.length, 1);
         assert.equal(createWorktree.mock.calls.length, 1);
+        const status = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[WS_METHODS.serverFleetUpdate]({
+              environmentId: testEnvironmentDescriptor.environmentId,
+              command: { action: "status" },
+            }),
+          ),
+        );
+        assert.deepEqual(status?.blockers, []);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

@@ -135,7 +135,7 @@ export interface ProviderAdapterCapabilities {
   /**
    * Declares whether a supported goal takes a token budget. Absent means it
    * does. Claude's don't: a goal with one arrives paused when a thread moves
-   * to it (docs/design/fleet.md, Part 3e).
+   * to it.
    */
   readonly threadGoalBudget?: ProviderThreadGoalsMode;
 
@@ -245,6 +245,13 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly provider: ProviderDriverKind;
   readonly capabilities: ProviderAdapterCapabilities;
+  /** Some native goal commands cannot carry the context a new goal needs. */
+  readonly needsManagedGoal?: (
+    threadId: ThreadId,
+    context?: string,
+    tokenBudget?: number | null,
+  ) => boolean;
+
   /**
    * `sendTurn` and `steerTurn` send their input's `deviceNote` their own way.
    * Absent: the provider service puts the note in front of `input` before the
@@ -313,7 +320,10 @@ export interface ProviderAdapterShape<TError> {
    * Send a turn to an active provider session.
    */
   readonly sendTurn: (
-    input: ProviderSendTurnInput,
+    input: ProviderSendTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /**
@@ -323,7 +333,10 @@ export interface ProviderAdapterShape<TError> {
    * `capabilities.activeTurnSteering` unset or `"unsupported"`.
    */
   readonly steerTurn?: (
-    input: ProviderSteerTurnInput,
+    input: ProviderSteerTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /**
@@ -504,8 +517,8 @@ export interface ProviderAdapterShape<TError> {
   }) => Effect.Effect<ReadonlyArray<StoredSessionFileTarget>>;
 
   /**
-   * A moved thread's session, to carry it to another computer
-   * (docs/design/fleet.md, Part 3d): the files its resume cursor needs in
+   * A moved thread's session, to carry it to another computer:
+   * the files its resume cursor needs in
    * this instance's home, and the cursor to send. Null when it has none
    * here. Only drivers whose sessions are files (Claude, Codex, Pi) have it;
    * the others' moved threads get a summary.
@@ -601,7 +614,7 @@ export interface ProviderAdapterShape<TError> {
   ) => Effect.Effect<ProviderAdapterCommandOutput, TError>;
 
   /**
-   * MCP Apps (docs/mcp-apps.md), through the session's own MCP client and
+   * MCP Apps, through the session's own MCP client and
    * with no model turn. Optional: providers whose runtime cannot reach its
    * MCP servers outside a turn omit them.
    *
@@ -646,8 +659,8 @@ export interface ProviderAdapterShape<TError> {
   readonly stopAll: () => Effect.Effect<void, TError>;
 
   /**
-   * Proves that nothing this adapter ran for a thread is still running
-   * (docs/design/fleet.md, Part 3b, "Confirmed teardown"): every runtime of
+   * Proves that nothing this adapter ran for a thread is still running:
+   * every runtime of
    * every session key whose thread is `threadId` (its own agent, room
    * agents, side answers, early starts), and what those runtimes started.
    * Called after their sessions were stopped; never starts anything. Waits

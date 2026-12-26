@@ -340,6 +340,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.PREVIEW_PERMISSION_PROMPT_RESOLVE_CHANNEL, input),
   previewImportCookies: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL, input),
+  previewClip: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLIP_CHANNEL, input),
   previewStartFlowRecording: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_START_FLOW_RECORDING_CHANNEL, input),
   previewStopFlowRecording: (input) =>
@@ -399,6 +400,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   previewClearBrowsingData: (input) =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_BROWSING_DATA_CHANNEL, input),
   previewClearCache: (input) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_CACHE_CHANNEL, input),
+  previewStorageUsage: () => ipcRenderer.invoke(IpcChannels.PREVIEW_STORAGE_USAGE_CHANNEL),
+  previewClearCaches: () => ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_CACHES_CHANNEL),
   previewClearAllBrowsingData: () =>
     ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_ALL_BROWSING_DATA_CHANNEL),
   setTheme: (appearance) => ipcRenderer.invoke(IpcChannels.SET_THEME_CHANNEL, appearance),

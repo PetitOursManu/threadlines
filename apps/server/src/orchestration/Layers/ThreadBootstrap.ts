@@ -1,8 +1,7 @@
 /**
  * ThreadBootstrap - see Services/ThreadBootstrap.ts.
  *
- * Both callers build a setup plan and hand it to one staged run
- * (docs/design/thread-setup-state.md):
+ * Both callers build a setup plan and hand it to one staged run:
  *
  * 1. worktree: a worktree on the plan's branch, reusing one an interrupted
  *    run left (or its branch alone, if git stopped between making the branch
@@ -52,8 +51,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
+import { restartAdmission } from "../../fleet/restartAdmission.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
+import { setupProcessId } from "../../project/setupStatus.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { GIT_ADDING_LOCK_REASON } from "../../vcs/GitVcsDriver.ts";
@@ -102,6 +103,7 @@ const SETUP_DONE_KINDS: ReadonlySet<string> = new Set([
   "setup-script.started",
   "setup-script.skipped",
   "setup-script.failed",
+  "setup-script.finished",
 ]);
 
 /** An error's own words: a decider's or git's detail, else its message. */
@@ -271,7 +273,7 @@ const make = Effect.gen(function* () {
 
   const refreshGitStatus = (cwd: string) =>
     vcsStatusBroadcaster
-      .refreshStatus(cwd)
+      .refreshStatus(cwd, { skipUpstreamFetch: true })
       .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
 
   /** The thread as the read model has it; archived and deleted threads read as gone. */
@@ -503,7 +505,7 @@ const make = Effect.gen(function* () {
         tone: "info",
         kind: "setup-script.requested",
         summary: "Starting setup script",
-        payload: { worktreePath },
+        payload: { worktreePath, setupProcessId },
         turnId: null,
         createdAt: yield* nowIso,
       } satisfies OrchestrationThreadActivity;
@@ -576,6 +578,7 @@ const make = Effect.gen(function* () {
           payload: { reason: "no-script" },
         });
       }
+      if (launched.value.recorded) return;
       yield* appendSetupActivity(plan, {
         kind: "setup-script.started",
         summary: "Setup script started",
@@ -589,7 +592,8 @@ const make = Effect.gen(function* () {
       });
     }).pipe(logFailures("thread setup could not record its setup script"));
 
-  /** The whole setup, from wherever an earlier run of the same plan stopped. */
+  // Keep the hold on the shared run even if the sending socket disconnects.
+  // Git can be busy before the thread exists in the work snapshot.
   const runSetup = (plan: SetupPlan) =>
     Effect.gen(function* () {
       const startId = plan.first.commandId;
@@ -676,7 +680,7 @@ const make = Effect.gen(function* () {
         yield* launchSetupScript(plan, projectId, worktreePath);
       }
       return started;
-    });
+    }).pipe(restartAdmission.admitCritical);
 
   // ---------------------------------------------------------------------------
   // A client's first send

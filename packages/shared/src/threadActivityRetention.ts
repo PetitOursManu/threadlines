@@ -3,7 +3,8 @@
  *
  * The live thread feed carries only the newest `MAX_THREAD_ACTIVITIES` per
  * thread, plus a few older rows that still drive UI state: open approvals and
- * questions (so their prompts stay answerable) and every plan update from the
+ * questions (so their prompts stay answerable), the latest thread action review
+ * and its receipt (so a reload cannot revive a closed card), and plan updates from the
  * turn that last updated the plan (so the task list in the activity popover
  * survives a long, chatty turn, and can still tell when each of its steps
  * started and finished). The
@@ -18,6 +19,7 @@ import {
   collectOpenPendingRequests,
   type PendingRequestActivityLike,
 } from "./pendingRequests.ts";
+import { THREAD_ACTION_ANSWERED, THREAD_ACTION_REQUESTED } from "./threadActionRequest.ts";
 
 /** Activity kind carrying a thread's task list (TodoWrite / task tracker). */
 export const PLAN_ACTIVITY_KIND = "turn.plan.updated";
@@ -26,6 +28,9 @@ export const PLAN_ACTIVITY_KIND = "turn.plan.updated";
  *  a turn that rewrites its plan endlessly cannot grow the feed without
  *  bound. The newest are kept. */
 export const MAX_RETAINED_PLAN_UPDATES = 100;
+
+export const REQUESTER_QUESTION = "agent.requester-question";
+const MAX_RETAINED_REQUESTER_QUESTIONS = 16;
 
 /**
  * Keeps the newest `recentLimit` of `orderedActivities` (callers pass them in
@@ -42,6 +47,28 @@ export function retainThreadActivities<
       ...collectOpenPendingRequests(orderedActivities, USER_INPUT_ACTIVITY_KINDS),
     ].map(({ activity }) => activity),
   );
+  // A child may do a lot of work after asking. Its report still needs the
+  // questions when it finishes, even if the recent window has moved on.
+  let remaining = MAX_RETAINED_REQUESTER_QUESTIONS;
+  for (let index = orderedActivities.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const activity = orderedActivities[index]!;
+    if (activity.kind === REQUESTER_QUESTION) {
+      retained.add(activity);
+      remaining -= 1;
+    }
+  }
+  // The server permits one proposal and one receipt per turn. Keep at most
+  // that pair, even on long turns with hundreds of intervening tool events.
+  const review = orderedActivities.findLast(
+    (activity) => activity.kind === THREAD_ACTION_REQUESTED,
+  );
+  if (review?.turnId != null) {
+    retained.add(review);
+    const receipt = orderedActivities.findLast(
+      (activity) => activity.kind === THREAD_ACTION_ANSWERED && activity.turnId === review.turnId,
+    );
+    if (receipt) retained.add(receipt);
+  }
   const latestPlan = orderedActivities.findLast((activity) => activity.kind === PLAN_ACTIVITY_KIND);
   if (latestPlan) {
     retained.add(latestPlan);

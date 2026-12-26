@@ -1,13 +1,12 @@
 /**
- * Which agents a child thread may run on (docs/design/child-threads.md).
+ * Which agents a child thread may run on.
  *
- * Any provider the user has ready can take a child, Codex and Claude or not,
- * with two exceptions the agent asking cannot see: a sign-in billed per use
- * (an API key), which an agent should never spend on its own, and a provider
- * that cannot work in plan mode when the asking thread is in it, since a
- * child never gets more access than its parent. `thread_agents` lists by
- * these rules, `thread_start` checks by them, and the user's approval is
- * re-checked by them before anything starts.
+ * A child needs a provider with a verified sign-in that isn't billed per use.
+ * A community agent can be ready even when its sign-in is unknown. If the
+ * parent is in plan mode, the provider must also support it so the child
+ * never gets more access than its parent. `thread_agents` lists by these
+ * rules, `thread_start` checks by them, and the user's approval is re-checked
+ * by them before anything starts.
  *
  * A child's reasoning is settled when it is asked for (settleChildReasoning)
  * and saved in its launch: a level the agent names, else the level the user
@@ -15,6 +14,7 @@
  * picks a model already in the room doesn't drop to the provider's default.
  */
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   isProviderAvailable,
   type ModelCapabilities,
   type ModelSelection,
@@ -63,10 +63,38 @@ export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
+  // An unfinished check cannot confirm the install, sign-in or billing yet,
+  // even when an earlier sign-in still shows on the snapshot. A known
+  // sign-out still reports as signed out below.
   if (
-    !provider.enabled ||
-    !provider.installed ||
-    !isProviderAvailable(provider) ||
+    provider.enabled &&
+    isProviderAvailable(provider) &&
+    provider.auth.status !== "unauthenticated"
+  ) {
+    if (provider.statusReason === "provider_probe_pending") {
+      return "it is still being checked";
+    }
+    if (provider.statusReason === "provider_probe_timeout") {
+      return "its last check timed out";
+    }
+  }
+  const available = provider.enabled && provider.installed && isProviderAvailable(provider);
+  if (
+    available &&
+    provider.driver === ACP_REGISTRY_DRIVER_KIND &&
+    provider.runnable !== false &&
+    provider.auth.status === "unknown"
+  ) {
+    if (provider.status === "ready") {
+      return "it is ready, but Threadlines can't verify its sign-in";
+    }
+    // Installed, but its health check couldn't open a session (AcpRegistrySupport).
+    if (provider.status === "warning") {
+      return "it couldn't open a chat when Threadlines last checked it";
+    }
+  }
+  if (
+    !available ||
     provider.status === "error" ||
     provider.status === "disabled" ||
     provider.auth.status !== "authenticated"

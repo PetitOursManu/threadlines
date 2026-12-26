@@ -74,7 +74,13 @@ function DrawingChip({
   const descriptor = formatDrawingDescriptor(context);
   const expandDrawing = () => {
     openExpandedImagePreview({
-      images: [{ src: context.imageDataUrl, name: descriptor }],
+      images: [
+        {
+          src: context.imageDataUrl,
+          name: descriptor,
+          pending: { kind: "drawing", id: context.id, note: context.note ?? undefined },
+        },
+      ],
       index: 0,
     });
   };
@@ -169,7 +175,7 @@ function DrawingChip({
         >
           <img
             src={context.imageDataUrl}
-            alt="The page with your drawing on it"
+            alt="Your drawing"
             data-testid={`drawing-preview-${context.id}`}
             className="max-h-40 w-full rounded-sm border border-border object-contain object-top"
           />

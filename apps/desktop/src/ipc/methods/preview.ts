@@ -1,5 +1,7 @@
 import {
   DesktopPreviewAttachInputSchema,
+  DesktopPreviewClearCachesResultSchema,
+  DesktopPreviewStorageUsageSchema,
   DesktopPreviewClickInputSchema,
   DesktopPreviewColorSchemeInputSchema,
   DesktopPreviewDiagnosticsControlInputSchema,
@@ -44,6 +46,7 @@ import {
   DesktopPreviewPressInputSchema,
   DesktopPreviewRevealInputSchema,
   DesktopPreviewScrollInputSchema,
+  DesktopPreviewClipSchema,
   DesktopPreviewTargetSchema,
   DesktopPreviewWaitForInputSchema,
 } from "@threadlines/contracts";
@@ -62,6 +65,7 @@ import * as PreviewLoopbackProxy from "../../preview/PreviewLoopbackProxy.ts";
 import * as PreviewPermissionPrompts from "../../preview/PreviewPermissionPrompts.ts";
 import * as PreviewProfiles from "../../preview/PreviewProfiles.ts";
 import * as PreviewScopes from "../../preview/PreviewScopes.ts";
+import * as PreviewStorage from "../../preview/PreviewStorage.ts";
 import * as PreviewSession from "../../preview/PreviewSession.ts";
 import * as Option from "effect/Option";
 import * as IpcChannels from "../channels.ts";
@@ -414,6 +418,20 @@ export const previewClearCache = makeIpcMethod({
   }),
 });
 
+export const previewStorageUsage = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_STORAGE_USAGE_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopPreviewStorageUsageSchema,
+  handler: () => PreviewStorage.inspect,
+});
+
+export const previewClearCaches = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLEAR_CACHES_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopPreviewClearCachesResultSchema,
+  handler: () => PreviewStorage.clearCaches,
+});
+
 export const previewClearAllBrowsingData = makeIpcMethod({
   channel: IpcChannels.PREVIEW_CLEAR_ALL_BROWSING_DATA_CHANNEL,
   payload: Schema.Void,
@@ -635,6 +653,16 @@ export const previewImportCookies = makeIpcMethod({
       failed,
       hosts: [...parsed.hosts],
     };
+  }),
+});
+
+export const previewClip = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLIP_CHANNEL,
+  payload: DesktopPreviewClipSchema,
+  result: Schema.String,
+  handler: Effect.fn("desktop.ipc.preview.clip")(function* (input) {
+    const automation = yield* PreviewAutomation.PreviewAutomation;
+    return yield* automation.clip(input);
   }),
 });
 

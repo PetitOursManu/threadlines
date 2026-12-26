@@ -416,7 +416,12 @@ const providerAuthHarness = vi.hoisted(() => {
     readonly instanceId: string;
     readonly listener: (event: AuthEvent) => void;
   }>();
-  const startCalls: Array<{ instanceId: string; flow: string; workspaceId?: string }> = [];
+  const startCalls: Array<{
+    instanceId: string;
+    flow: string;
+    sessionId?: string;
+    workspaceId?: string;
+  }> = [];
   /** Whether each start said its client answers questions. */
   const startQuestions: Array<boolean | undefined> = [];
   /** Each start's `requestId`: a command event echoing it is that client's own run. */
@@ -454,11 +459,13 @@ const providerAuthHarness = vi.hoisted(() => {
         flow: string;
         questions?: boolean;
         requestId?: string;
+        sessionId?: string;
         workspaceId?: string;
       }) => {
         startCalls.push({
           instanceId: input.instanceId,
           flow: input.flow,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
           ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
         });
         startQuestions.push(input.questions);
@@ -467,7 +474,7 @@ const providerAuthHarness = vi.hoisted(() => {
       },
       write: () => Promise.resolve(),
       resize: () => Promise.resolve(),
-      stop: () => Promise.resolve(),
+      stop: vi.fn(async (_input: { instanceId: string; flowId?: string }) => {}),
       respond: (input: {
         instanceId: string;
         flowId: string;
@@ -3652,14 +3659,17 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("switches Codex to another ChatGPT workspace from its Account tab", async () => {
+  async function renderCodexWorkspaces(
+    options: Pick<ServerProvider["auth"], "workspaces" | "supportsChatgptAccountSwitching">,
+  ) {
+    const openExternal = vi.fn().mockResolvedValue(undefined);
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
         updateClientSettings: vi.fn(async (patch: object) => patch),
         subscribeClientSettings: () => () => undefined,
       },
-      shell: { openExternal: vi.fn().mockResolvedValue(undefined) },
+      shell: { openExternal },
       server: {},
     } as unknown as LocalApi;
     setServerConfigSnapshot({
@@ -3672,10 +3682,7 @@ describe("GeneralSettingsPanel observability", () => {
             type: "chatgpt",
             email: "will@example.com",
             label: "ChatGPT Business",
-            workspaces: [
-              { id: "acct-personal", kind: "personal", current: true },
-              { id: "acct-acme", name: "Acme", kind: "workspace", current: false },
-            ],
+            ...options,
           },
         },
       ],
@@ -3687,9 +3694,121 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
+    return openExternal;
+  }
+
+  it("switches saved ChatGPT logins even when they share a workspace", async () => {
+    await renderCodexWorkspaces({
+      supportsChatgptAccountSwitching: true,
+      workspaces: [
+        {
+          id: "personal",
+          kind: "personal",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: true,
+        },
+        {
+          id: "acct-acme",
+          name: "Acme",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: false,
+        },
+        {
+          id: "acct-acme",
+          name: "Acme",
+          sessionId: "two",
+          loginLabel: "dev@example.com",
+          current: false,
+        },
+      ],
+    });
+    await openProviderDetails("Codex");
+    const switchButton = page.getByRole("button", { name: "Switch", exact: true });
+    await expect.element(switchButton).toBeDisabled();
+    await page.getByRole("combobox", { name: "Workspace" }).click();
+    await page.getByRole("option", { name: /Acme.*dev@example.com/ }).click();
+    await expect
+      .element(page.getByRole("combobox", { name: "Workspace" }))
+      .toHaveTextContent("Acme · dev@example.com");
+    await switchButton.click();
+    await vi.waitFor(() => {
+      expect(providerAuthHarness.startCalls).toEqual([
+        {
+          instanceId: "codex",
+          flow: "switch-workspace",
+          workspaceId: "acct-acme",
+          sessionId: "two",
+        },
+      ]);
+    });
+  });
+
+  it("opens and cancels a saved ChatGPT login with only one workspace", async () => {
+    const openExternal = await renderCodexWorkspaces({
+      supportsChatgptAccountSwitching: true,
+      workspaces: [
+        {
+          id: "personal",
+          kind: "personal",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: true,
+        },
+      ],
+    });
+    await openProviderDetails("Codex");
+    await expect.element(page.getByRole("combobox", { name: "Workspace" })).not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Add ChatGPT login" }).click();
+    await vi.waitFor(() =>
+      expect(providerAuthHarness.startCalls).toEqual([
+        { instanceId: "codex", flow: "add-account" },
+      ]),
+    );
+    const base = { instanceId: "codex", createdAt: "2026-11-06T00:00:00.000Z" };
+    providerAuthHarness.emit({
+      ...base,
+      type: "command",
+      flow: "add-account",
+      command: "Add ChatGPT account",
+      flowId: "add-one",
+      requestId: providerAuthHarness.startRequestIds[0]!,
+      surface: "browser",
+    });
+    providerAuthHarness.emit({
+      ...base,
+      type: "status",
+      status: "running",
+      exitCode: null,
+      detail: null,
+    });
+    const url = "https://auth.example.com/chatgpt?state=add";
+    providerAuthHarness.emit({ ...base, type: "output", data: `${url}\r\n` });
+    await vi.waitFor(() => expect(openExternal).toHaveBeenCalledWith(url));
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(providerAuthHarness.client.stop).toHaveBeenCalledWith({
+      instanceId: "codex",
+      flowId: "add-one",
+    });
+    await expect
+      .element(page.getByRole("button", { name: "Open sign-in page" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("switches Codex to another ChatGPT workspace from its Account tab", async () => {
+    await renderCodexWorkspaces({
+      workspaces: [
+        { id: "acct-personal", kind: "personal", current: true },
+        { id: "acct-acme", name: "Acme", kind: "workspace", current: false },
+      ],
+    });
     // The row says which workspace Codex is in.
     await expect.element(page.getByText("· Personal", { exact: true })).toBeVisible();
     await openProviderDetails("Codex");
+    await expect
+      .element(page.getByRole("button", { name: "Add ChatGPT login" }))
+      .not.toBeInTheDocument();
     const switchButton = page.getByRole("button", { name: "Switch", exact: true });
     await expect.element(switchButton).toBeDisabled();
 
@@ -4500,27 +4619,26 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("offers a recovery action for Windows Claude update process locks", async () => {
+  it("stops blocking Windows Claude processes and immediately starts updating", async () => {
     const provider = createClaudeUpdateLockFailedProvider();
+    let finishStop!: (
+      result: Awaited<ReturnType<LocalApi["server"]["resolveProviderUpdateBlockers"]>>,
+    ) => void;
     const resolveProviderUpdateBlockers = vi
       .fn<LocalApi["server"]["resolveProviderUpdateBlockers"]>()
-      .mockResolvedValue({
-        providers: [
-          {
-            ...provider,
-            updateState: {
-              status: "unchanged",
-              startedAt: "2026-05-04T10:02:00.000Z",
-              finishedAt: "2026-05-04T10:02:01.000Z",
-              message: "Stopped 1 process running Claude. Run the update again.",
-              output: null,
-            },
-          },
-        ],
-        stoppedProcessCount: 1,
-        remainingProcessCount: 0,
-        message: "Stopped 1 process running Claude. Run the update again.",
-      });
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishStop = resolve;
+          }),
+      );
+    let finishUpdate!: (result: Awaited<ReturnType<LocalApi["server"]["updateProvider"]>>) => void;
+    const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishUpdate = resolve;
+        }),
+    );
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
@@ -4529,6 +4647,7 @@ describe("GeneralSettingsPanel observability", () => {
       },
       server: {
         resolveProviderUpdateBlockers,
+        updateProvider,
       },
     } as unknown as LocalApi;
 
@@ -4547,19 +4666,99 @@ describe("GeneralSettingsPanel observability", () => {
 
     await expect
       .element(
-        page.getByText(
-          "Claude is running in the background, so Windows cannot replace claude.exe. Stop those Claude processes, then run the update again.",
-        ),
+        page.getByText("Claude is running in the background, so Windows can't replace claude.exe."),
       )
       .toBeInTheDocument();
     await expect.element(page.getByText("#< CLIXML")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Update now" })).not.toBeInTheDocument();
 
-    await page.getByRole("button", { name: "Stop Claude processes" }).click();
+    await page.getByRole("button", { name: "Stop Claude and update" }).click();
 
+    // While stopping blockers, the button clearly says "Stopping Claude" and never spins "Updating".
+    await expect.element(page.getByRole("button", { name: "Stopping Claude" })).toBeDisabled();
+    await expect.element(page.getByRole("button", { name: "Updating" })).not.toBeInTheDocument();
     expect(resolveProviderUpdateBlockers).toHaveBeenCalledWith({
       provider: ProviderDriverKind.make("claudeAgent"),
       instanceId: ProviderInstanceId.make("claudeAgent"),
     });
+    expect(updateProvider).not.toHaveBeenCalled();
+
+    // Once blockers are cleared, the update starts right away and the button transitions to "Updating".
+    const clearedProvider = { ...provider };
+    delete clearedProvider.updateState;
+    finishStop({
+      providers: [clearedProvider],
+      stoppedProcessCount: 1,
+      remainingProcessCount: 0,
+      message: "Stopped 1 process running Claude. Run the update again.",
+    });
+
+    await vi.waitFor(() =>
+      expect(updateProvider).toHaveBeenCalledWith({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+      }),
+    );
+    await expect.element(page.getByRole("button", { name: "Updating" })).toBeDisabled();
+
+    finishUpdate({ providers: [clearedProvider] });
+  });
+
+  it("keeps the process-lock retry action without updating when Claude processes remain", async () => {
+    const provider = createClaudeUpdateLockFailedProvider();
+    const remainingMessage =
+      "Claude still has 1 process running. Close remaining Claude sessions and try again.";
+    const resolveProviderUpdateBlockers = vi
+      .fn<LocalApi["server"]["resolveProviderUpdateBlockers"]>()
+      .mockResolvedValue({
+        providers: [
+          {
+            ...provider,
+            updateState: {
+              status: "failed",
+              startedAt: "2026-05-04T10:02:00.000Z",
+              finishedAt: "2026-05-04T10:02:01.000Z",
+              message: remainingMessage,
+              output: null,
+            },
+          },
+        ],
+        stoppedProcessCount: 1,
+        remainingProcessCount: 1,
+        message: remainingMessage,
+      });
+    const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>();
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: {
+        resolveProviderUpdateBlockers,
+        updateProvider,
+      },
+    } as unknown as LocalApi;
+
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      providers: [provider],
+    });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await page.getByRole("button", { name: /^Update (Codex|Claude) to / }).click();
+    await page.getByRole("button", { name: "Stop Claude and update" }).click();
+
+    await expect.element(page.getByText(remainingMessage).first()).toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Stop Claude and update" }))
+      .toBeEnabled();
+    expect(updateProvider).not.toHaveBeenCalled();
   });
 
   it("keeps long provider update commands inside the fixed-width popover", async () => {
@@ -7813,6 +8012,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
           ...baseConfig.environment.capabilities,
           customWorktreesDirectory: true,
           automaticWorktreeCleanup: true,
+          worktreeStorage: true,
         },
       },
       settings: {
@@ -7862,6 +8062,14 @@ describe("SourceControlSettingsPanel discovery states", () => {
       });
       await expect.element(deleteBranchSwitch).toBeVisible();
       await expect.element(deleteBranchSwitch).not.toBeDisabled();
+      const storage = page.getByRole("combobox", { name: "Thread worktrees" });
+      await expect.element(storage).toHaveTextContent("Manual");
+      await storage.click();
+      await page.getByRole("option", { name: "Automatic", exact: true }).click();
+      await vi.waitFor(() => expect(latestConfig.settings.worktreeStorageMode).toBe("automatic"));
+      await expect
+        .element(page.getByRole("switch", { name: "Clear packages and build files" }))
+        .not.toBeChecked();
       await deleteBranchSwitch.click();
       await vi.waitFor(() =>
         expect(updateSettingsSpy).toHaveBeenCalledWith({
@@ -7884,6 +8092,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect.element(page.getByText("Demo Repo")).toBeVisible();
 
       const cleanUpButton = page.getByRole("button", { name: "Clean up 2 worktrees..." });
+      await expect.element(cleanUpButton).toBeVisible();
+      // The switch changes what cleanup may remove, so an earlier preview no longer holds.
+      await page.getByRole("switch", { name: "Clear packages and build files" }).click();
+      await expect.element(cleanUpButton).not.toBeInTheDocument();
+      await previewButton.click();
       await expect.element(cleanUpButton).toBeVisible();
       await cleanUpButton.click();
 
@@ -8123,6 +8336,10 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect
         .element(page.getByTestId(`source-control-scope-project-${projectGeneral}`))
         .not.toBeInTheDocument();
+      // api-service sorts first even though web-app was active more recently.
+      expect(document.querySelector('[data-testid^="source-control-scope-project-"]')).toBe(
+        page.getByTestId(`source-control-scope-project-${projectApi}`).element(),
+      );
 
       // Select api-service: every section of this tab stays, now for the project.
       await page.getByTestId(`source-control-scope-project-${projectApi}`).click();
@@ -10180,7 +10397,7 @@ describe("Agents outside Threadlines", () => {
     await expect
       .element(dialog.getByTestId("outside-agent-identity"))
       .toHaveTextContent(
-        "It's connected to Threadlines on Mac. It gets the change on its next call.",
+        "It's connected to Threadlines on Mac. Changes apply on its next call. Newly allowed tools show up once it refreshes its tool list.",
       );
     // Mac names it, and its own linked computers are Mac's to ask.
     await expect.element(dialog.getByTestId("outside-agent-assistant")).not.toBeInTheDocument();
@@ -10391,8 +10608,22 @@ describe("Agents outside Threadlines", () => {
       .element(assistants.getByTestId("assistants-address"))
       .toHaveTextContent(ASSISTANT_ADDRESS);
     await expect
-      .element(assistants.getByText("Paste this into your assistant as a custom connector."))
+      .element(
+        assistants.getByText(
+          "Use the Threadlines connector in Claude, or paste this address into another assistant as a custom connector.",
+        ),
+      )
       .toBeVisible();
+    const claudeConnectorLink = assistants.getByRole("link", {
+      name: "the Threadlines connector in Claude",
+    });
+    await expect
+      .element(claudeConnectorLink)
+      .toHaveAttribute("href", "https://claude.ai/directory/connectors/threadlines");
+    await claudeConnectorLink.click();
+    expect(window.desktopBridge?.openExternal).toHaveBeenCalledWith(
+      "https://claude.ai/directory/connectors/threadlines",
+    );
     await expect
       .element(assistants.getByRole("button", { name: "Copy the address for assistants" }))
       .toBeVisible();
@@ -11105,7 +11336,7 @@ describe("Settings search rows", () => {
     await __resetLocalApiForTests();
   });
 
-  // The drift check's rendered half (docs/design/settings-search.md): every
+  // The drift check's rendered half: every
   // live row draws its own place, alone as a result does, and a page draws
   // exactly the live rows the search says are shown here.
   it("draws every live row as its own place, alone and on its page", async () => {
@@ -11679,6 +11910,27 @@ describe("Settings pages in the Settings layout", () => {
     );
   });
 
+  it("links to computer settings on a phone paired with a Windows PC", async () => {
+    const config = codeConfig();
+    setUp({
+      ...config,
+      environment: {
+        ...config.environment,
+        platform: { os: "windows", arch: "x64" },
+        capabilities: {
+          ...config.environment.capabilities,
+          computerControl: true,
+          windowsAppInspection: true,
+          windowsAppInteraction: true,
+        },
+      },
+    });
+    await renderSettingsApp("/settings", { hostedStatic: true });
+    await expect
+      .element(page.getByRole("link", { name: /^Computer & Chrome/ }))
+      .toHaveAttribute("href", "/settings/computer");
+  });
+
   it("lists the phone's tabs on its index in labeled clusters, each with what it holds", async () => {
     setUp(codeConfig());
     await renderSettingsApp("/settings", { hostedStatic: true });
@@ -12013,13 +12265,16 @@ describe("ProviderSettingsPanel suggestions", () => {
     await __resetLocalApiForTests();
   });
 
-  it("places suggestion switches in Claude, Codex, Antigravity, and OpenCode Configuration tabs", async () => {
+  it("places suggestion switches in provider Configuration and defaults paid requests off", async () => {
     const updateSettings = vi.fn(async (patch: Record<string, unknown>) => ({
       ...DEFAULT_SERVER_SETTINGS,
       providers: {
         ...DEFAULT_SERVER_SETTINGS.providers,
         antigravity: { ...DEFAULT_SERVER_SETTINGS.providers.antigravity, enabled: true },
         opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: true },
+        pi: { ...DEFAULT_SERVER_SETTINGS.providers.pi, enabled: true },
+        muse: { ...DEFAULT_SERVER_SETTINGS.providers.muse, enabled: true },
+        fx: { ...DEFAULT_SERVER_SETTINGS.providers.fx, enabled: true },
       },
       ...patch,
     }));
@@ -12043,6 +12298,9 @@ describe("ProviderSettingsPanel suggestions", () => {
           ...baseConfig.settings.providers,
           antigravity: { ...baseConfig.settings.providers.antigravity, enabled: true },
           opencode: { ...baseConfig.settings.providers.opencode, enabled: true },
+          pi: { ...baseConfig.settings.providers.pi, enabled: true },
+          muse: { ...baseConfig.settings.providers.muse, enabled: true },
+          fx: { ...baseConfig.settings.providers.fx, enabled: true },
         },
       },
     });
@@ -12103,10 +12361,31 @@ describe("ProviderSettingsPanel suggestions", () => {
     });
     await expect.element(opencodeSwitch).toBeInTheDocument();
     await expect.element(opencodeSwitch).toBeChecked();
+    const metered = page.getByRole("switch", { name: "Allow metered requests for OpenCode" });
+    await expect.element(metered).not.toBeChecked();
+    await metered.click();
+    await vi.waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({ opencodeMeteredSuggestions: true }),
+    );
     await opencodeSwitch.click();
     await vi.waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith({ opencodeSuggestions: false }),
     );
+    await page.getByLabelText("Toggle OpenCode details").click();
+    for (const [provider, label, key, on] of [
+      ["Muse Code", "Muse suggestions", "museSuggestions", false],
+      ["Pi", "Pi suggestions", "piSuggestions", false],
+      ["fx", "fx suggestions", "fxSuggestions", true],
+    ] as const) {
+      await openProviderDetails(provider);
+      await page.getByRole("button", { name: "Configuration" }).click();
+      const control = page.getByRole("switch", { name: label });
+      if (on) await expect.element(control).toBeChecked();
+      else await expect.element(control).not.toBeChecked();
+      await control.click();
+      await vi.waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ [key]: !on }));
+      await page.getByLabelText(`Toggle ${provider} details`).click();
+    }
   });
 
   it("auto-opens a provider row to Configuration when arriving via a suggestion place link", async () => {

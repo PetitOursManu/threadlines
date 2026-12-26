@@ -26,6 +26,7 @@ import {
   type PullRequestWatchEntry,
 } from "~/lib/pullRequestWatch.logic";
 import {
+  invalidateBranchLookup,
   markPullRequestListSettled,
   startPullRequestAttentionRefresh,
 } from "~/lib/pullRequestsReactQuery";
@@ -40,14 +41,17 @@ function readDuePullRequests(queryClient: QueryClient): void {
   for (const pullRequest of watchedPullRequestsOnScreen()) {
     const host =
       canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
-    const options = pullRequestLookupQueryOptions({
-      key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
-      environmentId: pullRequest.environmentId,
-      projectId: pullRequest.projectId,
-      ...(host ? { host } : {}),
-      repository: pullRequest.repository,
-      item: { number: pullRequest.number },
-    });
+    const options = pullRequestLookupQueryOptions(
+      {
+        key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
+        environmentId: pullRequest.environmentId,
+        projectId: pullRequest.projectId,
+        ...(host ? { host } : {}),
+        repository: pullRequest.repository,
+        item: { number: pullRequest.number },
+      },
+      "active",
+    );
     const query = queryClient.getQueryState(options.queryKey);
     if (query?.fetchStatus === "fetching") continue;
     const data = query?.data;
@@ -67,7 +71,10 @@ function readDuePullRequests(queryClient: QueryClient): void {
     if (intervalMs === null) continue;
     // A failed read counts as a read, or a host that refuses would be asked
     // again on every tick.
-    const lastReadAt = Math.max(query?.dataUpdatedAt ?? 0, query?.errorUpdatedAt ?? 0);
+    const lastReadAt = Math.max(
+      (query?.dataUpdatedAt ?? 0) - (data?.cacheAgeMs ?? 0),
+      query?.errorUpdatedAt ?? 0,
+    );
     entries.push({
       value: options,
       batchKey: `${pullRequest.environmentId}|${pullRequest.projectId}|${host ?? ""}|${pullRequest.repository.toLowerCase()}`,
@@ -102,8 +109,16 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
   const stopAttention = startPullRequestAttentionRefresh(queryClient);
   const stopWatch = startPullRequestWatch(queryClient);
   const stopRecords = startPullRequestRecordsSync({
-    onSettled: (environmentId, record) => {
-      if (record.state === "open") return;
+    onStateChange: (environmentId, record, previous) => {
+      invalidateBranchLookup(queryClient, environmentId, {
+        branch: record.headBranch,
+        record,
+        wasOpen: previous?.state === "open",
+      });
+      if (previous && previous.headBranch !== record.headBranch) {
+        invalidateBranchLookup(queryClient, environmentId, { branch: previous.headBranch, record });
+      }
+      if (previous?.state !== "open" || record.state === "open") return;
       markPullRequestListSettled(queryClient, { environmentId, state: record.state });
     },
   });

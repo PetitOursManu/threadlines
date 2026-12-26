@@ -17,6 +17,7 @@ import * as EffectAcpSchema from "effect-acp/schema";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 
+import { isAcpRequestCancelledError } from "./AcpAdapterSupport.ts";
 import { planCliSpawn } from "../../cliSpawn.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import { httpMcpServerToStdioBridge } from "./acpMcpStdioBridge.ts";
@@ -28,10 +29,12 @@ import {
   isModeConfigOption,
   LEGACY_MODE_OPTION_ID,
   legacyControlConfigOptions,
+  mergeCompactionState,
   mergeToolCallState,
   toolCallSubstance,
   parseSessionModeState,
   parseSessionUpdateEvent,
+  type AcpCompactionState,
   type AcpParsedSessionEvent,
   type AcpSessionModeState,
   type AcpToolCallReport,
@@ -42,6 +45,7 @@ function formatConfigOptionValue(value: string | boolean): string {
   return JSON.stringify(value);
 }
 
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 const FORCE_KILL_AFTER = Duration.seconds(3);
 /** How long teardown waits on `session/close` before the process is ended anyway. */
 const SESSION_CLOSE_TIMEOUT = Duration.seconds(3);
@@ -419,6 +423,13 @@ export interface AcpSessionRuntimeShape {
     payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
     beforeQueued?: Effect.Effect<void>,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly setTitle: (
+    title: string,
+  ) => Effect.Effect<EffectAcpSchema.SetSessionTitleResponse, EffectAcpErrors.AcpError>;
+  readonly quotaStatus: Effect.Effect<
+    EffectAcpSchema.QuotaStatusResponse | undefined,
+    EffectAcpErrors.AcpError
+  >;
   readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly setMode: (
     modeId: string,
@@ -492,6 +503,7 @@ export interface AcpSessionInOrderWork {
 
 export type AcpSessionRuntimeEvent =
   | AcpParsedSessionEvent
+  | { readonly _tag: "QuotaStatus"; readonly snapshot: EffectAcpSchema.QuotaStatusResponse }
   | AcpSessionEventStreamBarrier
   | AcpSessionInOrderWork
   | AcpSessionToolCallTracked
@@ -550,6 +562,7 @@ const makeAcpSessionRuntime = (
     const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
     const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
     const toolCallsRef = yield* Ref.make(new Map<string, AcpToolCallState>());
+    const compactionsRef = yield* Ref.make(new Map<string, AcpCompactionState>());
     const assistantSegmentRef = yield* Ref.make<AcpAssistantSegmentState>({ nextSegmentIndex: 0 });
     // The options the agent lists itself. Readers go through
     // `readConfigOptions`, which adds the legacy stand-ins for native controls.
@@ -759,6 +772,7 @@ const makeAcpSessionRuntime = (
     /** Turns the agent started or ended itself so far (`markAgentTurnBoundary`). */
     const agentTurnBoundariesRef = yield* Ref.make(0);
     const liveOutsidePromptRef = yield* Ref.make(false);
+    const replayingHistoryRef = yield* Ref.make(false);
     // This session's id once known; updates for any other id are a subagent's.
     const ownSessionIdRef = yield* Ref.make<string | undefined>(options.resumeSessionId);
     const contextWindowRef = yield* Ref.make<number | undefined>(undefined);
@@ -768,6 +782,7 @@ const makeAcpSessionRuntime = (
     // A resumed session restarts segment numbering at 0 in this process, so
     // its items would collide with the ones persisted by the previous run.
     let currentItemIdScope = options.resumeSessionId ? `:r${Date.now().toString(36)}` : "";
+    let quotaHandlerRegistered = false;
     yield* acp.handleSessionUpdate((received) =>
       Effect.gen(function* () {
         const notification = options.normalizeSessionUpdate?.(received) ?? received;
@@ -791,9 +806,11 @@ const makeAcpSessionRuntime = (
           queue: eventQueue,
           modeStateRef,
           toolCallsRef,
+          compactionsRef,
           assistantSegmentRef,
           promptsInFlightRef,
           liveOutsidePromptRef,
+          replayingHistoryRef,
           itemIdScope: currentItemIdScope,
           params: notification,
           // A descriptor classifies a tool call by what the agent sent, not
@@ -1157,6 +1174,17 @@ const makeAcpSessionRuntime = (
       );
 
       yield* Ref.set(initializeResultRef, initializeResult);
+      // Register after initialize so the client's buffer retains notifications
+      // read in the same batch as the initialize response.
+      if (!quotaHandlerRegistered) {
+        quotaHandlerRegistered = true;
+        yield* acp.handleQuotaStatusUpdate((snapshot) =>
+          Effect.gen(function* () {
+            if ((yield* Ref.get(initializeResultRef))?.agentCapabilities?.quota != null)
+              yield* Queue.offer(eventQueue, { _tag: "QuotaStatus", snapshot });
+          }),
+        );
+      }
       if (options.verifyInitialize) yield* options.verifyInitialize(initializeResult);
       options.onInitialized?.(initializeResult);
 
@@ -1341,10 +1369,15 @@ const makeAcpSessionRuntime = (
                     reopenPayload,
                     acp.agent.resumeSession(reopenPayload),
                   )
-                : runLoggedRequest(
-                    "session/load",
-                    reopenPayload,
-                    acp.agent.loadSession(reopenPayload),
+                : Ref.set(replayingHistoryRef, true).pipe(
+                    Effect.andThen(
+                      runLoggedRequest(
+                        "session/load",
+                        reopenPayload,
+                        acp.agent.loadSession(reopenPayload),
+                      ),
+                    ),
+                    Effect.ensuring(Ref.set(replayingHistoryRef, false)),
                   ),
               {
                 onAuthenticateAttempt: () => {
@@ -1356,7 +1389,7 @@ const makeAcpSessionRuntime = (
             const resumedAuthFailure =
               options.lazyAuthenticate === true &&
               Exit.isFailure(resumed) &&
-              ((Schema.is(EffectAcpErrors.AcpRequestError)(Cause.squash(resumed.cause)) &&
+              ((isAcpRequestError(Cause.squash(resumed.cause)) &&
                 (Cause.squash(resumed.cause) as EffectAcpErrors.AcpRequestError).code === -32000) ||
                 (resumeAuthAttempted && authStateAfterResume._tag !== "Authenticated"));
             if (Exit.isSuccess(resumed)) {
@@ -1571,6 +1604,23 @@ const makeAcpSessionRuntime = (
         ),
       ),
       getInitializeResult: Ref.get(initializeResultRef),
+      quotaStatus: Effect.gen(function* () {
+        if ((yield* Ref.get(initializeResultRef))?.agentCapabilities?.quota == null)
+          return undefined;
+        return yield* runLoggedRequest("quota/status", {}, acp.agent.quotaStatus({}));
+      }),
+      setTitle: (title) =>
+        Effect.gen(function* () {
+          const started = yield* getStartedState;
+          if (started.initializeResult.agentCapabilities?.sessionCapabilities?.title == null)
+            return yield* EffectAcpErrors.AcpRequestError.methodNotFound("session/set_title");
+          const payload = { sessionId: started.sessionId, title };
+          return yield* runLoggedRequest(
+            "session/set_title",
+            payload,
+            acp.agent.setSessionTitle(payload),
+          );
+        }),
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: readConfigOptions,
       prompt: (payload) =>
@@ -1590,7 +1640,14 @@ const makeAcpSessionRuntime = (
                   requestPayload,
                   acp.agent.prompt(requestPayload),
                 ),
-              ).pipe(Effect.ensuring(Ref.update(promptsInFlightRef, (count) => count - 1)));
+              ).pipe(
+                Effect.catch((error) =>
+                  isAcpRequestCancelledError(error)
+                    ? Effect.succeed({ stopReason: "cancelled" } as const)
+                    : Effect.fail(error),
+                ),
+                Effect.ensuring(Ref.update(promptsInFlightRef, (count) => count - 1)),
+              );
               // A turn the agent began before this answer already ended the
               // prompt's reply; the reply streaming now is that turn's. A
               // steered prompt's answer leaves the reply of the one that
@@ -1634,10 +1691,7 @@ const makeAcpSessionRuntime = (
             Effect.gen(function* () {
               // Only a reply from the agent (success or JSON-RPC error) proves
               // the prompt was written; a synthetic transport failure does not.
-              if (
-                Exit.isSuccess(answer) ||
-                Schema.is(EffectAcpErrors.AcpRequestError)(Cause.squash(answer.cause))
-              ) {
+              if (Exit.isSuccess(answer) || isAcpRequestError(Cause.squash(answer.cause))) {
                 yield* queueSent;
               }
               yield* Ref.update(promptsInFlightRef, (count) => count - 1);
@@ -1659,7 +1713,9 @@ const makeAcpSessionRuntime = (
                           cause: issue,
                         }),
                     )
-                  : Exit.failCause(answer.cause);
+                  : isAcpRequestCancelledError(Cause.squash(answer.cause))
+                    ? Exit.succeed({ stopReason: "cancelled" })
+                    : Exit.failCause(answer.cause);
               const failed = Exit.isFailure(decoded) ? decoded : undefined;
               const fatal = failed === undefined ? undefined : yield* Ref.get(fatalRef);
               const settled =
@@ -1787,9 +1843,11 @@ const handleSessionUpdate = ({
   queue,
   modeStateRef,
   toolCallsRef,
+  compactionsRef,
   assistantSegmentRef,
   promptsInFlightRef,
   liveOutsidePromptRef,
+  replayingHistoryRef,
   itemIdScope,
   params,
   receivedUpdate,
@@ -1802,9 +1860,11 @@ const handleSessionUpdate = ({
   readonly queue: Queue.Queue<AcpSessionRuntimeEvent>;
   readonly modeStateRef: Ref.Ref<AcpSessionModeState | undefined>;
   readonly toolCallsRef: Ref.Ref<Map<string, AcpToolCallState>>;
+  readonly compactionsRef: Ref.Ref<Map<string, AcpCompactionState>>;
   readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
   readonly promptsInFlightRef: Ref.Ref<number>;
   readonly liveOutsidePromptRef: Ref.Ref<boolean>;
+  readonly replayingHistoryRef: Ref.Ref<boolean>;
   /** Suffix keeping item ids unique across resumes (segment numbering restarts per process). */
   readonly itemIdScope: string;
   readonly params: EffectAcpSchema.SessionNotification;
@@ -1851,6 +1911,47 @@ const handleSessionUpdate = ({
           assistantSegmentRef,
         });
         yield* Queue.offer(queue, event);
+        continue;
+      }
+      if (event._tag === "CompactionUpdated") {
+        // Suppress historical compactions streamed during `session/load`, while
+        // still delivering live mid-turn and post-load idle compactions.
+        if (yield* Ref.get(replayingHistoryRef)) {
+          continue;
+        }
+        yield* closeActiveAssistantSegment({
+          queue,
+          assistantSegmentRef,
+        });
+        const merged = yield* Ref.modify(compactionsRef, (current) => {
+          const previous = current.get(event.compaction.compactionId);
+          const nextCompaction = mergeCompactionState(previous, event.compaction, event.patch);
+          const next = new Map(current);
+          next.set(nextCompaction.compactionId, nextCompaction);
+          if (next.size > 200) {
+            for (const [candidateId, candidate] of next) {
+              if (candidateId === nextCompaction.compactionId) {
+                continue;
+              }
+              if (
+                candidate.status === "completed" ||
+                candidate.status === "failed" ||
+                candidate.status === "cancelled"
+              ) {
+                next.delete(candidateId);
+                if (next.size <= 200) {
+                  break;
+                }
+              }
+            }
+          }
+          return [nextCompaction, next] as const;
+        });
+        yield* Queue.offer(queue, {
+          _tag: "CompactionUpdated",
+          compaction: merged,
+          rawPayload: event.rawPayload,
+        });
         continue;
       }
       if (event._tag === "ToolCallUpdated") {

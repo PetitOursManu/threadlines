@@ -30,6 +30,152 @@ const after = (
   atMs: number,
 ) => recordPullRequestRead(previous, next, atMs);
 
+it.effect("only shares a fresh, unambiguous open head from the same host, repo and commit", () =>
+  Effect.gen(function* () {
+    const service = yield* make;
+    const row = { ...read(), isCrossRepository: false, baseBranch: "main", headSha: "abc" };
+    const { observedAt } = yield* service.observe(Effect.succeed([row]), (rows) => rows);
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      headSha: "abc",
+      branch: "fix-it",
+      sinceMs: -1,
+    };
+    const list = (rows: readonly (typeof row)[]) =>
+      service.rememberOpenList(input.repositoryKey, rows, observedAt);
+    list([{ ...row, isCrossRepository: true }]);
+    assert.isNull(yield* service.listedPullRequest(input));
+    list([row, { ...row, number: 43 }]);
+    assert.isNull(yield* service.listedPullRequest(input));
+    list([row]);
+    assert.equal((yield* service.listedPullRequest(input))?.number, 42);
+    assert.isNull(yield* service.listedPullRequest({ ...input, headSha: "def" }));
+    assert.isNull(yield* service.listedPullRequest({ ...input, sinceMs: Date.parse(observedAt) }));
+    assert.isNull(
+      yield* service.listedPullRequest({
+        ...input,
+        repositoryKey: "github.example.com/owner/repo",
+      }),
+    );
+    yield* TestClock.adjust("1 second");
+    yield* service.observe(Effect.succeed([read({ state: "merged" })]), (rows) => rows);
+    assert.isNull(yield* service.listedPullRequest(input));
+  }),
+);
+
+it.effect("a newer open list rules out an omitted open lookup but keeps settled history", () =>
+  Effect.gen(function* () {
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      branch: "fix-it",
+      headSha: "abc",
+      sinceMs: -1,
+      openOnly: false,
+    };
+    const head = { isCrossRepository: false, baseBranch: "main", headSha: input.headSha };
+    for (const state of ["open", "merged", "closed"] as const) {
+      const service = yield* make;
+      const answer = { ...read({ state }), ...head };
+      const branches = new Map([[input.branch, answer]]);
+      yield* service.observe(Effect.succeed({ branches }), () => [answer]);
+      yield* TestClock.adjust("20 seconds");
+      const empty = yield* service.observe(Effect.succeed([]), (rows) => rows);
+      service.rememberOpenList(input.repositoryKey, [], empty.observedAt);
+      assert.isNull(yield* service.listedPullRequest(input));
+      assert.isNull(yield* service.branchPullRequest({ ...input, openOnly: true }));
+      const observed = yield* service.branchPullRequest(input);
+      if (state === "open") assert.isNull(observed);
+      else assert.include(observed, { number: 42, state });
+
+      const next = {
+        ...read({ number: 43, url: "https://github.com/owner/repo/pull/43" }),
+        ...head,
+      };
+      const list = yield* service.observe(Effect.succeed([next]), (rows) => rows);
+      service.rememberOpenList(input.repositoryKey, [next], list.observedAt);
+      assert.include(yield* service.branchPullRequest(input), { number: 43, state: "open" });
+      // Ambiguous heads still block the older lookup.
+      service.rememberOpenList(
+        input.repositoryKey,
+        [next, { ...next, number: 44 }],
+        list.observedAt,
+      );
+      assert.isNull(yield* service.branchPullRequest(input));
+    }
+  }),
+);
+
+it.effect("shares only verified branch answers and drops them on invalidation", () =>
+  Effect.gen(function* () {
+    const service = yield* make;
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      branch: "fix-it",
+      headSha: "abc",
+      sinceMs: -1,
+      openOnly: false,
+    };
+    const row = {
+      ...read({
+        repository: "Owner/Repo",
+        host: "GitHub.COM",
+        isCrossRepository: false,
+        autoMergeEnabled: true,
+      }),
+      headSha: "abc",
+      baseBranch: "main",
+    };
+    const lookup = (answer: typeof row) =>
+      service.observe(Effect.succeed({ branches: new Map([[answer.headBranch, answer]]) }), () => [
+        answer,
+      ]);
+    const find = service.branchPullRequest;
+    yield* service.observe(
+      Effect.succeed({ numbers: new Map([[42, row]]), branches: new Map() }),
+      () => [row],
+    );
+    assert.isNull(yield* find(input));
+    for (const invalid of [
+      { ...row, isCrossRepository: true },
+      { ...row, isCrossRepository: undefined },
+      { ...row, headSha: "" },
+      { ...row, provider: "gitlab" as const },
+    ]) {
+      yield* lookup(invalid);
+      assert.isNull(yield* find(input));
+    }
+    const { observedAt } = yield* lookup(row);
+    assert.include(yield* find({ ...input, openOnly: true }), {
+      number: 42,
+      state: "open",
+      autoMergeEnabled: true,
+      baseRef: "main",
+    });
+    for (const wrong of [
+      { headSha: "def" },
+      { branch: "Fix-it" },
+      { repositoryKey: "github.com/other/repo" },
+      { repositoryKey: "github.example.com/owner/repo" },
+      { sinceMs: Date.parse(observedAt) },
+    ]) {
+      assert.isNull(yield* find({ ...input, ...wrong }));
+    }
+    yield* TestClock.adjust("1 second");
+    yield* lookup({ ...row, state: "closed" });
+    assert.equal((yield* find(input))?.state, "closed");
+    assert.isNull(yield* find({ ...input, openOnly: true }));
+    yield* TestClock.adjust("1 second");
+    yield* service.observe(Effect.succeed(row), () => [row]);
+    assert.isNull(yield* find(input));
+    yield* lookup(row);
+    service.discardOpenLists();
+    assert.isNull(yield* find(input));
+    yield* lookup(row);
+    yield* service.clear;
+    assert.isNull(yield* find(input));
+  }),
+);
+
 describe("recordPullRequestRead", () => {
   it("keeps the newer state when a read that began earlier lands later", () => {
     const merged = after(undefined, read({ state: "merged" }), 2_000).record;
@@ -86,6 +232,16 @@ describe("recordPullRequestRead", () => {
       3_000,
     );
     assert.isFalse(again.changed);
+  });
+
+  it("keeps newer queue results through shallow and out-of-order reads", () => {
+    const failed = after(undefined, read({ mergeQueueStatus: "failed" }), 2_000);
+    const earlier = after(failed.record, read({ mergeQueueStatus: "enabled" }), 1_000);
+    const shallow = after(earlier.record, read({}), 3_000);
+    assert.strictEqual(shallow.record.observation.mergeQueueStatus, "failed");
+    const queued = after(shallow.record, read({ mergeQueueStatus: "queued" }), 4_000);
+    assert.strictEqual(queued.record.observation.mergeQueueStatus, "queued");
+    assert.strictEqual(queued.changed, true);
   });
 
   it("tracks mergeGate and needsBranchUpdate independently and clears them when the pull request settles or becomes clear", () => {

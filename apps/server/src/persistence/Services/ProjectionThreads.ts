@@ -13,6 +13,7 @@ import {
   NonNegativeInt,
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
+  OrchestrationThreadVerificationState,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -32,6 +33,7 @@ import {
   OrchestrationAgentRequestState,
   OrchestrationChildRequestState,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   OrchestrationThreadMove,
   ThreadPendingMove,
@@ -241,6 +243,8 @@ export const ProjectionThread = Schema.Struct({
    * migration 121 decode; absent, null or empty reads as none.
    */
   secretRequests: Schema.optional(Schema.NullOr(Schema.Array(OrchestrationSecretRequest))),
+  peerMessages: Schema.optional(Schema.NullOr(PeerMessageState)),
+  verification: Schema.optional(Schema.NullOr(OrchestrationThreadVerificationState)),
   /**
    * The user's explicit inbox filing and its stamp. Optional so rows written
    * before migration 042 decode; absent reads as "never filed". Kept as two
@@ -347,6 +351,18 @@ export interface ProjectionThreadRepositoryShape {
   readonly listAttachedChildIds: (
     input: ListProjectionAdoptedChildrenInput,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /** Active, attached children that still owe a report, in sidebar snapshot order. */
+  readonly listChildIdsWithOwedReports: () => Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionRepositoryError
+  >;
+
+  /** Active threads that have persisted verification state (for startup recovery). */
+  readonly listThreadIdsWithVerification: () => Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionRepositoryError
+  >;
 
   /**
    * Soft-delete a projected thread row by id.

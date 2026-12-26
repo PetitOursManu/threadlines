@@ -6,13 +6,31 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
+import { antigravitySupportsTildeManifestPaths } from "./AntigravityRelease.ts";
 import {
   antigravitySupportsHomeAgentsSkills,
   listAntigravitySkillsNow as listInProfile,
   makeAntigravitySkillsLister,
   MAX_SKILL_DESCRIPTION_LENGTH,
 } from "./AntigravitySkills.ts";
-import { shareAntigravityUserConfigNow } from "./AntigravityUserConfig.ts";
+import {
+  expandAntigravityHomePath,
+  shareAntigravityUserConfigNow,
+} from "./AntigravityUserConfig.ts";
+
+const symlinkDir = (target: string, dest: string) =>
+  NodeFS.symlink(target, dest, process.platform === "win32" ? "junction" : "dir");
+
+/** Writes many empty files in bounded batches so Windows does not hit its 8192-FD EMFILE cap. */
+async function writeEmptyFiles(dir: string, names: ReadonlyArray<string>, batchSize = 256) {
+  for (let offset = 0; offset < names.length; offset += batchSize) {
+    await Promise.all(
+      names
+        .slice(offset, offset + batchSize)
+        .map((name) => NodeFS.writeFile(path.join(dir, name), "")),
+    );
+  }
+}
 
 /** Lists as a status check does: the profile is prepared first, then read through. */
 async function listAntigravitySkillsNow(workspace: {
@@ -20,8 +38,9 @@ async function listAntigravitySkillsNow(workspace: {
   readonly userHome: string;
   readonly profileDir: string;
   readonly includeHomeAgentsSkills?: boolean;
+  readonly expandHomeInManifests?: boolean;
 }) {
-  await shareAntigravityUserConfigNow({ ...workspace, platform: "linux" });
+  await shareAntigravityUserConfigNow({ ...workspace, platform: process.platform });
   return listInProfile(workspace);
 }
 
@@ -149,7 +168,7 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(sharedSource, "linked-home-skill", "From dotfiles.");
     const linkDir = path.join(w.userHome, ".agents", "skills", "my-skill");
     await NodeFS.mkdir(path.dirname(linkDir), { recursive: true });
-    await NodeFS.symlink(sharedSource, linkDir);
+    await symlinkDir(sharedSource, linkDir);
 
     const { skills } = await listAntigravitySkillsNow(w);
     expect(skills).toEqual([
@@ -182,7 +201,7 @@ describe("listAntigravitySkillsNow", () => {
     expect(names((await listAntigravitySkillsNow(w)).skills)).toEqual(["nameless", "root-skill"]);
   });
 
-  it("follows skills.json: inherits, literal include_only and exclude, null lists, no ~ expansion", async () => {
+  it("follows skills.json: inherits, literal include_only and exclude, null lists, and 1.5.30+ ~ expansion", async () => {
     const w = await makeWorkspace();
     const shared = path.join(w.userHome, "shared-skills");
     await writeSkill(path.join(shared, "yagni"), "yagni", "Keep it simple.");
@@ -194,6 +213,12 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(path.join(inherited, "lint-draft"), "lint-draft");
     await writeSkill(path.join(inherited, "skipped"), "skipped");
     await writeSkill(path.join(w.userHome, "tilde-skills", "tilde"), "tilde");
+    // 1.5.31: `~name` entries stay literal relative paths rather than expanding to userHome.
+    await writeSkill(path.join(w.userHome, "backup", "wrong-tilde"), "wrong-tilde");
+    await writeSkill(
+      path.join(w.profileDir, "config", "~backup", "literal-tilde"),
+      "literal-tilde",
+    );
 
     const globalManifest = path.join(w.gemini, "config", "skills.json");
     const inheritedManifest = path.join(w.userHome, "shared-skills.json");
@@ -208,15 +233,42 @@ describe("listAntigravitySkillsNow", () => {
         { path: shared, exclude: ["experimental-.*", "dropped"], include_only: null },
         { path: shared, include_only: ["category/nested"] },
         { path: "~/tilde-skills" },
+        { path: "~backup" },
       ],
     });
 
     expect(names((await listAntigravitySkillsNow(w)).skills)).toEqual([
       "experimental-draft",
       "linter",
+      "literal-tilde",
       "nested",
+      "tilde",
       "yagni",
     ]);
+
+    // Older binaries (< 1.5.30) do not expand leading `~` in manifests.
+    expect(
+      names((await listAntigravitySkillsNow({ ...w, expandHomeInManifests: false })).skills),
+    ).toEqual(["experimental-draft", "linter", "literal-tilde", "nested", "yagni"]);
+
+    expect(antigravitySupportsTildeManifestPaths("1.5.29")).toBe(false);
+    expect(antigravitySupportsTildeManifestPaths("1.5.30")).toBe(true);
+    expect(antigravitySupportsTildeManifestPaths("1.5.31")).toBe(true);
+    expect(antigravitySupportsTildeManifestPaths(undefined)).toBe(true);
+    expect(expandAntigravityHomePath("~", "/home/alice", "linux")).toBe("/home/alice");
+    expect(expandAntigravityHomePath("~/skills", "/home/alice", "linux")).toBe(
+      "/home/alice/skills",
+    );
+    expect(expandAntigravityHomePath("~//skills", "/home/alice", "linux")).toBe(
+      "/home/alice/skills",
+    );
+    expect(expandAntigravityHomePath("~backup/skills", "/home/alice", "linux")).toBe(
+      "~backup/skills",
+    );
+    expect(expandAntigravityHomePath("~\\skills", "/home/alice", "linux")).toBe("~\\skills");
+    expect(expandAntigravityHomePath("~\\skills", "C:\\Users\\alice", "win32")).toBe(
+      "C:\\Users\\alice\\skills",
+    );
   });
 
   it("reads project manifests up to the repository root, and only inside it", async () => {
@@ -224,9 +276,10 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(path.join(w.repo, "tools", "skills", "deploy"), "deploy");
     await writeSkill(path.join(w.repo, "tools", "skills", "internal"), "internal");
     await writeSkill(path.join(w.cwd, "local", "here"), "here");
+    await writeSkill(path.join(w.userHome, "tilde-outside", "home-escape"), "home-escape");
     const outside = path.join(w.root, "outside");
     await writeSkill(path.join(outside, "escape"), "escape");
-    await NodeFS.symlink(outside, path.join(w.repo, "linked-out"));
+    await symlinkDir(outside, path.join(w.repo, "linked-out"));
 
     await writeJson(path.join(w.cwd, ".agents", "skills.json"), {
       entries: null,
@@ -239,19 +292,64 @@ describe("listAntigravitySkillsNow", () => {
         { path: "tools/skills/internal/SKILL.md", exclude: ["internal"] },
       ],
     });
-    // A parent's manifest counts; paths resolve against its own folder.
+    // A parent's manifest counts; paths resolve against its own folder, and ~ stays confined.
     await writeJson(path.join(w.repo, ".agents", "skills.json"), {
       entries: [
         { path: "app/local" },
         { path: outside },
         { path: "linked-out" },
         { path: "../outside" },
+        { path: "~/tilde-outside" },
       ],
     });
     // Above the repository root: not read.
     await writeJson(path.join(w.root, ".agents", "skills.json"), { entries: [{ path: outside }] });
 
     expect(names((await listAntigravitySkillsNow(w)).skills)).toEqual(["deploy", "here"]);
+  });
+
+  it("detects pure .jj repository roots and secondary jj workspaces when walking project manifests", async () => {
+    const root = await NodeFS.realpath(await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-jj-")));
+    roots.push(root);
+    const userHome = path.join(root, "home");
+    const profileDir = path.join(root, "profile");
+
+    // Primary non-colocated .jj repo (no .git), plus an unrelated empty .jj folder below it.
+    const jjRepo = path.join(root, "jj-repo");
+    const jjCwd = path.join(jjRepo, "packages", "web");
+    await NodeFS.mkdir(path.join(jjRepo, ".jj", "repo", "store"), { recursive: true });
+    await NodeFS.mkdir(path.join(jjRepo, "packages", ".jj"), { recursive: true });
+    await NodeFS.mkdir(jjCwd, { recursive: true });
+    await writeSkill(path.join(jjRepo, "shared", "jj-root-skill"), "jj-root-skill");
+    await writeJson(path.join(jjRepo, ".agents", "skills.json"), {
+      entries: [{ path: "shared" }],
+    });
+    // Above the .jj root: must not be read.
+    await writeSkill(path.join(root, "above", "above-jj"), "above-jj");
+    await writeJson(path.join(root, ".agents", "skills.json"), {
+      entries: [{ path: "above" }],
+    });
+
+    const primary = await listAntigravitySkillsNow({ cwd: jjCwd, userHome, profileDir });
+    expect(names(primary.skills)).toEqual(["jj-root-skill"]);
+
+    // Secondary jj workspace (`.jj/repo` is a pointer file, no .git).
+    const secondary = path.join(root, "jj-secondary");
+    const secondaryCwd = path.join(secondary, "nested");
+    await NodeFS.mkdir(path.join(secondary, ".jj"), { recursive: true });
+    await writeFile(path.join(secondary, ".jj", "repo"), path.join(jjRepo, ".jj", "repo"));
+    await NodeFS.mkdir(secondaryCwd, { recursive: true });
+    await writeSkill(path.join(secondary, "ws-skills", "secondary-skill"), "secondary-skill");
+    await writeJson(path.join(secondary, ".agents", "skills.json"), {
+      entries: [{ path: "ws-skills" }],
+    });
+
+    const secondaryListing = await listAntigravitySkillsNow({
+      cwd: secondaryCwd,
+      userHome,
+      profileDir,
+    });
+    expect(names(secondaryListing.skills)).toEqual(["secondary-skill"]);
   });
 
   it("lists skills of plugins installed in the profile unless turned off", async () => {
@@ -284,10 +382,9 @@ describe("listAntigravitySkillsNow", () => {
 
     const crowded = path.join(w.cwd, ".agents", "skills");
     await NodeFS.mkdir(crowded, { recursive: true });
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowded, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowded,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
     listing = await listAntigravitySkillsNow(w);
     expect(listing.truncated).toBe(true);
@@ -310,7 +407,7 @@ describe("listAntigravitySkillsNow", () => {
     const plugins = path.join(w.profileDir, "config", "plugins");
     await NodeFS.mkdir(plugins, { recursive: true });
     const off = Array.from({ length: 10_001 }, (_, index) => `p${index}`);
-    await Promise.all(off.map((name) => NodeFS.writeFile(path.join(plugins, name), "")));
+    await writeEmptyFiles(plugins, off);
     await writeJson(path.join(w.profileDir, "config", "config.json"), {
       plugins: Object.fromEntries(off.map((name) => [name, { enabled: false }])),
     });
@@ -320,17 +417,16 @@ describe("listAntigravitySkillsNow", () => {
   it("stops at its deadline, and the lister then answers with the last complete list", async () => {
     const w = await makeWorkspace();
     await writeSkill(path.join(w.gemini, "config", "skills", "review"), "review");
-    await shareAntigravityUserConfigNow({ ...w, platform: "linux" });
+    await shareAntigravityUserConfigNow({ ...w, platform: process.platform });
     expect(await listInProfile(w, { timeLimitMs: -1 })).toEqual({ skills: [], truncated: true });
 
     const list = makeAntigravitySkillsLister();
     expect(names(await Effect.runPromise(list(w)))).toEqual(["review"]);
     const crowded = path.join(w.cwd, ".agents", "skills");
     await NodeFS.mkdir(crowded, { recursive: true });
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowded, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowded,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
     await writeSkill(path.join(w.gemini, "config", "skills", "later"), "later");
     // Cut short now: the last complete list stands in.
@@ -343,25 +439,21 @@ describe("listAntigravitySkillsNow", () => {
     await writeSkill(path.join(outside, "escape"), "escape");
     await writeSkill(path.join(outside, "whole-root", "inner"), "inner");
     await writeSkill(path.join(w.cwd, ".agents", "skills", "inside"), "inside");
-    await NodeFS.symlink(
-      path.join(outside, "escape"),
-      path.join(w.cwd, ".agents", "skills", "escape"),
-    );
+    await symlinkDir(path.join(outside, "escape"), path.join(w.cwd, ".agents", "skills", "escape"));
     await NodeFS.mkdir(path.join(w.cwd, ".gemini"), { recursive: true });
-    await NodeFS.symlink(path.join(outside, "whole-root"), path.join(w.cwd, ".gemini", "skills"));
+    await symlinkDir(path.join(outside, "whole-root"), path.join(w.cwd, ".gemini", "skills"));
     // A manifest folder inside the project with a linked child.
     const listed = path.join(w.repo, "listed");
     await writeSkill(path.join(listed, "fine"), "fine");
-    await NodeFS.symlink(path.join(outside, "escape"), path.join(listed, "linked"));
+    await symlinkDir(path.join(outside, "escape"), path.join(listed, "linked"));
     // Reading this one through the link would spend the whole budget.
     const crowd = path.join(outside, "crowd");
     await NodeFS.mkdir(crowd);
-    await Promise.all(
-      Array.from({ length: 10_001 }, (_, index) =>
-        NodeFS.writeFile(path.join(crowd, `f${index}`), ""),
-      ),
+    await writeEmptyFiles(
+      crowd,
+      Array.from({ length: 10_001 }, (_, index) => `f${index}`),
     );
-    await NodeFS.symlink(crowd, path.join(listed, "crowd"));
+    await symlinkDir(crowd, path.join(listed, "crowd"));
     await writeJson(path.join(w.repo, ".agents", "skills.json"), { entries: [{ path: "listed" }] });
 
     const listing = await listAntigravitySkillsNow(w);

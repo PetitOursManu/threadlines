@@ -1,4 +1,12 @@
-import { ChevronDownIcon, ChevronsUpIcon, CloudIcon, MonitorIcon, SearchIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronsUpIcon,
+  CloudIcon,
+  MessageCirclePlusIcon,
+  MonitorIcon,
+  SearchIcon,
+  SquarePenIcon,
+} from "lucide-react";
 import React, { Suspense, useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import { useKept, useStableHandlers } from "../hooks/useStableIdentity";
@@ -16,7 +24,6 @@ import type { ComputerLinkPendingRequest, EnvironmentId } from "@threadlines/con
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { cn, isMacPlatform, newCommandId } from "../lib/utils";
 import { SIDEBAR_LIST_FIELD_CLASS } from "./sidebar/sidebarListField";
-import { toSortableTimestamp } from "../lib/threadSort";
 import {
   markThreadDoneByKey,
   reopenThreadByKey,
@@ -43,7 +50,6 @@ import { type InboxEntry, useInboxThreads } from "../hooks/useInboxThreads";
 import { useOpenThreadPullRequest } from "../hooks/useOpenThreadPullRequest";
 import { useThreadMenu } from "../hooks/useThreadMenu";
 import { useTouchHoldMenu } from "../hooks/useTouchHoldMenu";
-import { useIsMobile } from "../hooks/useMediaQuery";
 
 import {
   prewarmThreadJumpTargets,
@@ -59,6 +65,7 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import { failureNotice, toastManager } from "./ui/toast";
+import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
 import { ScrollArea } from "./ui/scroll-area";
 import { Skeleton } from "./ui/skeleton";
@@ -73,9 +80,10 @@ import {
   useCloseSidebarSheet,
   useSidebar,
 } from "./ui/sidebar";
+import { useCommandPaletteStore } from "../commandPaletteStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useCommandHandlers } from "../commands/commandHandlers";
-import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
+import { isKeyboardOwnedByDialog, isPaletteLaunchedDialogOpen } from "../commands/shortcutBlock";
 import { openAddProject } from "./addProject/addProjectStore";
 import {
   buildInboxSections,
@@ -91,14 +99,14 @@ import {
   inboxLiveRowThreadKeys,
   isNeedsUserStatus,
   labelWrappedRowsByDay,
-  mergeThreadDoneOverride,
+  inboxThreadKey,
+  createInboxRowCache,
   mergeWrappedShelfRows,
   resolveAdjacentThreadId,
   resolveInboxLiveFoldLimit,
   resolveScopedComposeTarget,
   resolveScopedProjectKeys,
   shouldClearThreadSelectionOnMouseDown,
-  sortDoneThreads,
   sortInboxThreadsBy,
   staysOnTop,
   describeInboxGroupMenu,
@@ -157,6 +165,7 @@ import {
   useFrozenOpenDraftRow,
   type SidebarDraftProjectInfo,
 } from "./sidebar/SidebarDrafts";
+import { savedComputerConnection, savedComputerStatusLabels } from "./fleet/fleet.logic";
 import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
 import {
   InboxLiveList,
@@ -197,8 +206,6 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import type { SidebarThreadSummary } from "../types";
-
-import { CommandDialogTrigger } from "./ui/commandDialog";
 
 const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
 /** One empty list for every row with no linked pull requests, so it never reads as a change. */
@@ -282,6 +289,7 @@ interface InboxLiveSection {
   readonly group: {
     readonly key: string;
     readonly label: string;
+    readonly status: string | null;
     readonly icon: React.ReactNode;
     readonly needsYou: number;
     readonly working: number;
@@ -495,6 +503,7 @@ function InboxGroupHeader({
   groupKey,
   label,
   icon,
+  status,
   needsYou,
   working,
   collapsed,
@@ -504,6 +513,7 @@ function InboxGroupHeader({
   groupKey: string;
   label: string;
   icon: React.ReactNode;
+  status: string | null;
   needsYou: number;
   working: number;
   collapsed: boolean;
@@ -538,7 +548,8 @@ function InboxGroupHeader({
         <span className="min-w-0 truncate text-[11px] font-medium text-muted-foreground transition-colors group-hover/inbox-group:text-foreground">
           {label}
         </span>
-        <span className="ms-auto flex shrink-0">
+        <span className="ms-auto flex shrink-0 items-center gap-1.5">
+          {status && <span className="text-[11px] text-muted-foreground">{status}</span>}
           <AttentionCounts needsYou={needsYou} working={working} />
         </span>
         <ChevronDownIcon
@@ -574,23 +585,84 @@ const SidebarChromeHeader = memo(function SidebarChromeHeader() {
 
 /**
  * The list's footer: the Intel-build warning, only while it has something to
- * say, so the footer is usually gone. The app's own version and updates live
- * in the rail's update button; where the rail is hidden (a phone, a narrow
- * window) the version tag stays here. Agent updates report in a notice.
+ * say, so the footer is usually gone on wide screens. On a phone (no rail),
+ * New thread (or New chat on General chats) sits here beside the version tag
+ * where a thumb can reach it on every tab. Agent updates report in a notice.
  */
-const SidebarChromeFooter = memo(function SidebarChromeFooter() {
-  const isMobile = useIsMobile();
+const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  kind,
+  disabled = false,
+  onAction,
+}: {
+  readonly kind: "thread" | "chat";
+  readonly disabled?: boolean;
+  readonly onAction: () => void;
+}) {
+  const { isMobile } = useSidebar();
+  const isChat = kind === "chat";
   return (
-    <SidebarFooter className="p-2 empty:hidden">
+    <SidebarFooter
+      className={cn(
+        "empty:hidden",
+        isMobile && "px-3 pt-2.5 pb-[max(var(--safe-area-bottom),0.625rem)]",
+      )}
+    >
       <SidebarUpdatePill />
       {isMobile ? (
-        <div className="flex min-h-6 items-center justify-end px-1">
+        <div className="flex items-center gap-2">
+          <Button
+            className="min-w-0 flex-1 select-none"
+            data-testid={isChat ? "chats-list-new-chat" : "new-thread-button"}
+            disabled={disabled}
+            onClick={onAction}
+            size="lg"
+            variant="outline"
+          >
+            {isChat ? (
+              <MessageCirclePlusIcon aria-hidden="true" />
+            ) : (
+              <SquarePenIcon aria-hidden="true" />
+            )}
+            {isChat ? "New chat" : "New thread"}
+          </Button>
           <SidebarVersionTag />
         </div>
       ) : null}
     </SidebarFooter>
   );
 });
+
+function sameItems<T>(a: readonly T[], b: readonly T[]) {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+const entryKey = (entry: InboxEntry) => entry.threadKey;
+
+// The order of the store's summaries usually survives a stream update.
+// Keep the positions and read the values from this render's snapshot.
+function useThreadIndex<T>(items: readonly T[], key: (item: T) => string) {
+  const order = useKept(
+    items,
+    (previous, next) =>
+      previous.length === next.length &&
+      previous.every((item, i) => item === next[i] || key(item) === key(next[i]!)),
+  );
+  const positions = useMemo(() => {
+    const map = new Map<string, number>();
+    order.forEach((item, i) => map.set(key(item), i));
+    return map;
+  }, [order, key]);
+  return useMemo(
+    () => ({
+      get(threadKey: string) {
+        const i = positions.get(threadKey);
+        return i === undefined ? undefined : items[i];
+      },
+      has: (threadKey: string) => positions.has(threadKey),
+    }),
+    [positions, items],
+  );
+}
 
 /**
  * The sidebar is an inbox.
@@ -617,7 +689,7 @@ export default function Sidebar() {
     heldOpenKey,
   } = useInboxThreads();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
+
   const childThreadFamilyOpenById = useUiStateStore((store) => store.childThreadFamilyOpenById);
   const setChildThreadFamilyOpen = useUiStateStore((store) => store.setChildThreadFamilyOpen);
   const inboxProjectScopeKeys = useUiStateStore((store) => store.inboxProjectScopeKeys);
@@ -658,6 +730,11 @@ export default function Sidebar() {
   // A pick gets the list out of the way where it covers the page: the phone's
   // sheet, or the list floating over a narrow window.
   const closeSheet = useCloseSidebarSheet();
+  const openCommandPalette = useCallback(() => {
+    if (isPaletteLaunchedDialogOpen()) return;
+    closeSheet();
+    useCommandPaletteStore.getState().setOpen(true);
+  }, [closeSheet]);
   const routeThreadRef = useParams({
     strict: false,
     select: (params) => resolveThreadRouteRef(params),
@@ -714,16 +791,9 @@ export default function Sidebar() {
   const renamingInputRef = useRef<HTMLInputElement | null>(null);
   const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
-  const sidebarThreadByKey = useMemo(
-    () =>
-      new Map(
-        sidebarThreads.map(
-          (thread) =>
-            [scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread] as const,
-        ),
-      ),
-    [sidebarThreads],
-  );
+  const sidebarThreadByKey = useThreadIndex(sidebarThreads, inboxThreadKey);
+  const inboxEntryByKey = useThreadIndex(entries, entryKey);
+  const rowCache = useMemo(() => createInboxRowCache<InboxEntry>(), []);
   // Callbacks read the latest map through a ref so they stay stable across
   // thread-list changes and never invalidate every row's memo.
   const sidebarThreadByKeyRef = useRef(sidebarThreadByKey);
@@ -842,17 +912,8 @@ export default function Sidebar() {
   );
 
   const scopeOptionsNow = useMemo(() => {
-    const lastActivityMsByKey = new Map<string, number>();
     const needsYouCountByKey = new Map<string, number>();
     for (const entry of machineScopedEntries) {
-      const activityAt =
-        toSortableTimestamp(
-          entry.thread.latestUserMessageAt ?? entry.thread.updatedAt ?? entry.thread.createdAt,
-        ) ?? 0;
-      lastActivityMsByKey.set(
-        entry.projectKey,
-        Math.max(lastActivityMsByKey.get(entry.projectKey) ?? 0, activityAt),
-      );
       if (!entry.isDone && isNeedsUserStatus(entry.status)) {
         needsYouCountByKey.set(
           entry.projectKey,
@@ -874,12 +935,10 @@ export default function Sidebar() {
             ),
         )
         .map((project) => ({ key: project.projectKey, label: project.displayName })),
-      lastActivityMsByKey,
       needsYouCountByKey,
     });
   }, [machineScopedEntries, scopedEnvironmentIdValue, sidebarProjects]);
-  // Kept while the menu would list the same thing: activity times move with
-  // every streamed word, the order and counts rarely do.
+  // Streaming changes the entries much more often than the menu's counts.
   const scopeOptions = useKept(
     scopeOptionsNow,
     (kept, next) =>
@@ -892,12 +951,10 @@ export default function Sidebar() {
   // parent on one it hides, stands on its own instead.
   const {
     liveEntries: liveEntriesBySort,
-    doneEntries,
-    doneRemoteEntries,
+    doneEntries: nextDone,
+    doneRemoteEntries: nextRemote,
   } = useMemo(() => {
-    const entryByThreadKey = new Map(entries.map((entry) => [entry.threadKey, entry] as const));
-    const lookup = (thread: SidebarThreadSummary) =>
-      entryByThreadKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))!;
+    const lookup = (thread: SidebarThreadSummary) => inboxEntryByKey.get(inboxThreadKey(thread))!;
     const scopedProjectKeySet = new Set(scopedProjectKeys);
     const inScope = (entry: InboxEntry) =>
       (scopedEnvironmentIdValue === null ||
@@ -906,6 +963,8 @@ export default function Sidebar() {
       (scopedProjectKeySet.size === 0 || scopedProjectKeySet.has(entry.projectKey));
     const { live, done, doneRemote } = buildInboxSections({
       entries,
+      index: inboxEntryByKey,
+      rowCache,
       parentKeyOf: (entry) => familyParentKeyOf(entry.thread),
       inScope,
       standsAlone: (child, parent) =>
@@ -914,7 +973,7 @@ export default function Sidebar() {
         inScope(child),
       remoteChildrenOf: (parent) =>
         remoteFamilyChildren(parent.thread, (threadId) =>
-          entryByThreadKey.has(
+          inboxEntryByKey.has(
             scopedThreadKey(scopeThreadRef(parent.thread.environmentId, threadId)),
           ),
         ),
@@ -930,31 +989,30 @@ export default function Sidebar() {
           (thread) => lookup(thread).isLead,
         ).map(lookup),
       sortDone: (heads) =>
-        sortDoneThreads(
-          heads.map((entry) => entry.thread),
-          (thread) =>
-            mergeThreadDoneOverride(
-              doneThreadOverlays[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
-              thread.doneOverride,
-            ),
-        ).map(lookup),
+        heads.toSorted(
+          (left, right) =>
+            (Date.parse(right.doneAt ?? "") || 0) - (Date.parse(left.doneAt ?? "") || 0) ||
+            left.thread.id.localeCompare(right.thread.id),
+        ),
     });
     return { liveEntries: live, doneEntries: done, doneRemoteEntries: doneRemote };
   }, [
     childThreadFamilyOpenById,
-    doneThreadOverlays,
+    inboxEntryByKey,
+    rowCache,
     entries,
     heldOpenKey,
     inboxCustomOrder,
     inboxSort,
-    linkedRouteKey,
+    openInboxKey,
     nowIso,
     roomsFilterActive,
-    routeThreadKey,
     scopedEnvironmentIdValue,
     scopedProjectKeys,
     remoteFamilyChildren,
   ]);
+  const doneEntries = useKept(nextDone, sameItems);
+  const doneRemoteEntries = useKept(nextRemote, sameItems);
   // The Wrapped shelf: wrapped threads, and children on computers this app
   // can't see that left a live family, by when each wrapped.
   const wrappedRows = useMemo(
@@ -1300,6 +1358,7 @@ export default function Sidebar() {
       const counts = countsByKey.get(group.key) ?? countInboxRowAttention(group.rows);
       let label: string;
       let icon: React.ReactNode;
+      let status = null;
       if (sidebarGrouping === "project") {
         const project = sidebarProjectByKey.get(first.projectKey);
         label = project?.displayName ?? first.projectLabel ?? "Project";
@@ -1316,6 +1375,14 @@ export default function Sidebar() {
           (option) => option.environmentId === first.thread.environmentId,
         );
         label = machine?.label ?? "Computer";
+        const record = savedEnvironmentRegistry[first.thread.environmentId];
+        if (record && !machine?.isPrimary) {
+          const connection = savedComputerConnection(
+            record,
+            savedEnvironmentRuntimeById[record.environmentId],
+          );
+          status = savedComputerStatusLabels[connection];
+        }
         const MachineIcon = machine?.isPrimary ? MonitorIcon : CloudIcon;
         icon = <MachineIcon className="size-3.5 text-muted-foreground" />;
       }
@@ -1324,6 +1391,7 @@ export default function Sidebar() {
           key: group.key,
           label,
           icon,
+          status,
           needsYou: counts.needsYou,
           working: counts.working,
           collapsed,
@@ -1345,6 +1413,8 @@ export default function Sidebar() {
     liveEntries,
     openInboxKey,
     routeThreadKey,
+    savedEnvironmentRegistry,
+    savedEnvironmentRuntimeById,
     sidebarGrouping,
     sidebarProjectByKey,
     visibleLiveEntries,
@@ -1545,7 +1615,7 @@ export default function Sidebar() {
   // chat, the way the list shows them. Where the chats are an open section
   // at the foot of this list, previous/next walk the whole list top to
   // bottom, chats last, as it reads.
-  const { chats: generalChats } = useGeneralChats(
+  const { chats: generalChats, startChat: startGeneralChat } = useGeneralChats(
     generalChatsInThreads ? { environmentId: scopedEnvironmentIdValue } : undefined,
   );
   const generalChatsSectionOpen = useUiStateStore((store) => store.inboxGeneralChatsOpen);
@@ -1800,10 +1870,6 @@ export default function Sidebar() {
   // command palette offer. A row here renames in place, and the inbox says
   // whether it offers Wrap up or Reopen.
   const threadMenu = useThreadMenu();
-  const inboxEntryByKey = useMemo(
-    () => new Map(entries.map((entry) => [entry.threadKey, entry] as const)),
-    [entries],
-  );
   const inboxEntryByKeyRef = useRef(inboxEntryByKey);
   inboxEntryByKeyRef.current = inboxEntryByKey;
   const handleMultiSelectContextMenu = useCallback(
@@ -1920,6 +1986,12 @@ export default function Sidebar() {
     sidebarProjectByKey,
   ]);
 
+  const handleNewGeneralChatClick = useCallback(() => {
+    if (startGeneralChat === null) return;
+    closeSheet();
+    startGeneralChat();
+  }, [closeSheet, startGeneralChat]);
+
   // The rail's New thread is this button on a wide screen, where the list
   // header no longer draws its own.
   const setListNewThread = useListNewThreadStore((store) => store.setStart);
@@ -1972,9 +2044,6 @@ export default function Sidebar() {
     }),
     [platform],
   );
-  const newThreadShortcutLabel =
-    shortcutLabelForCommand(keybindings, "chat.newLocal", shortcutLabelOptions) ??
-    shortcutLabelForCommand(keybindings, "chat.new", shortcutLabelOptions);
   const commandPaletteShortcutLabel = shortcutLabelForCommand(
     keybindings,
     "commandPalette.toggle",
@@ -2156,7 +2225,13 @@ export default function Sidebar() {
           {destinationList?.ownFooter ? null : (
             <>
               <SidebarSeparator />
-              <SidebarChromeFooter />
+              <SidebarChromeFooter
+                kind={selectedDestination === "chats" ? "chat" : "thread"}
+                disabled={selectedDestination === "chats" && startGeneralChat === null}
+                onAction={
+                  selectedDestination === "chats" ? handleNewGeneralChatClick : handleComposeClick
+                }
+              />
             </>
           )}
         </>
@@ -2167,14 +2242,12 @@ export default function Sidebar() {
               {/* Outside the scroll container: search and compose are chrome, and
                 chrome does not scroll away. The list clips beneath the rule. */}
               <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
-                <CommandDialogTrigger
-                  render={
-                    <button
-                      type="button"
-                      data-testid="command-palette-trigger"
-                      className={SIDEBAR_LIST_FIELD_CLASS}
-                    />
-                  }
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  data-testid="command-palette-trigger"
+                  className={SIDEBAR_LIST_FIELD_CLASS}
+                  onClick={openCommandPalette}
                 >
                   <SearchIcon className="size-3.5" />
                   <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
@@ -2184,7 +2257,7 @@ export default function Sidebar() {
                       {commandPaletteShortcutLabel}
                     </Kbd>
                   ) : null}
-                </CommandDialogTrigger>
+                </button>
               </SidebarGroup>
               {/* No rule under the search: the boundary is the opaque chrome
                 above and a short fade the rows pass into. The Wrapped shelf
@@ -2216,8 +2289,6 @@ export default function Sidebar() {
                       onSortChange={scopeMenuHandlers.onSortChange}
                       onResetCustomOrder={scopeMenuHandlers.onResetCustomOrder}
                       onAddProject={scopeMenuHandlers.onAddProject}
-                      onNewThread={isMobile ? handleComposeClick : null}
-                      newThreadShortcutLabel={newThreadShortcutLabel}
                     />
 
                     {/* Threads another computer asked to start lead the list:
@@ -2308,6 +2379,7 @@ export default function Sidebar() {
                                 groupKey={section.group.key}
                                 label={section.group.label}
                                 icon={section.group.icon}
+                                status={section.group.status}
                                 needsYou={section.group.needsYou}
                                 working={section.group.working}
                                 collapsed={section.group.collapsed}
@@ -2464,10 +2536,13 @@ export default function Sidebar() {
                           <TooltipTrigger
                             delay={0}
                             render={
-                              <CommandDialogTrigger
+                              <button
+                                type="button"
+                                aria-haspopup="dialog"
                                 data-testid="inbox-live-search"
                                 aria-label="Search threads"
                                 className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 transition-colors hover:text-foreground focus-ring"
+                                onClick={openCommandPalette}
                               />
                             }
                           >
@@ -2685,7 +2760,7 @@ export default function Sidebar() {
           </SidebarHoverCardGroup>
 
           <SidebarSeparator />
-          <SidebarChromeFooter />
+          <SidebarChromeFooter kind="thread" onAction={handleComposeClick} />
         </>
       )}
     </>

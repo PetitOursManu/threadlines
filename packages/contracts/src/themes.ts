@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
- * Custom themes (docs/design/custom-themes.md). A theme is one file: a base
+ * Custom themes. A theme is one file: a base
  * (light or dark), a dozen seed colors the app expands into its full token
  * set, optional fonts, glass, and optional live backdrop art. Each computer's
  * server keeps a library of entries; content is stored once per hash and
@@ -183,7 +183,7 @@ export const ThemeGlass = keepingUnknownKeys(
 );
 export type ThemeGlass = typeof ThemeGlass.Type;
 
-/** How a backdrop draws (docs/design/custom-themes.md, "The backdrop runtime"). */
+/** How a backdrop draws. */
 export const ThemeBackdropMode = Schema.Literals(["grid", "pixels", "canvas"]);
 export type ThemeBackdropMode = typeof ThemeBackdropMode.Type;
 
@@ -248,7 +248,7 @@ export type ThemeLicense = typeof ThemeLicense.Type;
 
 /**
  * Who made a theme and how others may use it, as its author chose when they
- * exported it (docs/design/custom-themes.md, "Sharing"). Never filled in by
+ * exported it. Never filled in by
  * an agent; every part is optional.
  */
 export const ThemeCredits = keepingUnknownKeys(
@@ -568,7 +568,13 @@ export const BackdropConditions = Schema.Struct({
   visible: Schema.Boolean,
   /** The user is resizing the window or dragging a divider: the art holds still. */
   busy: Schema.Boolean,
-  /** No input and no agent working for two minutes. */
+  /**
+   * Hold the current frame without stopping the worker (for example, shortly
+   * after the window loses focus). Resumes immediately without restarting or
+   * cross-fading. Applies only to live motion.
+   */
+  hold: Schema.optionalKey(Schema.Boolean),
+  /** No input for two minutes while focused, or unfocused past the hold window. */
   idle: Schema.Boolean,
   /** The window is the one in front: the art runs at the theme's own rate. */
   focused: Schema.Boolean,

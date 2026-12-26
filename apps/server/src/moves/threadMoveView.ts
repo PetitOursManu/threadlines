@@ -45,8 +45,8 @@ export const makeThreadMoveContextReader = Effect.gen(function* () {
         project?.kind === "general-chat"
           ? null
           : (thread.worktreePath ?? project?.workspaceRoot ?? null);
-      // Its attached children, its parent (whose move a child's goes with,
-      // docs/design/fleet.md, Part 3f, (g)), and every other thread in the
+      // Its attached children, its parent (whose move a child's goes with),
+      // and every other thread in the
       // same checkout.
       const neighbors = yield* sql<{ readonly threadId: ThreadId }>`
         SELECT t.thread_id AS "threadId"
@@ -60,12 +60,19 @@ export const makeThreadMoveContextReader = Effect.gen(function* () {
             OR COALESCE(t.worktree_path, p.workspace_root) = ${checkout}
           )
       `;
+      const neighborIds = neighbors.map((row) => row.threadId);
       const threads: OrchestrationThread[] = [thread];
-      for (const row of neighbors) {
-        const neighbor = yield* snapshots.getThreadDetailById(row.threadId, {
-          includeArchived: true,
-        });
-        if (Option.isSome(neighbor)) threads.push(neighbor.value);
+      if (neighborIds.length > 0) {
+        if (snapshots.getMoveNeighborThreads) {
+          threads.push(...(yield* snapshots.getMoveNeighborThreads(neighborIds)));
+        } else {
+          for (const neighborId of neighborIds) {
+            const neighbor = yield* snapshots.getThreadDetailById(neighborId, {
+              includeArchived: true,
+            });
+            if (Option.isSome(neighbor)) threads.push(neighbor.value);
+          }
+        }
       }
       const projects: OrchestrationProjectShell[] = [];
       for (const projectId of new Set(threads.map((entry) => entry.projectId))) {

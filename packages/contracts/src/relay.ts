@@ -173,7 +173,7 @@ export const RelayPipeId = TrimmedNonEmptyString.pipe(Schema.brand("RelayPipeId"
 export type RelayPipeId = typeof RelayPipeId.Type;
 
 /**
- * Event tasks' public addresses on the relay (docs/design/event-tasks.md).
+ * Event tasks' public addresses on the relay.
  * The relay mints a hook for a host (`POST /v2/hosts/{h}/hooks`); its
  * address is `/v2/hooks/{hostId}/{hookId}/{mac}`, the mac checked at the edge
  * before any Durable Object is touched. A delivery is sealed to the host's
@@ -278,7 +278,7 @@ export type RelayHookDelivery = typeof RelayHookDelivery.Type;
 
 // ----- Push alerts ------------------------------------------------------------
 //
-// A phone's alerts (docs/design/push-alerts.md). The phone registers its push
+// A phone's alerts. The phone registers its push
 // subscription's endpoint with each computer's relay host itself (device
 // secret), so a computer never learns it; the computer gets only the keys it
 // seals alerts with, over the end-to-end channel, and asks the relay to send.
@@ -407,6 +407,13 @@ export const RELAY_CLOSE_CODE_DAILY_LIMIT = 4004;
 export const RELAY_CLOSE_CODE_RELAY_BUSY = 4005;
 /** The host is not reachable (no control socket or its lease lapsed). */
 export const RELAY_CLOSE_CODE_HOST_OFFLINE = 4006;
+
+/** Notifications for a paired device waiting for the host to return. */
+export const RELAY_ONLINE_WATCH = {
+  online: "host.online",
+  replaced: "watch.replaced",
+  revoked: "device.revoked",
+} as const;
 
 /**
  * RPC heartbeat frames as they cross the relay. The relay answers the ping at
@@ -573,6 +580,8 @@ export const RelayUsageToday = Schema.Struct({
   /** Event task deliveries accepted today, and the daily cap ("Events today"). Newer relays only. */
   hooks: Schema.optionalKey(Schema.Number),
   hookLimit: Schema.optionalKey(Schema.Number),
+  /** Whether the relay-wide daily message budget is spent. Newer relays only. */
+  relayBusy: Schema.optionalKey(Schema.Boolean),
 });
 export type RelayUsageToday = typeof RelayUsageToday.Type;
 

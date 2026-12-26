@@ -1,4 +1,5 @@
 import { liveSideTurns, withSideTurns } from "@threadlines/shared/sideTurns";
+import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import type {
   OrchestrationEvent,
@@ -63,6 +64,12 @@ import {
   applySecretRequestEvent,
   type SecretRequestEvent,
 } from "@threadlines/shared/secretRequestState";
+import { applyPeerMessageEvent, type PeerMessageEvent } from "@threadlines/shared/peerMessageState";
+import {
+  applyVerificationEvent,
+  pruneVerificationRunsForRevert,
+  type VerificationEvent,
+} from "@threadlines/shared/threadVerification";
 import { applyWorkflowRunPatch } from "@threadlines/shared/workflowRuns";
 
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
@@ -88,6 +95,10 @@ import {
   ThreadSettingsChangeSettledPayload,
   ThreadSettingsChangeDeviceReportedPayload,
   ThreadSettingsChangeNotesDeliveredPayload,
+  ThreadPeerMessageProposedPayload,
+  ThreadPeerMessageResolvedPayload,
+  ThreadPeerMessageNotesDeliveredPayload,
+  ThreadPeerMessageReceivedPayload,
   ThreadSecretRequestCreatedPayload,
   ThreadSecretRequestClaimedPayload,
   ThreadSecretRequestSettledPayload,
@@ -155,6 +166,13 @@ import {
   ThreadTurnDiffSummaryUpdatedPayload,
   ThreadDiffStatRebasedPayload,
   ThreadWorkflowRunRecordedPayload,
+  ThreadVerificationRequestedPayload,
+  ThreadVerificationStartedPayload,
+  ThreadVerificationFinishedPayload,
+  ThreadVerificationSkippedPayload,
+  ThreadVerificationCancelledPayload,
+  ThreadVerificationRetryFailedPayload,
+  ThreadVerificationPauseSetPayload,
 } from "./Schemas.ts";
 import {
   projectSubagentActivity,
@@ -244,6 +262,30 @@ function updateSettingsRequests(
         ...base,
         threads: updateThread(base.threads, event.payload.threadId, { settingsRequests: next }),
       };
+}
+
+function updatePeerMessages(
+  base: OrchestrationReadModel,
+  event: PeerMessageEvent,
+): OrchestrationReadModel {
+  const thread = base.threads.find((item) => item.id === event.payload.threadId);
+  if (!thread) return base;
+  const peerMessages = applyPeerMessageEvent(thread.peerMessages, event);
+  return peerMessages === thread.peerMessages
+    ? base
+    : { ...base, threads: updateThread(base.threads, thread.id, { peerMessages }) };
+}
+
+function updateVerification(
+  base: OrchestrationReadModel,
+  event: VerificationEvent,
+): OrchestrationReadModel {
+  const thread = base.threads.find((item) => item.id === event.payload.threadId);
+  if (!thread) return base;
+  const verification = applyVerificationEvent(thread.verification, event);
+  return verification === thread.verification
+    ? base
+    : { ...base, threads: updateThread(base.threads, thread.id, { verification }) };
 }
 
 /** Folds one secret-request event into its thread's requests (shared reducer). */
@@ -951,6 +993,7 @@ export function projectEvent(
                   ? {
                       ...message,
                       requestOutcome: payload.outcome,
+                      ...(payload.notSent ? { notSent: true as const } : {}),
                       ...(payload.error !== undefined ? { requestError: payload.error } : {}),
                     }
                   : message,
@@ -1080,6 +1123,7 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
+          if (payload.peerFeedback) return updatePeerMessages(nextBase, { ...event, payload });
           const next = updateChildRequests(nextBase, payload.threadId, (state) =>
             childRequestStateOn.leadPass(state, payload),
           );
@@ -1852,7 +1896,7 @@ export function projectEvent(
           if (session == null || (session.lastErrorAt ?? null) !== payload.lastErrorAt) {
             return nextBase;
           }
-          const { continueAtReset: _previous, ...rest } = session;
+          const { continueAtReset: _previous, ...rest } = clearPendingSwitch(session);
           return {
             ...nextBase,
             threads: updateThread(nextBase.threads, payload.threadId, {
@@ -2142,6 +2186,94 @@ export function projectEvent(
         event.type,
         "payload",
       ).pipe(Effect.map((payload) => updateSettingsRequests(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-proposed":
+      return decodeForEvent(
+        ThreadPeerMessageProposedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-resolved":
+      return decodeForEvent(
+        ThreadPeerMessageResolvedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-received":
+      return decodeForEvent(
+        ThreadPeerMessageReceivedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.peer-message-notes-delivered":
+      return decodeForEvent(
+        ThreadPeerMessageNotesDeliveredPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updatePeerMessages(nextBase, { ...event, payload })));
+
+    case "thread.verification-requested":
+      return decodeForEvent(
+        ThreadVerificationRequestedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-started":
+      return decodeForEvent(
+        ThreadVerificationStartedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-finished":
+      return decodeForEvent(
+        ThreadVerificationFinishedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-skipped":
+      return decodeForEvent(
+        ThreadVerificationSkippedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-cancelled":
+      return decodeForEvent(
+        ThreadVerificationCancelledPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-retry-failed":
+      return decodeForEvent(
+        ThreadVerificationRetryFailedPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
+
+    case "thread.verification-pause-set":
+      return decodeForEvent(
+        ThreadVerificationPauseSetPayload,
+        event.payload,
+        event.type,
+        "payload",
+      ).pipe(Effect.map((payload) => updateVerification(nextBase, { ...event, payload })));
 
     // Agents' requests for keys. No updatedAt bump: a card is not work on the thread.
     case "thread.secret-request-created":
@@ -2480,6 +2612,7 @@ export function projectEvent(
           ).slice(-MAX_THREAD_PROPOSED_PLANS);
           const activities = retainThreadActivitiesAfterRevert(thread.activities, retainedTurnIds);
           const subagents = retainSubagentsAfterRevert(thread.subagents ?? [], retainedTurnIds);
+          const verification = pruneVerificationRunsForRevert(thread.verification, retainedTurnIds);
 
           const latestCheckpoint = checkpoints.at(-1) ?? null;
           const latestTurn =
@@ -2505,6 +2638,7 @@ export function projectEvent(
               commandRuns,
               activities,
               subagents,
+              ...(verification !== undefined ? { verification } : {}),
               latestTurn,
               // The send that gave a moved thread's agent the conversation
               // is undone: it is owed again.

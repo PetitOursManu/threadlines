@@ -14,10 +14,21 @@ import {
 import { ThemeSystemPairRow } from "../theme/ui/ThemeSystemPairRow";
 import { KeepAwakeForScheduledTasksRow, RunInBackgroundRow } from "./DesktopBackgroundRows";
 import { AgentDeviceAccessRow, UseDevicesRow } from "./DevicesSettings";
-import { ControlMacAppsRow, ControlRealChromeRow } from "./ComputerSettings";
+import {
+  InspectWindowsRow,
+  InteractWindowsRow,
+  WindowsLaunchRow,
+  WindowsForegroundRow,
+  WindowsApprovalsRow,
+  MacApprovalsRow,
+  ChromeApprovalsRow,
+  ControlMacAppsRow,
+  ControlRealChromeRow,
+} from "./ComputerSettings";
 import { DownloadedModelsRow, HoldToRecordRow, SpeechModelRow } from "./DictationSettings";
 import type { SettingsRowPlaceId } from "./settingsPlaceAvailability";
 import { ProjectNotesModeRow } from "./ProjectNotesSection";
+import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
 import {
   AddProjectStartsInRow,
   AgentBrowserSitesRow,
@@ -51,6 +62,8 @@ import {
   AgentGitTrailersRow,
   AutoCleanupWorktreesDeleteBranchRow,
   AutoCleanupWorktreesRow,
+  WorktreeStorageRow,
+  RebuildDependenciesRow,
   AutoNameWorktreeBranchesRow,
   BranchPrefixRow,
   DefaultBranchPushPolicyRow,
@@ -71,12 +84,7 @@ import {
   WriterModelRow,
   WritingStyleRow,
 } from "./SourceControlSettings";
-import {
-  AntigravitySuggestionsRow,
-  ClaudeSuggestionsRow,
-  CodexSuggestionsRow,
-  OpenCodeSuggestionsRow,
-} from "./ProviderSuggestionsSection";
+import { ProviderSuggestionsRow } from "./ProviderSuggestionsSection";
 import {
   AgentInvitesRow,
   AgentPagesRow,
@@ -107,7 +115,7 @@ import {
 } from "./ThreadsSettings";
 
 /**
- * How the settings search draws each settings row (docs/design/settings-search.md).
+ * How the settings search draws each settings row.
  *
  * - `live`: the row's own component, the one its page draws, so a result is
  *   the real switch, menu or field and works where it stands.
@@ -155,6 +163,7 @@ export const SETTINGS_ROWS = {
   "general.sitesAgentsCanVisit": live(AgentBrowserSitesRow),
   "general.browserSignIns": live(BrowserSignInsRow),
   "general.clearBrowserData": live(ClearBrowserDataRow),
+  "browser.clearCachedFiles": LINK,
   "general.version": live(VersionRow),
   "general.updateTrack": live(UpdateTrackRow),
   "general.usageAnalytics": live(UsageAnalyticsRow),
@@ -180,6 +189,7 @@ export const SETTINGS_ROWS = {
   "threads.claudeArtifacts": live(ClaudeArtifactsRow),
   "threads.claudeWorkflowSize": live(ClaudeWorkflowSizeRow),
   "threads.claudeCodeMode": live(ClaudeCodeModeRow),
+  "threads.usageSwitchAccounts": live(UsageSwitchAccountsRow),
   "threads.continueAfterUsageLimits": live(ContinueAfterUsageLimitsRow),
   "threads.continueAfterRestart": live(ContinueAfterRestartRow),
   "threads.commandRequests": live(CommandRequestsRow),
@@ -216,6 +226,8 @@ export const SETTINGS_ROWS = {
   "sourceControl.autoNameWorktreeBranches": live(AutoNameWorktreeBranchesRow),
   "sourceControl.worktreeSubmodules": live(WorktreeSubmodulesRow),
   "sourceControl.worktreesDirectory": live(WorktreesDirectoryRow),
+  "sourceControl.worktreeStorage": live(WorktreeStorageRow),
+  "sourceControl.rebuildDependencies": live(RebuildDependenciesRow),
   "sourceControl.autoCleanupWorktrees": live(AutoCleanupWorktreesRow),
   "sourceControl.autoCleanupWorktreesDeleteBranch": live(AutoCleanupWorktreesDeleteBranchRow),
   "sourceControl.reviewModel": live(ReviewModelRow),
@@ -244,13 +256,34 @@ export const SETTINGS_ROWS = {
   "devices.enable": live(UseDevicesRow),
   "devices.agentAccess": live(AgentDeviceAccessRow),
   // Computer & Chrome
+  "computer.enableWindows": live(InspectWindowsRow),
+  "computer.enableWindowsInteraction": live(InteractWindowsRow),
+  "computer.enableWindowsLaunch": live(WindowsLaunchRow),
+  "computer.enableWindowsForeground": live(WindowsForegroundRow),
+  "computer.windowsApprovals": live(WindowsApprovalsRow),
+  "computer.macApprovals": live(MacApprovalsRow),
+  "computer.chromeApprovals": live(ChromeApprovalsRow),
   "computer.enableMac": live(ControlMacAppsRow),
   "computer.enableChrome": live(ControlRealChromeRow),
   "computer.alwaysAllowed": LINK,
   "computer.blocked": LINK,
   // Providers › Suggestions
-  "providers.claudeSuggestions": live(ClaudeSuggestionsRow),
-  "providers.codexSuggestions": live(CodexSuggestionsRow),
-  "providers.antigravitySuggestions": live(AntigravitySuggestionsRow),
-  "providers.opencodeSuggestions": live(OpenCodeSuggestionsRow),
+  "providers.claudeSuggestions": live(() => <ProviderSuggestionsRow driverKind="claudeAgent" />),
+  "providers.codexSuggestions": live(() => <ProviderSuggestionsRow driverKind="codex" />),
+  "providers.antigravitySuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="antigravity" />
+  )),
+  "providers.piSuggestions": live(() => <ProviderSuggestionsRow driverKind="pi" />),
+  "providers.museSuggestions": live(() => <ProviderSuggestionsRow driverKind="muse" />),
+  "providers.fxSuggestions": live(() => <ProviderSuggestionsRow driverKind="fx" />),
+  "providers.acpRegistrySuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="acpRegistry" />
+  )),
+  "providers.codexMeteredSuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="codexMetered" />
+  )),
+  "providers.opencodeMeteredSuggestions": live(() => (
+    <ProviderSuggestionsRow driverKind="opencodeMetered" />
+  )),
+  "providers.opencodeSuggestions": live(() => <ProviderSuggestionsRow driverKind="opencode" />),
 } as const satisfies { readonly [Id in SettingsRowPlaceId]: SettingsRowEntry };

@@ -31,11 +31,13 @@ const threadCache = new WeakMap<
     childRequests: Thread["childRequests"];
     settingsRequests: Thread["settingsRequests"];
     secretRequests: Thread["secretRequests"];
+    peerMessages: Thread["peerMessages"];
     pages: Thread["pages"];
     workflowRuns: Thread["workflowRuns"];
     subagents: Thread["subagents"];
     commandRequests: Thread["commandRequests"];
     commandRuns: Thread["commandRuns"];
+    verification: Thread["verification"];
     thread: Thread;
   }
 >();
@@ -131,11 +133,13 @@ export function getThreadFromEnvironmentState(
   const settingsRequests = state.settingsRequestsByThreadId?.[threadId];
   // And the shell's pendingSecretRequest.
   const secretRequests = state.secretRequestsByThreadId?.[threadId];
+  const peerMessages = state.peerMessagesByThreadId?.[threadId];
   const pages = state.pagesByThreadId?.[threadId];
   const workflowRuns = state.workflowRunsByThreadId?.[threadId];
   const subagents = state.subagentsByThreadId?.[threadId];
   const commandRequests = state.commandRequestsByThreadId?.[threadId];
   const commandRuns = state.commandRunsByThreadId?.[threadId];
+  const verification = state.verificationByThreadId?.[threadId];
   const cached = threadCache.get(shell);
 
   if (
@@ -150,11 +154,13 @@ export function getThreadFromEnvironmentState(
     cached.childRequests === childRequests &&
     cached.settingsRequests === settingsRequests &&
     cached.secretRequests === secretRequests &&
+    cached.peerMessages === peerMessages &&
     cached.pages === pages &&
     cached.workflowRuns === workflowRuns &&
     cached.subagents === subagents &&
     cached.commandRequests === commandRequests &&
-    cached.commandRuns === commandRuns
+    cached.commandRuns === commandRuns &&
+    cached.verification === verification
   ) {
     return cached.thread;
   }
@@ -172,11 +178,13 @@ export function getThreadFromEnvironmentState(
     ...(childRequests !== undefined ? { childRequests } : {}),
     ...(settingsRequests !== undefined ? { settingsRequests } : {}),
     ...(secretRequests !== undefined ? { secretRequests } : {}),
+    ...(peerMessages !== undefined ? { peerMessages } : {}),
     ...(pages !== undefined ? { pages } : {}),
     ...(workflowRuns !== undefined ? { workflowRuns } : {}),
     ...(subagents !== undefined ? { subagents } : {}),
     ...(commandRequests !== undefined ? { commandRequests } : {}),
     ...(commandRuns !== undefined ? { commandRuns } : {}),
+    ...(verification !== undefined ? { verification } : {}),
   };
 
   threadCache.set(shell, {
@@ -190,11 +198,13 @@ export function getThreadFromEnvironmentState(
     childRequests,
     settingsRequests,
     secretRequests,
+    peerMessages,
     pages,
     workflowRuns,
     subagents,
     commandRequests,
     commandRuns,
+    verification,
     thread,
   });
 

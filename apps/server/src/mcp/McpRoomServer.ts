@@ -1,6 +1,5 @@
 /**
- * The room tools' endpoint, `threadlines_room` at `/mcp/room`
- * (docs/design/rooms-slice-2.md, Part B).
+ * The room tools' endpoint, `threadlines_room` at `/mcp/room`.
  *
  * Its own MCP server rather than more tools on `/mcp`: that server's tool list
  * is shared by every client, so every session in every thread would carry
@@ -17,12 +16,13 @@
  * and the same per-runtime grant.
  */
 import { PullRequestObservations } from "../pullRequest/PullRequestObservations.ts";
+import { stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import {
   agentInvitesMode,
   agentThreadsMode,
   agentThreadsShareWorktrees,
 } from "@threadlines/shared/serverSettings";
-import type { ModelSelection, ThreadId } from "@threadlines/contracts";
+import { peerMessageCharLimit, type ModelSelection, type ThreadId } from "@threadlines/contracts";
 import { runtimeModeOnAgent } from "@threadlines/shared/runtimeMode";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -40,6 +40,8 @@ import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   ALERT_ASSISTANTS_TOOL_NAME,
+  CHOICE_TOOL_NAME,
+  THREAD_ACTION_TOOL_NAMES,
   GUIDE_TOOL_NAME,
   INVITE_TOOL_NAMES,
   MULTI_AGENT_ROOM_TOOL_NAMES,
@@ -85,9 +87,12 @@ import { limitReaches, makeOutsideToolLimits, outsideLimitDetail } from "./outsi
 import { makeRoomRequestRegistry } from "./roomRequests.ts";
 import { makeRoomToolHandlers } from "./roomToolHandlers.ts";
 import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
+import { setupStatus } from "../project/setupStatus.ts";
 import { McpRoomInvocation, RoomToolkit } from "./roomTools.ts";
 import { makeGuideToolHandler } from "./guideToolHandlers.ts";
 import { GuideToolkit } from "./guideTools.ts";
+import { makeChoiceToolHandler } from "./choiceToolHandlers.ts";
+import { ChoiceToolkit } from "./choiceTools.ts";
 import { offeredModels } from "../settingsChanges/modelChoices.ts";
 import { makeSettingsChangeToolHandler } from "./settingsChangeToolHandlers.ts";
 import { ThemeLibrary } from "../themes/ThemeLibrary.ts";
@@ -104,7 +109,7 @@ import { AssistantAlerts } from "../assistants/AssistantAlerts.ts";
 import { makeScheduleToolHandlers } from "./scheduleToolHandlers.ts";
 import { ScheduleToolkit } from "./scheduleTools.ts";
 import { makeThreadToolHandlers } from "./threadToolHandlers.ts";
-import { ThreadToolkit } from "./threadTools.ts";
+import { type PeerSendResult, ThreadToolkit } from "./threadTools.ts";
 import { requestService } from "./requestService.ts";
 
 /** Every tool the endpoint serves. */
@@ -113,6 +118,7 @@ export const RoomEndpointToolkit = Toolkit.merge(
   ThreadToolkit,
   ScheduleToolkit,
   GuideToolkit,
+  ChoiceToolkit,
   SettingsChangeToolkit,
   SecretRequestToolkit,
   AlertAssistantsToolkit,
@@ -146,9 +152,13 @@ const ROOM_TOOL_REACH = {
   thread_list: "project",
   thread_read: "project",
   thread_send: "changes",
+  thread_peer_send: "changes",
+  thread_peer_inbox: "own",
   thread_stop: "changes",
   // Files away threads the caller started, from the user's active list.
   thread_wrap: "changes",
+  thread_request_action: "changes",
+  thread_archived: "project",
   // Moves only the caller's own thread, but off this computer.
   thread_move: "changes",
   schedule_list: "project",
@@ -156,19 +166,22 @@ const ROOM_TOOL_REACH = {
   schedule_update: "changes",
   // Records that the caller's own scheduled run is done: its own thread only.
   scheduled_run_finish: "own",
+  // An answer goes to the caller's own chat, never another agent's thread.
+  ask_choice: "own",
   // Only shows a card on the caller's own thread, but asks to change app-wide
   // settings: refused while outside work limits the caller.
   settings_change: "changes",
   // Only shows a card on the caller's own thread, and the key lands in its
   // own folder or its own private file.
   secret_request: "own",
+  setup_status: "own",
   // Only marks the caller's own turn, but sends word of it off this computer:
   // refused while outside work limits the caller.
   alert_assistants: "changes",
   // Reads the caller's project's notes: beyond its own thread.
   project_note_read: "project",
   // Leaves a note other threads may read: refused while outside work limits
-  // the caller (docs/design/project-brief-notes.md, "What a write becomes").
+  // the caller.
   project_note_write: "changes",
 } as const satisfies Record<
   Exclude<RoomEndpointToolName, typeof GUIDE_TOOL_NAME>,
@@ -191,6 +204,7 @@ export function roomInstructionsFor(
 ): string {
   const groups: Array<string> = [];
   if (listed.has(GUIDE_TOOL_NAME)) groups.push("app guide");
+  if (listed.has(CHOICE_TOOL_NAME)) groups.push("choice and typed-answer questions");
   if (listed.has(SETTINGS_CHANGE_TOOL_NAME)) groups.push("settings changes");
   if (listed.has(SECRET_REQUEST_TOOL_NAME)) groups.push("secret requests");
   if (listed.has(ALERT_ASSISTANTS_TOOL_NAME)) groups.push("assistant alerts");
@@ -201,6 +215,8 @@ export function roomInstructionsFor(
     groups.push("scheduled tasks");
   }
   if (THREAD_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("child threads");
+  if (THREAD_ACTION_TOOL_NAMES.some((tool) => listed.has(tool)))
+    groups.push("archive, restore and delete requests");
   if (INVITE_TOOL_NAMES.some((tool) => listed.has(tool))) groups.push("agent invites");
   if (listed.has("room_ask") || listed.has("room_review") || listed.has("room_hand_off")) {
     groups.push("room coordination");
@@ -297,6 +313,17 @@ const makeRoomListingResolver = Effect.gen(function* () {
     const upFront = new Set<string>();
     const deferred = new Set<string>();
     for (const tool of scope.roomTools) {
+      // A shared directory cannot identify the chat that would receive a user decision.
+      if (
+        scope.toolDirectory !== undefined &&
+        (tool === CHOICE_TOOL_NAME || THREAD_ACTION_TOOL_NAMES.some((name) => name === tool))
+      )
+        continue;
+      if (
+        (tool === "thread_peer_send" || tool === "thread_peer_inbox") &&
+        (isGeneralChat || (tool === "thread_peer_inbox" && scope.toolDirectory !== undefined))
+      )
+        continue;
       if (soloThread && (MULTI_AGENT_ROOM_TOOL_NAMES as ReadonlyArray<string>).includes(tool)) {
         continue;
       }
@@ -410,7 +437,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const git = yield* GitVcsDriver;
     const settings = yield* ServerSettingsService;
     const secretScrubber = yield* SecretScrubber;
-    // Linked computers, when this server has them (docs/design/fleet.md).
+    const outsideLimits = yield* makeOutsideToolLimits;
+    // Linked computers, when this server has them.
     const linkClient = yield* Effect.serviceOption(ComputerLinkClient);
     const linkRepo = yield* Effect.serviceOption(ComputerLinkRepository);
     const identities = yield* Effect.serviceOption(RepositoryIdentityResolver);
@@ -427,6 +455,13 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const requests = makeRoomRequestRegistry(yield* Effect.scope);
     const readThread = (threadId: ThreadId) =>
       snapshots.getThreadDetailById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
+    const askChoice = makeChoiceToolHandler({
+      readThread,
+      readTurnActivities: (threadId, turnId) =>
+        snapshots.getTurnActivities({ threadId, turnId }).pipe(Effect.orDie),
+      engine,
+      isLive: (scope) => mcpSessionRegistry.isLive(scope.sessionKey, scope.generation),
+    });
     const readThreadShell = (threadId: ThreadId) =>
       snapshots.getThreadShellById(threadId).pipe(Effect.map(Option.getOrUndefined), Effect.orDie);
     const modelNameOf = (selection: ModelSelection) =>
@@ -474,7 +509,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       requests,
       ...(Option.isSome(analytics) ? { recordAnalytics: analytics.value.record } : {}),
     });
-    // Scheduled tasks, when this server has them (docs/design/fleet.md, Part 6).
+    // Scheduled tasks, when this server has them.
     const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
     // Moving a thread to a linked computer, when this server has links (Part 3b).
     const moveQueue = yield* Effect.serviceOption(MoveQueue);
@@ -495,6 +530,11 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
           ),
           Effect.orDie,
         ),
+      // Limit the query itself to this project. No archived conversation is opened.
+      listArchiveCandidates: (projectId) =>
+        snapshots
+          .listThreadShells({ projectIds: [projectId], includeArchived: true })
+          .pipe(Effect.orElseSucceed(() => null)),
       readProject: (projectId) =>
         snapshots
           .getProjectShellById(projectId)
@@ -710,7 +750,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     /**
      * Refuses a call whose input holds a saved key's value: what these tools
      * carry reaches another agent, a thread, a card or a task's history, none
-     * of which hides one (docs/design/secret-scrubbing.md).
+     * of which hides one.
      */
     const unlessWatched = <A, R = Refused>(
       input: unknown,
@@ -751,6 +791,15 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         }),
       );
     return {
+      setup_status: () =>
+        own("setup_status", (scope) =>
+          Effect.gen(function* () {
+            if (scope.side !== undefined || !scope.roomTools.has("setup_status"))
+              return { status: "unavailable" };
+            const thread = yield* readThread(scope.threadId);
+            return thread ? (setupStatus(thread) ?? { status: "none" }) : { status: "unavailable" };
+          }),
+        ),
       room_agents: () => own("room_agents", handlers.room_agents),
       room_history: (input) => own("room_history", (scope) => handlers.room_history(scope, input)),
       room_diff: (input) => own("room_diff", (scope) => handlers.room_diff(scope, input)),
@@ -784,10 +833,70 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
         ),
       thread_send: (input) =>
         changes("thread_send", input, (scope) => threadHandlers.thread_send(scope, input)),
+      thread_peer_send: (input) =>
+        Effect.flatMap(caller, (scope): Effect.Effect<PeerSendResult> => {
+          if (scope.toolDirectory === undefined) {
+            return changes("thread_peer_send", input, (sender) =>
+              threadHandlers.thread_peer_send(sender, input),
+            );
+          }
+          // OpenCode registers tools per directory. A second, session-addressed SDK
+          // event must confirm the native caller before a card or delivery can occur.
+          if (scope.outsideLimit !== undefined) {
+            return Effect.succeed({
+              outcome: "refused" as const,
+              detail: "Peer messaging is unavailable for this call.",
+            });
+          }
+          const limit = peerMessageCharLimit(input.mode ?? "wake");
+          if (input.message.length > limit) {
+            return Effect.succeed({
+              outcome: "refused",
+              detail: `Use at most ${limit.toLocaleString("en-US")} characters for this message.`,
+            });
+          }
+          const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>
+            Effect.gen(function* () {
+              if (!(yield* mcpSessionRegistry.isLive(scope.sessionKey, scope.generation))) {
+                return { outcome: "refused", detail: "The sending session has ended." };
+              }
+              const limited = yield* outsideLimits.forScope(scope);
+              if (limited !== null)
+                return { outcome: "refused", detail: outsideLimitDetail(limited) };
+              return yield* unlessWatched(input, () =>
+                threadHandlers.thread_peer_send(scope, input, turnId),
+              );
+            }),
+          );
+          return Effect.succeed(
+            receipt === undefined
+              ? {
+                  outcome: "refused" as const,
+                  detail: "This session cannot verify another message request right now.",
+                }
+              : {
+                  outcome: "awaiting_provider" as const,
+                  receipt,
+                  detail: "The host is verifying which session requested this send.",
+                },
+          );
+        }),
+      thread_peer_inbox: (input) =>
+        own("thread_peer_inbox", (scope) => threadHandlers.thread_peer_inbox(scope, input)),
       thread_stop: (input) =>
         changes("thread_stop", input, (scope) => threadHandlers.thread_stop(scope, input)),
       thread_wrap: (input) =>
         changes("thread_wrap", input, (scope) => threadHandlers.thread_wrap(scope, input)),
+      thread_request_action: (input) =>
+        changes("thread_request_action", input, (scope) =>
+          threadHandlers.thread_request_action(scope, input),
+        ),
+      thread_archived: (input) =>
+        projectRead(
+          "thread_archived",
+          (scope) => threadHandlers.thread_archived(scope, input),
+          (detail) => ({ outcome: "refused", detail, threads: [] }),
+        ),
       thread_move: (input) =>
         changes("thread_move", input, (scope) => threadHandlers.thread_move(scope, input)),
       schedule_list: (input) =>
@@ -812,6 +921,8 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
             (detail) => ({ outcome: "not_allowed" as const, detail }),
           ),
         ),
+      ask_choice: (input) =>
+        own("ask_choice", (scope) => unlessWatched(input, () => askChoice(scope, input))),
       settings_change: (input) =>
         changes("settings_change", input, (scope) => settingsChange(scope, input)),
       secret_request: (input) =>

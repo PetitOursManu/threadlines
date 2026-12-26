@@ -32,6 +32,7 @@ export const THREAD_STATUS_PRESENTATION: Readonly<
 > = {
   "Pending Approval": { tone: "amber", group: "needsYou", rank: 0 },
   "Awaiting Input": { tone: "amber", group: "needsYou", rank: 0 },
+  "Checks Failed": { tone: "red", group: "needsYou", rank: 0 },
   Failed: { tone: "red", group: "needsYou", rank: 0 },
   "Goal Blocked": { tone: "red", group: "needsYou", rank: 1 },
   "Goal Budget": { tone: "amber", group: "needsYou", rank: 1 },
@@ -39,10 +40,12 @@ export const THREAD_STATUS_PRESENTATION: Readonly<
   Working: { tone: "blue", group: "working", rank: 2 },
   Starting: { tone: "blue", group: "working", rank: 2 },
   Answering: { tone: "blue", group: "working", rank: 2 },
+  Verifying: { tone: "cyan", group: "working", rank: 2 },
   Waiting: { tone: "cyan", group: "working", rank: 2 },
   Completed: { tone: "emerald", group: "finished", rank: 3 },
   // Settled, and an agent will come back by itself: a wait, after a result.
   "Checking back": { tone: "cyan", group: "working", rank: 3 },
   // Stopped by a usage limit, and continues by itself once it resets.
   "Continues at reset": { tone: "cyan", group: "working", rank: 3 },
+  "Switching accounts": { tone: "cyan", group: "working", rank: 2 },
 };

@@ -24,6 +24,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Older servers omit the key; clients read an absent value as unsupported. */
   pullRequests: Schema.optionalKey(Schema.Boolean),
+  /** The host shares unfinished answers on open Choice cards. */
+  choiceDrafts: Schema.optionalKey(Schema.Boolean),
   /**
    * The server lets a browser request wait for the user's answer (see
    * `PreviewAutomationProgressSchema`). Absent on older servers, whose clients
@@ -56,6 +58,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * emulation). Older servers omit this capability so newer clients do not
    * register unknown operation names or feature tags.
    */
+  browserRecording: Schema.optionalKey(Schema.Boolean),
   browserExtendedAutomation: Schema.optionalKey(Schema.Boolean),
   /**
    * The server exposes `previewRemoteStatus` and `previewRemoteCommand` so web
@@ -78,13 +81,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /**
    * The server follows a command put in the terminal past the user's Enter
    * to its end, and a request card's output then goes back to its agent by
-   * itself (docs/terminal-command-runs.md). Older servers stop at Enter, and
+   * itself. Older servers stop at Enter, and
    * the user sends it.
    */
   followsInsertedCommands: Schema.optionalKey(Schema.Boolean),
   /**
    * The server links to other computers' servers and runs agents' threads on
-   * them (`links.*`, docs/design/fleet.md). Older servers omit it; clients
+   * them (`links.*`). Older servers omit it; clients
    * then hide link UI for them.
    */
   computerLinks: Schema.optionalKey(Schema.Boolean),
@@ -98,11 +101,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   fleetViewTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server accepts `server.recordGitHubStarEvent` for anonymous GitHub star prompt telemetry. */
   githubStarTelemetry: Schema.optionalKey(Schema.Boolean),
+  setupTelemetry: Schema.optionalKey(Schema.Boolean),
   /** The server runs scheduled tasks. Absent until a server ships them. */
   scheduledTasks: Schema.optionalKey(Schema.Boolean),
-  /** The server keeps a theme library (`themes.*`, docs/design/custom-themes.md). */
+  /** The server keeps a theme library (`themes.*`). */
   themes: Schema.optionalKey(Schema.Boolean),
-  /** The server reads the Showcase and shares to it (`themeShowcase.*`, docs/design/custom-themes.md). */
+  /** The server reads the Showcase and shares to it (`themeShowcase.*`). */
   themeShowcase: Schema.optionalKey(Schema.Boolean),
   /**
    * The server takes a share back (`themeShowcase.takeBack`) and shares without
@@ -129,7 +133,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /**
    * The server moves several threads at once (`moves.previewMany`,
    * `moves.queueMany`, `moves.setMode`, `moves.batchStatus`) and keeps each
-   * thread's `lastMoveOutcome` (docs/design/fleet.md, Part 3c). Absent: the
+   * thread's `lastMoveOutcome`. Absent: the
    * Move threads dialog and the quit offer don't show.
    */
   threadMoveBatch: Schema.optionalKey(Schema.Boolean),
@@ -141,8 +145,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   threadMoveStagedApproval: Schema.optionalKey(Schema.Boolean),
   /**
-   * The server moves threads with what they had going (docs/design/fleet.md,
-   * Part 3e): a goal, check-backs, pull request switches, queued messages,
+   * The server moves threads with what they had going:
+   * a goal, check-backs, pull request switches, queued messages,
    * plans, and General Chats threads. Absent: clients don't offer Move on a
    * General Chats thread, nor list one in the Move threads dialog.
    */
@@ -157,6 +161,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * then go by each surface's own reads.
    */
   pullRequestObservations: Schema.optionalKey(Schema.Boolean),
+  /** The PR page can show completed repositories during a cold load. */
+  pullRequestListStream: Schema.optionalKey(Schema.Boolean),
   /**
    * The server supports preparing and generating editable pull request drafts
    * (`git.preparePullRequestDraft`, `git.generatePullRequestDraft`) and
@@ -191,12 +197,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   remoteStatusRefresh: Schema.optionalKey(Schema.Boolean),
   /**
-   * The server runs event tasks: scheduled tasks started by a webhook
-   * (docs/design/event-tasks.md). Without it, clients offer clock tasks only.
+   * The server runs event tasks: scheduled tasks started by a webhook.
+   * Without it, clients offer clock tasks only.
    */
   eventTasks: Schema.optionalKey(Schema.Boolean),
   /** Takes phone alert registrations (`push.register`, `presence.setViewing`). */
   pushAlerts: Schema.optionalKey(Schema.Boolean),
+  /** Accepts an empty composer's subscription for a timed-out suggestion. */
+  suggestionRetry: Schema.optionalKey(Schema.Boolean),
   /**
    * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
    * `preview_page` screenshots match the reader's light/dark mode and palette.
@@ -211,7 +219,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   phoneAlertControls: Schema.optionalKey(Schema.Boolean),
   /**
    * The server keeps each thread's terminal tabs and streams their output per
-   * thread (`TerminalSubscribeInput`, docs/terminal.md). Older servers omit
+   * thread (`TerminalSubscribeInput`). Older servers omit
    * it and send every terminal event on one stream.
    */
   terminalTabLists: Schema.optionalKey(Schema.Boolean),
@@ -223,7 +231,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   signInAddressReplay: Schema.optionalKey(Schema.Boolean),
   /**
    * Agents outside Threadlines can sign in to this server's `/mcp/connect`
-   * (`outsideAgents.*`, docs/design/outside-agents.md). Older servers omit
+   * (`outsideAgents.*`). Older servers omit
    * it; clients then hide Settings' Agents group for them.
    */
   outsideAgents: Schema.optionalKey(Schema.Boolean),
@@ -286,6 +294,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * omit it; clients hide automatic worktree cleanup controls for them.
    */
   automaticWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
+  worktreeStorage: Schema.optionalKey(Schema.Boolean),
   /**
    * The server scopes pull request identity, caching, and actions by canonical
    * hostname (accepting optional `host` on pull request references and
@@ -372,9 +381,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * a busy room's message to Grok when the agent at work finishes instead.
    */
   grokAnswersOnTheSide: Schema.optionalKey(Schema.Boolean),
+  /** Users can request independent reviews from the composer. */
+  roomReviews: Schema.optionalKey(Schema.Boolean),
+  /** Removing a room agent can redirect or cancel the user's queued messages. */
+  roomQueueOnRemoval: Schema.optionalKey(Schema.Boolean),
   /**
    * A project can have a lead chat (`OrchestrationProject.leadThreadId`,
-   * `project.lead.set`, docs/design/lead-chat.md). Older servers omit it and
+   * `project.lead.set`). Older servers omit it and
    * would refuse the command, so clients hide the lead actions for them.
    */
   projectLead: Schema.optionalKey(Schema.Boolean),
@@ -386,13 +399,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   childStartSelection: Schema.optionalKey(Schema.Boolean),
   /**
    * The server keeps a brief per project and gives it to every thread there
-   * (`projectContext.*`, docs/design/project-brief-notes.md). Older servers
+   * (`projectContext.*`). Older servers
    * omit it: clients hide the brief, and a save to several computers skips
    * one without it.
    */
   projectContext: Schema.optionalKey(Schema.Boolean),
   /**
-   * The Device tab and Settings → Devices (`device.*`, docs/design/devices.md).
+   * The Device tab and Settings → Devices (`device.*`).
    * Older servers omit it; clients then hide the Device tab, its keybinding,
    * its palette entry and the Devices settings for them.
    */
@@ -403,6 +416,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * clients then hide Settings › Computer & Chrome, the approval cards and the
    * live control row.
    */
+  windowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsAppLaunch: Schema.optionalKey(Schema.Boolean),
+  windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,
@@ -436,6 +453,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * and iOS simulator unified log). Older servers with `devices` omit it.
    */
   deviceLogs: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts `thread.follow-up.send-now` to steer a queued user
+   * message into the running turn or start its turn right away when idle.
+   * Older servers omit it; clients hide the Steer now / Send now control for them.
+   */
+  sendQueuedFollowUpNow: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

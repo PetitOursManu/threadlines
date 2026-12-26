@@ -1,5 +1,18 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ServerConfig } from "../config.ts";
+import { BROWSER_CLIP_CHUNK_BYTES } from "@threadlines/contracts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { SideTurnId, ThreadId, ThreadParticipantId } from "@threadlines/contracts";
+import {
+  EMPTY_AGENT_REQUEST_STATE,
+  EMPTY_CHILD_REQUEST_STATE,
+  type OrchestrationCommand,
+  SideTurnId,
+  ThreadId,
+  ThreadParticipantId,
+  TurnId,
+} from "@threadlines/contracts";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -10,7 +23,7 @@ import { McpProtocol, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 import type * as NetAddress from "effect/net/NetAddress";
 import * as NodeHttp from "node:http";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { AssistantAlerts, type AssistantAlertsShape } from "../assistants/AssistantAlerts.ts";
 import { CommandRuns } from "../commandRuns/CommandRuns.ts";
@@ -36,6 +49,7 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { normalizeMcpHttpResponse } from "./McpHttpServer.ts";
 import * as McpRoomServer from "./McpRoomServer.ts";
+import { confirmOpenCodePeerSend, stageOpenCodePeerSend } from "./openCodePeerMessages.ts";
 import { makeMcpSessionRegistry, mcpSessionRegistry } from "./McpSessionRegistry.ts";
 import { ROOM_TOOL_NAMES } from "./roomToolAccess.ts";
 import { ConnectToolkit } from "../outsideAgents/connectTools.ts";
@@ -43,6 +57,7 @@ import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "./browserTools
 import { AskUserToRunTool } from "./commandTools.ts";
 import { DEVICE_TOOLS } from "./deviceTools.ts";
 import { GuideToolkit } from "./guideTools.ts";
+import { ChoiceToolkit } from "./choiceTools.ts";
 import { ProjectNoteToolkit } from "./projectNoteTools.ts";
 import { SecretRequestToolkit } from "./secretRequestTools.ts";
 import { SettingsChangeToolkit } from "./settingsChangeTools.ts";
@@ -168,7 +183,9 @@ describe("McpSessionRegistry", () => {
     );
     expect([...((await Effect.runPromise(registry.resolve(main.token)))?.roomTools ?? [])]).toEqual(
       [
+        "setup_status",
         "app_guide",
+        "ask_choice",
         "settings_change",
         "secret_request",
         "alert_assistants",
@@ -215,17 +232,19 @@ const ROOM_THREAD = {
   messages: [],
 };
 
-/** The room server's dependencies: only the thread read is reached here. */
+/** A fixed snapshot for room reads, with optional recording of commands. */
 const roomServerStubs = (
   settings?: Parameters<typeof ServerSettingsService.layerTest>[0],
   thread: object = ROOM_THREAD,
   secretScrubber: SecretScrubberShape = makeSecretScrubber(),
   project: object | null = null,
+  dispatch: (command: OrchestrationCommand) => Effect.Effect<{ sequence: number }> = unused,
+  listThreadShells: (query: unknown) => Effect.Effect<ReadonlyArray<object>> = unused,
 ) =>
   Layer.mergeAll(
     Layer.succeed(OrchestrationEngineService, {
       readEvents: () => Effect.die("not used by this test") as never,
-      dispatch: unused,
+      dispatch,
       getCommandReceipt: unused,
       streamDomainEvents: Effect.die("not used by this test") as never,
       subscribeDomainEvents: unused(),
@@ -233,6 +252,7 @@ const roomServerStubs = (
     Layer.succeed(ProjectionSnapshotQuery, {
       getThreadDetailById: () => Effect.succeed(Option.some(thread)),
       getThreadShellById: () => Effect.succeed(Option.some(thread)),
+      listThreadShells,
       getProjectShellById: () => Effect.succeed(Option.fromNullishOr(project)),
     } as never),
     Layer.succeed(ProviderRegistry, { getProviders: Effect.succeed([]) } as never),
@@ -317,12 +337,33 @@ const listTools = async (url: string, token: string) => {
     status: 200,
     tools: body.result.tools.map((tool) => tool.name).toSorted(),
     metaByTool: Object.fromEntries(body.result.tools.map((tool) => [tool.name, tool._meta])),
+    schemaByTool: Object.fromEntries(
+      body.result.tools.map((tool) => [tool.name, tool.inputSchema]),
+    ),
     // MCP clients reject a whole list over one tool whose input isn't an
     // object; Claude then drops every tool on the endpoint.
     nonObjectInputs: body.result.tools
       .filter((tool) => tool.inputSchema.type !== "object")
       .map((tool) => tool.name),
   } as const;
+};
+
+/** Antigravity strips anyOf, so the served ask_choice group must stay one flat object. */
+const expectFlatChoiceSchema = (schema: unknown) => {
+  const served = JSON.stringify(schema);
+  for (const keyword of ["anyOf", "oneOf", "allOf"]) {
+    expect(served).not.toContain(`"${keyword}"`);
+  }
+  const root = schema as {
+    properties: { groups: { items: { $ref?: string; properties?: object } } };
+    $defs?: Record<string, { properties?: object }>;
+  };
+  const items = root.properties.groups.items;
+  // The group may be inline or a reference into $defs.
+  const group = items.$ref ? root.$defs?.[items.$ref.split("/").pop() ?? ""] : items;
+  expect(Object.keys(group?.properties ?? {})).toEqual(
+    expect.arrayContaining(["header", "question", "mode", "reason", "options"]),
+  );
 };
 
 /** Poll until `done` holds, for at most five seconds. */
@@ -332,8 +373,8 @@ const waitFor = async (done: () => boolean) => {
   }
 };
 
-/** Call one tool in a fresh session; its result. */
-const callTool = async (url: string, token: string, name: string, args: object = {}) => {
+/** Return the wire response, including JSON-RPC errors for invalid tool arguments. */
+const callToolRpc = async (url: string, token: string, name: string, args: object = {}) => {
   const opened = await openSession(url, token);
   if (!("session" in opened)) throw new Error(`refused: ${opened.status}`);
   const response = await post(
@@ -343,16 +384,401 @@ const callTool = async (url: string, token: string, name: string, args: object =
     opened.session,
   );
   const body = (await response.json()) as {
+    error?: { code: number; message: string };
     result: {
       isError: boolean;
       structuredContent: Record<string, unknown>;
       content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
     };
   };
-  return body.result;
+  return body;
 };
 
+/** Call one tool in a fresh session and read its normal result. */
+const callTool = async (url: string, token: string, name: string, args: object = {}) =>
+  (await callToolRpc(url, token, name, args)).result;
+
 describe("MCP endpoints", () => {
+  it("preserves unsent messages, request outcomes and waiting replies in room_history", async () => {
+    const longText = "  " + "a".repeat(23_997) + "🍐 A rare match" + "b".repeat(500) + "\n";
+    const message = (id: string, eventSequence: number) => ({
+      id,
+      eventSequence,
+      role: "user",
+      text: id,
+      createdAt: "2026-09-27T10:00:00.000Z",
+    });
+    const thread = {
+      ...ROOM_THREAD,
+      messages: [
+        { ...message("unsent", 1), text: longText, notSent: true },
+        {
+          ...message("stopped", 2),
+          requestKind: "hand_off",
+          fromAgent: { participantId: null },
+          participantId: AGENT,
+          requestOutcome: "stopped",
+        },
+        {
+          ...message("pending", 3),
+          requestKind: "hand_off",
+          fromAgent: { participantId: null },
+          participantId: AGENT,
+        },
+        { ...message("reply", 4), requestKind: "reply", fromAgent: { participantId: AGENT } },
+      ],
+      agentRequests: { open: [{ requestMessageId: "pending", status: "pending" }] },
+      queuedFollowUps: [{ messageId: "reply" }],
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(
+            McpRoomServer.layer.pipe(Layer.provide(roomServerStubs(undefined, thread))),
+          );
+          const main = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+          });
+          yield* Effect.addFinalizer(() => mcpSessionRegistry.revoke(THREAD, main.generation));
+          const result = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, main.token, "room_history"),
+          );
+          expect(result.structuredContent.messages).toMatchObject([
+            { messageId: "unsent", notSent: true },
+            { messageId: "stopped", requestOutcome: "stopped" },
+            { messageId: "pending", requestStatus: "pending" },
+            { messageId: "reply", requestStatus: "queued" },
+          ]);
+          const history = (args: object) =>
+            Effect.promise(() => callTool(`${base}/mcp/room`, main.token, "room_history", args));
+          const search = yield* history({ query: "RARE MATCH" });
+          expect(search.structuredContent.messages).toMatchObject([
+            { messageId: "unsent", clipped: true, text: expect.stringContaining("A rare match") },
+          ]);
+          const first = yield* history({ messageId: "unsent" });
+          expect(first.structuredContent.messages).toMatchObject([
+            { notSent: true, text: longText.slice(0, 23_999), nextOffset: 23_999 },
+          ]);
+          const last = yield* history({ messageId: "unsent", offset: 23_999 });
+          expect(last.structuredContent.messages).toMatchObject([{ text: longText.slice(23_999) }]);
+          expect((yield* history({ messageId: "unknown" })).structuredContent.outcome).toBe(
+            "refused",
+          );
+          expect((yield* history({ offset: 1 })).structuredContent.outcome).toBe("refused");
+        }),
+      ).pipe(onLoopback),
+    );
+  });
+
+  it("bounds staged peer receipts and drops them after expiry or runtime revocation", async () => {
+    const credential = await Effect.runPromise(
+      mcpSessionRegistry.credentialFor({
+        sessionKey: THREAD,
+        browser: false,
+        room: true,
+        toolDirectory: "staging-test",
+      }),
+    );
+    const scope = await Effect.runPromise(mcpSessionRegistry.resolve(credential.token));
+    if (!scope) throw new Error("Missing test credential");
+    const input = { threadId: "peer", message: "hello" };
+    const confirm = vi.fn(() => Effect.succeed({ outcome: "asked_user", detail: "asked" }));
+    try {
+      const receipts = Array.from({ length: 8 }, () =>
+        stageOpenCodePeerSend(scope, input, confirm),
+      );
+      expect(new Set(receipts).size).toBe(8);
+      expect(stageOpenCodePeerSend(scope, input, confirm)).toBeUndefined();
+      const finish = (receipt: string | undefined) =>
+        Effect.runPromise(
+          confirmOpenCodePeerSend(THREAD, scope.generation, TurnId.make("turn"), input, [
+            { type: "text", text: JSON.stringify({ outcome: "awaiting_provider", receipt }) },
+          ]),
+        );
+      const afterExpiry = Date.now() + 61_000;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(afterExpiry);
+      try {
+        expect((await finish(receipts[0])).outcome).toBe("refused");
+      } finally {
+        clock.mockRestore();
+      }
+      await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
+      expect((await finish(receipts[1])).outcome).toBe("refused");
+      expect(confirm).not.toHaveBeenCalled();
+    } finally {
+      await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, scope.generation));
+    }
+  });
+  it.each([false, true])(
+    "posts grouped choices through the room endpoint (compact %s)",
+    async (compactDeferredTools) => {
+      const turnId = TurnId.make("turn-choice");
+      const sessionKey = participantSessionKey(THREAD, AGENT);
+      const thread = {
+        ...ROOM_THREAD,
+        archivedAt: null,
+        deletedAt: null,
+        activities: [],
+        session: { status: "running", activeTurnId: turnId, participantId: AGENT },
+      };
+      const scrubber = makeSecretScrubber();
+      scrubber.watch("DEMO_KEY", "sample-value-do-not-show");
+      const commands: OrchestrationCommand[] = [];
+      const stubs = roomServerStubs(undefined, thread, scrubber, null, (command) =>
+        Effect.sync(() => ({ sequence: commands.push(command) })),
+      );
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+            const credential = yield* mcpSessionRegistry.credentialFor({
+              sessionKey,
+              browser: true,
+              room: true,
+              compactDeferredTools,
+            });
+            yield* Effect.addFinalizer(() =>
+              mcpSessionRegistry.revoke(sessionKey, credential.generation),
+            );
+            const ask = (groups: object[]) =>
+              Effect.promise(() =>
+                callTool(
+                  `${base}/mcp/room`,
+                  credential.token,
+                  compactDeferredTools ? "tool_call" : "ask_choice",
+                  compactDeferredTools ? { tool: "ask_choice", arguments: { groups } } : { groups },
+                ),
+              );
+            const layout = {
+              header: "Layout",
+              question: "Which layout?",
+              reason: "Portrait fits the report.",
+              mode: "one",
+              options: [
+                { label: "Landscape" },
+                { label: "Portrait", recommended: true },
+                { label: "Keep current" },
+              ],
+            };
+            const extras = {
+              header: "Extras",
+              question: "Which extras?",
+              reason: "Sources make the figures easy to check.",
+              mode: "many",
+              options: [
+                { label: "Photos" },
+                { label: "Costs" },
+                { label: "Sources", recommended: true },
+              ],
+            };
+            // A limit the card cannot enforce must not silently disappear.
+            const unsupported = [{ ...extras, maxSelections: 1 }];
+            if (compactDeferredTools) {
+              expect((yield* ask(unsupported)).isError).toBe(true);
+              const help = yield* Effect.promise(() =>
+                callTool(`${base}/mcp/room`, credential.token, "tool_help", { tool: "ask_choice" }),
+              );
+              expectFlatChoiceSchema(help.structuredContent.inputSchema);
+            } else {
+              const response = yield* Effect.promise(() =>
+                callToolRpc(`${base}/mcp/room`, credential.token, "ask_choice", {
+                  groups: unsupported,
+                }),
+              );
+              expect(response.error?.code).toBe(-32602);
+              // Check the schema tools/list actually serves, not only Tool.getJsonSchema.
+              const listed = yield* Effect.promise(() =>
+                listTools(`${base}/mcp/room`, credential.token),
+              );
+              expectFlatChoiceSchema(
+                "schemaByTool" in listed ? listed.schemaByTool.ask_choice : undefined,
+              );
+            }
+            // Options sent with a typed answer are refused too.
+            const reading = {
+              header: "Reading",
+              question: "What does the meter read?",
+              mode: "text",
+            };
+            expect(
+              (yield* ask([{ ...reading, options: layout.options }])).structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            // A choice with no reason is refused by the handler, not failed as a parameter error.
+            const unexplained = {
+              header: extras.header,
+              question: extras.question,
+              mode: extras.mode,
+              options: extras.options,
+            };
+            expect((yield* ask([unexplained])).structuredContent).toMatchObject({
+              outcome: "refused",
+            });
+            expect(
+              (yield* ask([layout, { ...extras, reason: "sample-value-do-not-show" }]))
+                .structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            expect(
+              (yield* ask([
+                layout,
+                { ...extras, options: [...extras.options, { label: " Costs " }] },
+              ])).structuredContent,
+            ).toMatchObject({ outcome: "refused" });
+            expect(commands).toHaveLength(0);
+            // Both omitted and explicitly empty fields must work through the endpoint.
+            const note = {
+              header: "Note",
+              question: "What note should I add?",
+              mode: "text",
+              options: [],
+              reason: "",
+            };
+            const posted = yield* ask([layout, extras, reading, note]);
+            expect(posted.isError).toBe(false);
+            expect(posted.structuredContent).toMatchObject({ outcome: "asked_user" });
+            expect(commands).toHaveLength(1);
+            expect(commands[0]).toMatchObject({
+              type: "thread.activity.append",
+              threadId: THREAD,
+              requireActiveQuestionTurn: true,
+              activity: {
+                turnId,
+                participantId: AGENT,
+                kind: "user-input.requested",
+                payload: {
+                  requestId: expect.any(String),
+                  isBlocking: false,
+                  responseMode: "message",
+                  canLeaveUnanswered: true,
+                  questions: [
+                    {
+                      id: "choice-1",
+                      multiSelect: false,
+                      question: "Portrait fits the report. Which layout?",
+                      options: [
+                        { label: "Portrait (Recommended)" },
+                        { label: "Landscape" },
+                        { label: "Keep current" },
+                      ],
+                    },
+                    {
+                      id: "choice-2",
+                      multiSelect: true,
+                      options: [
+                        { label: "Sources (Recommended)" },
+                        { label: "Photos" },
+                        { label: "Costs" },
+                      ],
+                    },
+                    {
+                      id: "choice-3",
+                      multiSelect: false,
+                      question: "What does the meter read?",
+                      options: [],
+                    },
+                    {
+                      id: "choice-4",
+                      multiSelect: false,
+                      question: "What note should I add?",
+                      options: [],
+                    },
+                  ],
+                },
+              },
+            });
+          }),
+        ).pipe(onLoopback),
+      );
+    },
+  );
+
+  it("stages a shared OpenCode peer send over HTTP and rechecks the original input after its native confirmation", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const scrubber = makeSecretScrubber();
+          const base = yield* serve(
+            McpRoomServer.layer.pipe(
+              Layer.provide(
+                roomServerStubs(undefined, { ...ROOM_THREAD, participants: [] }, scrubber),
+              ),
+            ),
+          );
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: true,
+            toolDirectory: "isolated-open-code-test",
+          });
+          yield* Effect.addFinalizer(() =>
+            mcpSessionRegistry.revoke(THREAD, credential.generation),
+          );
+          const listed = yield* Effect.promise(() =>
+            listTools(`${base}/mcp/room`, credential.token),
+          );
+          expect("tools" in listed && listed.tools).not.toContain("ask_choice");
+          expect("tools" in listed && listed.tools).not.toContain("thread_request_action");
+          expect("tools" in listed && listed.tools).not.toContain("thread_archived");
+          const tooLong = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", {
+              threadId: "peer-target",
+              mode: "quiet",
+              message: "x".repeat(16_001),
+            }),
+          );
+          expect(tooLong.structuredContent).toMatchObject({
+            outcome: "refused",
+            detail: expect.stringContaining("16,000"),
+          });
+          const sameProjectInput = {
+            threadId: "peer-target",
+            message: "Test value xyz-rec-123456",
+          };
+          const input = { ...sameProjectInput, targetProjectId: "peer-project" };
+          const result = yield* Effect.promise(() =>
+            callTool(`${base}/mcp/room`, credential.token, "thread_peer_send", input),
+          );
+          expect(result.isError).toBe(false);
+          expect(result.structuredContent).toMatchObject({
+            outcome: "awaiting_provider",
+            receipt: expect.any(String),
+          });
+          expect(JSON.stringify(result.content)).not.toContain("peer-target");
+          expect(JSON.stringify(result.content)).not.toContain("peer-project");
+          for (const mismatch of [sameProjectInput, { ...input, targetProjectId: "other" }]) {
+            const outcome = yield* confirmOpenCodePeerSend(
+              THREAD,
+              credential.generation,
+              TurnId.make("turn"),
+              mismatch,
+              result.content,
+            );
+            expect(outcome.detail).toContain("could not be verified");
+          }
+          // The scrubber changed after the HTTP handler returned; the adapter must recheck it.
+          scrubber.watch("EXAMPLE_KEY", "xyz-rec-123456");
+          const outcome = yield* confirmOpenCodePeerSend(
+            THREAD,
+            credential.generation,
+            TurnId.make("turn"),
+            input,
+            result.content,
+          );
+          expect(outcome.outcome).toBe("refused");
+          expect(outcome.detail).toContain("EXAMPLE_KEY");
+          const retry = yield* confirmOpenCodePeerSend(
+            THREAD,
+            credential.generation,
+            TurnId.make("turn"),
+            input,
+            result.content,
+          );
+          expect(retry.detail).toContain("could not be verified");
+        }),
+      ).pipe(onLoopback),
+    );
+  });
   it("limits an agent outside work reached: no changes, guide or browser; its room peers keep theirs", async () => {
     const marked = {
       ...ROOM_THREAD,
@@ -387,6 +813,11 @@ describe("MCP endpoints", () => {
             stop: await callTool(`${base}/mcp/room`, agent.token, "thread_stop", {
               threadId: "child-1",
             }),
+            archive: await callTool(`${base}/mcp/room`, agent.token, "thread_request_action", {
+              threadId: "self",
+              action: "archive",
+            }),
+            archived: await callTool(`${base}/mcp/room`, agent.token, "thread_archived"),
             guide: await callTool(`${base}/mcp/room`, agent.token, "app_guide", {}),
             browser: await callTool(`${base}/mcp`, agent.token, "browser_status", {}),
             ownRead: await callTool(`${base}/mcp/room`, agent.token, "room_agents"),
@@ -395,6 +826,14 @@ describe("MCP endpoints", () => {
             }),
           }));
           const limited = "Grok Bot's work ran in this agent's session";
+          expect(result.archive.structuredContent).toMatchObject({
+            outcome: "refused",
+            detail: expect.stringContaining(limited),
+          });
+          expect(result.archived.structuredContent).toMatchObject({
+            outcome: "refused",
+            threads: [],
+          });
           expect(result.stop.structuredContent).toMatchObject({
             outcome: "refused",
             detail: expect.stringContaining(limited),
@@ -526,7 +965,12 @@ describe("MCP endpoints", () => {
             [...ROOM_TOOL_NAMES].toSorted(),
           );
           expect("tools" in result.scheduledRunRoom ? result.scheduledRunRoom.tools : []).toEqual(
-            [...ROOM_TOOL_NAMES, "scheduled_run_finish"].toSorted(),
+            [
+              ...ROOM_TOOL_NAMES.filter(
+                (name) => name !== "thread_request_action" && name !== "thread_archived",
+              ),
+              "scheduled_run_finish",
+            ].toSorted(),
           );
           expect("tools" in result.reviewerRoom ? result.reviewerRoom.tools : []).toEqual([
             "room_diff",
@@ -534,10 +978,12 @@ describe("MCP endpoints", () => {
           expect("tools" in result.guideOnlyRoom ? result.guideOnlyRoom.tools : []).toEqual([
             "alert_assistants",
             "app_guide",
+            "ask_choice",
             "project_note_read",
             "project_note_write",
             "secret_request",
             "settings_change",
+            "setup_status",
           ]);
           for (const listed of [result.browser, result.scheduledRunRoom]) {
             expect("nonObjectInputs" in listed ? listed.nonObjectInputs : ["(not listed)"]).toEqual(
@@ -645,6 +1091,100 @@ describe("MCP endpoints", () => {
     );
   });
 
+  it("delivers the same unconfirmed thread actions through native and compact tools", async () => {
+    const projectId = "project-1";
+    const at = "2026-10-12T00:00:00.000Z";
+    const turnId = "turn-1";
+    const archived = { threadId: "restorable", title: "Project test", archivedAt: at };
+    const thread = {
+      ...ROOM_THREAD,
+      projectId,
+      participants: [],
+      activities: [],
+      archivedAt: null,
+      deletedAt: null,
+      agentRequests: EMPTY_AGENT_REQUEST_STATE,
+      childRequests: EMPTY_CHILD_REQUEST_STATE,
+      parentThreadId: null,
+      attachedToParent: false,
+      messages: [
+        {
+          id: "user-1",
+          role: "user",
+          text: "Manage threads",
+          turnId: null,
+          streaming: false,
+          composer: "typed",
+          createdAt: at,
+          updatedAt: at,
+        },
+      ],
+      session: { status: "running", participantId: null, activeTurnId: turnId },
+      latestTurn: { state: "running", turnId, startedAt: at, requestedAt: at },
+    };
+    const commands: OrchestrationCommand[] = [];
+    const stubs = roomServerStubs(
+      undefined,
+      thread,
+      undefined,
+      null,
+      (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+      (query) =>
+        Effect.sync(() => {
+          expect(query).toEqual({ projectIds: [projectId], includeArchived: true });
+          return [{ ...archived, id: archived.threadId, projectId, branch: "hidden" }];
+        }),
+    );
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const base = yield* serve(McpRoomServer.layer.pipe(Layer.provide(stubs)));
+          for (const compact of [false, true]) {
+            const agent = yield* mcpSessionRegistry.credentialFor({
+              sessionKey: THREAD,
+              browser: false,
+              room: true,
+              compactDeferredTools: compact,
+            });
+            const call = (tool: string, input: object) =>
+              Effect.promise(() =>
+                callTool(
+                  `${base}/mcp/room`,
+                  agent.token,
+                  compact ? "tool_call" : tool,
+                  compact ? { tool, arguments: input } : input,
+                ),
+              );
+            const lookup = yield* call("thread_archived", { title: "test" });
+            expect(lookup.structuredContent).toEqual({ outcome: "ok", threads: [archived] });
+            const inputs = [
+              { threadId: "self", action: "archive" },
+              { threadId: "another", action: "archive" },
+              { threadId: archived.threadId, action: "unarchive" },
+              { threadId: "self", action: "delete" },
+              { threadId: "another", action: "delete" },
+              { threadId: archived.threadId, action: "delete" },
+            ];
+            for (const input of inputs) {
+              const request = yield* call("thread_request_action", input);
+              expect(request).toMatchObject({ structuredContent: { outcome: "requested" } });
+              expect(commands.at(-1)).toMatchObject({
+                type: "thread.action.request",
+                threadId: THREAD,
+                callerTurnId: turnId,
+                action: input.action,
+                targetThreadId: input.threadId === "self" ? THREAD : input.threadId,
+              });
+            }
+            yield* mcpSessionRegistry.revoke(THREAD, agent.generation);
+          }
+        }),
+      ).pipe(onLoopback),
+    );
+    expect(commands).toHaveLength(12);
+    expect(new Set(commands.map((command) => command.commandId)).size).toBe(commands.length);
+  });
+
   it("hides thread_move, alert_assistants, and project_note_read when prerequisites are absent, and lists them when present", async () => {
     const projectThread = {
       ...ROOM_THREAD,
@@ -737,6 +1277,82 @@ describe("MCP endpoints", () => {
       hasAssistantReceivers: true,
       hasProjectNotes: true,
     });
+  });
+
+  it("stores browser recordings by thread without exposing chunks to the agent", async () => {
+    const bytes = Buffer.alloc(BROWSER_CLIP_CHUNK_BYTES + 11, 42);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectoryScoped();
+          const broker = yield* PreviewAutomationBroker.make;
+          const base = yield* serve(
+            McpHttpServer.layer.pipe(
+              Layer.provide(Layer.succeed(PreviewAutomationBroker.PreviewAutomationBroker, broker)),
+              Layer.provide(
+                Layer.succeed(ProjectionSnapshotQuery, {
+                  getThreadShellById: () => Effect.succeed(Option.none()),
+                  getThreadDetailById: () => Effect.succeed(Option.none()),
+                } as never),
+              ),
+              Layer.provide(Layer.succeed(ServerConfig, { attachmentsDir: dir } as never)),
+              Layer.provide(NodeServices.layer),
+            ),
+          );
+          const requests = yield* broker.connectClient({
+            hostId: "desktop",
+            operations: ["recordingStart", "recordingStop", "recordingRead"],
+            features: [],
+            machineLocal: true,
+          });
+          yield* Stream.runForEach(requests, (message) => {
+            if ("_tag" in message) return Effect.void;
+            const offset = (message.input as { offset: number }).offset;
+            const result =
+              message.operation === "recordingStart"
+                ? { tabId: "one" }
+                : message.operation === "recordingStop"
+                  ? {
+                      id: "5de31b5c-5d7d-49d9-9ad5-b38c2ba7b286",
+                      extension: "mp4",
+                      sizeBytes: bytes.length,
+                      truncated: false,
+                    }
+                  : bytes.subarray(offset, offset + BROWSER_CLIP_CHUNK_BYTES).toString("base64");
+            return broker.respond({ requestId: message.requestId, result });
+          }).pipe(Effect.forkScoped);
+          const credential = yield* mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+          });
+          yield* Effect.addFinalizer(() =>
+            mcpSessionRegistry.revoke(THREAD, credential.generation),
+          );
+          const start = yield* Effect.promise(() =>
+            callTool(base + "/mcp", credential.token, "browser_recording_start"),
+          );
+          expect(start.structuredContent).toMatchObject({ tabId: "one" });
+          const stop = yield* Effect.promise(() =>
+            callTool(base + "/mcp", credential.token, "browser_recording_stop", { tabId: "one" }),
+          );
+          expect(stop.isError, JSON.stringify(stop.content).slice(0, 300)).toBe(false);
+          const files = yield* fs.readDirectory(dir);
+          expect(files).toHaveLength(1);
+          expect(files[0]).toMatch(new RegExp("^" + THREAD + "-.*[.]mp4$"));
+          expect(stop.structuredContent).toEqual({
+            markdown: "![Browser recording](/attachments/" + files[0] + ")",
+            sizeBytes: bytes.length,
+            truncated: false,
+          });
+          expect(Buffer.from(yield* fs.readFile(path.join(dir, files[0]!))).equals(bytes)).toBe(
+            true,
+          );
+        }),
+      ).pipe(onLoopback, Effect.provide(NodeServices.layer)),
+    );
   });
 
   it("answers a screenshot with a picture of the type the browser sent", async () => {
@@ -1087,6 +1703,9 @@ describe("MCP endpoints", () => {
           ).map((item) => item.name);
           expect(listedDeferredNames).toContain("schedule_create");
           expect(listedDeferredNames).toContain("settings_change");
+          expect(listedDeferredNames).toContain("ask_choice");
+          expect(listedDeferredNames).toContain("thread_request_action");
+          expect(listedDeferredNames).toContain("thread_archived");
           expect(listedDeferredNames).not.toContain("room_review");
           expect(listedDeferredNames).not.toContain("app_guide");
 
@@ -1097,6 +1716,16 @@ describe("MCP endpoints", () => {
           expect(helpOne.isError).toBe(false);
           expect(helpOne.structuredContent.name).toBe("schedule_create");
           expect(helpOne.structuredContent.inputSchema).toBeTruthy();
+          const peerHelp = yield* Effect.promise(() =>
+            callTool(soloUrl, compact.token, "tool_help", { tool: "thread_peer_send" }),
+          );
+          expect(peerHelp.structuredContent).toMatchObject({
+            description: expect.stringContaining("chat chip"),
+            inputSchema: {
+              properties: { targetProjectId: { type: "string" } },
+              required: ["threadId", "message"],
+            },
+          });
 
           // Hidden multi-agent tool and direct up-front tool are both refused by tool_help and tool_call.
           const hiddenHelp = yield* Effect.promise(() =>
@@ -1394,11 +2023,16 @@ describe("MCP endpoints", () => {
             "anthropic/alwaysLoad": false,
           });
 
-          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy.
+          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy
+          // (with thread_start marked eager on Antigravity so it bypasses call_mcp_tool).
           expect(roomListed.tools).not.toContain("tool_help");
           expect(roomListed.tools).not.toContain("tool_call");
           expect(roomListed.metaByTool["app_guide"]).toEqual({ "antigravity/alwaysLoad": true });
           expect(roomListed.metaByTool["room_ask"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["thread_start"]).toEqual({
+            "anthropic/alwaysLoad": false,
+            "antigravity/alwaysLoad": true,
+          });
           expect(roomListed.metaByTool["schedule_create"]).toEqual({
             "anthropic/alwaysLoad": false,
           });
@@ -1646,6 +2280,10 @@ describe("MCP endpoints", () => {
       status: 200,
       instructions: expect.stringContaining("room coordination"),
     });
+    // Agents learn from this line that the choice tool also takes typed answers.
+    expect("instructions" in initialized.room ? initialized.room.instructions : "").toContain(
+      "choice and typed-answer questions",
+    );
     expect(initialized.roomGuideOnly).toMatchObject({
       status: 200,
       instructions: expect.stringContaining("app guide"),
@@ -1827,6 +2465,7 @@ describe("tool input schemas", () => {
       ...Object.values(RoomToolkit.tools),
       ...Object.values(ScheduleToolkit.tools),
       ...Object.values(GuideToolkit.tools),
+      ...Object.values(ChoiceToolkit.tools),
       ...Object.values(SettingsChangeToolkit.tools),
       ...Object.values(SecretRequestToolkit.tools),
       ...Object.values(AlertAssistantsToolkit.tools),
@@ -1858,6 +2497,7 @@ describe("tool input schemas", () => {
       ...Object.values(RoomToolkit.tools),
       ...Object.values(ScheduleToolkit.tools),
       ...Object.values(GuideToolkit.tools),
+      ...Object.values(ChoiceToolkit.tools),
       ...Object.values(SettingsChangeToolkit.tools),
       ...Object.values(SecretRequestToolkit.tools),
       ...Object.values(AlertAssistantsToolkit.tools),

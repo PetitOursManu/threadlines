@@ -71,7 +71,10 @@ function CardHeading({
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm tracking-[0.2em] uppercase">Agent request</span>
-      <span className="text-sm font-medium" data-testid="computer-approval-heading">
+      <span
+        className="min-w-0 break-words text-sm font-medium"
+        data-testid="computer-approval-heading"
+      >
         {heading}
       </span>
       {count > 1 ? (
@@ -91,21 +94,17 @@ function CardError({ error }: { readonly error: string | null }) {
   );
 }
 
-/**
- * An agent asks to control a Mac app or a tab in the user's real Chrome
- * (docs/design/native-computer-use-and-chrome.md). Docked above the message
- * box like the other agent requests. Only the desktop app's window and paired
- * phones or tablets ever receive these, so the buttons always work here.
- */
+/** Foreground requests can only be answered in the target PC's desktop app. */
 export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
   readonly environmentId: EnvironmentId;
   readonly request: ComputerApprovalRequest;
+  readonly localDesktopClient?: boolean;
   /** Where this one sits among the thread's waiting requests, from 1. */
   readonly position: number;
   readonly count: number;
 }) {
   return props.request.kind === "app" ? (
-    <AppApprovalCard {...props} request={props.request} />
+    <AppApprovalCard key={props.request.requestId} {...props} request={props.request} />
   ) : props.request.kind === "chrome_tab" ? (
     <ChromeTabApprovalCard {...props} request={props.request} />
   ) : props.request.kind === "chrome_open_tab" ? (
@@ -116,6 +115,7 @@ export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
 });
 
 function AppApprovalCard({
+  localDesktopClient,
   environmentId,
   request,
   position,
@@ -123,11 +123,282 @@ function AppApprovalCard({
 }: {
   readonly environmentId: EnvironmentId;
   readonly request: ComputerAppApprovalRequest;
+  readonly localDesktopClient?: boolean;
   readonly position: number;
   readonly count: number;
 }) {
   const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
   const appName = request.appName.trim() || request.bundleId;
+  const [selectedWindowId, selectWindow] = useState<number>();
+  const launch = request.launch;
+  if (launch) {
+    const local = localDesktopClient === true && Boolean(launch.resolvedTarget);
+    return (
+      <div
+        className="@container max-h-[72dvh] space-y-2 overflow-y-auto px-4 py-3 text-[13px] leading-snug wrap-anywhere sm:px-5 sm:py-4"
+        data-testid="computer-approval-card"
+        data-kind="launch"
+      >
+        <CardHeading
+          heading={request.agentLabel + " wants to launch " + appName}
+          position={position}
+          count={count}
+        />
+        <p className="text-muted-foreground">
+          <bdi>{launch.computerName}</bdi> · Verified publisher · <bdi>{launch.publisher}</bdi>
+        </p>
+        {local ? (
+          <p className="rounded-md bg-muted px-2 py-1.5 font-mono text-xs">
+            <bdi dir="ltr">{launch.resolvedTarget}</bdi>
+          </p>
+        ) : null}
+        {request.reason ? (
+          <p>
+            <bdi>{request.reason}</bdi>
+          </p>
+        ) : null}
+        {local ? (
+          <>
+            <p>
+              <span className="font-medium">Launch only</span> opens the app without granting
+              access.
+            </p>
+            <p className="font-medium">
+              Allowing this thread lets the agent reopen the app and use one new window without
+              asking again.
+            </p>
+            <ul className="list-disc space-y-1 pl-4">
+              <li>Read controls and take screenshots.</li>
+              {launch.includesInteraction ? (
+                <li>Click, type and scroll in the background. Typing can replace existing text.</li>
+              ) : null}
+              {launch.includesForeground ? (
+                <li>
+                  Bring the window forward and use your mouse and keyboard. Move your mouse or press
+                  a key to stop.
+                </li>
+              ) : null}
+            </ul>
+          </>
+        ) : (
+          <p className="font-medium">
+            Approve on <bdi>{launch.computerName}</bdi>.
+          </p>
+        )}
+        <CardError error={error} />
+        <div className="grid grid-cols-2 gap-2 @xl:flex @xl:flex-wrap @xl:justify-end">
+          <Button
+            size="sm"
+            variant="destructive-outline"
+            disabled={responding}
+            onClick={() => void respond("deny")}
+          >
+            Deny
+          </Button>
+          {local ? (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={responding}
+                onClick={() => void respond("launch_only", { confirmLaunch: true })}
+              >
+                Launch only
+              </Button>
+              <Button
+                size="sm"
+                className="col-span-2 h-auto min-h-8 whitespace-normal"
+                disabled={responding}
+                onClick={() =>
+                  void respond("launch_thread", {
+                    confirmLaunch: true,
+                    ...(launch.includesInteraction ? { confirmInteraction: true } : {}),
+                    ...(launch.includesForeground ? { confirmForeground: true } : {}),
+                  })
+                }
+              >
+                Launch and allow in this thread
+              </Button>
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+  const w = request.windows;
+  if (w) {
+    // Older linked PCs request a single operation and only allow foreground access once.
+    const unified = w.includesInteraction !== undefined || w.includesForeground !== undefined;
+    const foreground = w.includesForeground ?? w.operation === "foreground";
+    const interact = w.includesInteraction ?? w.operation === "interact";
+    const canAnswer = !foreground || localDesktopClient === true;
+    const canSave = unified && w.canAlwaysAllow === true;
+    const target = w.candidates.length === 1 ? w.candidates[0] : undefined;
+    const windowId =
+      target?.windowId ?? w.candidates.find((c) => c.windowId === selectedWindowId)?.windowId;
+    const allow = (decision: "allow_once" | "allow_thread" | "always_allow") => {
+      if (!canAnswer || windowId === undefined) return;
+      void respond(decision, {
+        windowId,
+        ...(unified ? { confirmWindow: true } : {}),
+        ...(interact ? { confirmInteraction: true } : {}),
+        ...(foreground ? { confirmForeground: true } : {}),
+      });
+    };
+    const disabled = responding || windowId === undefined;
+    return (
+      <div
+        className="@container max-h-[72dvh] space-y-2 overflow-y-auto px-4 py-3 text-[13px] leading-snug wrap-anywhere sm:px-5 sm:py-4"
+        data-testid="computer-approval-card"
+        data-kind="windows"
+      >
+        <CardHeading
+          heading={
+            request.agentLabel +
+            (foreground
+              ? " wants to use your mouse and keyboard in "
+              : interact
+                ? " wants to interact with "
+                : " wants to inspect ") +
+            appName
+          }
+          position={position}
+          count={count}
+        />
+        <p className="text-muted-foreground">
+          {w.computer} ·{" "}
+          {w.publisher ? "Verified publisher · " + w.publisher : "Unverified publisher"}
+        </p>
+        {request.reason ? <p>{request.reason}</p> : null}
+        {w.candidates.length > 1 ? (
+          <fieldset className="min-w-0" disabled={responding || !canAnswer}>
+            <legend className="font-medium">
+              {canAnswer ? "Choose a window" : "Available windows"}
+            </legend>
+            {w.candidates.map((c, i) => (
+              <label
+                key={c.windowId}
+                className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 hover:bg-muted"
+              >
+                <input
+                  type="radio"
+                  name={request.requestId}
+                  checked={windowId === c.windowId}
+                  onChange={() => selectWindow(c.windowId)}
+                />
+                <bdi className="min-w-0">{c.title.trim() || "Untitled window " + (i + 1)}</bdi>
+              </label>
+            ))}
+          </fieldset>
+        ) : (
+          <p>
+            <span className="text-muted-foreground">Window · </span>
+            <bdi className="font-medium">
+              {target ? target.title.trim() || "Untitled window" : "Window unavailable"}
+            </bdi>
+          </p>
+        )}
+        {w.actionSummary ? (
+          <p>
+            <span className="text-muted-foreground">First action · </span>
+            {w.actionSummary}
+          </p>
+        ) : null}
+        <ul className="list-disc space-y-1 pl-4">
+          {unified ? (
+            <li>The agent can read text and controls and take screenshots.</li>
+          ) : w.operation === "screenshot" ? (
+            <li>The agent can take screenshots of this window.</li>
+          ) : w.operation === "snapshot" ? (
+            <li>The agent can read text and controls in this window.</li>
+          ) : null}
+          {interact ? <li>The agent can click, type and scroll in the background.</li> : null}
+          {foreground ? (
+            <li>
+              Threadlines can bring this window forward and send real mouse or keyboard input. Move
+              the mouse or press a key on the PC to stop.
+            </li>
+          ) : null}
+        </ul>
+        {w.overwriteWarning || interact ? (
+          <p className="font-medium text-warning-foreground">Typing can replace existing text.</p>
+        ) : null}
+        <CardError error={error} />
+        {!canAnswer ? (
+          <p className="font-medium">
+            Answer this request on <bdi>{w.computer}</bdi>. Mouse and keyboard access requires
+            approval on that PC.
+          </p>
+        ) : (
+          <>
+            {canSave ? (
+              <p>
+                <span className="font-medium">Allow in this thread</span> still applies if you
+                reopen this app with one window.
+                {localDesktopClient
+                  ? " If app launching is on, the agent can also reopen it without asking again."
+                  : null}
+              </p>
+            ) : null}
+            {canSave ? (
+              <p className="text-muted-foreground">
+                <span className="font-medium">Always allow</span> applies to all windows of this app
+                across threads.
+              </p>
+            ) : null}
+            <div className="grid grid-cols-2 gap-2 gap-y-3 @xl:flex @xl:flex-wrap @xl:items-center @xl:justify-end">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={responding}
+                onClick={() => void respond("block")}
+              >
+                Block app
+              </Button>
+              <Button
+                size="sm"
+                variant="destructive-outline"
+                disabled={responding}
+                onClick={() => void respond("deny")}
+              >
+                Deny
+              </Button>
+              {unified || !foreground ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="col-span-2"
+                  disabled={disabled}
+                  onClick={() => allow("allow_thread")}
+                >
+                  Allow in this thread
+                </Button>
+              ) : null}
+              {canSave ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() => allow("always_allow")}
+                >
+                  Always allow
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                className={canSave ? undefined : "col-span-2"}
+                disabled={disabled}
+                onClick={() => allow("allow_once")}
+              >
+                Allow once
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className="px-4 py-3.5 sm:px-5 sm:py-4"
@@ -216,7 +487,11 @@ function ChromeTabApprovalCard({
         environmentId={environmentId}
         request={request}
         heading={`${request.agentLabel} wants to use a tab in ${browserLabel}`}
-        nextStep="You'll pick the tab here next."
+        nextStep={
+          request.automatic
+            ? "Always allow shares the active or only eligible tab."
+            : "You'll pick the tab here next."
+        }
         position={position}
         count={count}
       />
@@ -319,7 +594,11 @@ function ChromeOpenTabApprovalCard({
         environmentId={environmentId}
         request={request}
         heading={`${request.agentLabel} wants to open ${host} in ${browserLabel}`}
-        nextStep="You'll confirm the page here next."
+        nextStep={
+          request.automatic
+            ? "Always allow opens the page in a background tab."
+            : "You'll confirm the page here next."
+        }
         position={position}
         count={count}
       />

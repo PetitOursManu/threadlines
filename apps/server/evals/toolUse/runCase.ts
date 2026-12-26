@@ -57,6 +57,10 @@ export const EVAL_SERVER_SETTINGS = {
   codexSuggestions: false,
   antigravitySuggestions: false,
   opencodeSuggestions: false,
+  piSuggestions: false,
+  museSuggestions: false,
+  fxSuggestions: false,
+  acpRegistrySuggestions: false,
   enableAgentPages: false,
   enableCommandRequests: false,
 } as const;
@@ -158,6 +162,9 @@ export const runToolUseCase = (input: {
   Effect.gen(function* () {
     const serverSettings = {
       ...EVAL_SERVER_SETTINGS,
+      ...(input.testCase.enableComputerTools
+        ? { enableComputerUse: true, enableChromeControl: true }
+        : {}),
       ...(input.testCase.enableAgentPages === true ? { enableAgentPages: true } : {}),
     };
     const server = yield* Effect.acquireRelease(
@@ -174,6 +181,14 @@ export const runToolUseCase = (input: {
     const harness = yield* makeOrchestrationIntegrationHarness({
       provider: ProviderDriverKind.make(input.provider === "claude" ? "claudeAgent" : "codex"),
       serverSettings,
+      ...(input.testCase.enableComputerTools
+        ? {
+            serverConfigPatch: {
+              desktopControlUrl: "http://127.0.0.1:1",
+              desktopControlToken: "eval-token",
+            },
+          }
+        : {}),
       realAdapter: () =>
         evalAdapter(input.provider, server.port, (reason) => {
           blocked = reason;

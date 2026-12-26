@@ -1,6 +1,6 @@
 /**
- * The backdrop frame's runtime (docs/design/custom-themes.md, "The backdrop
- * runtime" and "Performance"): our code, the only code in the frame
+ * The backdrop frame's runtime:
+ * our code, the only code in the frame
  * document. It owns the clock and the visible canvas, starts and terminates
  * the art worker, draws what the worker returns with WebGL2, frosts the
  * zones the app sends, and tints each zone as much as the text in it needs
@@ -9,8 +9,8 @@
  *
  * `backdropFrameRuntime` is closed (it refers to nothing outside itself
  * except platform globals) so backdropFrame.ts can inline its source into
- * the walled-off frame. The tint math and the worker prelude come in as
- * arguments for the same reason.
+ * the walled-off frame. The tint math, the worker prelude and the coverage
+ * check come in as arguments for the same reason.
  *
  * Conversation with the app (packages/contracts themes.ts): the frame takes
  * only messages whose source is its parent, checked by hand against the
@@ -40,6 +40,7 @@ import type {
   GLHandle,
 } from "./backdropDom.ts";
 import type { BackdropTintBox, BackdropTintMath } from "./backdropTint.ts";
+import type { opaqueGlassCovers } from "./glassFloors.ts";
 
 /** The runtime's tuning, passed in from backdropFrame.ts (where each value is documented). */
 export interface BackdropRuntimeTiming {
@@ -66,6 +67,7 @@ export interface BackdropRuntimeTiming {
   readonly maxFrameDevicePixels: number;
   readonly maxFrameDpr: number;
   readonly minFps: number;
+  readonly tintMapMs: number;
 }
 
 export interface BackdropRuntimeLimits {
@@ -103,6 +105,7 @@ export interface BackdropFrameRuntimeOptions {
 export function backdropFrameRuntime(
   math: BackdropTintMath,
   options: BackdropFrameRuntimeOptions,
+  glassCovers: typeof opaqueGlassCovers,
 ): void {
   "use strict";
   const { limits, timing } = options;
@@ -301,11 +304,12 @@ export function backdropFrameRuntime(
 
   const readConditions = (value: unknown): BackdropConditions | null => {
     if (!isRecord(value)) return null;
-    const { motion, visible, busy, idle, focused, power, thermal, slowdown } = value;
+    const { motion, visible, busy, hold, idle, focused, power, thermal, slowdown } = value;
     if (motion !== "live" && motion !== "still") return null;
     if (
       typeof visible !== "boolean" ||
       typeof busy !== "boolean" ||
+      (hold !== undefined && typeof hold !== "boolean") ||
       typeof idle !== "boolean" ||
       typeof focused !== "boolean"
     ) {
@@ -322,7 +326,17 @@ export function backdropFrameRuntime(
       return null;
     }
     if (!isInt(slowdown, 0, limits.maxSlowdown)) return null;
-    return { motion, visible, busy, idle, focused, power, thermal, slowdown };
+    return {
+      motion,
+      visible,
+      busy,
+      ...(hold !== undefined ? { hold } : {}),
+      idle,
+      focused,
+      power,
+      thermal,
+      slowdown,
+    };
   };
 
   // ---------------------------------------------------------------------
@@ -508,7 +522,6 @@ export function backdropFrameRuntime(
     source: GLHandle;
     sourceSize: string;
     art: Target | null;
-    artLevels: number;
     quarterA: Target | null;
     quarterB: Target | null;
     /** The tint each patch of glass needs, per tint color (one per channel), an eighth of the window. */
@@ -975,7 +988,6 @@ void main() {
       source,
       sourceSize: "",
       art: null,
-      artLevels: 1,
       quarterA: null,
       quarterB: null,
       tintMap: null,
@@ -1033,6 +1045,8 @@ void main() {
     fadeHeldAt = null;
     if (gl && fadeFrom) dropTarget(gl, fadeFrom);
     fadeFrom = null;
+    // The first frame without the faded picture gets tints of its own.
+    tintMapAt = Number.NEGATIVE_INFINITY;
   };
 
   /** Device size of the visible canvas: the window at the frame's pixel ratio, capped. */
@@ -1057,11 +1071,36 @@ void main() {
     if (canvas.width !== size.width) canvas.width = size.width;
     if (canvas.height !== size.height) canvas.height = size.height;
     if (!gpu.art || gpu.art.width !== size.width || gpu.art.height !== size.height) {
-      dropTarget(gl, gpu.art);
-      // Every level, for stills drawn smaller than the window (captureStill fills them in).
-      gpu.artLevels = Math.floor(Math.log2(Math.max(size.width, size.height))) + 1;
-      gpu.art = makeTarget(gl, size.width, size.height, gpu.artLevels);
-      artHeld = false;
+      // If paused in canvas mode after `releasePausedGpu` shrank `gpu.source`,
+      // resample the retained art into the resized target so resizing while
+      // paused (e.g. Motion: Still) never flashes blank theme base color.
+      const previousArt =
+        artHeld && shown?.kind === "canvas" && gpu.sourceSize === "" ? gpu.art : null;
+      // Single level during live rendering; captureStill copies into a temporary
+      // mipmapped target on demand so steady-state VRAM pays no mipmap overhead.
+      const nextArt = makeTarget(gl, size.width, size.height, 1);
+      if (previousArt) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, nextArt.framebuffer);
+        gl.viewport(0, 0, nextArt.width, nextArt.height);
+        gl.disable(gl.BLEND);
+        gl.bindVertexArray(gpu.empty);
+        gl.useProgram(gpu.fade.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, previousArt.texture);
+        gl.uniform1i(gpu.fade.uniform("uSource"), 0);
+        gl.uniform2f(gpu.fade.uniform("uSize"), nextArt.width, nextArt.height);
+        gl.uniform1f(gpu.fade.uniform("uAlpha"), 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        dropTarget(gl, previousArt);
+        gpu.art = nextArt;
+        artHeld = true;
+        frostStale = true;
+      } else {
+        dropTarget(gl, gpu.art);
+        gpu.art = nextArt;
+        artHeld = false;
+      }
     }
     if (
       !gpu.quarterA ||
@@ -1080,6 +1119,7 @@ void main() {
       dropTarget(gl, gpu.tintMap);
       gpu.tintMap = makeTarget(gl, mapWidth, mapHeight, 1);
       tintMapStale = true;
+      tintMapAt = Number.NEGATIVE_INFINITY;
     }
   };
 
@@ -1168,6 +1208,28 @@ void main() {
     current.listening.abort();
     current.worker.terminate();
     if (current.url) URL.revokeObjectURL(current.url);
+  };
+
+  /**
+   * Releases transient GPU storage while the art is paused:
+   * - `gpu.source` for `canvas` mode once any active fade has finished (the
+   *   rendered frame already lives in `gpu.art`, which `recomposite`,
+   *   `captureStill` and `beginFade` read from);
+   * - `gpu.mask` while the window is hidden (`visible === false`), recreated
+   *   lazily by `drawZoneMask` on the next render or recomposite.
+   */
+  const releasePausedGpu = () => {
+    if (!gl || !gpu || contextLost) return;
+    if (shown?.kind === "canvas" && gpu.sourceSize !== "" && fadeFrom === null) {
+      gl.bindTexture(gl.TEXTURE_2D, gpu.source);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gpu.sourceSize = "";
+    }
+    if (conditions?.visible === false && gpu.mask) {
+      dropTarget(gl, gpu.mask);
+      gpu.mask = null;
+      maskStale = true;
+    }
   };
 
   const startArt = () => {
@@ -1556,7 +1618,14 @@ void main() {
     }
     if (fadeNext) {
       fadeNext = false;
-      beginFade();
+      // If the opening frame arrived while already in an unfocused hold, show it
+      // directly rather than starting a fade that `fadeStep` would immediately freeze.
+      if (conditions?.hold === true) {
+        stillImage?.close();
+        stillImage = null;
+      } else {
+        beginFade();
+      }
     }
     render();
     drawnFrames += 1;
@@ -1817,6 +1886,7 @@ void main() {
     if (fadeAlpha() <= 0) {
       endFade();
       render();
+      if (runState() === "paused") releasePausedGpu();
       return;
     }
     render();
@@ -1869,6 +1939,30 @@ void main() {
   };
 
   /**
+   * Whether any pixel can show frost. Opaque zones count: their feathers and
+   * rounded edges still mix it in, so it is skipped only at Clear, with no
+   * zones, or when opaque glass hides the whole window.
+   */
+  const needsFrost = () =>
+    theme !== null && zones.length > 0 && theme.clarity < 0.999 && !windowCovered;
+
+  /**
+   * Whether a newly drawn frame works its patch tints out again or keeps the
+   * last ones until the next. Only running art may wait, since its next frame
+   * catches up (`settleTintMap` does when it stops instead).
+   */
+  const tintMapDue = () =>
+    fadeFrom !== null ||
+    conditions?.motion !== "live" ||
+    runState() !== "running" ||
+    now() - tintMapAt >= timing.tintMapMs;
+
+  /** The art stopped on a frame whose tints were still waiting: works them out for it. */
+  const settleTintMap = () => {
+    if (tintMapStale && artHeld && conditions?.visible === true && needsFrost()) recomposite();
+  };
+
+  /**
    * Puts the kept frame on screen: the art and, when glass uses it, its frost
    * and patch tint map, then the composite. All on the GPU, nothing read back.
    */
@@ -1876,10 +1970,10 @@ void main() {
     if (!theme || !gl || !gpu || contextLost) return;
     sizeTargets();
     if (!drawArt()) return;
-    const needsFrost = zones.length > 0 && theme.clarity < 0.999;
-    if (needsFrost) blurArt();
+    const frosted = needsFrost();
+    if (frosted) blurArt();
     drawZoneMask();
-    if (needsFrost && tintMapStale) drawTintMap();
+    if (frosted && tintMapStale && tintMapDue()) drawTintMap();
     present();
   };
 
@@ -1894,10 +1988,10 @@ void main() {
     if (!artHeld || fadeFrom !== null) {
       if (!drawArt()) return;
     }
-    const needsFrost = zones.length > 0 && theme.clarity < 0.999;
-    if (needsFrost && frostStale) blurArt();
+    const frosted = needsFrost();
+    if (frosted && frostStale) blurArt();
     drawZoneMask();
-    if (needsFrost && tintMapStale) drawTintMap();
+    if (frosted && tintMapStale) drawTintMap();
     present();
   };
 
@@ -1922,6 +2016,13 @@ void main() {
   let frostStale = true;
   /** The patch tint map does not match the current frost, zones, or text bounds yet. */
   let tintMapStale = true;
+  /** When the tint map was last drawn; never, once something it must not wait for changed. */
+  let tintMapAt = Number.NEGATIVE_INFINITY;
+  /** Opaque zones hide the whole window (`opaqueGlassCovers`). */
+  let windowCovered = false;
+  /** Tests: how many times the frost and the tint map were drawn. */
+  let frostPasses = 0;
+  let tintMapPasses = 0;
   /** Reused uniform buffer for `drawArt()` background stops (avoids per-frame allocation). */
   const backgroundStopData = new Float32Array(8 * 3);
   /** Cached composite uniforms for `zoneClasses`, rebuilt only when zones change. */
@@ -1968,6 +2069,7 @@ void main() {
       eitherCount: either.length / 2,
     };
     tintMapStale = true;
+    tintMapAt = Number.NEGATIVE_INFINITY;
   };
 
   const blurKernelFor = (blur: number) => {
@@ -2030,6 +2132,22 @@ void main() {
     }
     maskStale = true;
     tintMapStale = true;
+    tintMapAt = Number.NEGATIVE_INFINITY;
+    updateCover();
+  };
+
+  const updateCover = () => {
+    windowCovered = glassCovers(
+      zones.map(({ soft, rect, core, radii, tint }) => ({
+        edge: soft ? "soft" : "hard",
+        rect,
+        core,
+        radii,
+        tint,
+      })),
+      viewport,
+    );
+    if (windowCovered) pendingClicks = [];
   };
 
   /**
@@ -2054,30 +2172,29 @@ void main() {
   const drawZoneMask = () => {
     if (!gl || !gpu || contextLost) return;
     const size = deviceSize();
+    const hasClasses = zoneClasses.length > 0;
+    const maskWidth = hasClasses ? size.width : 1;
+    const maskHeight = hasClasses ? size.height : 1;
     const layers = Math.max(1, Math.ceil(zoneClasses.length / 4));
     let mask = gpu.mask;
-    if (
-      !mask ||
-      mask.width !== size.width ||
-      mask.height !== size.height ||
-      mask.layers !== layers
-    ) {
+    if (!mask || mask.width !== maskWidth || mask.height !== maskHeight || mask.layers !== layers) {
       dropTarget(gl, mask);
       const texture = gl.createTexture();
       const framebuffer = gl.createFramebuffer();
       if (!texture || !framebuffer) throw new Error("WebGL objects unavailable");
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
-      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, size.width, size.height, layers);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, maskWidth, maskHeight, layers);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      mask = { texture, framebuffer, width: size.width, height: size.height, layers };
+      mask = { texture, framebuffer, width: maskWidth, height: maskHeight, layers };
       gpu.mask = mask;
       maskStale = true;
     }
     if (!maskStale) return;
     maskStale = false;
+    if (!hasClasses) return;
     const target = mask;
     const attach = (layer: number) => {
       if (!gl) return;
@@ -2162,7 +2279,11 @@ void main() {
     if (!theme || !gl || !gpu) return;
     const { quarterA, tintMap } = gpu;
     if (!quarterA || !tintMap) return;
-    if (tintChannels.length === 0) return;
+    if (tintChannels.length === 0) {
+      // No zone reads the map.
+      tintMapStale = false;
+      return;
+    }
     const { darkFloor, lightCeiling, eitherData, eitherCount } = cachedTextBounds;
     gl.bindFramebuffer(gl.FRAMEBUFFER, tintMap.framebuffer);
     gl.viewport(0, 0, tintMap.width, tintMap.height);
@@ -2229,6 +2350,9 @@ void main() {
     gl.disable(gl.SCISSOR_TEST);
     gl.colorMask(true, true, true, true);
     tintMapStale = false;
+    // The ground before the art's first frame says nothing about that frame's tints.
+    tintMapAt = shown ? now() : Number.NEGATIVE_INFINITY;
+    tintMapPasses += 1;
   };
 
   /** Draws the art and any active fade into the art target. False when targets are absent. */
@@ -2238,6 +2362,12 @@ void main() {
     const size = deviceSize();
     const { art: artTarget } = gpu;
     if (!artTarget) return false;
+    // After pausing in canvas mode (`releasePausedGpu`), `gpu.source` has been
+    // shrunk to 1×1 while `gpu.art` still holds the rendered frame. Preserve
+    // `gpu.art` rather than painting over it with `theme.base`.
+    if (artHeld && frame?.kind === "canvas" && gpu.sourceSize === "" && fadeFrom === null) {
+      return true;
+    }
 
     // 1. The art, over its background, into the art target.
     gl.bindFramebuffer(gl.FRAMEBUFFER, artTarget.framebuffer);
@@ -2380,6 +2510,7 @@ void main() {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     frostStale = false;
     tintMapStale = true;
+    frostPasses += 1;
   };
 
   /**
@@ -2476,59 +2607,80 @@ void main() {
     if (!gl || !gpu || contextLost || !gpu.art || !shown) return null;
     let w = Math.max(1, Math.round(width));
     let h = Math.max(1, Math.round(height));
-    for (let attempt = 0; attempt < 4; attempt++) {
-      dropTarget(gl, gpu.still);
-      gpu.still = makeTarget(gl, w, h, 1);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, gpu.still.framebuffer);
-      gl.viewport(0, 0, w, h);
+    // Build mipmaps on a temporary copy so steady-state `gpu.art` stays single-level.
+    const levels = Math.floor(Math.log2(Math.max(gpu.art.width, gpu.art.height))) + 1;
+    const stillSource = makeTarget(gl, gpu.art.width, gpu.art.height, levels);
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, stillSource.framebuffer);
+      gl.viewport(0, 0, stillSource.width, stillSource.height);
       gl.disable(gl.BLEND);
-      gl.useProgram(gpu.quad.program);
       gl.bindVertexArray(gpu.empty);
+      gl.useProgram(gpu.fade.program);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, gpu.art.texture);
-      // A still smaller than the window reads the art's smaller copies, made here: no frame needs them.
-      if (attempt === 0) gl.generateMipmap(gl.TEXTURE_2D);
-      gl.uniform1i(gpu.quad.uniform("uSource"), 0);
-      gl.uniform1f(gpu.quad.uniform("uDpr"), 1);
-      gl.uniform1f(gpu.quad.uniform("uDeviceHeight"), h);
-      // Cover: the still's pixels map onto the window, cropped to its shape.
-      const scale = Math.max(w / viewport.width, h / viewport.height);
-      const offsetX = (w - viewport.width * scale) / 2;
-      const offsetY = (h - viewport.height * scale) / 2;
-      // The art target counts rows from the bottom; the still's v runs from the top.
-      gl.uniform4f(
-        gpu.quad.uniform("uMap"),
-        1 / (viewport.width * scale),
-        -1 / (viewport.height * scale),
-        -offsetX / (viewport.width * scale),
-        1 + offsetY / (viewport.height * scale),
-      );
+      gl.uniform1i(gpu.fade.uniform("uSource"), 0);
+      gl.uniform2f(gpu.fade.uniform("uSize"), stillSource.width, stillSource.height);
+      gl.uniform1f(gpu.fade.uniform("uAlpha"), 1);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      const pixels = new Uint8Array(w * h * 4);
-      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      const still = doc.createElement("canvas");
-      still.width = w;
-      still.height = h;
-      const context = still.getContext("2d");
-      if (!context) return null;
-      const image = context.createImageData(w, h);
-      for (let row = 0; row < h; row++) {
-        const from = (h - 1 - row) * w * 4;
-        image.data.set(pixels.subarray(from, from + w * 4), row * w * 4);
-      }
-      for (let at = 3; at < image.data.length; at += 4) image.data[at] = 255;
-      context.putImageData(image, 0, 0);
-      const url = still.toDataURL("image/png");
-      if (url.length <= limits.maxStillChars) {
+      gl.bindTexture(gl.TEXTURE_2D, stillSource.texture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+
+      for (let attempt = 0; attempt < 4; attempt++) {
         dropTarget(gl, gpu.still);
-        gpu.still = null;
-        return url;
+        gpu.still = makeTarget(gl, w, h, 1);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gpu.still.framebuffer);
+        gl.viewport(0, 0, w, h);
+        gl.disable(gl.BLEND);
+        gl.useProgram(gpu.quad.program);
+        gl.bindVertexArray(gpu.empty);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, stillSource.texture);
+        gl.uniform1i(gpu.quad.uniform("uSource"), 0);
+        gl.uniform1f(gpu.quad.uniform("uDpr"), 1);
+        gl.uniform1f(gpu.quad.uniform("uDeviceHeight"), h);
+        // Cover: the still's pixels map onto the window, cropped to its shape.
+        const scale = Math.max(w / viewport.width, h / viewport.height);
+        const offsetX = (w - viewport.width * scale) / 2;
+        const offsetY = (h - viewport.height * scale) / 2;
+        // The art target counts rows from the bottom; the still's v runs from the top.
+        gl.uniform4f(
+          gpu.quad.uniform("uMap"),
+          1 / (viewport.width * scale),
+          -1 / (viewport.height * scale),
+          -offsetX / (viewport.width * scale),
+          1 + offsetY / (viewport.height * scale),
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const pixels = new Uint8Array(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        const still = doc.createElement("canvas");
+        still.width = w;
+        still.height = h;
+        const context = still.getContext("2d");
+        if (!context) return null;
+        const image = context.createImageData(w, h);
+        for (let row = 0; row < h; row++) {
+          const from = (h - 1 - row) * w * 4;
+          image.data.set(pixels.subarray(from, from + w * 4), row * w * 4);
+        }
+        for (let at = 3; at < image.data.length; at += 4) image.data[at] = 255;
+        context.putImageData(image, 0, 0);
+        const url = still.toDataURL("image/png");
+        if (url.length <= limits.maxStillChars) {
+          return url;
+        }
+        w = Math.max(1, Math.round(w / 2));
+        h = Math.max(1, Math.round(h / 2));
       }
-      w = Math.max(1, Math.round(w / 2));
-      h = Math.max(1, Math.round(h / 2));
+      return null;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      dropTarget(gl, stillSource);
+      dropTarget(gl, gpu.still);
+      gpu.still = null;
     }
-    return null;
   };
 
   const answerStills = () => {
@@ -2555,10 +2707,14 @@ void main() {
     // switched to (often by keyboard) shows its art at once.
     if (c.busy || now() < busyUntil) return drawnFrames === 0 ? "running" : "hold";
     // Still: one frame of the art, then it stands, frosted and tinted like
-    // the live art. A frame already on screen (from before Still, or the
-    // still's fade) stays; after a lost context, or once the window settles
-    // at a new size, one is drawn again.
+    // the live art. Checked before unfocused hold so Still / phone / Reduce
+    // Motion always shut down their worker instead of keeping it warm.
     if (c.motion === "still") return shown === null || stillStale ? "running" : "paused";
+    // Unfocused hold freezes live motion with the worker kept warm so refocus
+    // resumes from the exact scene without restarting or cross-fading. Checking
+    // `shown === null` ensures WebGL context restoration or a freshly loaded
+    // theme still paints a frame before holding.
+    if (c.hold === true) return shown === null ? "running" : "hold";
     return "running";
   };
 
@@ -2591,13 +2747,20 @@ void main() {
     if (state === "running" || standingStill()) continueFade();
     if (state === "paused") {
       stopArt();
+      releasePausedGpu();
+      settleTintMap();
       return;
     }
     if (state === "hold") {
+      settleTintMap();
       if (tickTimer !== null) win.clearTimeout(tickTimer);
       tickTimer = null;
       lastTickAt = null;
       lastTickDue = null;
+      // Reset budget accumulation across holds so held time never averages down
+      // per-second work and falsely relaxes `throttle`.
+      budgetSamples = [];
+      budgetStart = now();
       if (resumeTimer !== null) win.clearTimeout(resumeTimer);
       const wait = busyUntil - now();
       if (wait > 0) resumeTimer = win.setTimeout(schedule, wait + 1);
@@ -2806,6 +2969,8 @@ void main() {
 
   /** Tests: each worker's last frame reply, so one can be replayed once its worker is gone. */
   const lastReplies = new Map<Art, unknown>();
+  /** Tests: handle from WEBGL_lose_context so tests can restore a context after losing it. */
+  let loseContextExt: { loseContext(): void; restoreContext(): void } | null = null;
 
   const onInit = (message: Record<string, unknown>) => {
     if (theme || failed) return;
@@ -2862,6 +3027,8 @@ void main() {
         )
           return;
         viewport = next;
+        updateCover();
+        tintMapAt = Number.NEGATIVE_INFINITY;
         // A frame standing for Still was drawn for the old size.
         stillStale = true;
         if (shown && shown.kind === "pixels" && art?.definition) {
@@ -2887,7 +3054,7 @@ void main() {
         }
         theme = { ...theme, texts, clarity: message.clarity };
         if (textsChanged) updateTextBounds(texts);
-        recomposite();
+        if (conditions?.visible !== false) recomposite();
         return;
       }
       case "zones": {
@@ -2895,8 +3062,9 @@ void main() {
         if (!next) return;
         zones = next;
         classifyZones();
-        // Zones update while paused too: recomposite and remeasure the kept frame.
-        recomposite();
+        // Zones update while paused too: recomposite when visible, or defer
+        // mask allocation until visible again when hidden.
+        if (conditions?.visible !== false) recomposite();
         return;
       }
       case "activity": {
@@ -2929,6 +3097,9 @@ void main() {
         // Keep clicks while live art's worker lives (running or brief busy hold), drop while paused.
         if (runState() === "paused" || conditions?.motion !== "live" || !art) return;
         lastClickAt = now();
+        // Nobody sees the art answer behind opaque glass, and the art may hold there
+        // for long: clicks kept for it would all go off at once when it shows again.
+        if (windowCovered) return;
         pendingClicks.push({ x, y });
         // Bounded newest-N buffer per tick: rapid burst clicks beyond the cap drop the oldest.
         if (pendingClicks.length > limits.maxPendingClicks) pendingClicks.shift();
@@ -2937,8 +3108,16 @@ void main() {
       case "conditions": {
         const next = readConditions(message.conditions);
         if (!next) return;
+        const wasHidden = conditions?.visible === false;
         if (conditions?.busy && !next.busy) busyUntil = now() + timing.busyResumeMs;
+        if (conditions?.hold === true && next.hold !== true) {
+          budgetSamples = [];
+          budgetStart = now();
+        }
         conditions = next;
+        if (wasHidden && next.visible && (maskStale || tintMapStale || gpu?.mask === null)) {
+          recomposite();
+        }
         schedule();
         return;
       }
@@ -3009,6 +3188,10 @@ void main() {
         staleDropped,
         state: runState(),
         fading: fadeFrom !== null,
+        hasMask: gpu?.mask !== null,
+        frostPasses,
+        tintMapPasses,
+        tintMapStale,
       } as unknown as { type: "test:probe" });
       return;
     }
@@ -3025,7 +3208,12 @@ void main() {
       return;
     }
     if (message.type === "test:lose-context") {
-      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      loseContextExt = gl?.getExtension("WEBGL_lose_context") ?? null;
+      loseContextExt?.loseContext();
+      return;
+    }
+    if (message.type === "test:restore-context") {
+      loseContextExt?.restoreContext();
       return;
     }
     if (message.type === "test:replay-stale") {
@@ -3035,7 +3223,7 @@ void main() {
     if (message.type === "test:capture-shown") {
       captureShown = message.on === true;
       shownWorst.clear();
-      if (captureShown) render();
+      if (captureShown) recomposite();
     }
   };
 

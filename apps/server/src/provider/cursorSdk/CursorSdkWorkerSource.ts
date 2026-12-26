@@ -14,6 +14,7 @@ import * as NodeFS from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { cursorSdkWorkersDir } from "./CursorSdkPaths.ts";
+import { MINIMUM_CURSOR_TOOL_APPROVAL_VERSION } from "./CursorSdkRuntime.ts";
 
 /** Startup configuration env var; read once and deleted from `process.env` at boot. */
 export const CURSOR_SDK_WORKER_CONFIG_ENV = "THREADLINES_CURSOR_SDK_CONFIG_JSON";
@@ -83,13 +84,15 @@ if (!rawConfig) {
 }
 const bootConfig = JSON.parse(rawConfig);
 
-// Preserve inherited process API key only for the default instance, then ALWAYS strip both API key
-// env vars from process.env so child shells spawned by the SDK never inherit credentials.
+// Only the default instance can use an inherited inline API key.
 const inheritedProcessApiKey = bootConfig.isDefaultInstance
   ? (process.env.GROK_BUILD_API_KEY?.trim() || process.env.CURSOR_API_KEY?.trim() || undefined)
   : undefined;
 
+// Remove credentials before loading the SDK so its child shells cannot inherit them.
 delete process.env.CURSOR_API_KEY;
+delete process.env.CURSOR_API_KEY_FILE;
+delete process.env.CURSOR_SERVICE_ACCOUNT_KEY;
 delete process.env.GROK_BUILD_API_KEY;
 if (bootConfig.apiEndpoint) {
   process.env.CURSOR_BACKEND_URL = bootConfig.apiEndpoint;
@@ -678,7 +681,123 @@ const touchPrewarmTimer = (key, entry) => {
 
 const SETTING_SOURCES = ["project", "user", "team", "mdm", "plugins"];
 
-const buildStableAgentOptions = ({ cwd, apiKey, model, mode, autoReview, sandboxEnabled, hostMcpBridgeUrls, name, onConnectionStateChange }) => ({
+// Check the version this worker actually loaded. A driver snapshot may already
+// describe a newer installation while an old worker still holds its lease.
+const sdkVersion = /^(\\d+)\\.(\\d+)\\.(\\d+)(-[^+]+)?(?:\\+.+)?$/.exec(bootConfig.sdkVersion);
+const workerSupportsInteractiveCallbacks = (() => {
+  if (!sdkVersion) return false;
+  const minimum = ${JSON.stringify(MINIMUM_CURSOR_TOOL_APPROVAL_VERSION.split(".").map(Number))};
+  for (const [index, required] of minimum.entries()) {
+    const actual = Number(sdkVersion[index + 1]);
+    if (actual !== required) return actual > required;
+  }
+  return !sdkVersion[4]; // A prerelease precedes the corresponding stable SDK.
+})();
+
+const pendingApprovals = new Map();
+const pendingElicitations = new Map();
+
+const wireApproval = (request) => {
+  switch (request.kind) {
+    case "shell":
+    case "read":
+    case "delete":
+    case "mcp":
+      return request;
+    case "write": {
+      const limit = 64 * 1024;
+      if (Buffer.byteLength(request.diff) <= limit) return request;
+      const bytes = Buffer.alloc(limit);
+      const length = bytes.write(request.diff, 0, limit - 3);
+      return { ...request, diff: bytes.toString("utf8", 0, length) + "…" };
+    }
+    default:
+      return {
+        kind: "unknown",
+        original: request,
+        ...(typeof request.toolCallId === "string" ? { toolCallId: request.toolCallId } : {}),
+        ...(typeof request.reason === "string" ? { reason: request.reason } : {}),
+      };
+  }
+};
+
+const rejectCancelled = { kind: "rejected", reason: "Run cancelled." };
+
+// Keep the callback tied to this agent handle even if its session key is reused.
+const makeRunEvents = (sessionKey) => {
+  let current = null;
+  const finish = () => {
+    const turn = current;
+    current = null;
+    if (!turn) return;
+    for (const pending of pendingApprovals.values()) {
+      if (pending.turn === turn) pending.abort();
+    }
+    for (const pending of pendingElicitations.values()) {
+      if (pending.turn === turn) pending.abort();
+    }
+  };
+  const begin = () => {
+    finish();
+    const buffer = [];
+    const turn = {
+      runId: null,
+      publish(event) {
+        if (turn.runId === null) buffer.push(event);
+        else emitEvent({ ...event, sessionKey, runId: turn.runId });
+      },
+      attach(runId) {
+        turn.runId = runId;
+        for (const event of buffer) turn.publish(event);
+        buffer.length = 0;
+      },
+    };
+    current = turn;
+    return turn;
+  };
+  const onToolApproval = async (request, { signal }) => {
+    const turn = current;
+    if (!turn || signal.aborted) return rejectCancelled;
+    const approvalId = NodeCrypto.randomUUID();
+    const payload = wireApproval(request);
+    return new Promise((resolve) => {
+      const cleanup = () => {
+        pendingApprovals.delete(approvalId);
+        signal.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        cleanup();
+        turn.publish({ type: "run.approval_aborted", approvalId });
+        resolve(rejectCancelled);
+      };
+      pendingApprovals.set(approvalId, { sessionKey, turn, cleanup, abort, resolve, finish });
+      signal.addEventListener("abort", abort, { once: true });
+      turn.publish({ type: "run.approval_request", approvalId, request: payload });
+    });
+  };
+  const onMcpElicitation = async (request) => {
+    const turn = current;
+    if (!turn) return { action: "cancel" };
+    if (request.mode !== "url") return { action: "decline" };
+    // Server-provided elicitation ids can repeat across servers and subagents.
+    const elicitationRequestId = NodeCrypto.randomUUID();
+    return new Promise((resolve) => {
+      const abort = () => {
+        pendingElicitations.delete(elicitationRequestId);
+        turn.publish({ type: "run.elicitation_aborted", elicitationRequestId });
+        resolve({ action: "cancel" });
+      };
+      pendingElicitations.set(elicitationRequestId, { sessionKey, turn, abort, resolve });
+      turn.publish({ type: "run.elicitation_request", elicitationRequestId, request });
+    });
+  };
+  return { begin, finish, onToolApproval, onMcpElicitation };
+};
+
+const buildStableAgentOptions = ({
+  cwd, apiKey, model, mode, autoReview, sandboxEnabled, toolApprovalEnabled,
+  hostMcpBridgeUrls, name, onConnectionStateChange,
+}, events) => ({
   model,
   apiKey,
   ...(teamId !== undefined ? { teamId } : {}),
@@ -688,8 +807,13 @@ const buildStableAgentOptions = ({ cwd, apiKey, model, mode, autoReview, sandbox
     cwd,
     store: wrappedStore,
     settingSources: SETTING_SOURCES,
-    autoReview,
-    sandboxOptions: { enabled: sandboxEnabled && process.platform !== "win32" },
+    autoReview: Boolean(autoReview || (toolApprovalEnabled && !workerSupportsInteractiveCallbacks)),
+    sandboxOptions: {
+      enabled: Boolean(sandboxEnabled || (toolApprovalEnabled && !workerSupportsInteractiveCallbacks)) && process.platform !== "win32",
+    },
+    // Sign-in can require user input even in Full Access. Prewarms have no run events.
+    ...(events && workerSupportsInteractiveCallbacks ? { onMcpElicitation: events.onMcpElicitation } : {}),
+    ...(toolApprovalEnabled && workerSupportsInteractiveCallbacks ? { onToolApproval: events.onToolApproval } : {}),
     enableAgentRetries: true,
     ...(hostMcpBridgeUrls && hostMcpBridgeUrls.length > 0 ? { hostMcpBridgeUrls: [...hostMcpBridgeUrls] } : {}),
     ...(onConnectionStateChange ? { onConnectionStateChange } : {}),
@@ -711,14 +835,10 @@ const makeConnectionListener = (sessionKey) => (state) => {
   });
 };
 
-const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
+const attachRunLifecycle = (sessionKey, sessionState, run, turn) => {
   const runId = run.id;
   sessionState.activeRun = run;
-
-  for (const update of pendingDeltas) {
-    emitEvent({ type: "run.delta", sessionKey, runId, update });
-  }
-  pendingDeltas.length = 0;
+  turn.attach(runId);
 
   // Pump stream messages (usage, summary, status, task) without blocking agent.send return.
   // Capture any rich SDK error thrown by run.stream() (e.g. RateLimitError with retryAfterMs/rateLimit)
@@ -772,6 +892,7 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
       });
     } finally {
       if (sessionState.activeRun === run) {
+        sessionState.events.finish();
         sessionState.activeRun = null;
       }
     }
@@ -966,30 +1087,18 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       const apiKey = await requireApiKey();
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
+      const events = makeRunEvents(params.sessionKey);
       const opts = buildStableAgentOptions({
-        cwd: params.cwd,
+        ...params,
         apiKey,
-        model: params.model,
-        mode: params.mode,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-        name: params.name,
         onConnectionStateChange: makeConnectionListener(params.sessionKey),
-      });
+      }, events);
       const agent = await platform.createAgent(opts);
-      sessions.set(params.sessionKey, {
-        agent,
-        agentId: agent.agentId,
-        cwd: params.cwd,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-        activeRun: null,
-      });
+      sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
       return { agentId: agent.agentId };
     }
 
@@ -1001,30 +1110,19 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       }
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
+      const events = makeRunEvents(params.sessionKey);
       const opts = buildStableAgentOptions({
-        cwd: params.cwd,
+        ...params,
         apiKey,
-        model: params.model,
-        mode: params.mode,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
         onConnectionStateChange: makeConnectionListener(params.sessionKey),
-      });
+      }, events);
       try {
         const agent = await platform.resumeAgent(params.agentId, opts);
-        sessions.set(params.sessionKey, {
-          agent,
-          agentId: agent.agentId,
-          cwd: params.cwd,
-          autoReview: Boolean(params.autoReview),
-          sandboxEnabled: Boolean(params.sandboxEnabled),
-          hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-          activeRun: null,
-        });
+        sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
         return { resumed: true, agentId: agent.agentId };
       } catch (err) {
         if (err instanceof sdk.AgentNotFoundError || err?.code === "agent_not_found") {
@@ -1043,30 +1141,42 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
         params.images && params.images.length > 0
           ? { text: params.text, images: params.images }
           : params.text;
-      let responseEmitted = false;
-      let resolvedRunId = null;
-      const pendingDeltas = [];
-      const run = await state.agent.send(message, {
-        ...(params.model ? { model: params.model } : {}),
-        ...(params.mode ? { mode: params.mode } : {}),
-        ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
-        ...(params.force ? { local: { force: true } } : {}),
-        onDelta: ({ update }) => {
-          if (!responseEmitted || resolvedRunId === null) {
-            pendingDeltas.push(update);
-          } else {
-            emitEvent({ type: "run.delta", sessionKey: params.sessionKey, runId: resolvedRunId, update });
-          }
-        },
-      });
-      resolvedRunId = run.id;
-      // Attach and flush buffered deltas AFTER the RPC response frame hits stdout so the adapter
-      // always receives { runId } before any run.delta or run.completed frames.
+      const turn = state.events.begin();
+      try {
+        const run = await state.agent.send(message, {
+          ...(params.model ? { model: params.model } : {}),
+          ...(params.mode ? { mode: params.mode } : {}),
+          ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
+          ...(params.force ? { local: { force: true } } : {}),
+          onDelta: ({ update }) => turn.publish({ type: "run.delta", update }),
+        });
+        // Publish early events in order after the run id reaches the adapter.
+        onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
+        return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
+      } catch (error) {
+        state.events.finish();
+        throw error;
+      }
+    }
+
+    case "agent.elicitation.respond": {
+      const pending = pendingElicitations.get(params.elicitationRequestId);
+      if (!pending || pending.sessionKey !== params.sessionKey) return { resolved: false };
+      pendingElicitations.delete(params.elicitationRequestId);
+      onAfterResponse(() => pending.resolve(params.response));
+      return { resolved: true };
+    }
+
+    case "agent.approval.respond": {
+      const pending = pendingApprovals.get(params.approvalId);
+      if (!pending || pending.sessionKey !== params.sessionKey) return { resolved: false };
+      pending.cleanup();
       onAfterResponse(() => {
-        responseEmitted = true;
-        attachRunLifecycle(params.sessionKey, state, run, pendingDeltas);
+        pending.resolve(params.decision);
+        // Cancelling an approval interrupts the run without an agent.cancel RPC.
+        if (params.decision.interrupt) pending.finish();
       });
-      return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
+      return { resolved: true };
     }
 
     case "agent.steer": {
@@ -1085,6 +1195,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
     case "agent.cancel": {
       const state = sessions.get(params.sessionKey);
       const run = state?.activeRun;
+      state?.events.finish();
       if (!run) return { cancelled: false };
       await run.cancel();
       return { cancelled: true };
@@ -1095,10 +1206,12 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       if (!state) {
         throw new sdk.AgentNotFoundError("Session is not active in worker: " + params.sessionKey);
       }
-      const run = await state.agent.summarize();
-      onAfterResponse(() => {
-        attachRunLifecycle(params.sessionKey, state, run, []);
+      const turn = state.events.begin();
+      const run = await state.agent.summarize().catch((error) => {
+        state.events.finish();
+        throw error;
       });
+      onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
       return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
     }
 
@@ -1134,6 +1247,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       });
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
@@ -1144,6 +1258,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       const state = sessions.get(params.sessionKey);
       if (!state) return { closed: false };
       sessions.delete(params.sessionKey);
+      state.events.finish();
       try {
         if (state.activeRun) {
           await state.activeRun.cancel().catch(() => {});
@@ -1209,10 +1324,55 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       });
       try {
         let collected = "";
+        let endedTurnsUsage = null;
+        let openTurnModelCalls = [];
+        let sdkMessageUsage = null;
+        const sumUsages = (items) => {
+          let inputTokens = 0;
+          let outputTokens = 0;
+          let cacheReadTokens = 0;
+          let cacheWriteTokens = 0;
+          let reasoningTokens = 0;
+          let totalTokens = 0;
+          let any = false;
+          for (const item of items) {
+            if (!item || typeof item !== "object") continue;
+            const inc = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+            const i = inc(item.inputTokens);
+            const o = inc(item.outputTokens);
+            const cr = inc(item.cacheReadTokens);
+            const cw = inc(item.cacheWriteTokens);
+            const r = inc(item.reasoningTokens);
+            const t = inc(item.totalTokens);
+            if (i || o || cr || cw || r || t) {
+              any = true;
+              inputTokens += i;
+              outputTokens += o;
+              cacheReadTokens += cr;
+              cacheWriteTokens += cw;
+              reasoningTokens += r;
+              totalTokens += t;
+            }
+          }
+          if (!any) return null;
+          return {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            reasoningTokens,
+            ...(totalTokens > 0 ? { totalTokens } : {}),
+          };
+        };
         const run = await agent.send(params.prompt, {
           onDelta: ({ update }) => {
             if (update?.type === "text-delta" && typeof update.text === "string") {
               collected += update.text;
+            } else if (update?.type === "turn-ended" && update.usage) {
+              endedTurnsUsage = sumUsages([endedTurnsUsage, update.usage]);
+              openTurnModelCalls = [];
+            } else if (update?.type === "model-call-completed" && update.usage) {
+              openTurnModelCalls.push(update.usage);
             }
           },
         });
@@ -1221,8 +1381,10 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           typeof run.stream === "function"
             ? (async () => {
                 try {
-                  for await (const _msg of run.stream()) {
-                    // Drain stream to capture rich SDK errors (e.g. RateLimitError).
+                  for await (const msg of run.stream()) {
+                    if (msg?.type === "usage" && msg.usage) {
+                      sdkMessageUsage = msg.usage;
+                    }
                   }
                 } catch (err) {
                   streamError = err;
@@ -1239,7 +1401,17 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           if (merged) Object.assign(err, merged);
           throw err;
         }
-        return { text: (typeof result.result === "string" && result.result.length > 0 ? result.result : collected) };
+        const usage =
+          result.usage ??
+          sumUsages([endedTurnsUsage, ...openTurnModelCalls]) ??
+          sdkMessageUsage;
+        return {
+          text:
+            typeof result.result === "string" && result.result.length > 0
+              ? result.result
+              : collected,
+          ...(usage ? { usage } : {}),
+        };
       } finally {
         try { agent.close(); } catch {}
         await ephemeralStore.runs.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});
@@ -1253,6 +1425,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       activeLogins.clear();
       await releaseAllPrewarms();
       for (const state of sessions.values()) {
+        state.events.finish();
         try { state.agent.close(); } catch {}
       }
       sessions.clear();

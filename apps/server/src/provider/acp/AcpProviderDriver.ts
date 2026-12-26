@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 
+import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerConfig } from "../../config.ts";
 import { appendUsageLedgerEntry, type UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -57,6 +58,9 @@ import {
   checkAcpProviderStatus,
   enrichAcpSnapshot,
   makeAcpCatalogCache,
+  acpCatalogIdentity,
+  acpQuotaUsage,
+  withAcpQuota,
 } from "./AcpProvider.ts";
 import type { AcpProviderDescriptor, AcpProviderSettings } from "./AcpProviderDescriptor.ts";
 import { makeAcpTextGeneration } from "./AcpTextGeneration.ts";
@@ -69,6 +73,7 @@ export type AcpProviderDriverEnv =
   | HttpClient.HttpClient
   | Path.Path
   | ProviderEventLoggers
+  | ServerSettingsService
   | ServerConfig;
 
 /**
@@ -167,6 +172,8 @@ export interface AcpProviderDriverOptions<Settings extends AcpProviderSettings, 
     R | Scope.Scope
   >;
   readonly launchGate?: LaunchGate;
+  /** Public registry id for community agents, for anonymous token telemetry only. */
+  readonly communityAgentId?: string | undefined;
   readonly authFlows?: (context: {
     readonly settings: Settings;
     readonly environment: NodeJS.ProcessEnv;
@@ -198,6 +205,13 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
         const path = yield* Path.Path;
         const httpClient = yield* HttpClient.HttpClient;
         const eventLoggers = yield* ProviderEventLoggers;
+        const serverSettings = yield* ServerSettingsService;
+        const nativeKey =
+          DRIVER_KIND === "fx"
+            ? "fxSuggestions"
+            : DRIVER_KIND === "acpRegistry"
+              ? "acpRegistrySuggestions"
+              : undefined;
         const processEnv = mergeProviderInstanceEnvironment(
           environment,
           withNonInteractiveAgentGitEnv(),
@@ -314,15 +328,38 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           environment: processEnv,
           ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
           instanceId,
+          ...(driverOptions?.communityAgentId !== undefined
+            ? { communityAgentId: driverOptions.communityAgentId }
+            : {}),
           ...(launchGate ? { launchGate } : {}),
           ...(recordTurnUsage ? { recordTurnUsage } : {}),
+          ...(nativeKey
+            ? {
+                nativeSuggestionsEnabled: serverSettings.readStored.pipe(
+                  Effect.map((settings) => settings[nativeKey]),
+                  Effect.orElseSucceed(() => false),
+                ),
+              }
+            : {}),
           ...(promptSuggestions ? { promptSuggestions } : {}),
+          onQuotaStatus: (snapshot) =>
+            Effect.suspend(() => {
+              const usage = acpQuotaUsage(snapshot, new Date().toISOString());
+              return (
+                liveSnapshot?.patchSnapshot((current) =>
+                  withAcpQuota(current, usage, descriptor.presentation.planUpgradeUrl),
+                ) ?? Effect.void
+              );
+            }).pipe(Effect.ignoreCause({ log: true })),
           ...agentCommandHooks,
         });
         const textGeneration = yield* makeAcpTextGeneration(
           descriptor,
           effectiveConfig,
           processEnv,
+          driverOptions?.communityAgentId !== undefined
+            ? { communityAgentId: driverOptions.communityAgentId }
+            : undefined,
         );
 
         // Reading the catalog opens a session, which some agents keep on
@@ -360,9 +397,20 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
             ),
           checkProvider,
           scheduledCheckProvider: check(true),
-          ...(descriptor.reconcileSnapshot
-            ? { reconcileSnapshot: descriptor.reconcileSnapshot }
-            : {}),
+          reconcileSnapshot: (previous, next) => {
+            const checked = descriptor.reconcileSnapshot?.(previous, next) ?? next;
+            const usage = previous.accountUsage;
+            if (
+              !usage?.primaryLimitId?.startsWith("acp:") ||
+              !checked.enabled ||
+              !checked.installed ||
+              acpCatalogIdentity(previous) !== acpCatalogIdentity(checked)
+            )
+              return checked;
+            if (checked.accountUsage && checked.accountUsage.checkedAt >= usage.checkedAt)
+              return checked;
+            return withAcpQuota(checked, usage, descriptor.presentation.planUpgradeUrl);
+          },
           enrichSnapshot: ({
             settings,
             snapshot: currentSnapshot,

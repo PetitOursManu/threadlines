@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Agent pages (docs/agent-pages.md): what `show_page` and
+ * Agent pages: what `show_page` and
  * `preview_page` do, and how clients read a stored page.
  *
  * A publish is tied to the agent that holds the thread and the turn it is in
@@ -14,8 +14,8 @@
  * (a Claude artifact) put a local file online, and the chat shows that file
  * as a page of the turn that published it, with the link.
  *
- * `showTheme` and `previewTheme` are the theme tools
- * (docs/design/custom-themes.md): a theme an agent shows is a page of kind
+ * `showTheme` and `previewTheme` are the theme tools:
+ * a theme an agent shows is a page of kind
  * `theme`, published the same way, whose version file is the theme's JSON.
  */
 import { randomUUID } from "node:crypto";
@@ -203,7 +203,7 @@ export interface AgentPagesShape {
     input: PreviewPageInput,
   ) => Effect.Effect<PreviewPageOutcome>;
   /**
-   * `show_theme` (docs/design/custom-themes.md): checks the theme, embeds its
+   * `show_theme`: checks the theme, embeds its
    * fonts, captures a still of its art, and shows it as a page of kind
    * `theme` under the same turn rules as every page.
    */
@@ -593,7 +593,7 @@ const make = Effect.gen(function* () {
     /**
      * A page the agent published elsewhere and Threadlines adopts: a saved
      * key in it is hidden, since the call can't be refused. Otherwise a page
-     * holding one is refused (docs/design/secret-scrubbing.md).
+     * holding one is refused.
      */
     readonly adopted?: boolean | undefined;
     /** What the agent is told once it shows. Default: SHOWN_MESSAGE. */
@@ -791,7 +791,13 @@ const make = Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
       if (input.guide === true) {
-        return { outcome: "guide" as const, text: AGENT_PAGE_AUTHORING_GUIDE };
+        const dir = pageAssetsDir(scope.threadId);
+        return {
+          outcome: "guide" as const,
+          text: dir
+            ? `Save local images and page files in ${dir} and reference them by absolute path.\n\n${AGENT_PAGE_AUTHORING_GUIDE}`
+            : AGENT_PAGE_AUTHORING_GUIDE,
+        };
       }
       const source = inlineOrPathOf(input);
       if (source === null) return { outcome: "refused" as const, detail: ONE_PAGE_DETAIL };
@@ -938,7 +944,14 @@ const make = Effect.gen(function* () {
       if (!(yield* enabled)) return { outcome: "off" as const, detail: OFF_DETAIL };
       if (scope.side !== undefined) return { outcome: "not_allowed" as const, detail: SIDE_DETAIL };
       if (input.guide === true) {
-        return { outcome: "previewed" as const, text: THEME_AUTHORING_GUIDE, shots: [] };
+        const dir = pageAssetsDir(scope.threadId);
+        return {
+          outcome: "previewed" as const,
+          text: dir
+            ? `Save local theme files in ${dir}.\n\n${THEME_AUTHORING_GUIDE}`
+            : THEME_AUTHORING_GUIDE,
+          shots: [],
+        };
       }
       const argument = yield* themeArgument(scope, input);
       if ("refused" in argument) return { outcome: "refused" as const, detail: argument.refused };

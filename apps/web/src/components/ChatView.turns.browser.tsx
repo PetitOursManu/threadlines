@@ -14,8 +14,10 @@ import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { useRoomRecipientStore } from "../rooms";
 import { COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX } from "../rightPanelLayout";
 import {
   COMPOSER_FOOTER_RESERVE_ATTRIBUTE,
@@ -37,6 +39,7 @@ import {
   NARROW_DESKTOP_COMPOSER_WIDTH,
   isoAt,
   createSnapshotForTargetUser,
+  createUserMessage,
   createSnapshotWithLongProposedPlan,
   createSnapshotWithPendingUserInput,
   createSnapshotWithPlanFollowUpPrompt,
@@ -60,6 +63,7 @@ import {
   mountChatView,
   registerChatViewSuiteHooks,
   sendShellThreadUpsert,
+  withPrimaryCapabilities,
 } from "./ChatView.browser-harness";
 
 vi.mock("../lib/gitStatusState", () => ({
@@ -75,7 +79,7 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
-/** A Codex model whose reasoning goes Low, Medium (its default), High. */
+/** A Codex model with five regular effort levels and both optional modes. */
 function withEffortModel(nextFixture: TestFixture): void {
   const [codexProvider] = nextFixture.serverConfig.providers;
   if (!codexProvider) return;
@@ -99,8 +103,13 @@ function withEffortModel(nextFixture: TestFixture): void {
                     { id: "low", label: "Low" },
                     { id: "medium", label: "Medium", isDefault: true },
                     { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra High" },
+                    { id: "max", label: "Max" },
+                    { id: "ultra", label: "Ultra" },
+                    { id: "persistent", label: "Persistent" },
                   ],
                 },
+                { type: "boolean", id: "fastMode", label: "Fast Mode" },
               ],
             }),
           },
@@ -301,9 +310,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
   // Real phone viewports (touch-size buttons) and desktop composers squeezed
   // by panels beside the chat. The row is the "+" menu and the settings
-  // button on the left, dictation, the context ring and send on the right; it
-  // must stay one row without squeezing the model name down to nothing. 300px
-  // is about the narrowest desktop composer the row supports. One test per
+  // button on the left, dictation and send on the right. Only desktop keeps
+  // the context ring between them. Leave room for the model name down to 300px,
+  // about the narrowest desktop composer the row supports. One test per
   // viewport: the full app only mounts cleanly once per test.
   it.each([
     { name: "phone", viewport: PHONE_VIEWPORT, composerWidth: null },
@@ -354,6 +363,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
             ),
           "Unable to find provider model picker.",
         );
+        const meter = page.getByRole("button", { name: /^Context window/ });
+        await expect.element(meter).toBeVisible();
+        expect(rightActions.contains(meter.element())).toBe(viewport === WIDE_FOOTER_VIEWPORT);
 
         await vi.waitFor(
           () => {
@@ -381,6 +393,50 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       }
     },
   );
+
+  it("keeps usage above Send with separate phone tap areas as the draft grows", async () => {
+    const mounted = await mountChatView({
+      viewport: { ...PHONE_VIEWPORT, width: 320 },
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-phone-usage" as MessageId,
+        targetText: "Check the layout.",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const editor = page.getByTestId("composer-editor");
+      const meter = page.getByRole("button", { name: /^Context window/ });
+      const mic = await waitForButtonByAriaLabel("Dictate");
+      const send = await waitForButtonByAriaLabel("Send message");
+      const checkTargets = () => {
+        const usage = meter.element().getBoundingClientRect();
+        const dictate = mic.getBoundingClientRect();
+        const submit = send.getBoundingClientRect();
+        for (const target of [usage, dictate, submit]) {
+          expect(target.width).toBeGreaterThanOrEqual(44);
+          expect(target.height).toBeGreaterThanOrEqual(44);
+        }
+        expect(usage.left).toBeCloseTo(submit.left, 0);
+        expect(usage.top).toBeLessThanOrEqual(editor.element().getBoundingClientRect().top);
+        expect(usage.left).toBeGreaterThan(editor.element().getBoundingClientRect().right);
+        expect(submit.top - usage.bottom).toBeGreaterThanOrEqual(10);
+        expect(submit.left - dictate.right).toBeGreaterThanOrEqual(12);
+      };
+      await vi.waitFor(checkTargets);
+      const draft = "Check the sidebar on a cold launch. Verify the saved layout on my phone too.";
+      await editor.fill(draft);
+      await waitForComposerText(draft);
+      await expect.element(send).toBeEnabled();
+      await waitForLayout();
+      checkTargets();
+      await meter.click();
+      await expect.element(meter).toHaveAttribute("aria-expanded", "true");
+      await expect.element(editor).toHaveTextContent(draft);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("drops the settings button's effort before the model name when the row narrows, and brings it back", async () => {
     const mounted = await mountChatView({
@@ -488,6 +544,98 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("keeps Ultra and Persistent out of the meter and lets one replace the other", async () => {
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-effort" as MessageId,
+        targetText: "Check the changes.",
+      }),
+      configureFixture: withEffortModel,
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const picker = await waitForElement(findComposerProviderModelPicker, "Missing model picker.");
+      picker.click();
+      const meter = page.getByRole("radiogroup", { name: "Reasoning" });
+      const max = meter.getByRole("radio", { name: "Max" });
+      const ultra = page.getByRole("button", { name: "Ultra", exact: true });
+      const persistent = page.getByRole("button", { name: "Persistent", exact: true });
+      const fast = page.getByRole("switch", { name: "Fast Mode" });
+      await max.click();
+      expect(meter.getByRole("radio").elements()).toHaveLength(5);
+      max
+        .element()
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await expect.element(max).toBeChecked();
+      await fast.click();
+      await ultra.click();
+      await expect.element(ultra).toHaveAttribute("aria-pressed", "true");
+      await expect.element(max).not.toBeChecked();
+      await persistent.click();
+      await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+      await expect.element(ultra).toHaveAttribute("aria-pressed", "false");
+      await expect.element(fast).toBeChecked();
+      expect(picker.textContent).toContain("Persistent");
+      await meter.getByRole("radio", { name: "High", exact: true }).click();
+      await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+      await expect.element(fast).toBeChecked();
+      expect(picker.textContent).toContain("High");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("dismisses every question on Close without sending single, typed or multiple draft answers", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotWithPendingUserInput({
+        canLeaveUnanswered: true,
+        isBlocking: false,
+        running: true,
+        additionalQuestions: [
+          {
+            id: "extras",
+            header: "Extras",
+            question: "Which extras should the report include?",
+            multiSelect: true,
+            options: [
+              { label: "Photos", description: "Photos" },
+              { label: "Costs", description: "Costs" },
+            ],
+          },
+        ],
+      }),
+    });
+    try {
+      (await waitForButtonContainingText("Tight")).click();
+      (await waitForButtonByText("Next question")).click();
+      await page.getByLabelText("Custom answer").fill("This is still a draft.");
+      (await waitForButtonByText("Next question")).click();
+      (await waitForButtonContainingText("Photos")).click();
+      (await waitForButtonContainingText("Costs")).click();
+      await expect.element(page.getByRole("button", { name: "Submit answers" })).toBeEnabled();
+      await page.getByRole("button", { name: "Close questions" }).click();
+      const responses = () =>
+        wsRequests.filter(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            request.type === "thread.user-input.respond",
+        );
+      await vi.waitFor(() => expect(responses()).toHaveLength(1));
+      const [response] = responses();
+      expect(response).toMatchObject({
+        requestId: "req-browser-user-input",
+        unanswered: { scope: "dismissed", risk: "dismissed", extras: "dismissed" },
+      });
+      expect(response).toHaveProperty("answers", {});
+      expect(response).not.toHaveProperty("reply");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("answers the questions with a chat reply instead of sending it as a message", async () => {
     const promptText = () =>
       useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.prompt ?? "";
@@ -577,6 +725,251 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     } finally {
       await mounted.cleanup();
     }
+  });
+
+  describe("Choice drafts", () => {
+    const { subscribeChoiceDraft, setChoiceDraft } = ORCHESTRATION_WS_METHODS;
+    const card = { threadId: THREAD_ID, requestId: "req-browser-user-input" };
+    const enableDrafts = (next: TestFixture) =>
+      withPrimaryCapabilities(next, { choiceDrafts: true });
+    const writes = () => wsRequests.filter((request) => request._tag === setChoiceDraft);
+    const replies = () =>
+      wsRequests.filter((request) => request.type === "thread.user-input.respond");
+    const waitForSubscription = () =>
+      vi.waitFor(() => expect(wsRequests).toContainEqual({ _tag: subscribeChoiceDraft, ...card }));
+
+    it("shares a phone pick immediately and keeps newer typing across a delayed update", async () => {
+      let revision = 1;
+      await using _mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => (body._tag === setChoiceDraft ? ++revision : undefined),
+      });
+      await waitForSubscription();
+      rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+        revision,
+        answers: { scope: { selectedOptionLabels: ["Broad"] } },
+      });
+      await expect
+        .element(await waitForButtonContainingText("Broad"))
+        .toHaveAttribute("aria-pressed", "true");
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        (await waitForButtonContainingText("Tight")).click();
+        await waitForLayout();
+        expect(writes()).toMatchObject([
+          { ...card, questionId: "scope", answer: { selectedOptionLabels: ["Tight"] } },
+        ]);
+        (await waitForButtonByText("Next question")).click();
+        await waitForButtonContainingText("Conservative");
+        const answer = page.getByLabelText("Custom answer");
+        // Locator.fill advances fake timers every 50ms while Playwright waits,
+        // which can expire the 200ms typing debounce on a slow CI runner before
+        // the assertion below. userEvent.keyboard does not advance fake timers.
+        const textarea = answer.element() as HTMLTextAreaElement;
+        window.focus();
+        textarea.focus();
+        await userEvent.keyboard("Test");
+        await userEvent.keyboard(" on a copy first");
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision: ++revision,
+          answers: { scope: { selectedOptionLabels: ["Tight"] }, risk: { customAnswer: "Older" } },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await waitForLayout();
+        expect(textarea.value).toBe("Test on a copy first");
+        expect(writes()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(writes()).toHaveLength(2));
+      expect(writes()[1]).toMatchObject({
+        ...card,
+        questionId: "risk",
+        answer: { customAnswer: "Test on a copy first" },
+      });
+      expect(replies()).toEqual([]);
+    });
+
+    it("keeps a second pick while the host acknowledges the first, then accepts a later edit", async () => {
+      let acknowledge!: (revision: number) => void;
+      const first = new Promise<number>((resolve) => {
+        acknowledge = resolve;
+      });
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => {
+          if (body._tag === setChoiceDraft) return writes().length === 1 ? first : 2;
+          return undefined;
+        },
+      });
+      await waitForSubscription();
+      const tight = await waitForButtonContainingText("Tight");
+      const broad = await waitForButtonContainingText("Broad");
+      tight.click();
+      await vi.waitFor(() => expect(writes()).toHaveLength(1));
+      broad.click();
+      const update = (revision: number, pick: string) =>
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision,
+          answers: { scope: { selectedOptionLabels: [pick] } },
+        });
+      update(1, "Tight");
+      await waitForLayout();
+      await expect.element(broad).toHaveAttribute("aria-pressed", "true");
+      acknowledge(1);
+      await vi.waitFor(() => expect(writes()).toHaveLength(2));
+      expect(writes()[1]).toMatchObject({
+        questionId: "scope",
+        answer: { selectedOptionLabels: ["Broad"] },
+      });
+      update(3, "Tight");
+      await expect.element(tight).toHaveAttribute("aria-pressed", "true");
+      expect(writes()).toHaveLength(2);
+      expect(replies()).toEqual([]);
+    });
+
+    it("keeps a failed edit visible until a fresh host update arrives", async () => {
+      await using _mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => (body._tag === setChoiceDraft ? null : undefined),
+      });
+      await waitForSubscription();
+      const update = (revision: number, customAnswer: string) =>
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision,
+          answers: { scope: { customAnswer } },
+        });
+      const text = page.getByLabelText("Custom answer");
+      update(1, "Initial");
+      await expect.element(text).toHaveValue("Initial");
+      await text.fill("Still typing");
+      await vi.waitFor(() => expect(writes()).toHaveLength(1));
+      await waitForLayout();
+      await expect.element(text).toHaveValue("Still typing");
+      update(2, "Saved on desktop");
+      await expect.element(text).toHaveValue("Saved on desktop");
+      expect(writes()).toHaveLength(1);
+      expect(replies()).toEqual([]);
+    });
+
+    it.each(["before", "after"])(
+      "keeps the newer answer when reconnecting %s the first snapshot",
+      async (when) => {
+        let acknowledge!: (revision: number) => void;
+        const lost = new Promise<number>((resolve) => {
+          acknowledge = resolve;
+        });
+        await using _mounted = await mountChatView({
+          viewport: PHONE_VIEWPORT,
+          snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+          configureFixture: enableDrafts,
+          resolveRpc: (body) => {
+            if (body._tag === setChoiceDraft) return writes().length === 1 ? lost : 3;
+            return undefined;
+          },
+        });
+        await waitForSubscription();
+        const text = page.getByLabelText("Custom answer");
+        if (when === "after") {
+          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+            revision: 1,
+            answers: { scope: { customAnswer: "Initial" } },
+          });
+          await expect.element(text).toHaveValue("Initial");
+        }
+        try {
+          (await waitForButtonContainingText("Tight")).click();
+          await vi.waitFor(() => expect(writes()).toHaveLength(1));
+          await getPrimaryEnvironmentConnection().client.reconnect();
+          await vi.waitFor(() =>
+            expect(
+              wsRequests.filter((request) => request._tag === subscribeChoiceDraft),
+            ).toHaveLength(2),
+          );
+          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+            revision: 3,
+            answers: { scope: { customAnswer: "Changed on desktop" } },
+          });
+          await expect.element(text).toHaveValue("Changed on desktop");
+          expect(writes()).toHaveLength(1);
+          expect(replies()).toEqual([]);
+        } finally {
+          acknowledge(2);
+        }
+      },
+    );
+
+    it("lets the desktop review and submit the phone's answers without echoing them", async () => {
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({
+          choice: true,
+          additionalQuestions: [
+            { id: "notes", header: "Notes", question: "Any constraints?", options: [] },
+          ],
+        }),
+        configureFixture: enableDrafts,
+      });
+      await waitForSubscription();
+      rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+        revision: 5,
+        answers: {
+          scope: { selectedOptionLabels: ["Tight"] },
+          risk: { skipped: true },
+          notes: { customAnswer: "Keep the keyboard shortcuts." },
+        },
+      });
+      await expect
+        .element(await waitForButtonContainingText("Tight"))
+        .toHaveAttribute("aria-pressed", "true");
+      (await waitForButtonByText("Next question")).click();
+      await waitForButtonContainingText("Conservative");
+      await page.getByRole("button", { name: "Next question" }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: /^(Custom|Your) answer$/ }))
+        .toHaveValue("Keep the keyboard shortcuts.");
+      expect(writes()).toEqual([]);
+      expect(replies()).toEqual([]);
+
+      (await waitForButtonByText("Submit answers")).click();
+      await vi.waitFor(() =>
+        expect(replies()).toMatchObject([
+          {
+            ...card,
+            answers: { scope: "Tight", notes: "Keep the keyboard shortcuts." },
+            unanswered: { risk: "skipped" },
+          },
+        ]),
+      );
+    });
+
+    it.each([
+      { name: "a Choice on an older host", choice: true, choiceDrafts: false },
+      { name: "a provider question on a current host", choice: false, choiceDrafts: true },
+    ])("keeps answers local for $name", async ({ choice, choiceDrafts }) => {
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({
+          choice,
+          isBlocking: false,
+          canLeaveUnanswered: true,
+        }),
+        configureFixture: (next) => withPrimaryCapabilities(next, { choiceDrafts }),
+      });
+      (await waitForButtonContainingText("Broad")).click();
+      (await waitForButtonByText("Next question")).click();
+      await waitForButtonContainingText("Conservative");
+      expect(wsRequests.some((request) => request._tag === subscribeChoiceDraft)).toBe(false);
+      expect(writes()).toEqual([]);
+    });
   });
 
   it("submits pending user input only after explicitly reviewing the final answer", async () => {
@@ -1221,6 +1614,269 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  function emitContinueAtReset(continueAtReset: { resetsAt: string; at: string } | null) {
+    rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+      kind: "event",
+      event: {
+        sequence: fixture.snapshot.snapshotSequence + 1,
+        eventId: EventId.make("evt-continue-at-reset"),
+        aggregateKind: "thread",
+        aggregateId: THREAD_ID,
+        occurredAt: NOW_ISO,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "thread.continue-at-reset-set",
+        payload: {
+          threadId: THREAD_ID,
+          lastErrorAt: NOW_ISO,
+          continueAtReset,
+          updatedAt: NOW_ISO,
+        },
+      },
+    });
+  }
+
+  it("lets the user cancel a pending automatic switch before offering manual accounts", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("msg-user-auto-switch"),
+      targetText: "continue this work",
+      sessionStatus: "error",
+    });
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      configureFixture(next) {
+        const account = {
+          ...next.serverConfig.providers[0]!,
+          continuation: { groupKey: "shared" },
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("alternate"), displayName: "Team" },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === THREAD_ID && thread.session
+            ? {
+                ...thread,
+                session: {
+                  ...thread.session,
+                  lastError: "You've hit your weekly limit",
+                  lastErrorAt: NOW_ISO,
+                  lastErrorUsageLimit: {
+                    window: "weekly" as const,
+                    resetsAt: isoAt(3_600),
+                    pendingSwitch: "orReset" as const,
+                  },
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      const cancel = page.getByRole("button", { name: "Cancel automatic switch" });
+      const manual = page.getByRole("button", { name: /Use .*Team/ });
+      const wait = page.getByRole("switch", { name: "Continue at reset" });
+      await expect.element(cancel).toBeVisible();
+      await expect.element(manual).not.toBeInTheDocument();
+      await expect.element(wait).not.toBeInTheDocument();
+      await cancel.click();
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.continue-at-reset.set",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, lastErrorAt: NOW_ISO, enabled: false });
+      });
+      emitContinueAtReset(null);
+      await expect.element(cancel).not.toBeInTheDocument();
+      await expect.element(wait).not.toBeChecked();
+      await expect.element(manual).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const limitedAgentId = ThreadParticipantId.make("c44e73b1-ef58-4fbe-91fc-b65130a50cc2");
+  const limitedModel = createModelSelection(ProviderInstanceId.make("codex-room"), "gpt-5", [
+    { id: "reasoningEffort", value: "persistent" },
+  ]);
+
+  // Only the added agent and its backups share history. The original agent has its own account.
+  function mountRoomLimit({
+    leftAt = null,
+    modelSelection = limitedModel,
+    enableRooms = true,
+    pendingBackgroundTaskCount = 0,
+  }: {
+    leftAt?: string | null;
+    modelSelection?: typeof limitedModel;
+    enableRooms?: boolean;
+    pendingBackgroundTaskCount?: number;
+  } = {}) {
+    const message = createUserMessage({
+      id: MessageId.make("msg-user-room-limit"),
+      text: "continue this work",
+      offsetSeconds: 0,
+    });
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: message.id,
+      targetText: message.text,
+      sessionStatus: "error",
+    });
+    const thread = snapshot.threads[0]!;
+    return mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture(next) {
+        withEffortModel(next);
+        const own = next.serverConfig.providers[0]!;
+        const account = {
+          ...own,
+          instanceId: limitedModel.instanceId,
+          displayName: "Room",
+          continuation: { groupKey: "shared" },
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          settings: { ...next.serverConfig.settings, enableRooms },
+          providers: [
+            own,
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("codex-team"), displayName: "Team" },
+            {
+              ...account,
+              instanceId: ProviderInstanceId.make("codex-restricted"),
+              displayName: "Restricted",
+              supportedRuntimeModes: ["approval-required"],
+            },
+            // Shared history alone cannot make this account run the chosen effort.
+            {
+              ...account,
+              instanceId: ProviderInstanceId.make("codex-basic"),
+              displayName: "Basic",
+              models: [
+                {
+                  ...account.models[0]!,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+            },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: [
+          {
+            ...thread,
+            messages: [
+              {
+                ...message,
+                participantId: limitedAgentId,
+                agentModels: { [limitedAgentId]: { modelSelection: limitedModel, nameIndex: 2 } },
+              },
+            ],
+            participants: [
+              {
+                id: limitedAgentId,
+                handle: "GPT-5 2",
+                modelSelection,
+                joinedAt: NOW_ISO,
+                leftAt,
+              },
+            ],
+            session: {
+              ...thread.session!,
+              participantId: limitedAgentId,
+              providerInstanceId: limitedModel.instanceId,
+              pendingBackgroundTaskCount,
+              awaitedBackgroundTaskCount: 0,
+              lastError: "You've hit your weekly limit",
+              lastErrorAt: NOW_ISO,
+              lastErrorUsageLimit: { window: "weekly", resetsAt: isoAt(3_600) },
+            },
+          },
+        ],
+      },
+    });
+  }
+
+  it.each(["persistent", "high"])(
+    "continues the limited room agent with its current %s effort and leaves the original draft alone",
+    async (effort) => {
+      const selected = createModelSelection(limitedModel.instanceId, limitedModel.model, [
+        { id: "reasoningEffort", value: effort },
+      ]);
+      const mounted = await mountRoomLimit({ modelSelection: selected });
+      const chosenBefore = useRoomRecipientStore.getState().chosen;
+      try {
+        // The next typed message goes to the original agent, the switch does not.
+        useRoomRecipientStore.getState().choose(THREAD_REF, null);
+        const own = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5");
+        useComposerDraftStore.getState().setModelSelection(THREAD_REF, own);
+        const switchAccount = page.getByRole("button", { name: /Use .*Team/ });
+        await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+        await expect.element(page.getByText("GPT-5 2 weekly limit.")).toBeVisible();
+        await expect.element(switchAccount).toBeVisible();
+        await switchAccount.click();
+
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.turn.start",
+            ),
+          ).toMatchObject({
+            threadId: THREAD_ID,
+            participantId: limitedAgentId,
+            trigger: "accountSwitch",
+            modelSelection: { ...selected, instanceId: "codex-team" },
+            message: { text: "Continue where you left off." },
+          });
+        });
+        await expect.element(switchAccount).toBeEnabled();
+        expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+          own.instanceId,
+        );
+      } finally {
+        useRoomRecipientStore.setState({ chosen: chosenBefore });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    { reason: "left the room", leftAt: isoAt(10) },
+    { reason: "is unavailable because rooms are disabled", enableRooms: false },
+    { reason: "still has a background server running", pendingBackgroundTaskCount: 1 },
+    {
+      reason: "already switched accounts",
+      modelSelection: { ...limitedModel, instanceId: ProviderInstanceId.make("codex-team") },
+    },
+  ])("does not switch accounts for a limited agent that $reason", async (agent) => {
+    const mounted = await mountRoomLimit(agent);
+    try {
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect
+        .element(
+          page.getByRole("button", { name: /Use .*(Team|Basic|Restricted)|Use another account/ }),
+        )
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps the usage limit notice through an attached file and flips Continue at reset", async () => {
     const resetsAt = isoAt(3_600);
     const snapshot = createSnapshotForTargetUser({
@@ -1278,27 +1934,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         ).toMatchObject({ threadId: THREAD_ID, lastErrorAt: NOW_ISO, enabled: true });
       });
       // The server's answer changes nothing on the session but the wait.
-      rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
-        kind: "event",
-        event: {
-          sequence: fixture.snapshot.snapshotSequence + 1,
-          eventId: EventId.make("evt-continue-at-reset-on"),
-          aggregateKind: "thread",
-          aggregateId: THREAD_ID,
-          occurredAt: NOW_ISO,
-          commandId: null,
-          causationEventId: null,
-          correlationId: null,
-          metadata: {},
-          type: "thread.continue-at-reset-set",
-          payload: {
-            threadId: THREAD_ID,
-            lastErrorAt: NOW_ISO,
-            continueAtReset: { resetsAt, at: isoAt(3_660) },
-            updatedAt: NOW_ISO,
-          },
-        },
-      });
+      emitContinueAtReset({ resetsAt, at: isoAt(3_660) });
       await expect.element(continueSwitch).toHaveAttribute("aria-checked", "true");
     } finally {
       await mounted.cleanup();
@@ -1531,6 +2167,170 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await waitForComposerText("then run the tests");
     } finally {
       updateSettings({ followUpDelivery: "steer" });
+      await mounted.cleanup();
+    }
+  });
+
+  it("steers a queued message immediately when Steer now is clicked, and hides it on older servers", async () => {
+    const reviewerId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-steer-now-test" as MessageId,
+      targetText: "steer now target",
+      sessionStatus: "running",
+      sessionActiveTurnId: "turn-steer-now-test" as TurnId,
+    });
+    const snapshot = {
+      ...baseSnapshot,
+      threads: baseSnapshot.threads.map((thread) =>
+        thread.id === THREAD_ID
+          ? {
+              ...thread,
+              participants: [
+                {
+                  id: reviewerId,
+                  handle: "Reviewer",
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6-astra",
+                  },
+                  role: "Reviewer",
+                  joinedAt: NOW_ISO,
+                  leftAt: null,
+                },
+              ],
+              queuedFollowUps: [
+                {
+                  messageId: "msg-queued-own" as MessageId,
+                  text: "actually use SQLite instead",
+                  attachments: [],
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+                {
+                  messageId: "msg-queued-reviewer" as MessageId,
+                  text: "review the migration later",
+                  participantId: reviewerId,
+                  attachments: [],
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+                {
+                  messageId: "msg-queued-outside-2" as MessageId,
+                  text: "outside note",
+                  attachments: [],
+                  fromOutside: {
+                    connectionId: OutsideAgentConnectionId.make("connection-grok"),
+                    name: "Grok Bot",
+                  },
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            }
+          : thread,
+      ),
+    };
+
+    // Older server without sendQueuedFollowUpNow hides Steer now.
+    const olderMounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+    });
+    try {
+      await expect
+        .element(page.getByText("actually use SQLite instead"), { timeout: 5_000 })
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Steer now" }).elements()).toHaveLength(0);
+    } finally {
+      await olderMounted.cleanup();
+    }
+
+    // Capable server shows Steer now only for the running agent's own queued message.
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      configureFixture: (next) => withPrimaryCapabilities(next, { sendQueuedFollowUpNow: true }),
+    });
+    try {
+      await expect
+        .element(page.getByText("actually use SQLite instead"), { timeout: 5_000 })
+        .toBeVisible();
+      const steerButtons = page.getByRole("button", { name: "Steer now" }).elements();
+      expect(steerButtons).toHaveLength(1);
+      await page.getByRole("button", { name: "Steer now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({
+          threadId: THREAD_ID,
+          messageId: "msg-queued-own",
+        });
+      });
+      // Optimistically transitions the row into Steering while leaving the rest queued.
+      await expect.element(page.getByText("Steering", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("review the migration later")).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends a paused queued message immediately when Send now is clicked", async () => {
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-paused-send-now" as MessageId,
+      targetText: "paused target",
+      sessionStatus: "ready",
+      sessionActiveTurnId: null,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (next) => withPrimaryCapabilities(next, { sendQueuedFollowUpNow: true }),
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  {
+                    messageId: "msg-queued-paused" as MessageId,
+                    text: "continue with the refactor",
+                    attachments: [],
+                    runtimeMode: "full-access" as const,
+                    interactionMode: "default" as const,
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      await expect
+        .element(page.getByText("continue with the refactor"), { timeout: 5_000 })
+        .toBeVisible();
+      await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Send now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({
+          threadId: THREAD_ID,
+          messageId: "msg-queued-paused",
+        });
+      });
+    } finally {
       await mounted.cleanup();
     }
   });
@@ -1839,6 +2639,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
 
     try {
       await waitForButtonByText("Implement");
+
+      // A recipient alone can't refine the plan or start implementation.
+      useComposerDraftStore
+        .getState()
+        .setPrompt(THREAD_REF, "@thread_peer_send(targetProjectId=project-a,threadId=chat-a) ");
+      expect((await waitForButtonByText("Refine")).disabled).toBe(true);
 
       // When feedback dispatch fails, both text and attachment are restored to the composer.
       failNextTurnStart = true;
@@ -2221,6 +3027,144 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await vi.waitFor(() => {
         expect(document.querySelector('button[aria-label="Retry this message"]')).toBeNull();
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("prioritizes a ready plan over an older task list in the header popover and dismisses it cleanly", async () => {
+    const base = createSnapshotWithPlanFollowUpPrompt();
+    const olderTurnId = "turn-older-tasks" as TurnId;
+    const planId = base.threads.find((thread) => thread.id === THREAD_ID)!.proposedPlans[0]!.id;
+    const snapshot = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id !== THREAD_ID
+          ? thread
+          : {
+              ...thread,
+              activities: [
+                ...thread.activities,
+                {
+                  id: EventId.make("evt-old-task-list"),
+                  tone: "info" as const,
+                  kind: "turn.plan.updated",
+                  summary: "Updated tasks",
+                  payload: {
+                    plan: [
+                      { step: "Audit legacy task flow", status: "inProgress" },
+                      { step: "Step 2", status: "pending" },
+                      { step: "Step 3", status: "pending" },
+                      { step: "Step 4", status: "pending" },
+                      { step: "Step 5", status: "pending" },
+                      { step: "Step 6", status: "pending" },
+                      { step: "Step 7", status: "pending" },
+                    ],
+                  },
+                  turnId: olderTurnId,
+                  createdAt: isoAt(1),
+                },
+              ],
+            },
+      ),
+    };
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      resolveRpc: (body) => {
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.proposed-plan.dismiss"
+        ) {
+          const nextSeq = fixture.snapshot.snapshotSequence + 1;
+          const dismissedAt = isoAt(50);
+          const dismissedPlanId = body.planId;
+          fixture.snapshot = {
+            ...fixture.snapshot,
+            snapshotSequence: nextSeq,
+            threads: fixture.snapshot.threads.map((thread) =>
+              thread.id !== THREAD_ID
+                ? thread
+                : {
+                    ...thread,
+                    proposedPlans: thread.proposedPlans.map((plan) =>
+                      plan.id === dismissedPlanId
+                        ? { ...plan, dismissedAt, updatedAt: dismissedAt }
+                        : plan,
+                    ),
+                  },
+            ),
+          };
+          const dismissedPlan = fixture.snapshot.threads
+            .find((thread) => thread.id === THREAD_ID)
+            ?.proposedPlans.find((plan) => plan.id === dismissedPlanId);
+          if (dismissedPlan) {
+            queueMicrotask(() => {
+              rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+                kind: "event",
+                event: {
+                  sequence: nextSeq,
+                  eventId: EventId.make("evt-plan-dismissed"),
+                  aggregateKind: "thread",
+                  aggregateId: THREAD_ID,
+                  occurredAt: dismissedAt,
+                  commandId: null,
+                  causationEventId: null,
+                  correlationId: null,
+                  metadata: {},
+                  type: "thread.proposed-plan-upserted",
+                  payload: {
+                    threadId: THREAD_ID,
+                    proposedPlan: dismissedPlan,
+                  },
+                },
+              });
+            });
+          }
+          return { sequence: nextSeq };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      const planTrigger = await waitForButtonByAriaLabel("Plan ready");
+      expect(planTrigger.textContent).toContain("Plan");
+      expect(planTrigger.querySelector("[data-plan-progress='trigger']")).toBeNull();
+      planTrigger.click();
+
+      const planSection = await waitForElement(
+        () => document.querySelector<HTMLElement>('section[aria-label="Plan ready"]'),
+        'Expected "Plan ready" section in activity popover.',
+      );
+      expect(planSection.textContent).not.toContain("Audit legacy task flow");
+
+      const dismissButton = await waitForButtonByTextWithin(planSection, "Dismiss");
+      dismissButton.click();
+
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.proposed-plan.dismiss",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, planId });
+      });
+
+      // After dismissal, even while the thread stays in Plan mode, the older
+      // task list resumes as idle "Tasks" rather than active or mislabeled "Plan".
+      const tasksTrigger = await waitForButtonByAriaLabel("Tasks, 0 of 7 done");
+      expect(tasksTrigger.textContent).toContain("0/7");
+      tasksTrigger.click();
+
+      const tasksSection = await waitForElement(
+        () => document.querySelector<HTMLElement>('section[aria-label="Tasks"]'),
+        'Expected fallback "Tasks" section after dismissing the ready plan.',
+      );
+      expect(tasksSection.textContent).toContain("Audit legacy task flow");
+      expect(tasksSection.textContent).not.toContain("Auditing legacy task flow");
     } finally {
       await mounted.cleanup();
     }

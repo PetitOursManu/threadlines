@@ -1,3 +1,4 @@
+import { REQUESTER_QUESTION } from "@threadlines/shared/threadActivityRetention";
 import { liveSideTurn } from "@threadlines/shared/sideTurns";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import {
@@ -18,7 +19,6 @@ import {
   type OrchestrationSession,
   type OrchestrationThreadActivity,
   type OrchestrationMessage,
-  type OrchestrationProposedPlanId,
   CheckpointRef,
   ThreadId,
   type ThreadParticipantId,
@@ -34,6 +34,8 @@ import {
 } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -56,6 +58,10 @@ import { turnAdmission } from "../turnAdmission.ts";
 
 import { metricAttributes, providerFirstOutputDuration } from "../../observability/Metrics.ts";
 import { isAgentOutputEvent } from "../../provider/turnLatency.ts";
+import {
+  isAttachmentBootstrapPromptEcho,
+  repeatsAttachmentPrompt,
+} from "../../provider/promptSuggestions.ts";
 import {
   checkpointFileFromParsedDiff,
   parseTurnDiffFilesFromUnifiedDiff,
@@ -84,10 +90,18 @@ import { McpApps } from "../../mcpApps/McpApps.ts";
 import {
   projectRuntimeEventToActivities,
   subagentSessionProviderStamp,
+  type CompactionActivityMetadata,
   type ProviderActivityStreamSnapshot,
 } from "./ProviderActivityProjection.ts";
+import { questionRecipient } from "../requesterQuestions.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
-import { childDeliveryForEndedTurn, staleOwedReports } from "../childThreadDelivery.ts";
+import {
+  childDeliveryForEndedTurn,
+  lastAnswerOfTurn,
+  staleOwedReports,
+} from "../childThreadDelivery.ts";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { RemoteRequestTurnEnds } from "../Services/RemoteRequestTurnEnds.ts";
 import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
@@ -129,6 +143,7 @@ const STREAMING_ASSISTANT_DELTA_FLUSH_INTERVAL = Duration.millis(
 );
 
 const SUBAGENT_RESULT_ACTIVITY_FLUSH_INTERVAL = Duration.millis(100);
+const ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS = 250;
 type ContentDeltaStreamKind = Extract<
   ProviderRuntimeEvent,
   { type: "content.delta" }
@@ -190,6 +205,17 @@ interface EmittedActivityStreamCursor {
   readonly lineCount: number;
   readonly truncated: boolean;
   readonly emittedAtMs: number;
+  readonly emittedWallMs: number;
+}
+
+interface PendingActivityStreamFlush {
+  readonly streamKey: string;
+  readonly activityRowKey: string;
+  readonly event: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }>;
+  readonly streamKind: ActivityStreamDeltaKind;
+  readonly threadId: ThreadId;
+  readonly flushAfterWallMs: number;
+  readonly childProviderThreadId?: string | undefined;
 }
 
 type TurnStartRequestedDomainEvent = Extract<
@@ -215,6 +241,18 @@ type RuntimeIngestionInput =
   | {
       source: "subagent-result-flush";
       threadId: ThreadId;
+    }
+  | {
+      source: "activity-stream-flush";
+      threadId: ThreadId;
+      force?: boolean | undefined;
+      done?: Deferred.Deferred<void> | undefined;
+    }
+  | {
+      source: "side-turn-flush";
+      threadId: ThreadId;
+      sideTurnId: SideTurnId;
+      done: Deferred.Deferred<void>;
     };
 
 function toTurnId(value: TurnId | string | undefined): TurnId | undefined {
@@ -842,6 +880,23 @@ function activityStreamId(event: ProviderRuntimeEvent): EventId {
   return EventId.make(`activity:${activityStreamBaseKey(event)}`);
 }
 
+/**
+ * Identifies the projected activity row written by an activity stream delta.
+ * Reasoning summary parts (`summaryIndex` 0, 1, ...) all update one shared
+ * `activity:reasoning:<threadId>:<itemId>` row, so a newer summary part
+ * supersedes any deferred update from an earlier part of the same item.
+ */
+function activityStreamRowKey(
+  event: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }>,
+): string {
+  if (event.payload.streamKind === "reasoning_summary_text" && event.itemId !== undefined) {
+    const lane =
+      event.sideTurnId !== undefined ? `side:${event.sideTurnId}` : (event.turnId ?? "thread");
+    return `${event.threadId}:${lane}:${event.itemId}:reasoning_summary_text`;
+  }
+  return activityStreamBaseKey(event);
+}
+
 function appendActivityStreamText(
   previous: BufferedActivityStream | undefined,
   delta: string,
@@ -893,12 +948,14 @@ function shouldEmitActivityStreamSnapshot(input: {
 function emittedActivityStreamCursor(
   stream: BufferedActivityStream,
   emittedAtMs: number,
+  emittedWallMs: number,
 ): EmittedActivityStreamCursor {
   return {
     byteCount: stream.byteCount,
     lineCount: stream.lineCount,
     truncated: stream.truncated,
     emittedAtMs,
+    emittedWallMs,
   };
 }
 
@@ -950,7 +1007,7 @@ function orchestrationSessionStatusFromRuntimeState(
 const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
-  // Hiding a printed key (docs/design/secret-scrubbing.md, "Streams"): the
+  // Hiding a printed key: the
   // provider hook hides whole values in each event; text ingestion appends
   // piece by piece is held here, per buffer, so a key split across pieces is
   // hidden where the pieces are joined. Whole snapshots get a whole-value check.
@@ -1059,6 +1116,11 @@ const make = Effect.gen(function* () {
   );
   const subagentResultFlushQueued = yield* Ref.make(false);
   const subagentResultFlushRequests = yield* Queue.unbounded<void>();
+  const pendingActivityStreamFlushesByKey = yield* Ref.make(
+    new Map<string, PendingActivityStreamFlush>(),
+  );
+  const activityStreamFlushQueued = yield* Ref.make(false);
+  const activityStreamFlushRequests = yield* Queue.unbounded<void>();
   // Secondary per-thread key indexes so turn/session teardown and subagent
   // sealing only visit keys for that thread instead of scanning Cache.keys().
   const turnMessageKeysByThread = new Map<ThreadId, Set<string>>();
@@ -1148,6 +1210,7 @@ const make = Effect.gen(function* () {
         lineCount: 0,
         truncated: false,
         emittedAtMs: 0,
+        emittedWallMs: 0,
       }),
   });
 
@@ -2178,11 +2241,192 @@ const make = Effect.gen(function* () {
     return Cache.invalidate(bufferedProposedPlanById, planId);
   };
 
+  const queuePendingActivityStreamFlush = (key: string, input: PendingActivityStreamFlush) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      const next = new Map(pending);
+      for (const [existingKey, existing] of pending) {
+        if (existingKey !== key && existing.activityRowKey === input.activityRowKey) {
+          next.delete(existingKey);
+        }
+      }
+      next.set(key, input);
+      return next;
+    });
+
+  const clearPendingActivityStreamFlush = (key: string, expected?: PendingActivityStreamFlush) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      const current = pending.get(key);
+      if (current === undefined || (expected !== undefined && current !== expected)) {
+        return pending;
+      }
+      const next = new Map(pending);
+      next.delete(key);
+      return next;
+    });
+
+  const clearPendingActivityStreamsMatching = (
+    matches: (key: string, input: PendingActivityStreamFlush) => boolean,
+  ) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      let changed = false;
+      const next = new Map(pending);
+      for (const [key, entry] of pending) {
+        if (matches(key, entry)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : pending;
+    });
+
+  const requestActivityStreamFlushIfNeeded = Effect.gen(function* () {
+    const pending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+    if (pending.size === 0) {
+      return;
+    }
+    const shouldRequestFlush = yield* Ref.modify(activityStreamFlushQueued, (queued) =>
+      queued ? ([false, true] as const) : ([true, true] as const),
+    );
+    if (shouldRequestFlush) {
+      yield* Queue.offer(activityStreamFlushRequests, undefined);
+    }
+  });
+
+  const dispatchPendingActivityStream = (pending: PendingActivityStreamFlush) =>
+    Effect.gen(function* () {
+      const current = yield* Cache.getOption(bufferedActivityStreamByKey, pending.streamKey).pipe(
+        Effect.map(Option.getOrUndefined),
+      );
+      if (current === undefined) {
+        return;
+      }
+      const lastEmitted = yield* Cache.getOption(
+        emittedActivityStreamCursorByKey,
+        pending.streamKey,
+      ).pipe(Effect.map(Option.getOrUndefined));
+      if (
+        lastEmitted !== undefined &&
+        lastEmitted.byteCount === current.byteCount &&
+        lastEmitted.lineCount === current.lineCount &&
+        lastEmitted.truncated === current.truncated
+      ) {
+        return;
+      }
+
+      const eventTimeMs = Date.parse(pending.event.createdAt);
+      const nowMs = Number.isFinite(eventTimeMs) ? eventTimeMs : Date.now();
+      const wallNowMs = yield* Clock.currentTimeMillis;
+      yield* Cache.set(
+        emittedActivityStreamCursorByKey,
+        pending.streamKey,
+        emittedActivityStreamCursor(current, nowMs, wallNowMs),
+      );
+
+      const snapshot: ProviderActivityStreamSnapshot = {
+        activityId: activityStreamId(pending.event),
+        streamKind: pending.streamKind,
+        text: current.text,
+        byteCount: current.byteCount,
+        lineCount: current.lineCount,
+        truncated: current.truncated,
+        ...(pending.streamKind === "reasoning_text" ? { redacted: true } : {}),
+      };
+      const projected = projectRuntimeEventToActivities(pending.event, { stream: snapshot });
+      const attributed = pending.childProviderThreadId
+        ? projected.map((activity) =>
+            withSourceAgentThreadId(activity, pending.childProviderThreadId!),
+          )
+        : projected;
+      const scrubbed = attributed.map((activity) => scrubActivity(pending.event, activity));
+      yield* noticeHiddenSecrets(
+        pending.event,
+        pending.threadId,
+        scrubbed.flatMap((entry) => entry.names),
+      );
+      const activities = scrubbed.map((entry) => entry.activity);
+
+      if (pending.event.sideTurnId !== undefined) {
+        const sideTurnId = pending.event.sideTurnId;
+        yield* Effect.forEach(activities, (activity, index) =>
+          orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(
+              pending.event,
+              index === 0
+                ? "side-answer-activity-stream-flush"
+                : `side-answer-activity-stream-flush-${index}`,
+            ),
+            threadId: pending.threadId,
+            activity: {
+              ...activity,
+              turnId: null,
+              sideTurnId,
+              participantId: pending.event.participantId ?? null,
+            },
+            createdAt: activity.createdAt,
+          }),
+        ).pipe(
+          Effect.asVoid,
+          // Refused once the answer has settled.
+          Effect.catch(() => Effect.void),
+        );
+        return;
+      }
+
+      yield* Effect.forEach(activities, (activity, index) =>
+        orchestrationEngine.dispatch({
+          type: "thread.activity.append",
+          commandId: providerCommandId(
+            pending.event,
+            index === 0 ? "thread-activity-stream-flush" : `thread-activity-stream-flush-${index}`,
+          ),
+          threadId: pending.threadId,
+          activity:
+            pending.event.participantId != null && activity.participantId === undefined
+              ? { ...activity, participantId: pending.event.participantId }
+              : activity,
+          createdAt: activity.createdAt,
+        }),
+      ).pipe(Effect.asVoid);
+    });
+
+  const flushPendingActivityStreams = (
+    matches: (key: string, input: PendingActivityStreamFlush) => boolean = () => true,
+  ) =>
+    Effect.gen(function* () {
+      const pending = yield* Ref.get(pendingActivityStreamFlushesByKey).pipe(
+        Effect.map((entries) => [...entries].filter(([key, input]) => matches(key, input))),
+      );
+      yield* Effect.forEach(
+        pending,
+        ([key, input]) =>
+          dispatchPendingActivityStream(input).pipe(
+            Effect.ensuring(clearPendingActivityStreamFlush(key, input)),
+          ),
+        { concurrency: 1 },
+      ).pipe(Effect.asVoid);
+    });
+
+  const flushTimedActivityStreams = (threadId: ThreadId, force = false) =>
+    force
+      ? flushPendingActivityStreams((_key, pending) => pending.threadId === threadId)
+      : Clock.currentTimeMillis.pipe(
+          Effect.flatMap((wallNowMs) =>
+            flushPendingActivityStreams(
+              (_key, pending) =>
+                pending.threadId === threadId && pending.flushAfterWallMs <= wallNowMs,
+            ),
+          ),
+        );
+
   const appendBufferedActivityStream = (
     event: ProviderRuntimeEvent,
     storedOn: ThreadId,
-    /** The item ended: what the stream held goes into its buffer, and a snapshot is taken. */
-    release = false,
+    options?: {
+      /** The item ended: what the stream held goes into its buffer, and a snapshot is taken. */
+      readonly release?: boolean | undefined;
+      readonly childProviderThreadId?: string | undefined;
+    },
   ): Effect.Effect<ProviderActivityStreamSnapshot | undefined> =>
     Effect.gen(function* () {
       if (event.type !== "content.delta") {
@@ -2192,6 +2436,7 @@ const make = Effect.gen(function* () {
       if (!isActivityStreamDeltaKind(streamKind)) {
         return undefined;
       }
+      const release = options?.release === true;
 
       const streamKey = activityStreamBaseKey(event);
       const previous = yield* Cache.getOption(bufferedActivityStreamByKey, streamKey).pipe(
@@ -2227,10 +2472,35 @@ const make = Effect.gen(function* () {
         return undefined;
       }
 
+      const wallNowMs = yield* Clock.currentTimeMillis;
+      const rowKey = activityStreamRowKey(event);
+      if (
+        !release &&
+        lastEmitted !== undefined &&
+        wallNowMs - lastEmitted.emittedWallMs < ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS
+      ) {
+        yield* queuePendingActivityStreamFlush(streamKey, {
+          streamKey,
+          activityRowKey: rowKey,
+          event,
+          streamKind,
+          threadId: storedOn,
+          flushAfterWallMs: lastEmitted.emittedWallMs + ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS,
+          ...(options?.childProviderThreadId !== undefined
+            ? { childProviderThreadId: options.childProviderThreadId }
+            : {}),
+        });
+        yield* requestActivityStreamFlushIfNeeded;
+        return undefined;
+      }
+
+      yield* clearPendingActivityStreamsMatching(
+        (key, pending) => key === streamKey || pending.activityRowKey === rowKey,
+      );
       yield* Cache.set(
         emittedActivityStreamCursorByKey,
         streamKey,
-        emittedActivityStreamCursor(next, nowMs),
+        emittedActivityStreamCursor(next, nowMs, wallNowMs),
       );
       return {
         activityId: activityStreamId(event),
@@ -2243,6 +2513,46 @@ const make = Effect.gen(function* () {
       } satisfies ProviderActivityStreamSnapshot;
     });
 
+  const LAST_COMPACTION_SCOPE_CAP = 1_000;
+  const lastCompactionByScope = new Map<
+    string,
+    { readonly activityId: EventId; readonly metadata: CompactionActivityMetadata }
+  >();
+  const compactionScopeKey = (
+    storedOn: ThreadId,
+    participantId: ThreadParticipantId | null | undefined,
+    turnId: TurnId | string | undefined,
+  ) => `${storedOn}\u0000${participantId ?? ""}\u0000${turnId ?? "session"}`;
+  const readProjectedCompactionMetadata = (payload: unknown): CompactionActivityMetadata => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return {};
+    }
+    const record = payload as Record<string, unknown>;
+    return {
+      ...(record.trigger === "auto" || record.trigger === "manual" || record.trigger === "idle"
+        ? { trigger: record.trigger }
+        : {}),
+      ...(typeof record.preTokens === "number" ? { preTokens: record.preTokens } : {}),
+      ...(typeof record.postTokens === "number" ? { postTokens: record.postTokens } : {}),
+      ...(typeof record.durationMs === "number" ? { durationMs: record.durationMs } : {}),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+    };
+  };
+  const rememberCompactionActivity = (key: string, activity: OrchestrationThreadActivity): void => {
+    if (lastCompactionByScope.has(key)) {
+      lastCompactionByScope.delete(key);
+    } else if (lastCompactionByScope.size >= LAST_COMPACTION_SCOPE_CAP) {
+      const oldest = lastCompactionByScope.keys().next().value;
+      if (oldest !== undefined) {
+        lastCompactionByScope.delete(oldest);
+      }
+    }
+    lastCompactionByScope.set(key, {
+      activityId: activity.id,
+      metadata: readProjectedCompactionMetadata(activity.payload),
+    });
+  };
+
   const projectRuntimeActivities = (
     event: ProviderRuntimeEvent,
     thread: Pick<OrchestrationThread, "session" | "subagents">,
@@ -2250,6 +2560,7 @@ const make = Effect.gen(function* () {
     storedOn: ThreadId,
   ) =>
     Effect.gen(function* () {
+      const childProviderThreadId = childProviderThreadIdForEvent(event, thread);
       // An item that ends takes its streams' held tails into their output first.
       const released: OrchestrationThreadActivity[] = [];
       if (event.type === "item.completed" && event.itemId !== undefined) {
@@ -2268,13 +2579,62 @@ const make = Effect.gen(function* () {
             eventId: EventId.make(`${last.eventId}:held-tail`),
             payload: { ...last.payload, delta: "" },
           };
-          const snapshot = yield* appendBufferedActivityStream(tail, storedOn, true);
+          const snapshot = yield* appendBufferedActivityStream(tail, storedOn, {
+            release: true,
+            childProviderThreadId,
+          });
           released.push(...projectRuntimeEventToActivities(tail, { stream: snapshot }));
         }
       }
-      const stream = yield* appendBufferedActivityStream(event, storedOn);
-      const projected = [...released, ...projectRuntimeEventToActivities(event, { stream })];
-      const childProviderThreadId = childProviderThreadIdForEvent(event, thread);
+      const stream = yield* appendBufferedActivityStream(event, storedOn, {
+        childProviderThreadId,
+      });
+      const scopeKey = compactionScopeKey(storedOn, event.participantId, event.turnId);
+      const priorCompaction =
+        event.type === "thread.state.changed" &&
+        event.payload.state === "compacted" &&
+        event.itemId === undefined
+          ? lastCompactionByScope.get(scopeKey)
+          : undefined;
+      const projected = [
+        ...released,
+        ...projectRuntimeEventToActivities(event, {
+          stream,
+          ...(priorCompaction !== undefined
+            ? {
+                compactionActivityId: priorCompaction.activityId,
+                preserveCompactionMetadata: priorCompaction.metadata,
+              }
+            : {}),
+        }),
+      ];
+      for (const activity of projected) {
+        if (activity.kind === "context-compaction") {
+          rememberCompactionActivity(scopeKey, activity);
+        }
+      }
+      if (
+        event.type === "item.updated" &&
+        event.itemId !== undefined &&
+        projected.some((activity) => activity.kind === "thinking.progress")
+      ) {
+        const lane =
+          event.sideTurnId !== undefined ? `side:${event.sideTurnId}` : (event.turnId ?? "thread");
+        const rowKey = `${event.threadId}:${lane}:${event.itemId}:reasoning_summary_text`;
+        yield* clearPendingActivityStreamsMatching(
+          (_key, pending) => pending.activityRowKey === rowKey,
+        );
+      }
+      if (event.type === "turn.completed" || event.type === "turn.aborted") {
+        lastCompactionByScope.delete(scopeKey);
+      } else if (event.type === "session.exited") {
+        const prefix = `${storedOn}\u0000${event.participantId ?? ""}\u0000`;
+        for (const key of Array.from(lastCompactionByScope.keys())) {
+          if (key.startsWith(prefix)) {
+            lastCompactionByScope.delete(key);
+          }
+        }
+      }
       const activities = childProviderThreadId
         ? projected.map((activity) => withSourceAgentThreadId(activity, childProviderThreadId))
         : projected;
@@ -2629,91 +2989,9 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid);
     });
 
-  const getSourceProposedPlanReferenceForPendingTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForPendingTurnStart",
-  )(function* (threadId: ThreadId) {
-    const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
-      threadId,
-    });
-    if (Option.isNone(pendingTurnStart)) {
-      return null;
-    }
-
-    const sourceThreadId = pendingTurnStart.value.sourceProposedPlanThreadId;
-    const sourcePlanId = pendingTurnStart.value.sourceProposedPlanId;
-    if (sourceThreadId === null || sourcePlanId === null) {
-      return null;
-    }
-
-    return {
-      sourceThreadId,
-      sourcePlanId,
-    } as const;
-  });
-
-  const getExpectedProviderTurnIdForThread = Effect.fn("getExpectedProviderTurnIdForThread")(
-    function* (sessionKey: ThreadId) {
-      const session = providerService.getSession
-        ? yield* providerService.getSession(sessionKey)
-        : (yield* providerService.listSessions()).find((entry) => entry.threadId === sessionKey);
-      return session?.activeTurnId;
-    },
-  );
-
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (
-    threadId: ThreadId,
-    participantId: ThreadParticipantId | null,
-    eventTurnId: TurnId | undefined,
-  ) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(
-      participantSessionKey(threadId, participantId),
-    );
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
-  });
-
-  const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
-    function* (
-      sourceThreadId: ThreadId,
-      sourcePlanId: OrchestrationProposedPlanId,
-      implementationThreadId: ThreadId,
-      implementedAt: string,
-    ) {
-      const sourceThread = yield* resolveThreadDetail(sourceThreadId);
-      const sourcePlan = sourceThread?.proposedPlans.find((entry) => entry.id === sourcePlanId);
-      if (!sourceThread || !sourcePlan || sourcePlan.implementedAt !== null) {
-        return;
-      }
-
-      yield* orchestrationEngine.dispatch({
-        type: "thread.proposed-plan.upsert",
-        commandId: CommandId.make(
-          `provider:source-proposed-plan-implemented:${implementationThreadId}:${crypto.randomUUID()}`,
-        ),
-        threadId: sourceThread.id,
-        proposedPlan: {
-          ...sourcePlan,
-          implementedAt,
-          implementationThreadId,
-          updatedAt: implementedAt,
-        },
-        createdAt: implementedAt,
-      });
-    },
-  );
-
   // ---------------------------------------------------------------------------
   // Side answers: a room agent answering read-only in its own runtime while
-  // another agent holds the thread (docs/design/rooms-slice-2.md). Its events
+  // another agent holds the thread. Its events
   // carry `sideTurnId`. They become the answer message and its steps, in the
   // side answer's own lane, and never touch the session, the latest turn,
   // checkpoints, diffs, or background task counts.
@@ -2764,6 +3042,10 @@ const make = Effect.gen(function* () {
     // late output is dropped, never written over the answer.
     if (liveSideTurn(thread, sideTurnId) === undefined) {
       sideAnswersWithText.delete(sideTurnId);
+      yield* clearPendingActivityStreamsMatching(
+        (_key, pending) =>
+          pending.threadId === thread.id && pending.event.sideTurnId === sideTurnId,
+      );
       yield* clearAssistantMessageState(
         thread.id,
         sideAnswerMessageId(sideTurnId),
@@ -2802,11 +3084,23 @@ const make = Effect.gen(function* () {
       event.type === "item.completed" ||
       event.type === "content.delta"
     ) {
+      if (event.type === "item.completed" && event.itemId !== undefined) {
+        yield* flushPendingActivityStreams(
+          (streamKey, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.itemId === event.itemId &&
+            pending.event.sideTurnId === sideTurnId &&
+            !heldActivityStreams.has(streamKey),
+        );
+      }
       const activities = yield* projectRuntimeActivities(event, thread, thread.id);
-      yield* Effect.forEach(activities, (activity) =>
+      yield* Effect.forEach(activities, (activity, index) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
-          commandId: providerCommandId(event, "side-answer-activity-append"),
+          commandId: providerCommandId(
+            event,
+            index === 0 ? "side-answer-activity-append" : `side-answer-activity-append-${index}`,
+          ),
           threadId: thread.id,
           activity: {
             ...activity,
@@ -2828,6 +3122,9 @@ const make = Effect.gen(function* () {
     if (settled === undefined) {
       return;
     }
+    yield* flushPendingActivityStreams(
+      (_key, pending) => pending.threadId === thread.id && pending.event.sideTurnId === sideTurnId,
+    );
     // The answer is final before the side answer settles, so anyone reading
     // the settled answer reads all of it.
     const hadText = sideAnswersWithText.has(sideTurnId);
@@ -2940,14 +3237,6 @@ const make = Effect.gen(function* () {
     if (request === undefined) {
       return;
     }
-    const reply = [...detail.messages]
-      .reverse()
-      .find(
-        (message) =>
-          message.role === "assistant" &&
-          message.turnId === input.turnId &&
-          message.text.trim().length > 0,
-      );
     yield* orchestrationEngine
       .dispatch({
         type: "thread.agent-request.settle",
@@ -2959,7 +3248,7 @@ const make = Effect.gen(function* () {
           ? {
               reply: {
                 messageId: MessageId.make(`hand-off-reply:${request.requestId}`),
-                text: handOffReplyText(reply?.text),
+                text: handOffReplyText(lastAnswerOfTurn(detail, input.turnId)),
               },
             }
           : { error: "The agent's turn did not finish." }),
@@ -2977,8 +3266,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A moved thread's carried agent session ended a turn (docs/design/fleet.md,
-   * Part 3d). One that succeeded proves the session: its conversation is no
+   * A moved thread's carried agent session ended a turn.
+   * One that succeeded proves the session: its conversation is no
    * longer owed (`resumed`). One that failed because the session's contents
    * can't be used on this account or version (isCarriedSessionRejection)
    * falls back once: the session is dropped and its cursor forgotten first,
@@ -3096,8 +3385,25 @@ const make = Effect.gen(function* () {
     if (child === undefined || child === null) {
       return;
     }
+    const childProject =
+      input.outcome === "completed" &&
+      child.verification?.paused !== true &&
+      child.interactionMode !== "plan" &&
+      !hasTerminalVerificationForTurn(child.verification, input.turnId)
+        ? yield* projectionSnapshotQuery.getProjectShellById(child.projectId).pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const holdForVerification =
+      input.outcome === "completed" &&
+      childProject?.kind === "workspace" &&
+      verifyProjectScript(childProject.scripts) !== null &&
+      child.verification?.paused !== true &&
+      child.interactionMode !== "plan" &&
+      !hasTerminalVerificationForTurn(child.verification, input.turnId);
     // A thread a linked computer's agent started here answers through the
-    // link ledger (docs/design/fleet.md, "Records on B"), by the same rules.
+    // link ledger, by the same rules.
     if ((child.remoteOrigin ?? null) !== null) {
       if (Option.isSome(remoteRequestTurnEnds)) {
         const turn = yield* projectionTurnRepository
@@ -3110,6 +3416,7 @@ const make = Effect.gen(function* () {
           child,
           end: { turnId: input.turnId, outcome: input.outcome, error: input.error },
           pendingMessageId: turn?.pendingMessageId ?? null,
+          holdForVerification,
           createdAt: input.createdAt,
         });
       }
@@ -3141,6 +3448,7 @@ const make = Effect.gen(function* () {
       end: { turnId: input.turnId, outcome: input.outcome, error: input.error },
       pendingMessageId: turn?.pendingMessageId ?? null,
       awaitedBackgroundTaskCount: child.session?.awaitedBackgroundTaskCount ?? 0,
+      holdForVerification,
     });
     if (delivery === null) {
       return;
@@ -3274,7 +3582,7 @@ const make = Effect.gen(function* () {
 
   /**
    * A finished MCP call whose tool ships an app: the call is kept for its
-   * card before the step that names it is appended (docs/mcp-apps.md). A side
+   * card before the step that names it is appended. A side
    * answer's call is kept for its agent's own session, never as that
    * session's, so the card asks before any of the app's calls run.
    */
@@ -3355,7 +3663,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.ignoreCause({ log: true }));
       }
-      // A move's stop ends them on purpose: it carries them (docs/design/fleet.md, Part 3e, (b)).
+      // A move's stop ends them on purpose: it carries them.
       const movingTo = (thread.pendingMove ?? thread.move ?? null)?.target.label;
       for (const [index, ended] of (event.payload.ended ?? []).entries()) {
         yield* appendCheckBackActivity({
@@ -3647,6 +3955,185 @@ const make = Effect.gen(function* () {
         yield* recordCheckBacks(event, thread);
         return;
       }
+      if (event.type === "turn.prompt-suggestion.updated") {
+        const suggestionText =
+          typeof event.payload.suggestion === "string" ? event.payload.suggestion : null;
+        if (suggestionText !== null && isAttachmentBootstrapPromptEcho(suggestionText)) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored attachment-placeholder prompt suggestion",
+            {
+              eventId: event.eventId,
+              threadId: thread.id,
+              turnId: event.turnId,
+            },
+          );
+          return;
+        }
+        const eventParticipantId = event.participantId ?? null;
+        const participantSelection =
+          eventParticipantId === null
+            ? thread.modelSelection
+            : thread.participants.find(
+                (entry) => entry.id === eventParticipantId && entry.leftAt === null,
+              )?.modelSelection;
+        if (participantSelection === undefined) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored a departed room agent's event",
+            {
+              eventId: event.eventId,
+              eventType: event.type,
+              threadId: thread.id,
+              participantId: eventParticipantId,
+            },
+          );
+          return;
+        }
+        const holdsSlot = eventParticipantId === sessionSlotParticipantId(thread.session);
+        const turnId = toTurnId(event.turnId);
+        let projectedTurn:
+          | Effect.Success<ReturnType<typeof projectionTurnRepository.getByTurnId>>
+          | undefined;
+        let detail: Effect.Success<ReturnType<typeof resolveThreadDetail>> | undefined;
+        if (holdsSlot) {
+          if (
+            STRICT_PROVIDER_LIFECYCLE_GUARD &&
+            !runtimeEventMatchesThreadSession(event, thread.session)
+          ) {
+            yield* Effect.logDebug("provider runtime ingestion ignored stale provider event", {
+              eventId: event.eventId,
+              eventType: event.type,
+              eventProvider: event.provider,
+              eventProviderInstanceId: event.providerInstanceId,
+              threadId: thread.id,
+              sessionProvider: thread.session?.providerName,
+              sessionProviderInstanceId: thread.session?.providerInstanceId,
+            });
+            return;
+          }
+        } else {
+          // A room agent's background prompt suggestion can finish after
+          // another agent takes the session slot. Keep it only for an active
+          // participant's own completed turn on its current provider instance.
+          const matchesInstance =
+            !STRICT_PROVIDER_LIFECYCLE_GUARD ||
+            event.providerInstanceId === undefined ||
+            sameId(event.providerInstanceId, participantSelection.instanceId);
+          projectedTurn =
+            turnId !== undefined && matchesInstance
+              ? yield* projectionTurnRepository
+                  .getByTurnId({ threadId: thread.id, turnId })
+                  .pipe(Effect.orElseSucceed(() => Option.none()))
+              : Option.none();
+          detail =
+            Option.isSome(projectedTurn) && projectedTurn.value.state === "completed"
+              ? yield* resolveThreadDetail(thread.id)
+              : undefined;
+          const turnOwnerMessage =
+            detail !== undefined && Option.isSome(projectedTurn)
+              ? ((projectedTurn.value.assistantMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.assistantMessageId)
+                  : undefined) ??
+                (projectedTurn.value.pendingMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.pendingMessageId)
+                  : undefined) ??
+                detail.messages.find(
+                  (message) =>
+                    message.role === "assistant" &&
+                    message.sideTurnId === undefined &&
+                    message.turnId === turnId,
+                ))
+              : undefined;
+          const ownsTurn =
+            turnOwnerMessage !== undefined &&
+            (turnOwnerMessage.participantId ?? null) === eventParticipantId;
+          if (!matchesInstance || !ownsTurn) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored an idle room agent's event",
+              {
+                eventId: event.eventId,
+                eventType: event.type,
+                threadId: thread.id,
+                participantId: eventParticipantId,
+              },
+            );
+            return;
+          }
+        }
+        if (suggestionText !== null && turnId !== undefined) {
+          if (projectedTurn === undefined) {
+            projectedTurn = yield* projectionTurnRepository
+              .getByTurnId({ threadId: thread.id, turnId })
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+          }
+          if (detail === undefined) {
+            detail = yield* resolveThreadDetail(thread.id);
+          }
+          const boundMessageId = Option.isSome(projectedTurn)
+            ? projectedTurn.value.pendingMessageId
+            : null;
+          const canUsePendingTurnStart =
+            boundMessageId === null &&
+            holdsSlot &&
+            thread.latestTurn?.turnId === turnId &&
+            (Option.isNone(projectedTurn) || projectedTurn.value.providerInitiated !== true);
+          const pendingMessageId =
+            boundMessageId ??
+            (canUsePendingTurnStart
+              ? Option.getOrNull(
+                  yield* projectionTurnRepository
+                    .getPendingTurnStartByThreadId({ threadId: thread.id })
+                    .pipe(
+                      Effect.map(Option.map((pending) => pending.messageId)),
+                      Effect.orElseSucceed(() => Option.none()),
+                    ),
+                )
+              : null);
+          const turnUserMessages =
+            detail === undefined
+              ? []
+              : detail.messages.filter(
+                  (message) =>
+                    message.role === "user" &&
+                    message.sideTurnId === undefined &&
+                    ((pendingMessageId !== null && message.id === pendingMessageId) ||
+                      message.turnId === turnId),
+                );
+          if (repeatsAttachmentPrompt(turnUserMessages, suggestionText)) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored attachment-echo prompt suggestion",
+              {
+                eventId: event.eventId,
+                threadId: thread.id,
+                turnId,
+              },
+            );
+            return;
+          }
+        }
+        // Only compare against the slot session's providerThreadId when this
+        // agent holds the slot; another agent's session would misattribute it
+        // as a subagent.
+        const attribution = holdsSlot
+          ? providerThreadIdFromEvent(event) !== undefined &&
+            !thread.session?.providerThreadId?.trim()
+            ? (detail ?? (yield* resolveThreadDetail(thread.id)) ?? thread)
+            : thread
+          : { session: null, subagents: [] };
+        const activities = yield* projectRuntimeActivities(event, attribution, thread.id);
+        yield* Effect.forEach(activities, (activity) =>
+          orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(event, "thread-activity-append"),
+            threadId: thread.id,
+            activity:
+              event.participantId != null && activity.participantId === undefined
+                ? { ...activity, participantId: event.participantId }
+                : activity,
+            createdAt: activity.createdAt,
+          }),
+        ).pipe(Effect.asVoid);
+        return;
+      }
       // A thread moving or moved to another computer is frozen here: its
       // runtime was stopped at the freeze, and a turn one starts by itself
       // anyway is refused and stopped.
@@ -3677,6 +4164,25 @@ const make = Effect.gen(function* () {
           event.providerInstanceId === undefined ||
           thread.goal.providerInstanceId === event.providerInstanceId);
       if (!isGoalOwnerUpdate && eventParticipantId !== sessionSlotParticipantId(thread.session)) {
+        // A room agent that began compacting before another agent took the slot
+        // must still be allowed to settle its own compaction activity, without
+        // touching the active slot holder's session state.
+        if (event.type === "item.completed" && event.payload.itemType === "context_compaction") {
+          const settledActivities = yield* projectRuntimeActivities(event, thread, thread.id);
+          yield* Effect.forEach(settledActivities, (activity) =>
+            orchestrationEngine.dispatch({
+              type: "thread.activity.append",
+              commandId: providerCommandId(event, "thread-activity-append"),
+              threadId: thread.id,
+              activity:
+                event.participantId != null && activity.participantId === undefined
+                  ? { ...activity, participantId: event.participantId }
+                  : activity,
+              createdAt: activity.createdAt,
+            }),
+          ).pipe(Effect.asVoid);
+          return;
+        }
         yield* Effect.logDebug("provider runtime ingestion ignored an idle room agent's event", {
           eventId: event.eventId,
           eventType: event.type,
@@ -3971,6 +4477,10 @@ const make = Effect.gen(function* () {
       // An agent that does report again re-opens its row through the normal
       // fold, since later lifecycle activities win over this one.
       if (event.type === "session.started" || event.type === "session.exited") {
+        yield* flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === thread.id && pending.event.sideTurnId === undefined,
+        );
         yield* flushPendingSubagentResultActivities(
           (_key, pending) => pending.threadId === thread.id,
         );
@@ -4037,14 +4547,7 @@ const make = Effect.gen(function* () {
       // started (a check-back, a goal, background work that finished), so it
       // never names a message. The reactor, which sent the message, names it
       // with the turn's id once the provider took it, and that corrects this
-      // ("Restart and turn binding", rule B). The pending start is read only
-      // so the sweep leaves that message's report alone.
-      const pendingTurnStart =
-        event.type === "turn.started"
-          ? yield* projectionTurnRepository
-              .getPendingTurnStartByThreadId({ threadId: thread.id })
-              .pipe(Effect.orElseSucceed(() => Option.none()))
-          : Option.none();
+      // ("Restart and turn binding", rule B).
       const turnStartFields = (nextActiveTurnId: TurnId | null) =>
         event.type !== "turn.started" ||
         nextActiveTurnId === null ||
@@ -4082,18 +4585,6 @@ const make = Effect.gen(function* () {
             return true;
         }
       })();
-      const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" &&
-        shouldApplyThreadLifecycle &&
-        Option.isSome(pendingTurnStart) &&
-        pendingTurnStart.value.sourceProposedPlanThreadId !== null &&
-        pendingTurnStart.value.sourceProposedPlanId !== null
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(
-              thread.id,
-              event.participantId ?? null,
-              eventTurnId,
-            )
-          : null;
 
       const completedTurnState =
         event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
@@ -4101,6 +4592,17 @@ const make = Effect.gen(function* () {
         event.type === "turn.aborted" ||
         completedTurnState === "interrupted" ||
         completedTurnState === "cancelled";
+      if (
+        (event.type === "turn.completed" || event.type === "turn.aborted") &&
+        shouldApplyThreadLifecycle
+      ) {
+        yield* flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.sideTurnId === undefined &&
+            (eventTurnId === undefined || sameId(pending.event.turnId, eventTurnId)),
+        );
+      }
       if (
         (event.type === "turn.completed" || event.type === "turn.aborted") &&
         shouldApplyThreadLifecycle &&
@@ -4260,6 +4762,10 @@ const make = Effect.gen(function* () {
             eventTurnId !== undefined &&
             (thread.parentThreadId !== null || (thread.remoteOrigin ?? null) !== null)
           ) {
+            // Read only so the sweep leaves a pending message's owed report alone.
+            const pendingTurnStart = yield* projectionTurnRepository
+              .getPendingTurnStartByThreadId({ threadId: thread.id })
+              .pipe(Effect.orElseSucceed(() => Option.none()));
             yield* sweepOwedReports({
               threadId: thread.id,
               turnId: eventTurnId,
@@ -4268,25 +4774,6 @@ const make = Effect.gen(function* () {
                 : null,
               createdAt: now,
             });
-          }
-          if (event.type === "turn.started" && acceptedTurnStartedSourcePlan !== null) {
-            yield* markSourceProposedPlanImplemented(
-              acceptedTurnStartedSourcePlan.sourceThreadId,
-              acceptedTurnStartedSourcePlan.sourcePlanId,
-              thread.id,
-              now,
-            ).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "provider runtime ingestion failed to mark source proposed plan",
-                  {
-                    eventId: event.eventId,
-                    eventType: event.type,
-                    cause: Cause.pretty(cause),
-                  },
-                ),
-              ),
-            );
           }
 
           const session = {
@@ -4786,8 +5273,8 @@ const make = Effect.gen(function* () {
               pendingMessageId: endedTurn?.pendingMessageId ?? null,
             });
           }
-          // A moved thread's carried session proves itself by its first turn
-          // (docs/design/fleet.md, Part 3d), and so does each room agent's
+          // A moved thread's carried session proves itself by its first turn,
+          // and so does each room agent's
           // own (Part 3f, (i)).
           const endedAgent = event.participantId ?? null;
           const endedAgentSession =
@@ -5028,11 +5515,68 @@ const make = Effect.gen(function* () {
 
       yield* recordMcpAppCall(event, thread.id);
 
+      if (event.type === "item.completed" && event.itemId !== undefined) {
+        yield* flushPendingActivityStreams(
+          (streamKey, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.itemId === event.itemId &&
+            pending.event.sideTurnId === undefined &&
+            !heldActivityStreams.has(streamKey),
+        );
+      }
+
       const activities = yield* projectRuntimeActivities(event, attributionThread, thread.id);
-      yield* Effect.forEach(activities, (activity) =>
+      // A message question needs no RPC response. Keep it out of the person's
+      // inbox only when this exact turn has a reply path to the agent that asked.
+      let recipient: ReturnType<typeof questionRecipient>;
+      if (
+        event.type === "user-input.requested" &&
+        event.payload.isBlocking === false &&
+        event.payload.responseMode === "message" &&
+        event.payload.elicitation === undefined &&
+        event.turnId &&
+        event.sideTurnId === undefined
+      ) {
+        const turn = yield* projectionTurnRepository
+          .getByTurnId({ threadId: thread.id, turnId: TurnId.make(event.turnId) })
+          .pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          );
+        if (turn?.pendingMessageId) {
+          const detail = yield* getLoadedThreadDetail();
+          if (detail) {
+            recipient = questionRecipient(
+              detail,
+              turn.pendingMessageId,
+              TurnId.make(event.turnId),
+              event.participantId ?? null,
+            );
+          }
+        }
+      }
+      const routed = recipient
+        ? activities.map((activity) =>
+            activity.kind === "user-input.requested"
+              ? {
+                  ...activity,
+                  kind: REQUESTER_QUESTION,
+                  payload: {
+                    ...(typeof activity.payload === "object" ? activity.payload : {}),
+                    ...recipient,
+                  },
+                  summary: "Question for the requesting agent",
+                }
+              : activity,
+          )
+        : activities;
+      yield* Effect.forEach(routed, (activity, index) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
-          commandId: providerCommandId(event, "thread-activity-append"),
+          commandId: providerCommandId(
+            event,
+            index === 0 ? "thread-activity-append" : `thread-activity-append-${index}`,
+          ),
           threadId: thread.id,
           // In a room, an added agent's activity names it, so what it reports
           // (its context window, say) is told apart from the thread's own
@@ -5128,11 +5672,22 @@ const make = Effect.gen(function* () {
         return flushPendingStreamingAssistantMessages(input.threadId).pipe(Effect.asVoid);
       case "subagent-result-flush":
         return flushTimedSubagentResultActivities(input.threadId);
+      case "activity-stream-flush":
+        return flushTimedActivityStreams(input.threadId, input.force === true);
+      case "side-turn-flush":
+        return flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === input.threadId && pending.event.sideTurnId === input.sideTurnId,
+        );
     }
   };
 
-  const processInputSafely = (input: RuntimeIngestionInput) =>
-    processInput(input).pipe(
+  const processInputSafely = (input: RuntimeIngestionInput) => {
+    const doneSignal =
+      input.source === "activity-stream-flush" || input.source === "side-turn-flush"
+        ? input.done
+        : undefined;
+    const effect = processInput(input).pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) {
           return Effect.interrupt;
@@ -5143,13 +5698,23 @@ const make = Effect.gen(function* () {
             ? { eventId: input.event.eventId, eventType: input.event.type }
             : {
                 eventId:
-                  input.source === "flush" ? "streaming-assistant-flush" : "subagent-result-flush",
+                  input.source === "flush"
+                    ? "streaming-assistant-flush"
+                    : input.source === "subagent-result-flush"
+                      ? "subagent-result-flush"
+                      : input.source === "side-turn-flush"
+                        ? "side-turn-flush"
+                        : "activity-stream-flush",
                 eventType: "flush",
               }),
           cause: Cause.pretty(cause),
         });
       }),
     );
+    return doneSignal !== undefined
+      ? effect.pipe(Effect.ensuring(Deferred.succeed(doneSignal, undefined)))
+      : effect;
+  };
 
   // Per-thread sequential worker: preserves strict ordering within a thread
   // while letting independent threads stream without blocking one another.
@@ -5173,6 +5738,39 @@ const make = Effect.gen(function* () {
       );
     }),
   );
+
+  const enqueuePendingActivityStreamFlushes = Ref.get(pendingActivityStreamFlushesByKey).pipe(
+    Effect.flatMap((pending) => {
+      if (pending.size === 0) {
+        return Effect.void;
+      }
+      const threadIds = new Set<ThreadId>();
+      for (const entry of pending.values()) {
+        threadIds.add(entry.threadId);
+      }
+      return Effect.forEach(
+        threadIds,
+        (threadId) =>
+          worker.enqueue(threadId, { source: "activity-stream-flush", threadId, force: true }),
+        { discard: true },
+      );
+    }),
+  );
+
+  const flushSideTurn: NonNullable<ProviderRuntimeIngestionShape["flushSideTurn"]> = (
+    threadId,
+    sideTurnId,
+  ) =>
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      yield* worker.enqueue(threadId, {
+        source: "side-turn-flush",
+        threadId,
+        sideTurnId,
+        done,
+      });
+      yield* Deferred.await(done);
+    });
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
@@ -5231,14 +5829,65 @@ const make = Effect.gen(function* () {
           Effect.forever,
         ),
       );
+      yield* Effect.forkScoped(
+        Queue.take(activityStreamFlushRequests).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const pending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+              if (pending.size === 0) {
+                yield* Ref.set(activityStreamFlushQueued, false);
+                yield* requestActivityStreamFlushIfNeeded;
+                return;
+              }
+              const wallNowMs = yield* Clock.currentTimeMillis;
+              let nextDueWallMs = Number.POSITIVE_INFINITY;
+              for (const entry of pending.values()) {
+                if (entry.flushAfterWallMs < nextDueWallMs) {
+                  nextDueWallMs = entry.flushAfterWallMs;
+                }
+              }
+              const waitMs = Math.max(0, nextDueWallMs - wallNowMs);
+              if (waitMs > 0) {
+                yield* Effect.sleep(Duration.millis(waitMs));
+              }
+              yield* Ref.set(activityStreamFlushQueued, false);
+              const afterSleepNowMs = yield* Clock.currentTimeMillis;
+              const latestPending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+              const dueThreadIds = new Set<ThreadId>();
+              for (const entry of latestPending.values()) {
+                if (entry.flushAfterWallMs <= afterSleepNowMs) {
+                  dueThreadIds.add(entry.threadId);
+                }
+              }
+              if (dueThreadIds.size > 0) {
+                const doneSignals: Array<Deferred.Deferred<void>> = [];
+                for (const threadId of dueThreadIds) {
+                  const done = yield* Deferred.make<void>();
+                  doneSignals.push(done);
+                  yield* worker.enqueue(threadId, {
+                    source: "activity-stream-flush",
+                    threadId,
+                    done,
+                  });
+                }
+                yield* Effect.forEach(doneSignals, Deferred.await, { discard: true });
+              }
+              yield* requestActivityStreamFlushIfNeeded;
+            }),
+          ),
+          Effect.forever,
+        ),
+      );
     });
 
   return {
     start,
     drain: worker.drain.pipe(
       Effect.andThen(enqueuePendingSubagentResultFlushes),
+      Effect.andThen(enqueuePendingActivityStreamFlushes),
       Effect.andThen(worker.drain),
     ),
+    flushSideTurn,
   } satisfies ProviderRuntimeIngestionShape;
 });
 

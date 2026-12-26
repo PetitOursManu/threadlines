@@ -45,7 +45,7 @@ export interface ServerDerivedPaths {
   readonly environmentIdPath: string;
   readonly serverRuntimeStatePath: string;
   readonly secretsDir: string;
-  /** Keys agents asked for, kept for their commands (docs/design/secret-requests.md). */
+  /** Keys agents asked for, kept for their commands. */
   readonly agentSecretsDir: string;
   /** Shared by dev and userdata: speech models are large and platform-wide. */
   readonly speechModelsDir: string;
@@ -55,6 +55,7 @@ export interface ServerDerivedPaths {
  * ServerConfigShape - Process/runtime configuration required by the server.
  */
 export interface ServerConfigShape extends ServerDerivedPaths {
+  readonly freshInstall?: boolean;
   readonly appVersion: string;
   readonly logLevel: LogLevel.LogLevel;
   readonly traceMinLevel: LogLevel.LogLevel;
@@ -85,6 +86,10 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   /** Non-secret per-spawn id echoed on the environment route; see contracts. */
   readonly desktopLaunchId: string | undefined;
   /** Loopback URL for the local Electron main-process computer/Chrome control bridge. */
+  readonly windowsAppInspection?: boolean | undefined;
+  readonly windowsAppInteraction?: boolean | undefined;
+  readonly windowsAppLaunch?: boolean | undefined;
+  readonly windowsForegroundControl?: boolean | undefined;
   readonly desktopControlUrl?: string | undefined;
   /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
   readonly desktopControlToken?: string | undefined;

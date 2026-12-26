@@ -46,6 +46,20 @@ export const ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION = "1.5.26";
 export const ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION = "1.5.27";
 
 /**
+ * First Antigravity CLI version where built-in skills unpacked under
+ * `<appDataDir>/builtin/skills` are excluded from the 20,000-token user
+ * customization budget.
+ */
+export const ANTIGRAVITY_BUILTIN_SKILLS_EXEMPT_MIN_VERSION = "1.5.30";
+
+/**
+ * First Antigravity CLI version where customization manifests (`skills.json`,
+ * `plugins.json`, `rules.json`) expand leading `~` and `~/` paths to the
+ * user's home directory.
+ */
+export const ANTIGRAVITY_TILDE_MANIFEST_MIN_VERSION = "1.5.30";
+
+/**
  * Compares a semver `version` against a plain `major.minor.patch` `floor`,
  * treating prerelease tags (e.g. `1.5.26-rc1`) as older than the release.
  * Returns `undefined` when `version` is not parseable.
@@ -90,6 +104,32 @@ export function antigravitySupportsEmbeddedMediaVersion(
 ): boolean {
   if (!version) return false;
   return antigravityMeetsVersionFloor(version, ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION) === true;
+}
+
+/**
+ * Whether an Antigravity CLI version excludes built-in skills from the
+ * 20,000-token user customization budget (`1.5.30+`). Returns `false` when
+ * the version is missing or unknown.
+ */
+export function antigravityExemptsBuiltinSkillsVersion(
+  version: string | null | undefined,
+): boolean {
+  if (!version) return false;
+  return (
+    antigravityMeetsVersionFloor(version, ANTIGRAVITY_BUILTIN_SKILLS_EXEMPT_MIN_VERSION) === true
+  );
+}
+
+/**
+ * Whether an Antigravity CLI version expands leading `~` and `~/` paths in
+ * customization manifests (`1.5.30+`). Returns `false` only when a known
+ * version is strictly older than `1.5.30`.
+ */
+export function antigravitySupportsTildeManifestPaths(version: string | null | undefined): boolean {
+  const trimmed = version?.trim();
+  if (!trimmed) return true;
+  const meets = antigravityMeetsVersionFloor(trimmed, ANTIGRAVITY_TILDE_MANIFEST_MIN_VERSION);
+  return meets ?? true;
 }
 
 export type AntigravityAssetKey =
@@ -218,69 +258,69 @@ const asset = (
   };
 };
 
-const BUILD_1_5_27 = "1.5.27-6126849739325440";
+const BUILD_1_6_1 = "1.6.1-5833254750781440";
 
 /**
- * Google's 1.5.27 builds, from the update feed on 2026-12-08. Archive and
+ * Google's 1.6.1 builds, from the update feed on 2026-12-21. Archive and
  * unpacked executable sizes were verified directly against Google's downloads.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.27",
+  version: "1.6.1",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_27,
-      "3a6b3b50c27d2977439518818bfedb18f76df7248be7b0a9fe8cfdc2fd70e1fdd761be1fff08ef58311f9b90484ae80cf169d00a4925ecbdd8307875423b1ff2",
-      91_720_790,
-      265_953_392,
+      BUILD_1_6_1,
+      "d520f3b82986213f36b05220ce6fd4b249b4d41a5ac6b18de3db81631d79bbb6cf996550ebe74e7c46c638e11e9e01a3af05a9d95c375df4be956aac4c961e78",
+      106_988_835,
+      300_404_064,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_27,
-      "bb9490c4279769d4e5a0c9e8719ef16e77a40815bc42f5ea5a7f67c6b93148d39c8e8ced5faacdd225532967f7b42bf6363dd525b9974a443bd0d30f5e75289a",
-      97_968_290,
-      277_795_552,
+      BUILD_1_6_1,
+      "9c1679e9c8bee175a1bfea011b31df1621e3078a9f60e5d4b83a065f64af80f08617b9d40d98d50574a8d09345b6c1cb2ccf62a5f292ca009386ca8d7cb7215e",
+      114_707_942,
+      315_486_432,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_27,
-      "a3fd0c0844122e9c49471dca97064a34767291243466465be87ade0a258c2f3f36b206b3d0b3c4d281464a8541f56f8675c179952bb258b75d018b95e4d2bf23",
-      100_618_040,
-      303_518_696,
+      BUILD_1_6_1,
+      "285b61051acd1d6ff45caf837e7ec8c967fd19ebaae3f9f497f1e1518d90c7eed0cff59a5d210d59f52488655868e405f4fef4cd3d9c9908cd7288edf75cd474",
+      120_072_918,
+      347_755_496,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_27,
-      "10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be",
-      110_165_050,
-      323_187_688,
+      BUILD_1_6_1,
+      "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0",
+      130_971_707,
+      369_959_912,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_27,
-      "f5eb581d81cebb247c7a5aefb8d6cdb1db75cb2e5a44aa438697486a1df95e919716dccd681978cbff3ecf6e401651c3decd2587cdddce1090207f609d1e66ab",
-      95_745_698,
-      274_556_864,
+      BUILD_1_6_1,
+      "cb52ad3c4b7a4886b4b31c06b884843680d044aa182d27f45dc93a83e318f89adba92eb95f97747e4ec5e5b1f346fd96dd196a062ad6e297e5fc0ac9b6775134",
+      114_915_072,
+      316_011_520,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_27,
-      "636f1ac4050ea1a3b6c322fa74b758805c35323e5c17d652820916d1c1e249925fea0f5a84a43a238db6cf0b5a5114462d6925ed7281a601508cfb1703d130fb",
-      102_083_326,
-      289_985_560,
+      BUILD_1_6_1,
+      "3083fa3981831e7d5e232e789fbf10fe8fe890448f223b8a2910991846904cc463760535d1f854649ea95e12996116b435c086dc9cff0b0af5241516ed03cd3a",
+      122_875_495,
+      334_031_960,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_27,
-      "e0b2ab6f9dfaf4fbdf114d0a8eec1ec22789d9f7f275b752da92864b14d450987e6b7f5267474b8548e8e89f6dcd415412665ff96f396e78c79ab4e8fc70ee79",
-      270_035_776,
+      BUILD_1_6_1,
+      "18eead16d6bb0a533528c36ac4f124551247a20ab1893fb993c63cd1c985f99912a349ffc662b8ed8922f8aeb857cd298a4d4ca98fd293113eb477be984d87c3",
+      305_056_088,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_27,
-      "de9b1eb9e7d32996152a3432ad3a6eadce4ca29ee60356e002a6d16849ffc15976bc8b3455d2289b2b661ec31c35e7ad7efb8cd58ecd495df73499493cdd0b39",
-      285_342_472,
+      BUILD_1_6_1,
+      "1bc7d46da13a31c3520b108b31409274403a8dcb54266cd72e83e7415d5803d2542364e1880f0ddb51aa8de537a6e989bc4f0265a854c127e3ef2d5cfa31c410",
+      325_098_784,
       undefined,
     ),
   },
@@ -334,11 +374,17 @@ export function antigravityReleaseId(asset: Pick<AntigravityReleaseAsset, "sha51
 export const ANTIGRAVITY_APP_DATA_DIR = "antigravity-acp";
 
 /**
- * `agy acp` for one instance's profile. The CLI joins `--app-data-dir`
- * beneath `--gemini-dir`, so a bare name keeps the agent's state there.
+ * `agy acp` for one instance's profile. The CLI joins `--app-data-dir` beneath
+ * `--gemini-dir` with Go's `filepath.Join` without resolving symlinks. Plain
+ * launches pass the bare folder name. Overlay sessions pass a relative path
+ * back to `<profileDir>/antigravity-acp` so saved media and artifact paths stay
+ * valid after the ephemeral overlay dir is removed.
  */
-export function antigravityLaunchArgs(profileDir: string): ReadonlyArray<string> {
-  return ["acp", "--gemini-dir", profileDir, "--app-data-dir", ANTIGRAVITY_APP_DATA_DIR];
+export function antigravityLaunchArgs(
+  profileDir: string,
+  appDataDir: string = ANTIGRAVITY_APP_DATA_DIR,
+): ReadonlyArray<string> {
+  return ["acp", "--gemini-dir", profileDir, "--app-data-dir", appDataDir];
 }
 
 const PLAIN_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/u;

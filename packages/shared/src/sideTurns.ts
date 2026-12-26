@@ -1,6 +1,6 @@
 /**
  * A thread's live side answers: room agents answering read-only while another
- * agent holds the thread (docs/design/rooms-slice-2.md). A thread runs up to
+ * agent holds the thread. A thread runs up to
  * MAX_LIVE_SIDE_TURNS at once, one per agent, oldest first.
  *
  * The thread carries them as `sideTurns`, and as `sideTurn` (the first) for
@@ -9,12 +9,83 @@
  * through `withSideTurns`, so the two fields never disagree.
  */
 import {
+  isProviderAvailable,
   MAX_LIVE_SIDE_TURNS,
+  type ServerProvider,
   type OrchestrationSideTurn,
+  type OrchestrationThreadActivity,
   type RoomAgentRequestId,
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
+
+// Antigravity can report end_turn after a denial and mark the rest of the
+// batch failed without output. Only describe the failure that has evidence.
+export function reviewToolFailure(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  sideTurnId: SideTurnId,
+): string | undefined {
+  for (let i = activities.length - 1; i >= 0; i--) {
+    const activity = activities[i]!;
+    if (activity.sideTurnId !== sideTurnId || activity.kind !== "tool.completed") continue;
+    const payload = activity.payload as {
+      status?: unknown;
+      detail?: unknown;
+      data?: { kind?: unknown; rawOutput?: unknown; rawInput?: { Path?: unknown } };
+    } | null;
+    if (payload?.status !== "failed") break;
+    const output = payload.data?.rawOutput;
+    if (typeof output !== "string" || !output.trim()) continue;
+    const denied = /^permission check failed for /i.test(output);
+    if (payload.data?.kind !== "read") {
+      if (denied) return "The review blocked a tool that requires permission.";
+      continue;
+    }
+    // Keep tool output and absolute paths out of the room and the caller's prompt.
+    const path = payload.data.rawInput?.Path ?? payload.detail;
+    const file =
+      typeof path === "string" && !path.endsWith("...")
+        ? path.split(/[\\/]/).slice(-2).join("/")
+        : "";
+    const name =
+      /^[\w.@()+ -]+(?:\/[\w.@()+ -]+)?$/.test(file) && file.length <= 100 ? file : "the file";
+    if (denied) return `The reviewer was denied access to ${name}.`;
+    if (/file does not exist|no such file or directory|file not found|\bENOENT\b/i.test(output)) {
+      return `The reviewer couldn't find ${name}.`;
+    }
+    return `The reviewer couldn't read ${name}.`;
+  }
+  return undefined;
+}
+
+/** What a configured reviewer can read. Only the built-in side-answer
+ * drivers can review without an explicit capability from this computer. */
+export function roomReviewAccess(
+  provider: ServerProvider | undefined,
+): ServerProvider["roomReviewAccess"] {
+  if (
+    !provider?.enabled ||
+    !isProviderAvailable(provider) ||
+    provider.status === "error" ||
+    provider.status === "disabled" ||
+    provider.auth.capabilities?.chat?.status === "unavailable"
+  ) {
+    return undefined;
+  }
+  const native = provider.driver === "codex" || provider.driver === "claudeAgent";
+  // Existing sessions can still work while a probe is pending. Starting the
+  // isolated runtime checks access just as it does for an agent's review.
+  if (
+    native &&
+    provider.auth.status === "unknown" &&
+    (provider.statusReason === "provider_probe_pending" ||
+      provider.statusReason === "provider_probe_timeout")
+  ) {
+    return "checkout";
+  }
+  if (!provider.installed || provider.auth.status !== "authenticated") return undefined;
+  return native ? "checkout" : provider.roomReviewAccess;
+}
 
 export interface SideTurnFields {
   readonly sideTurns?: ReadonlyArray<OrchestrationSideTurn> | undefined;
@@ -48,6 +119,19 @@ export const isAnsweringOnTheSide = (
   thread: SideTurnFields,
   participantId: ThreadParticipantId | null,
 ): boolean => liveSideTurns(thread).some((sideTurn) => sideTurn.participantId === participantId);
+
+/** A user review has its own read-only session and never shares a conversation
+ * with the agent. The agent can keep working while that review runs. */
+export function sideAnswerBlocksTurn(
+  thread: SideTurnFields,
+  participantId: ThreadParticipantId | null,
+): boolean {
+  return liveSideTurns(thread).some(
+    (turn) =>
+      turn.participantId === participantId &&
+      (turn.kind !== "review" || turn.askedBy !== undefined || turn.requestId !== undefined),
+  );
+}
 
 /** Whether any side answer is live. */
 export const hasLiveSideTurn = (thread: SideTurnFields): boolean =>

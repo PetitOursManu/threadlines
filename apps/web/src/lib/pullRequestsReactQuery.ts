@@ -1,3 +1,4 @@
+import type { PullRequestLookupData } from "./pullRequestLookups";
 import { isPageAttended, onPageAttentionChange, useSurfaceAttended } from "~/lib/pageAttention";
 import {
   clearPullRequestRecordsForEnvironment,
@@ -10,6 +11,7 @@ import type {
   PullRequestAction,
   PullRequestCommentUpdateKind,
   PullRequestListState,
+  PullRequestListResult,
   PullRequestLookupItem,
   PullRequestMergeMethod,
   PullRequestObservation,
@@ -35,6 +37,7 @@ import {
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
   keepPreviousData,
+  onlineManager,
   mutationOptions,
   queryOptions,
   useIsFetching,
@@ -45,6 +48,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 
 import {
   pullRequestReviewKey,
@@ -80,11 +84,7 @@ export const PULL_REQUEST_PAGE_REFETCH_INTERVAL_MS = 60_000;
 /** The sidebar count only has to be roughly right. */
 export const PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS = 300_000;
 
-/**
- * Merged and closed listings only tell the sidebar which threads have
- * finished, and a branch does not un-merge, so they poll far more slowly than
- * the open one.
- */
+/** How often maps and active chats recheck history. */
 export const PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS = 600_000;
 
 /** The header and the conversation move at the same pace as the server's caches. */
@@ -100,6 +100,10 @@ const PULL_REQUEST_DETAIL_GC_TIME_MS = 30 * 60_000;
 /** A patch is the same until someone pushes, and it is the costliest read. */
 const PULL_REQUEST_DIFF_STALE_TIME_MS = 60_000;
 const PULL_REQUEST_DIFF_GC_TIME_MS = 300_000;
+
+// Each client has one inbox. On account changes it starts a new cold pass
+// even if the same observers and thread requests stay mounted.
+export const inboxLookupReset = new WeakMap<QueryClient, () => void>();
 
 /**
  * Evict every cached pull request query (lists, lookups, details, activity,
@@ -118,8 +122,13 @@ export function evictPullRequestQueriesForEnvironment(
     if (!environmentId) return true;
     return key[2] === environmentId;
   };
-  queryClient.removeQueries({ type: "inactive", predicate });
-  void queryClient.resetQueries({ type: "active", predicate }, { cancelRefetch: true });
+  // Disabled observers still display cached history and keep their query
+  // instance. Reset those in place too. Only active observers will refetch.
+  queryClient.removeQueries({
+    predicate: (query) => !query.getObserversCount() && predicate(query),
+  });
+  void queryClient.resetQueries({ predicate }, { cancelRefetch: true });
+  inboxLookupReset.get(queryClient)?.();
 }
 
 /** Whether the connected server accepts host-scoped pull request references and lookups. */
@@ -153,6 +162,25 @@ function normalizedHostKey(host: string | null | undefined): string {
   return canonicalSourceControlHost(host) ?? "";
 }
 
+function matchesLookupRepository(
+  queryKey: readonly unknown[],
+  host: string | null | undefined,
+  repository: string,
+): boolean {
+  const lookupHost = queryKey[4];
+  const lookupRepo = queryKey[5];
+  const canonicalHost = normalizedHostKey(host);
+  if (canonicalHost && lookupHost && lookupHost !== canonicalHost) return false;
+  const repo = repository.toLowerCase();
+  if (lookupRepo === repo) return true;
+  // Older Azure servers use bare names. Keep two qualified paths distinct.
+  return (
+    (canonicalHost === "dev.azure.com" || lookupHost === "dev.azure.com") &&
+    typeof lookupRepo === "string" &&
+    (lookupRepo.split("/").at(-1) === repo || repo.split("/").at(-1) === lookupRepo)
+  );
+}
+
 export const pullRequestQueryKeys = {
   all: ["pull-requests"] as const,
   list: (environmentId: EnvironmentId, state: PullRequestListState) =>
@@ -170,7 +198,7 @@ export const pullRequestQueryKeys = {
       environmentId,
       projectId,
       normalizedHostKey(host),
-      repository,
+      repository.toLowerCase(),
       ...("number" in item
         ? (["number", item.number] as const)
         : (["branch", item.branch] as const)),
@@ -621,9 +649,8 @@ export interface PullRequestWriteInput {
  * out of the open listing too, and this covers that without naming it.
  *
  * Only this pull request's own affected reads are awaited before the mutation
- * settles: listings and lookups across the workspace still invalidate and
- * refresh in the background rather than holding buttons or checkboxes disabled
- * while every repository re-lists.
+ * settles. Listings and lookups for the affected repository refresh in the
+ * background. Another computer may show the same repository.
  */
 function pullRequestWriteBase(
   input: PullRequestWriteInput,
@@ -641,6 +668,9 @@ function pullRequestWriteBase(
       input.reference.number,
     ] as const,
     onSuccess: async () => {
+      const branch = input.queryClient.getQueryData<PullRequestDetail>(
+        pullRequestQueryKeys.detail(input.environmentId, input.reference),
+      )?.headBranch;
       const awaitedKeys = awaitReads.map((read) =>
         read === "detail"
           ? pullRequestQueryKeys.detail(input.environmentId, input.reference)
@@ -662,7 +692,23 @@ function pullRequestWriteBase(
       void input.queryClient
         .invalidateQueries({
           queryKey: pullRequestQueryKeys.all,
-          predicate: (query) => !isAwaitedKey(query.queryKey),
+          predicate: ({ queryKey, state }) => {
+            if (queryKey[1] !== "lookup") return !isAwaitedKey(queryKey);
+            if (queryKey[6] === "number" && queryKey[7] !== input.reference.number) return false;
+            const data = state.data as PullRequestLookupData | undefined;
+            if (
+              queryKey[6] === "branch" &&
+              queryKey[7] !== branch &&
+              (data === undefined ||
+                (data.supported && data.pullRequest?.number !== input.reference.number))
+            )
+              return false;
+            return matchesLookupRepository(
+              queryKey,
+              input.reference.host,
+              input.reference.repository,
+            );
+          },
         })
         .catch(() => undefined);
       await ownRefresh;
@@ -1029,6 +1075,20 @@ export interface PullRequestEnvironment {
   readonly label: string;
 }
 
+// The sidebar can start a read before the page mounts. Keep unfinished rows
+// with that query, separate from the complete data that drives counts and alerts.
+const useListPreviews = create<ReadonlyMap<Query, PullRequestListResult>>(() => new Map());
+
+function setListPreview(query: Query, preview?: PullRequestListResult) {
+  useListPreviews.setState((previous) => {
+    if (!preview && !previous.has(query)) return previous;
+    const next = new Map(previous);
+    if (preview) next.set(query, preview);
+    else next.delete(query);
+    return next;
+  }, true);
+}
+
 export function pullRequestListQueryOptions(input: {
   readonly environmentId: EnvironmentId;
   readonly state: PullRequestListState;
@@ -1036,24 +1096,57 @@ export function pullRequestListQueryOptions(input: {
   const owedKey = listingOwedKey(input);
   return queryOptions({
     queryKey: pullRequestQueryKeys.list(input.environmentId, input.state),
-    queryFn: async () => {
+    retry: false,
+    queryFn: async (context) => {
       const owed = listingsOwedFreshRead.delete(owedKey);
       try {
-        return await ensureEnvironmentApi(input.environmentId).pullRequests.list({
-          state: input.state,
-          ...(owed ? { force: true as const } : {}),
+        const api = ensureEnvironmentApi(input.environmentId).pullRequests;
+        const request = { state: input.state, ...(owed ? { force: true as const } : {}) };
+        const query = context.client.getQueryCache().find({ queryKey: context.queryKey });
+        if (
+          input.state === "merged" ||
+          !api.streamList ||
+          !query ||
+          query.state.data !== undefined ||
+          !readEnvironmentDescriptor(input.environmentId)?.capabilities.pullRequestListStream
+        ) {
+          return await api.list(request);
+        }
+
+        // Keep the first rows mounted until React Query installs the final
+        // result. Clearing them when the promise resolves flashes the skeleton.
+        const { signal } = context;
+        const unsubscribe = context.client.getQueryCache().subscribe((event) => {
+          if (
+            event.query === query &&
+            (event.type === "removed" || query.state.fetchStatus === "idle")
+          )
+            clear();
         });
+        const clear = () => {
+          unsubscribe();
+          signal.removeEventListener("abort", clear);
+          setListPreview(query);
+        };
+        signal.addEventListener("abort", clear, { once: true });
+        try {
+          return await api.streamList(request, (partial) => {
+            if (!signal.aborted) setListPreview(query, partial);
+          });
+        } catch (error) {
+          // An aborted request already cleared its preview. A new account
+          // may now be publishing rows under the same query.
+          if (!signal.aborted) clear();
+          throw error;
+        }
       } catch (error) {
         if (owed) listingsOwedFreshRead.add(owedKey);
         throw error;
       }
     },
     staleTime: PULL_REQUEST_STALE_TIME_MS,
-    // Coming back to the window is a good moment to re-read what is still in
-    // flight. Merged and closed are history: the sidebar keeps them only to
-    // file threads away, so paying for a `gh` run per project on every focus
-    // would buy nothing.
     refetchOnWindowFocus: input.state === "open",
+    refetchOnReconnect: input.state === "open",
     // A refresh keeps the rows on screen: the list updates, it does not blink.
     placeholderData: keepPreviousData,
   });
@@ -1102,6 +1195,43 @@ export function useLoadedPullRequestEntries(): readonly PullRequestEntry[] {
           withPullRequestRecordOnEntry(entry, pullRequestRecords(entry.environmentId)(entry)),
         ),
       ),
+  });
+}
+
+/** A checkout can see a newly opened PR before the capped open list does. */
+export function invalidateBranchLookup(
+  client: QueryClient,
+  environmentId: EnvironmentId,
+  input: {
+    readonly branch: string;
+    readonly projectId?: ProjectId | null | undefined;
+    readonly record?: PullRequestObservation;
+    readonly wasOpen?: boolean;
+  },
+) {
+  const { record } = input;
+  void client.invalidateQueries({
+    queryKey: ["pull-requests", "lookup", environmentId],
+    predicate: ({ queryKey, state }) => {
+      const number =
+        input.wasOpen && record && queryKey[6] === "number" && queryKey[7] === record.number;
+      if (!number && (queryKey[6] !== "branch" || queryKey[7] !== input.branch)) return false;
+      if (input.projectId && queryKey[3] !== input.projectId) return false;
+      if (!record) return true;
+      if (!matchesLookupRepository(queryKey, record.host, record.repository)) return false;
+      const data = state.data as PullRequestLookupData | undefined;
+      if (!data) return input.wasOpen === true;
+      if (
+        !data.supported ||
+        Date.parse(data.observedAt ?? data.answeredAt) >= Date.parse(record.observedAt)
+      )
+        return false;
+      if (number) return data.pullRequest?.state !== record.state;
+      if (record.headBranch !== input.branch) return data.pullRequest?.number === record.number;
+      return data.pullRequest?.number === record.number
+        ? data.pullRequest.state !== record.state
+        : record.state === "open" || data.pullRequest === null || input.wasOpen === true;
+    },
   });
 }
 
@@ -1246,7 +1376,7 @@ export interface PullRequestListSnapshot {
    * Empty for untagged repositories, other tabs, and older servers.
    */
   readonly releaseTracks: readonly PullRequestReleaseTrack[];
-  /** Nothing to show yet, not even a previous answer, and a read still going. */
+  /** A cold read is still pending. The page may already have some rows to show. */
   readonly isPending: boolean;
   /** Nothing to show, and every environment's read has failed. */
   readonly isUnavailable: boolean;
@@ -1269,7 +1399,10 @@ export function usePullRequestLists(input: {
   readonly state: PullRequestListState;
   readonly refetchIntervalMs: number;
   readonly enabled?: boolean;
+  readonly showProgress?: boolean;
 }): PullRequestListSnapshot {
+  const queryClient = useQueryClient();
+  const previews = useListPreviews((rows) => (input.showProgress ? rows : null));
   const environments = usePullRequestEnvironments();
   const enabled = input.enabled ?? true;
   const state = input.state;
@@ -1282,7 +1415,7 @@ export function usePullRequestLists(input: {
       enabled,
       // Only while the user is looking at the app: every poll spawns `gh`, and
       // coming back reads what went stale meanwhile (startPullRequestAttentionRefresh).
-      refetchInterval: attended ? input.refetchIntervalMs : false,
+      refetchInterval: enabled && attended ? input.refetchIntervalMs : false,
       // A background tab drives no decisions, and every poll spawns `gh`.
       refetchIntervalInBackground: false,
       // An answer holds until this surface's next poll, so mounting it again
@@ -1305,17 +1438,18 @@ export function usePullRequestLists(input: {
       );
       const merged = mergePullRequestListResults({
         state,
-        results: results.flatMap((_result, index) => {
-          const environment = environments[index];
-          return environment
-            ? [
-                {
-                  environmentId: environment.environmentId,
-                  environmentLabel: environment.label,
-                  data: usableData[index],
-                },
-              ]
-            : [];
+        results: environments.map((environment, index) => {
+          const query =
+            previews?.size && !usableData[index] && results[index]?.isFetching
+              ? queryClient.getQueryCache().find({
+                  queryKey: pullRequestQueryKeys.list(environment.environmentId, state),
+                })
+              : undefined;
+          return {
+            environmentId: environment.environmentId,
+            environmentLabel: environment.label,
+            data: usableData[index] ?? (query ? previews?.get(query) : undefined),
+          };
         }),
       });
       // A failed read has no answer coming until it is asked again, so waiting
@@ -1359,6 +1493,21 @@ export function usePullRequestLists(input: {
   });
 }
 
+/** The inbox and linked chats can use history the page or map already loaded. */
+export function useCachedSettledPullRequests() {
+  const merged = usePullRequestLists({
+    state: "merged",
+    enabled: false,
+    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
+  });
+  const closed = usePullRequestLists({
+    state: "closed",
+    enabled: false,
+    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
+  });
+  return useMemo(() => [...merged.entries, ...closed.entries], [merged.entries, closed.entries]);
+}
+
 /**
  * The reads that say what state a pull request is in: the open listing, a
  * lookup, a full read. A diff, the activity and the merged and closed listings
@@ -1367,7 +1516,15 @@ export function usePullRequestLists(input: {
  */
 function saysPullRequestState(query: Query): boolean {
   const [, read, , state] = query.queryKey;
-  return read === "lookup" || read === "detail" || (read === "list" && state === "open");
+  if (read === "lookup") {
+    const data = query.state.data as PullRequestLookupData | undefined;
+    // The inbox drains overdue history in batches, even after a long sleep.
+    return (
+      (query.state.isInvalidated && query.state.status !== "error") ||
+      (data?.supported === true && data.pullRequest?.state === "open")
+    );
+  }
+  return read === "detail" || (read === "list" && state === "open");
 }
 
 /**
@@ -1377,16 +1534,28 @@ function saysPullRequestState(query: Query): boolean {
  */
 export function startPullRequestAttentionRefresh(queryClient: QueryClient): () => void {
   let attended = isPageAttended();
-  return onPageAttentionChange(() => {
-    const wasAttended = attended;
-    attended = isPageAttended();
-    if (attended && !wasAttended) {
-      void queryClient.refetchQueries({
+  const refresh = () => {
+    if (!isPageAttended() || !onlineManager.isOnline()) return;
+    void queryClient.refetchQueries(
+      {
         queryKey: pullRequestQueryKeys.all,
         type: "active",
         stale: true,
         predicate: saysPullRequestState,
-      });
-    }
+      },
+      { cancelRefetch: false },
+    );
+  };
+  const stopAttention = onPageAttentionChange(() => {
+    const wasAttended = attended;
+    attended = isPageAttended();
+    if (attended && !wasAttended) refresh();
   });
+  const stopOnline = onlineManager.subscribe((online) => {
+    if (online) refresh();
+  });
+  return () => {
+    stopAttention();
+    stopOnline();
+  };
 }

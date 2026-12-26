@@ -1,10 +1,5 @@
-import {
-  parseScopedThreadKey,
-  scopedProjectKey,
-  scopedThreadKey,
-  scopeProjectRef,
-  scopeThreadRef,
-} from "@threadlines/client-runtime";
+import { createDestinationAttentionSelector } from "./NavigationRail.attention";
+import { parseScopedThreadKey } from "@threadlines/client-runtime";
 import { type KeybindingCommand, TERMINALS_PAGE_THREAD_ID } from "@threadlines/contracts";
 import { formatTokensCompact } from "@threadlines/shared/usageFormat";
 import { useQuery } from "@tanstack/react-query";
@@ -42,21 +37,9 @@ import {
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { resolveThreadRouteRef, resolveThreadRouteTarget } from "../../threadRoutes";
 import { countNeedsYou } from "../pull-requests/pullRequests.logic";
-import {
-  countThreadAttention,
-  isUnreadResultStatus,
-  resolveSeenThreadStatus,
-  resolveThreadAttention,
-  THREAD_STATUS_DOT_CLASSES,
-  type ThreadAttention,
-  type ThreadAttentionCounts,
-} from "../Sidebar.logic";
+import { THREAD_STATUS_DOT_CLASSES, type ThreadAttentionCounts } from "../Sidebar.logic";
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
-import {
-  DESTINATION_LISTS,
-  destinationHasList,
-  resolveShownDestinationList,
-} from "./destinationLists";
+import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
 import { useListNewThreadStore } from "./listNewThreadStore";
 import { RailUpdateButton } from "./RailUpdateButton";
@@ -95,19 +78,13 @@ export interface NavigationDestination {
   /** Threads waiting on the user: an amber count on the icon. */
   readonly needsYou: number;
   /**
-   * General chats only (on Threads while they are a section of it): a result
-   * nobody has looked at yet (a finished turn, a ready plan). A blue dot
-   * beside the count, unless `ownListShowing`.
+   * A result nobody has looked at yet: finished general chats (on Threads
+   * while they are a section of it) or new local workspace issue activity.
+   * Shown as a blue dot beside the count.
    */
   readonly unread: boolean;
-  /** Threads at work: a blue dot and count under the icon, unless `ownListShowing`. */
+  /** Threads at work: a blue dot and count under the icon. */
   readonly working: number;
-  /**
-   * Its own list is beside the rail (or in a phone's sheet), saying what is
-   * working and unread, so the icon leaves those to it. What waits on the
-   * user stays on the icon.
-   */
-  readonly ownListShowing: boolean;
   readonly shortcutLabel: string | null;
   /** A short mono line in the tooltip ("3 working", "1.2M today"). */
   readonly detail: string | null;
@@ -255,51 +232,18 @@ function useDestinationAttention(): {
 } {
   const seenSources = useThreadSeenSources();
   const pendingLinkRequestCount = usePendingLinkRequests().length;
-  // Counted inside the store read, so only a changed count redraws the rail:
-  // a streaming thread changes its sidebar row many times a second.
+  const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
+  const select = useMemo(() => createDestinationAttentionSelector(projects), [projects]);
   const counts = useStore(
     useShallow(
       useCallback(
-        (state: AppState) => {
-          const generalChatProjectKeys = new Set(
-            selectProjectsAcrossEnvironments(state)
-              .filter((project) => project.kind === "general-chat")
-              .map((project) =>
-                scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
-              ),
-          );
-          const threadAttention: Array<ThreadAttention | null> = [];
-          const chatAttention: Array<ThreadAttention | null> = [];
-          let chatsUnread = false;
-          for (const thread of selectSidebarThreadsAcrossEnvironments(state)) {
-            if (thread.archivedAt !== null) continue;
-            const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-            const { lastVisitedAt, status } = resolveSeenThreadStatus(
-              thread,
-              threadKey,
-              seenSources,
-            );
-            const attention = resolveThreadAttention(
-              { ...thread, ...(lastVisitedAt !== undefined ? { lastVisitedAt } : {}) },
-              status,
-            );
-            const isGeneralChat = generalChatProjectKeys.has(
-              scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
-            );
-            (isGeneralChat ? chatAttention : threadAttention).push(attention);
-            if (isGeneralChat && isUnreadResultStatus(status)) chatsUnread = true;
-          }
-          const threadCounts = countThreadAttention(threadAttention);
-          const chatCounts = countThreadAttention(chatAttention);
-          return {
-            threadsNeedYou: threadCounts.needsYou + pendingLinkRequestCount,
-            threadsWorking: threadCounts.working,
-            chatsNeedYou: chatCounts.needsYou,
-            chatsWorking: chatCounts.working,
-            chatsUnread,
-          };
-        },
-        [pendingLinkRequestCount, seenSources],
+        (state: AppState) =>
+          select(
+            selectSidebarThreadsAcrossEnvironments(state),
+            pendingLinkRequestCount,
+            seenSources,
+          ),
+        [select, pendingLinkRequestCount, seenSources],
       ),
     ),
   );
@@ -328,10 +272,10 @@ function joinDetails(...parts: Array<string | null>): string | null {
 
 /**
  * Every destination with what the rail says about it, and what choosing one
- * does. `listOpen` is whether the list beside the rail is showing: the Threads
- * and General Chats icons carry their work unless that list is their own,
- * which says it otherwise. While the chats are a section of Threads, General
- * Chats has no button and Threads carries the chats' work too.
+ * does. `listOpen` is whether the list beside the rail is showing, reported
+ * as `aria-expanded` on the selected destination when it has a list. While
+ * the chats are a section of Threads, General Chats has no button and Threads
+ * carries the chats' work too.
  *
  * `select` takes the click's place in a run of quick clicks (its `detail`: 1
  * for a single click, 2 for a double-click's second, 0 from a key). Choosing
@@ -389,7 +333,6 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
         }
       : attention.threads;
     const unreadOn = generalChatsInThreads ? "threads" : "chats";
-    const shownList = options.listOpen ? resolveShownDestinationList(selected, isMobile) : null;
     return NAVIGATION_DESTINATION_ORDER.flatMap((id): NavigationDestination[] => {
       // A destination that would only ever say "unsupported" is not offered.
       if (id === "pull-requests" && !hasPullRequests) return [];
@@ -412,7 +355,6 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
           needsYou: id === "pull-requests" ? pullRequestsNeedingYou : (counts?.needsYou ?? 0),
           unread: id === unreadOn ? attention.chatsUnread : id === "issues" ? issuesUnread : false,
           working: counts?.working ?? 0,
-          ownListShowing: shownList !== null && shownList === DESTINATION_LISTS[id],
           shortcutLabel: command
             ? shortcutLabelForCommand(keybindings, command, shortcutOptions)
             : // Settings opens from the desktop app's own menu shortcut.
@@ -601,8 +543,7 @@ function DestinationButton({
   readonly onSelect: (id: NavigationDestinationId, clickCount: number) => void;
 }) {
   const Icon = destination.icon;
-  const working = destination.ownListShowing ? 0 : destination.working;
-  const unread = destination.unread && !destination.ownListShowing;
+  const { working, unread } = destination;
   // The marks and counts are drawn for the eye; the name says them for a reader.
   const label = [
     destination.label,

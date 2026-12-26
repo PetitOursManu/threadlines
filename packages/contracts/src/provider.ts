@@ -6,6 +6,7 @@ import {
   IsoDateTime,
   MessageId,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   ProviderItemId,
   ThreadId,
@@ -69,6 +70,10 @@ export const ProviderSession = Schema.Struct({
    * resume at its next turn.
    */
   roomTools: Schema.optional(Schema.Boolean),
+  /** The reviewer receives only the request and captured diff. */
+  snapshotReviewOnly: Schema.optional(Schema.Boolean),
+  /** The adapter reused an initialized process when opening this session. */
+  standbyAdopted: Schema.optional(Schema.Boolean),
   /**
    * Extensions (MCP connections, plugins, or skills) changed after this
    * runtime started, and this driver reloads them by restarting the process
@@ -85,7 +90,7 @@ export const ProviderSession = Schema.Struct({
    * The session reopened the conversation its resume cursor named (set by
    * ProviderService.startSession). Absent: it started without one, or the
    * reopen failed (`resumeFailed`). A moved thread's carried session counts
-   * as arrived only on this (docs/design/fleet.md, Part 3d).
+   * as arrived only on this.
    */
   resumed: Schema.optional(Schema.Boolean),
   /**
@@ -108,6 +113,8 @@ export const ThreadContextSeedEntry = Schema.Struct({
   kind: Schema.Literals(["message", "tool"]),
   // Present for `kind === "message"`; identifies the speaker.
   role: Schema.optional(OrchestrationMessageRole),
+  // Lets isolated suggestions match a seeded reply to its published pages.
+  turnId: Schema.optional(TurnId),
   // Who wrote it, when the role's own name would mislead: an outside agent's
   // user-role message is not the user's (@threadlines/shared/messageAuthor).
   author: Schema.optional(Schema.String),
@@ -217,7 +224,7 @@ export const ProviderSessionStartInput = Schema.Struct({
    * approvals or questions, and nothing loaded from the user's or the
    * project's settings (no hooks, plugins, or MCP servers). The runtime stays
    * that way for its whole life. A driver that cannot guarantee this refuses
-   * to start. See docs/design/rooms-slice-2.md.
+   * to start.
    *
    * `side-review` is an independent review: also fresh (never a fork), with
    * no project instruction files and no memory loaded automatically.
@@ -226,12 +233,12 @@ export const ProviderSessionStartInput = Schema.Struct({
   /**
    * Attach the room tools endpoint (`threadlines_room`). A main runtime gets
    * every room tool; a locked-down side runtime gets only the read tools its
-   * kind allows. See docs/design/rooms-slice-2.md, Part B.
+   * kind allows.
    */
   roomTools: Schema.optional(Schema.Boolean),
   /**
    * Without `roomTools`: attach the room endpoint with `app_guide` alone, the
-   * agents' guide to Threadlines (docs/design/app-guide.md), for a thread
+   * agents' guide to Threadlines, for a thread
    * whose rooms, invites and agent-started threads are all off. The session
    * doesn't count as having the room tools, so turning one of those on still
    * restarts it with them.
@@ -239,7 +246,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   guideTools: Schema.optional(Schema.Boolean),
   /**
    * With `roomTools`: the thread is a scheduled run's, so its main runtime
-   * also gets `scheduled_run_finish` (docs/design/fleet.md, Part 6).
+   * also gets `scheduled_run_finish`.
    */
   scheduledRunTools: Schema.optional(Schema.Boolean),
   /**
@@ -249,7 +256,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   scheduleTools: Schema.optional(Schema.Boolean),
   /**
    * Attach the page tools endpoint (`threadlines_pages`): `show_page` and
-   * `preview_page`, docs/agent-pages.md. Never for a locked-down side
+   * `preview_page`. Never for a locked-down side
    * runtime.
    */
   agentPages: Schema.optional(Schema.Boolean),
@@ -267,13 +274,13 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   codeMode: Schema.optional(Schema.Boolean),
   /**
-   * Attach `ask_user_to_run` (`threadlines_commands`,
-   * docs/terminal-command-runs.md). Never for a locked-down side runtime.
+   * Attach `ask_user_to_run` (`threadlines_commands`).
+   * Never for a locked-down side runtime.
    */
   commandRequests: Schema.optional(Schema.Boolean),
   /**
    * Attach the device tools endpoint (`threadlines_device`): `device_list`,
-   * `device_open`, `device_screenshot`, `device_close` (docs/design/devices.md).
+   * `device_open`, `device_screenshot`, `device_close`.
    * Set when "Use devices" and "Agents can use devices" are both on. Never for
    * a locked-down side runtime.
    */
@@ -285,25 +292,36 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   computerTools: Schema.optional(Schema.Boolean),
   /**
-   * Whether provider-native prompt suggestions may run in this session.
-   * Defaults to true when omitted; set to false for automated or
-   * non-interactive threads (attached children, scheduled runs, outside-agent
-   * threads) where no person is waiting in the composer.
+   * Whether the session supports prompt suggestions. ACP negotiates native
+   * updates at startup. Other providers can decide on each turn.
    */
   promptSuggestions: Schema.optional(Schema.Boolean),
+  /**
+   * Hint for whether the initial turn on a newly started session expects a
+   * next-message suggestion. Adapters that toggle suggestions through session
+   * flag settings (Claude) can boot with the matching value and avoid a
+   * blocking control round-trip before the first prompt.
+   */
+  initialSuggestNextMessage: Schema.optional(Schema.Boolean),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
   sandboxMode: Schema.optional(ProviderSandboxMode),
   runtimeMode: RuntimeMode,
   /** Interaction mode the upcoming turn expects, so adapters can boot directly in Plan mode. */
   interactionMode: Schema.optional(ProviderInteractionMode),
   /**
-   * The project's brief, as standing instructions for this session
-   * (docs/design/project-brief-notes.md). Filled by `ProviderService` at every
+   * The project's brief, as standing instructions for this session.
+   * Filled by `ProviderService` at every
    * start, recovery included, from the project as it is then; never by
    * callers. Each driver puts it where its own standing instructions go.
    * Absent: nothing to add (no brief, a fenced thread, a side runtime).
    */
   projectInstructions: Schema.optional(Schema.String),
+  /**
+   * What to send in its place when the session turns out to have no note
+   * tools. Filled by `ProviderService` only when `projectInstructions` lists
+   * notes by title, which an agent that cannot read a note can't use.
+   */
+  projectInstructionsWithoutNoteTools: Schema.optional(Schema.String),
 });
 export type ProviderSessionStartInput = typeof ProviderSessionStartInput.Type;
 
@@ -382,6 +400,10 @@ export const ProviderTurnHandoffCheckpointFailKind = Schema.Literals([
   "spawn",
   "publish",
   "exit",
+  "repo",
+  "unsupported",
+  "filesystem",
+  "invariant",
   "other",
 ]);
 export type ProviderTurnHandoffCheckpointFailKind =
@@ -398,6 +420,15 @@ export const ProviderTurnHandoffSteps = Schema.Struct({
   queueMs: NonNegativeInt,
   prepareMs: NonNegativeInt,
   checkpointMs: NonNegativeInt,
+  /** Work between leaving the thread queue and preparing the session. */
+  beforePrepareMs: Schema.optional(NonNegativeInt),
+  /** These run inside prepareMs. Building the request and staging can overlap. */
+  restoreMs: Schema.optional(NonNegativeInt),
+  buildRequestMs: Schema.optional(NonNegativeInt),
+  stageMs: Schema.optional(NonNegativeInt),
+  /** Inside checkpointMs. Only present when waiting for another capture or retrying. */
+  claimWaitMs: Schema.optional(NonNegativeInt),
+  fallbackMs: Schema.optional(NonNegativeInt),
   checkpointFailed: Schema.optional(Schema.Boolean),
   checkpointFailKind: Schema.optional(ProviderTurnHandoffCheckpointFailKind),
 });
@@ -405,6 +436,8 @@ export type ProviderTurnHandoffSteps = typeof ProviderTurnHandoffSteps.Type;
 
 export const ProviderSendTurnInput = Schema.Struct({
   threadId: ThreadId,
+  /** Usage-checked sends may only use the account and live session prepared for this send. */
+  requireSharedHistory: Schema.optional(Schema.Literal(true)),
   messageId: Schema.optional(MessageId),
   input: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),
@@ -440,12 +473,13 @@ export const ProviderSendTurnInput = Schema.Struct({
   origin: Schema.optional(ProviderTurnOrigin),
   /** See ProviderTurnLane. */
   lane: Schema.optional(ProviderTurnLane),
+  /** Active agents in the room (1 for a single-agent thread), for usage analytics only. */
+  roomAgentCount: Schema.optional(PositiveInt),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
   /**
-   * A person sent this from the app and reads the reply: a driver that makes
-   * its own suggestion of their next message (Codex) does so after this turn.
-   * Absent for agents', threads', tasks' and Threadlines' own turns.
+   * A person is waiting for this reply and can use a suggestion afterwards.
+   * Omit for unattended turns, plans and messages with a queued follow-up.
    */
   suggestNextMessage: Schema.optional(Schema.Boolean),
   /** See ProviderTurnResend. */
@@ -485,6 +519,11 @@ export const ProviderSteerTurnInput = Schema.Struct({
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
+  /**
+   * A person steered this turn and can use a suggestion once it finishes.
+   * Omit for automated steers, plans and messages with a queued follow-up.
+   */
+  suggestNextMessage: Schema.optional(Schema.Boolean),
 });
 export type ProviderSteerTurnInput = typeof ProviderSteerTurnInput.Type;
 

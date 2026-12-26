@@ -35,6 +35,7 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -61,6 +62,8 @@ import { ProviderRuntimeIngestionLive } from "./ProviderRuntimeIngestion.ts";
 import { RealtimeVoiceDevicesLive } from "./RealtimeVoiceDevices.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
 
+import { buildRoomCatchUp } from "../roomCatchUp.ts";
+import { childDeliveryForTurnEnd } from "../childThreadDelivery.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -428,6 +431,8 @@ describe("ProviderRuntimeIngestion", () => {
       mcpAppCalls,
       voiceDevices,
       drain,
+      flushSideTurn: (threadId: ThreadId, sideTurnId: SideTurnId) =>
+        Effect.runPromise(ingestion.flushSideTurn!(threadId, sideTurnId)),
     };
   }
 
@@ -1060,9 +1065,169 @@ describe("ProviderRuntimeIngestion", () => {
     ).toBe("Because the retry cap is off by one.\n\nIt came in with the April change.");
   });
 
+  const fileQuestion = {
+    isBlocking: false,
+    responseMode: "message" as const,
+    canLeaveUnanswered: true,
+    questions: [
+      {
+        id: "part",
+        header: "Question",
+        question: "Could you resend part 1?",
+        options: [{ label: "Send patch", description: "Send patch" }],
+      },
+    ],
+  };
+
+  it.each(["report", "detached", "person", "steer", "blocking"] as const)(
+    "routes a Fleet question by the turn's sender (%s)",
+    async (source) => {
+      const harness = await createHarness();
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const threadId = asThreadId("windows");
+      const requestId = ChildRequestId.make("test-on-windows");
+      const messageId = asMessageId("test-request");
+      const turnId = asTurnId("test-turn");
+      const parent = asThreadId("parent");
+      const environmentId = EnvironmentId.make("mac");
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("windows-create"),
+        threadId,
+        projectId: asProjectId("project-1"),
+        title: "Windows",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+        remoteOrigin: {
+          linkDeviceId: "link",
+          environmentId,
+          environmentLabel: "Mac",
+          threadId: parent,
+          threadTitle: "Parent",
+        },
+      });
+      harness.setProviderSession({
+        provider: ProviderDriverKind.make("codex"),
+        status: "ready",
+        runtimeMode: "approval-required",
+        threadId,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      await dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("test-request-start"),
+        threadId,
+        message: { messageId, role: "user", text: "Test this patch.", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+        ...(source === "person"
+          ? {}
+          : {
+              fromThread: {
+                threadId: parent,
+                requestId,
+                kind: "request" as const,
+                environmentId,
+                ...(source === "detached" ? { noReport: true as const } : {}),
+              },
+            }),
+      });
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("bind-test-turn"),
+        threadId,
+        turnStartedBy: { messageId },
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          updatedAt: createdAt,
+          lastError: null,
+        },
+      });
+      if (source === "steer") {
+        await dispatch({
+          type: "thread.follow-up.accept",
+          commandId: CommandId.make("accepted-steer"),
+          threadId,
+          turnId,
+          message: {
+            messageId: asMessageId("steering"),
+            role: "user",
+            text: "Ask me.",
+            attachments: [],
+          },
+          composer: "plain",
+          createdAt,
+        });
+      }
+      harness.emit({
+        type: "user-input.requested",
+        eventId: asEventId("ask-part"),
+        threadId,
+        turnId,
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        requestId: ApprovalRequestId.make("part-1"),
+        payload: source === "blocking" ? { questions: fileQuestion.questions } : fileQuestion,
+      });
+      await harness.drain();
+      const child = await waitForThread(
+        harness.readModel,
+        (entry) => entry.activities.some((a) => a.id === "ask-part"),
+        10000,
+        threadId,
+      );
+      const question = child.activities.find((a) => a.id === "ask-part");
+      if (source !== "report") {
+        expect(question?.kind).toBe("user-input.requested");
+        return;
+      }
+      expect(question?.kind).toBe("agent.requester-question");
+      expect(child.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+      const request = { requestId, childMessageId: messageId, status: "running" as const };
+      const expected = {
+        requestId,
+        reply: { text: expect.stringContaining("Could you resend part 1?\n- Send patch") },
+      };
+      for (const outcome of ["completed", "failed"] as const) {
+        expect(
+          childDeliveryForTurnEnd({
+            owned: [request],
+            child,
+            end: { turnId, outcome },
+            pendingMessageId: messageId,
+            awaitedBackgroundTaskCount: 0,
+          }),
+        ).toMatchObject(expected);
+      }
+      expect(
+        childDeliveryForTurnEnd({
+          owned: [{ ...request, status: "awaiting_background", candidateTurnId: turnId }],
+          child,
+          end: { turnId: asTurnId("background"), outcome: "completed" },
+          pendingMessageId: null,
+          continuesWaitingAnswer: true,
+          awaitedBackgroundTaskCount: 0,
+        }),
+      ).toMatchObject(expected);
+    },
+  );
+
   // A thread where the thread's own agent handed work to astra, and astra's
   // turn for it ended in `finalState`, after writing its answer.
-  async function handOffToAstra(finalState: "completed" | "failed") {
+  async function handOffToAstra(finalState: "completed" | "failed", ask = false) {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = asThreadId("thread-1");
@@ -1150,6 +1315,12 @@ describe("ProviderRuntimeIngestion", () => {
         ...event,
       } as never);
     astraEvent("evt-astra-started", { type: "turn.started" });
+    if (ask)
+      astraEvent("evt-astra-question", {
+        type: "user-input.requested",
+        requestId: ApprovalRequestId.make("room-question"),
+        payload: fileQuestion,
+      });
     astraEvent("evt-astra-1", {
       type: "content.delta",
       itemId: "msg-astra",
@@ -1192,6 +1363,35 @@ describe("ProviderRuntimeIngestion", () => {
     expect(
       thread.messages.find((message) => message.id === "hand-off-request")?.requestOutcome,
     ).toBe("answered");
+  });
+
+  it("returns a question with the later answer to the room agent that handed off", async () => {
+    const { thread, requestId } = await handOffToAstra("completed", true);
+    const reply = thread.messages.find((message) => message.id === `hand-off-reply:${requestId}`);
+    expect(reply?.text).toContain("Could you resend part 1?");
+    expect(reply?.text).toContain("Fixed the retry tests.");
+    expect(thread.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+  });
+
+  it("keeps a failed hand-off's question for the caller's next turn without waking it", async () => {
+    const { thread, requestId } = await handOffToAstra("failed", true);
+    expect(thread.messages.some((message) => message.id === `hand-off-reply:${requestId}`)).toBe(
+      false,
+    );
+    expect(thread.activities.some((a) => a.kind === "user-input.requested")).toBe(false);
+    const input = {
+      thread,
+      messageId: asMessageId("next-turn"),
+      participantId: null,
+      cursor: null,
+      lane: "main" as const,
+    };
+    const caughtUp = buildRoomCatchUp(input);
+    expect(caughtUp?.note).toContain("Could you resend part 1?");
+    expect(
+      buildRoomCatchUp({ ...input, cursor: { conversationId: "caller", ...caughtUp!.cursor } })
+        ?.note,
+    ).toBeUndefined();
   });
 
   it("fails a hand-off whose turn failed, and sends no reply", async () => {
@@ -5328,7 +5528,7 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
-  it("marks the source proposed plan implemented only after the target turn starts", async () => {
+  it("does not mark the source proposed plan implemented from a turn.started notification alone", async () => {
     const harness = await createHarness();
     const sourceThreadId = asThreadId("thread-plan");
     const targetThreadId = asThreadId("thread-implement");
@@ -5469,23 +5669,6 @@ describe("ProviderRuntimeIngestion", () => {
       }),
     );
 
-    const sourceThreadBeforeStart = await waitForThread(
-      harness.readModel,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id && proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    expect(
-      sourceThreadBeforeStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
-    ).toMatchObject({
-      implementedAt: null,
-      implementationThreadId: null,
-    });
-
     harness.emit({
       type: "turn.started",
       eventId: asEventId("evt-plan-target-started"),
@@ -5495,22 +5678,24 @@ describe("ProviderRuntimeIngestion", () => {
       turnId: targetTurnId,
     });
 
-    const sourceThreadAfterStart = await waitForThread(
+    await waitForThread(
       harness.readModel,
       (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id &&
-            proposedPlan.implementedAt !== null &&
-            proposedPlan.implementationThreadId === targetThreadId,
-        ),
+        thread.session?.status === "running" && thread.session?.activeTurnId === targetTurnId,
       2_000,
-      sourceThreadId,
+      targetThreadId,
     );
+    await harness.drain();
+
+    // Named provider acceptance in ProviderCommandReactor owns plan consumption;
+    // a bare runtime turn.started notification must not consume it.
+    const readModel = await harness.readModel();
+    const sourceThreadAfterStart = readModel.threads.find((entry) => entry.id === sourceThreadId);
     expect(
-      sourceThreadAfterStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
+      sourceThreadAfterStart?.proposedPlans.find((entry) => entry.id === sourcePlan.id),
     ).toMatchObject({
-      implementationThreadId: "thread-implement",
+      implementedAt: null,
+      implementationThreadId: null,
     });
   });
 
@@ -8457,6 +8642,109 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
+  it("keeps multiple distinct compaction items in one turn and lets a non-slot room agent finish its compaction", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-room-add-astra-compaction"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Primary agent runs two distinct compactions in one turn.
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-compact-a1"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-1"),
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: { trigger: "auto", preTokens: 180_000, postTokens: 20_000 },
+      },
+    });
+    harness.emit({
+      type: "item.started",
+      eventId: asEventId("evt-compact-a2-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-2"),
+      payload: {
+        itemType: "context_compaction",
+        status: "inProgress",
+        data: { trigger: "auto" },
+      },
+    });
+
+    // Astra takes the active room slot before primary's second compaction finishes.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-room-astra-takes-slot"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          participantId: astraId,
+          activeTurnId: asTurnId("turn-astra"),
+          updatedAt: "2026-01-01T00:00:03.000Z",
+          lastError: null,
+        },
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    // Primary's terminal compaction event still settles its activity without disturbing Astra's session.
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-compact-a2-done"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:04.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-2"),
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: { trigger: "auto", preTokens: 190_000, postTokens: 15_000 },
+      },
+    });
+
+    const thread = await waitForThread(harness.readModel, (entry) => {
+      const compactions = entry.activities.filter(
+        (activity: ProviderRuntimeTestActivity) => activity.kind === "context-compaction",
+      );
+      return (
+        compactions.length === 2 &&
+        compactions.every(
+          (activity: ProviderRuntimeTestActivity) =>
+            (activity.payload as Record<string, unknown> | undefined)?.status === "completed",
+        )
+      );
+    });
+
+    expect(thread.session?.participantId).toBe(astraId);
+    expect(thread.session?.status).toBe("running");
+  });
+
   it("projects Codex task lifecycle chunks into thread activities", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
@@ -8800,6 +9088,375 @@ describe("ProviderRuntimeIngestion", () => {
     expect(payload?.byteCount).toBe(2050);
   });
 
+  it("throttles rapid threshold-crossing command output bursts and delivers a trailing flush", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "x".repeat(2048);
+
+    for (let index = 0; index < 6; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-command-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-command-burst"),
+        itemId: asItemId("item-command-burst"),
+        payload: {
+          streamKind: "command_output",
+          delta: chunk,
+        },
+      });
+    }
+
+    const thread = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some((candidate: ProviderRuntimeTestActivity) => {
+        const candidatePayload =
+          candidate.payload && typeof candidate.payload === "object"
+            ? (candidate.payload as Record<string, unknown>)
+            : undefined;
+        return candidate.kind === "tool.output.updated" && candidatePayload?.byteCount === 6 * 2048;
+      }),
+    );
+
+    const outputActivity = thread.activities.find(
+      (entry: ProviderRuntimeTestActivity) => entry.kind === "tool.output.updated",
+    );
+    expect((outputActivity?.payload as Record<string, unknown> | undefined)?.byteCount).toBe(
+      6 * 2048,
+    );
+
+    const domainEvents = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+    const outputEvents = Array.from(domainEvents).filter(
+      (event) =>
+        event.type === "thread.activity-appended" &&
+        event.payload.activity.kind === "tool.output.updated",
+    );
+    // Initial chunk emits immediately; the remaining 5 chunks inside 250ms coalesce into one trailing flush.
+    expect(outputEvents).toHaveLength(2);
+  });
+
+  it("flushes deferred command output immediately on item.completed before tool.completed", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "y".repeat(2048);
+
+    for (let index = 0; index < 5; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-command-complete-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-command-complete-burst"),
+        itemId: asItemId("item-command-complete-burst"),
+        payload: {
+          streamKind: "command_output",
+          delta: chunk,
+        },
+      });
+    }
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-command-complete-burst-done"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-command-complete-burst"),
+      itemId: asItemId("item-command-complete-burst"),
+      payload: {
+        itemType: "command_execution",
+        status: "completed",
+      },
+    });
+
+    await harness.drain();
+    // Wait past the 250ms flush interval to verify no duplicate trailing emit fires after item.completed.
+    await Effect.runPromise(Effect.sleep("300 millis"));
+    await harness.drain();
+
+    const domainEvents = Array.from(
+      await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    );
+    const relevantActivityEvents = domainEvents.filter(
+      (event): event is Extract<typeof event, { type: "thread.activity-appended" }> =>
+        event.type === "thread.activity-appended" &&
+        (event.payload.activity.kind === "tool.output.updated" ||
+          event.payload.activity.kind === "tool.completed"),
+    );
+
+    expect(relevantActivityEvents.map((event) => event.payload.activity.kind)).toEqual([
+      "tool.output.updated",
+      "tool.output.updated",
+      "tool.completed",
+    ]);
+    const finalOutputPayload = relevantActivityEvents[1]?.payload.activity.payload as
+      | Record<string, unknown>
+      | undefined;
+    expect(finalOutputPayload?.byteCount).toBe(5 * 2048);
+  });
+
+  it("throttles rapid reasoning summary bursts into initial plus trailing flush", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "Reasoning step details. ".repeat(8);
+
+    for (let index = 0; index < 5; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-reasoning-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-reasoning-burst"),
+        itemId: asItemId("item-reasoning-burst"),
+        payload: {
+          streamKind: "reasoning_summary_text",
+          delta: `[${index}] ${chunk}`,
+          summaryIndex: 0,
+        },
+      });
+    }
+
+    await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some(
+        (candidate: ProviderRuntimeTestActivity) =>
+          candidate.kind === "thinking.progress" &&
+          JSON.stringify(candidate.payload).includes("[4]"),
+      ),
+    );
+
+    const domainEvents = Array.from(
+      await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    );
+    const thinkingEvents = domainEvents.filter(
+      (event) =>
+        event.type === "thread.activity-appended" &&
+        event.payload.activity.kind === "thinking.progress",
+    );
+    expect(thinkingEvents).toHaveLength(2);
+  });
+
+  it("enforces the 250ms minimum independently per stream when another stream flushes", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "z".repeat(2048);
+
+    // Stream A emits immediately and queues a trailing flush due at ~250ms.
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-a-0"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-a"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-a-1"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-a"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+
+    // Wait 150ms, then start Stream B so its 250ms deadline is ~150ms after Stream A's.
+    await Effect.runPromise(Effect.sleep("150 millis"));
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-b-0"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-b"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-b-1"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-b"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+
+    const byteCountFor = (
+      activities: ReadonlyArray<ProviderRuntimeTestActivity>,
+      itemId: string,
+    ): number | undefined => {
+      const activity = activities.find(
+        (candidate) => candidate.kind === "tool.output.updated" && candidate.id.includes(itemId),
+      );
+      const payload =
+        activity?.payload && typeof activity.payload === "object"
+          ? (activity.payload as Record<string, unknown>)
+          : undefined;
+      return typeof payload?.byteCount === "number" ? payload.byteCount : undefined;
+    };
+
+    // When Stream A's 250ms trailing flush lands, Stream B must still be held back.
+    const afterStreamAFlush = await waitForThread(
+      harness.readModel,
+      (entry) => byteCountFor(entry.activities, "item-stream-a") === 2 * 2048,
+    );
+    expect(byteCountFor(afterStreamAFlush.activities, "item-stream-b")).toBe(2048);
+
+    // Stream B flushes after its own 250ms interval completes.
+    const afterStreamBFlush = await waitForThread(
+      harness.readModel,
+      (entry) => byteCountFor(entry.activities, "item-stream-b") === 2 * 2048,
+    );
+    expect(byteCountFor(afterStreamBFlush.activities, "item-stream-b")).toBe(2 * 2048);
+  });
+
+  it("does not let a deferred reasoning summary part overwrite a newer summary part", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const base = {
+      type: "content.delta" as const,
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-reasoning-parts"),
+      itemId: asItemId("item-reasoning-parts"),
+    };
+
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-0-a"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "Part 0 initial ",
+        summaryIndex: 0,
+      },
+    });
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-0-b"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "older part zero text ".repeat(10),
+        summaryIndex: 0,
+      },
+    });
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-1-a"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "Part 1 newer heading",
+        summaryIndex: 1,
+      },
+    });
+
+    // Wait past the 250ms flush window to verify the superseded part 0 never flushes over part 1.
+    await Effect.runPromise(Effect.sleep("320 millis"));
+    await harness.drain();
+
+    const snapshot = await harness.readModel();
+    const thread = snapshot.threads.find((entry) => entry.id === "thread-1");
+    const thinking = thread?.activities.filter(
+      (entry: ProviderRuntimeTestActivity) => entry.kind === "thinking.progress",
+    );
+    expect(thinking).toHaveLength(1);
+    const serialized = JSON.stringify(thinking?.[0]?.payload);
+    expect(serialized).toContain("Part 1 newer heading");
+    expect(serialized).not.toContain("older part zero text");
+  });
+
+  it("flushes deferred side-turn output when flushSideTurn runs before forced settlement", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const sideTurnId = SideTurnId.make("9b8c7d6e-5f4a-3b2c-1d0e-9f8e7d6c5b4a");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2e");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-side-flush-add-astra"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "GPT-6 Astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-side-flush-working"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          participantId: null,
+          activeTurnId: asTurnId("turn-side-flush-main"),
+          updatedAt: now,
+          lastError: null,
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.side-turn.start",
+        commandId: CommandId.make("cmd-side-flush-start"),
+        threadId,
+        sideTurnId,
+        participantId: astraId,
+        message: { messageId: asMessageId("msg-side-flush-q"), role: "user", text: "status?" },
+        createdAt: now,
+      }),
+    );
+
+    const chunk = "s".repeat(2048);
+    for (let index = 0; index < 3; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-side-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId,
+        sideTurnId,
+        participantId: astraId,
+        itemId: asItemId("item-side-cmd"),
+        payload: { streamKind: "command_output", delta: chunk },
+      });
+    }
+
+    await harness.flushSideTurn(threadId, sideTurnId);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.side-turn.settle",
+        commandId: CommandId.make("cmd-side-flush-settle"),
+        threadId,
+        sideTurnId,
+        outcome: "interrupted",
+        createdAt: now,
+      }),
+    );
+
+    const snapshot = await harness.readModel();
+    const thread = snapshot.threads.find((entry) => entry.id === threadId);
+    const output = thread?.activities.find(
+      (entry: ProviderRuntimeTestActivity) =>
+        entry.kind === "tool.output.updated" && entry.sideTurnId === sideTurnId,
+    );
+    expect((output?.payload as Record<string, unknown> | undefined)?.byteCount).toBe(3 * 2048);
+  });
+
   it("projects structured user input request and resolution as thread activities", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
@@ -9141,5 +9798,585 @@ describe("ProviderRuntimeIngestion", () => {
       (entry) => entry.kind === "thread.native-session-fell-back",
     );
     expect(activity?.payload).toEqual({ reason: "turn_failed" });
+  });
+
+  it("records a late prompt suggestion from a room agent after another participant takes the slot, and ignores stale or departed ones", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-late-suggestion");
+    const astraId = ThreadParticipantId.make("11111111-1111-4111-8111-111111111111");
+    const departedId = ThreadParticipantId.make("22222222-2222-4222-8222-222222222222");
+    const geminiTurnId = asTurnId("turn-gemini-1");
+    const astraTurnId = asTurnId("turn-astra-1");
+    const interruptedTurnId = asTurnId("turn-gemini-interrupted");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-late-sug-create"),
+      threadId,
+      projectId: asProjectId("project-1"),
+      title: "Room Suggestion Test",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-late-sug-add-astra"),
+      threadId,
+      participant: {
+        id: astraId,
+        handle: "GPT-6.3-Astra",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.3-astra",
+        },
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-late-sug-add-departed"),
+      threadId,
+      participant: {
+        id: departedId,
+        handle: "Claude",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+      },
+      createdAt: now,
+    });
+
+    // Gemini completes a turn while holding the slot.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-gemini-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "ready",
+        providerName: "antigravity",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        providerThreadId: "gemini-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: now,
+        lastError: null,
+      },
+      createdAt: now,
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-gemini-start"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-late-sug-gemini-delta"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:01.500Z",
+      payload: {
+        streamKind: "assistant_text",
+        delta: "The changes are uncommitted. Let me know if you want a PR opened.",
+      },
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-gemini-end"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { state: "completed" },
+    });
+    // Record an interrupted turn too, which must not accept a late suggestion.
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-gemini-int-start"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-gemini-int-end"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:04.000Z",
+      payload: { state: "interrupted" },
+    });
+    await harness.drain();
+
+    // Astra takes the session slot and completes its own turn.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-astra-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: astraId,
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: "astra-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: astraTurnId,
+        updatedAt: "2026-01-01T00:00:05.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-astra-start"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-late-sug-astra-delta"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:05.500Z",
+      payload: {
+        streamKind: "assistant_text",
+        delta: "Final Windows verification passed.",
+      },
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-astra-end"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:06.000Z",
+      payload: { state: "completed" },
+    });
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-late-sug-remove-departed"),
+      threadId,
+      participantId: departedId,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    });
+    await harness.drain();
+
+    // Gemini's background prompt suggestion arrives after Astra took the slot.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-gemini"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.000Z",
+      payload: { suggestion: "Open a PR for fix/windows-browser-capture" },
+    });
+    // Interrupted turn, mismatched instance, another agent's turn, and departed participant must all be ignored.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-interrupted"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:07.100Z",
+      payload: { suggestion: "Should not appear for interrupted turn" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-wrong-instance"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.200Z",
+      payload: { suggestion: "Should not appear for wrong instance" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-wrong-owner"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:07.250Z",
+      payload: { suggestion: "Should not attach Gemini suggestion to Astra's turn" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-departed"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      participantId: departedId,
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.300Z",
+      payload: { suggestion: "Should not appear for departed agent" },
+    });
+    await harness.drain();
+
+    // Switch slot back to Gemini and verify a late suggestion from Astra is also recorded with Astra's participantId.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-gemini-slot-again"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "ready",
+        providerName: "antigravity",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        providerThreadId: "gemini-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: "2026-01-01T00:00:08.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:08.000Z",
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-astra"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:09.000Z",
+      payload: { suggestion: "Run the Windows smoke suite" },
+    });
+    await harness.drain();
+
+    // Even if a departed participant still holds the session slot, its late suggestion must be ignored.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-astra-slot-before-leave"),
+      threadId,
+      session: {
+        threadId,
+        participantId: astraId,
+        status: "ready",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: "astra-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: "2026-01-01T00:00:10.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:10.000Z",
+    });
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-late-sug-remove-astra"),
+      threadId,
+      participantId: astraId,
+      createdAt: "2026-01-01T00:00:11.000Z",
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-departed-slot-holder"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:12.000Z",
+      payload: { suggestion: "Should not appear after leaving while holding the slot" },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const suggestionActivities = (thread?.activities ?? []).filter(
+      (entry) => entry.kind === "prompt-suggestion.updated",
+    );
+    expect(suggestionActivities).toHaveLength(2);
+    expect(suggestionActivities[0]).toMatchObject({
+      turnId: geminiTurnId,
+      payload: {
+        suggestion: "Open a PR for fix/windows-browser-capture",
+        provider: "antigravity",
+      },
+    });
+    expect(suggestionActivities[0]?.participantId).toBeUndefined();
+    expect(
+      (suggestionActivities[0]?.payload as Record<string, unknown> | undefined)
+        ?.sourceAgentThreadId,
+    ).toBeUndefined();
+    expect(suggestionActivities[1]).toMatchObject({
+      turnId: astraTurnId,
+      participantId: astraId,
+      payload: {
+        suggestion: "Run the Windows smoke suite",
+        provider: "codex",
+      },
+    });
+    expect(
+      (suggestionActivities[1]?.payload as Record<string, unknown> | undefined)
+        ?.sourceAgentThreadId,
+    ).toBeUndefined();
+  });
+
+  it("drops attachment-echo prompt suggestions while keeping real follow-ups", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-attachment-echo-suggestion");
+    const attachmentTurnId = asTurnId("turn-attachment-1");
+    const textTurnId = asTurnId("turn-text-2");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-attach-sug-create"),
+      threadId,
+      projectId: asProjectId("project-1"),
+      title: "Attachment Suggestion Echo Test",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4-6",
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-attach-sug-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "running",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        providerThreadId: "claude-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: now,
+        lastError: null,
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-attach-sug-turn-1"),
+      threadId,
+      message: {
+        messageId: asMessageId("msg-attach-1"),
+        role: "user",
+        text: "Fix the spacing in this screenshot",
+        attachments: [
+          {
+            type: "image",
+            id: "att-shot-1",
+            name: "shot.png",
+            mimeType: "image/png",
+            sizeBytes: 256,
+          },
+        ],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-attach-sug-bind-1"),
+      threadId,
+      turnStartedBy: { messageId: asMessageId("msg-attach-1"), turnId: attachmentTurnId },
+      session: {
+        threadId,
+        participantId: null,
+        status: "running",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        providerThreadId: "claude-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: attachmentTurnId,
+        updatedAt: "2026-01-01T00:00:01.200Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:01.200Z",
+    });
+    await harness.drain();
+
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-attach-turn-1-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:01.500Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-attach-turn-1-end"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    // Echoing the attachment turn's own text or the attachment bootstrap placeholder must be dropped.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-echo-user"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.100Z",
+      payload: { suggestion: "fix the spacing in this screenshot" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-echo-placeholder"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.200Z",
+      payload: { suggestion: `Ultrathink:\n${ATTACHMENT_ONLY_PROVIDER_PROMPT}` },
+    });
+    // A genuine follow-up on the attachment turn is still recorded.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-real"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.300Z",
+      payload: { suggestion: "Check mobile spacing too" },
+    });
+    await harness.drain();
+
+    // On a later text-only turn, an attachment bootstrap placeholder echo is still dropped,
+    // while a normal follow-up passes through.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-attach-sug-turn-2"),
+      threadId,
+      message: {
+        messageId: asMessageId("msg-text-2"),
+        role: "user",
+        text: "Now run the tests",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    await harness.drain();
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-text-turn-2-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:03.500Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-text-turn-2-end"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.000Z",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-text-sug-echo-placeholder"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.100Z",
+      payload: { suggestion: "[User attached one or more files without additional text.]" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-text-sug-real"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.200Z",
+      payload: { suggestion: "Commit the fix" },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const suggestionActivities = (thread?.activities ?? []).filter(
+      (entry) => entry.kind === "prompt-suggestion.updated",
+    );
+    expect(suggestionActivities.map((entry) => entry.payload)).toEqual([
+      { suggestion: "Check mobile spacing too", provider: "claudeAgent" },
+      { suggestion: "Commit the fix", provider: "claudeAgent" },
+    ]);
   });
 });

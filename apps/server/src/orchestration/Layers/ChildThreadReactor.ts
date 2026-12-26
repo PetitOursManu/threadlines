@@ -2,30 +2,42 @@ import {
   type ChildRequestId,
   type ChildThreadCheckout,
   CommandId,
+  isProviderAvailable,
   type MessageId,
   type OrchestrationChildRequest,
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationThread,
+  type ProviderInstanceId,
+  type ServerProvider,
   type ThreadId,
   type TurnId,
 } from "@threadlines/contracts";
 import { makeDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import { agentThreadsMode, agentThreadsShareWorktrees } from "@threadlines/shared/serverSettings";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { childModelRefusal } from "../childThreadAgents.ts";
 import {
   childHasLiveWork,
   childReportMessageId,
@@ -36,6 +48,7 @@ import {
   childDeliveryAfterRestart,
   childDeliveryForQuietCandidate,
   childReportAfterRestart,
+  childReportForTurnEnd,
   finishedTurnAfterRestart,
   isHeldByContinueAtReset,
   isQuietCandidate,
@@ -48,6 +61,7 @@ import {
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ThreadBootstrap } from "../Services/ThreadBootstrap.ts";
+import { VerificationReactor } from "../Services/VerificationReactor.ts";
 
 /**
  * How long a child that was finishing its own background work has to stay
@@ -70,13 +84,71 @@ const STOP_GRACE = Duration.seconds(5);
  * report the session's error first and the turn's end, with a usage limit's
  * reset time, later: Codex refreshes usage first and gives up on that after
  * 15 s (freshProviderSnapshot). The turn's end decides whether the request
- * waits to continue at the reset (docs/design/lead-chat.md, ruling 3).
+ * waits to continue at the reset.
  */
 const LATE_TURN_END_GRACE = Duration.seconds(20);
 
+/** How long a child waits for its provider's check before it gives up. */
+const PROVIDER_CHECK_WAIT = Duration.minutes(2);
+
+/** How often a pending check re-reads the registry as a backstop to `streamChanges`. */
+const PENDING_CHECK_POLL_INTERVAL = Duration.seconds(1);
+
+/** Whether a provider says its check is still running. */
+const isPendingCheck = (provider: ServerProvider): boolean =>
+  provider.enabled &&
+  isProviderAvailable(provider) &&
+  provider.auth.status !== "unauthenticated" &&
+  provider.statusReason === "provider_probe_pending";
+
+/** Whether a provider says its check is still running or timed out. */
+const hasUnfinishedCheck = (provider: ServerProvider): boolean =>
+  provider.enabled &&
+  isProviderAvailable(provider) &&
+  provider.auth.status !== "unauthenticated" &&
+  (provider.statusReason === "provider_probe_pending" ||
+    provider.statusReason === "provider_probe_timeout");
+
+/**
+ * Whether another check could settle a provider's sign-in and billing: its
+ * check is unfinished, or its sign-in is unknown. Some providers report a
+ * timed-out check as a plain warning or error. An agent that is ready with a
+ * sign-in nobody can verify is not checked again.
+ */
+const isUnchecked = (
+  providers: ReadonlyArray<ServerProvider>,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  return (
+    provider !== undefined &&
+    provider.enabled &&
+    isProviderAvailable(provider) &&
+    (hasUnfinishedCheck(provider) ||
+      (provider.auth.status === "unknown" && provider.status !== "ready"))
+  );
+};
+
+const isStillPending = (
+  providers: ReadonlyArray<ServerProvider>,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  return provider !== undefined && isPendingCheck(provider);
+};
+
 type ReactorEvent = Extract<
   OrchestrationEvent,
-  { type: "thread.child-request-submitted" | "thread.child-request-updated" | "thread.session-set" }
+  {
+    type:
+      | "thread.child-request-submitted"
+      | "thread.child-request-updated"
+      | "thread.session-set"
+      | "thread.verification-finished"
+      | "thread.verification-skipped"
+      | "thread.verification-cancelled"
+      | "thread.verification-retry-failed";
+  }
 >;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -105,7 +177,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const bootstrap = yield* ThreadBootstrap;
   const settingsService = yield* ServerSettingsService;
+  const providerRegistry = yield* ProviderRegistry;
+  const threads = yield* ProjectionThreadRepository;
   const turns = yield* ProjectionTurnRepository;
+  const verificationReactorOption = yield* Effect.serviceOption(VerificationReactor);
 
   const readThread = (threadId: ThreadId) =>
     snapshots.getThreadDetailById(threadId).pipe(
@@ -194,6 +269,22 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       return null;
     });
 
+  /** The parent and its request, while the request's child may still be set up here. */
+  const readStarting = (parentId: ThreadId, requestId: ChildRequestId) =>
+    Effect.gen(function* () {
+      const parent = yield* readThread(parentId);
+      const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
+      // A child on a linked computer is set up there (RemoteChildReactor).
+      // A parent whose move stopped its agent starts nothing.
+      return parent === undefined ||
+        request === undefined ||
+        request.status !== "starting" ||
+        request.remote !== undefined ||
+        familyWorkStopped(parent)
+        ? undefined
+        : { parent, request };
+    });
+
   // One setup per request at a time: the same request seen twice (its event
   // replayed, a restart resuming it) never runs two. Likewise one pending
   // quiet check per request and one stop check per child, however many
@@ -201,6 +292,79 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const settingUp = new Set<ChildRequestId>();
   const quietChecks = new Set<ChildRequestId>();
   const stopChecks = new Set<ThreadId>();
+  // One in-flight refresh per provider instance so a batch of children waiting
+  // on one timed-out or failed provider shares a single probe instead of
+  // queueing N probes in a row. Detached so a timeout never interrupts an
+  // agent's CLI mid sign-in renewal (freshProviderSnapshot).
+  const providerRefreshes = new Map<
+    ProviderInstanceId,
+    Deferred.Deferred<ReadonlyArray<ServerProvider>>
+  >();
+
+  /**
+   * Waits up to `wait` for an in-flight startup or settings probe to publish,
+   * without starting a duplicate probe behind it. Uses `streamChanges` for an
+   * immediate wakeup and polls as a backstop if the update landed before
+   * subscription; the caller always re-reads `getProviders` afterward so an
+   * older stream emission can never authorize a child.
+   */
+  const waitForPendingCheck = (
+    instanceId: ProviderInstanceId,
+    wait: Duration.Duration,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const fromStream = providerRegistry.streamChanges.pipe(
+        Stream.filter((providers) => !isStillPending(providers, instanceId)),
+        Stream.runHead,
+        Effect.flatMap(Option.match({ onNone: () => Effect.never, onSome: () => Effect.void })),
+      );
+      const fromPoll = Effect.gen(function* () {
+        while (true) {
+          const current = yield* providerRegistry.getProviders;
+          if (!isStillPending(current, instanceId)) {
+            return;
+          }
+          yield* Effect.sleep(PENDING_CHECK_POLL_INTERVAL);
+        }
+      });
+      yield* Effect.raceFirst(fromStream, fromPoll).pipe(Effect.timeoutOption(wait));
+    });
+
+  /** Runs at most one detached `refreshInstance` at a time per provider. */
+  const refreshProviderOnce = (
+    instanceId: ProviderInstanceId,
+    wait: Duration.Duration,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      // Atomic lookup-or-insert (no yield between get and set) so concurrent
+      // children never start two refreshes for the same provider.
+      let inflight = providerRefreshes.get(instanceId);
+      if (inflight === undefined) {
+        const deferred = Deferred.makeUnsafe<ReadonlyArray<ServerProvider>>();
+        providerRefreshes.set(instanceId, deferred);
+        inflight = deferred;
+        const clear = Effect.sync(() => {
+          if (providerRefreshes.get(instanceId) === deferred) {
+            providerRefreshes.delete(instanceId);
+          }
+        });
+        yield* providerRegistry.refreshInstance(instanceId).pipe(
+          Effect.exit,
+          Effect.flatMap((exit) =>
+            clear.pipe(
+              Effect.andThen(
+                Exit.isSuccess(exit)
+                  ? Deferred.succeed(deferred, exit.value)
+                  : Deferred.failCause(deferred, exit.cause),
+              ),
+            ),
+          ),
+          Effect.ensuring(clear),
+          Effect.forkDetach,
+        );
+      }
+      yield* Deferred.await(inflight).pipe(Effect.timeoutOption(wait));
+    });
 
   /**
    * Set a child up: staged and resumable (ThreadBootstrap.startChild). Its
@@ -215,19 +379,57 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
       settingUp.add(requestId);
       yield* Effect.gen(function* () {
-        const parent = yield* readThread(parentId);
-        const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
-        // A child on a linked computer is set up there (RemoteChildReactor).
-        // A parent whose move stopped its agent starts nothing.
-        if (
-          parent === undefined ||
-          request === undefined ||
-          request.status !== "starting" ||
-          request.remote !== undefined ||
-          familyWorkStopped(parent)
-        ) {
+        let starting = yield* readStarting(parentId, requestId);
+        if (starting === undefined) {
           return;
         }
+        // Checked once, before the child exists: a setup resumed after its
+        // start landed must not fail a thread that is already working. A
+        // transient read failure bails out rather than treating an existing
+        // child as new.
+        const existingChild = yield* snapshots
+          .getThreadDetailById(starting.request.childThreadId)
+          .pipe(Effect.result);
+        if (Result.isFailure(existingChild)) {
+          return;
+        }
+        const isNew = Option.isNone(existingChild.success);
+        const instanceId = starting.request.launch?.modelSelection.instanceId;
+        let providers = yield* providerRegistry.getProviders;
+        if (isNew && instanceId !== undefined && isUnchecked(providers, instanceId)) {
+          const deadlineMs =
+            (yield* Clock.currentTimeMillis) + Duration.toMillis(PROVIDER_CHECK_WAIT);
+          const remainingWait = Effect.map(Clock.currentTimeMillis, (nowMs) =>
+            Duration.millis(Math.max(0, deadlineMs - nowMs)),
+          );
+          if (isStillPending(providers, instanceId)) {
+            yield* waitForPendingCheck(instanceId, yield* remainingWait);
+            providers = yield* providerRegistry.getProviders;
+            // The request may have been stopped while waiting for the startup probe.
+            starting = yield* readStarting(parentId, requestId);
+            if (starting === undefined) {
+              return;
+            }
+          }
+          // If the check is not pending (or the startup probe finished with a
+          // timeout or unknown-auth failure), run one shared refresh within
+          // the remaining wait budget.
+          const wait = yield* remainingWait;
+          if (
+            Duration.toMillis(wait) > 0 &&
+            !isStillPending(providers, instanceId) &&
+            isUnchecked(providers, instanceId)
+          ) {
+            yield* refreshProviderOnce(instanceId, wait);
+            providers = yield* providerRegistry.getProviders;
+            // The request may have been stopped during the refresh.
+            starting = yield* readStarting(parentId, requestId);
+            if (starting === undefined) {
+              return;
+            }
+          }
+        }
+        const { parent, request } = starting;
         const launch = request.launch;
         if (launch === undefined) {
           yield* settle(parent, request, {
@@ -237,13 +439,32 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           });
           return;
         }
-        // Checked once, before the child exists: a setup resumed after its
-        // start landed must not fail a thread that is already working.
-        if (
-          launch.checkout !== undefined &&
-          (yield* readThread(request.childThreadId)) === undefined
-        ) {
-          const blocked = yield* lentCheckoutBlock(parent, launch.checkout);
+        // Never more access than the parent has now, whatever it had when it
+        // asked (an approval can come much later).
+        const allowedLaunch = clampLaunchToCeiling(launch, parent);
+        if (isNew) {
+          // The agent was checked when it was asked for. Since then it may have
+          // been signed out, or moved to a login that is billed per use.
+          // A sign-in that still shows from before an unfinished check is not trusted.
+          const agent = providers.find(
+            (entry) => entry.instanceId === launch.modelSelection.instanceId,
+          );
+          const agentBlocked =
+            agent !== undefined && hasUnfinishedCheck(agent)
+              ? "its agent's sign-in could not be checked. Try again in a few minutes."
+              : childModelRefusal({
+                  selection: launch.modelSelection,
+                  providers,
+                  interactionMode: allowedLaunch.interactionMode,
+                  // Only its provider: the asking agent's own model may be a
+                  // custom one its provider doesn't list.
+                  knownModel: false,
+                });
+          const blocked =
+            agentBlocked ??
+            (launch.checkout !== undefined
+              ? yield* lentCheckoutBlock(parent, launch.checkout)
+              : null);
           if (blocked !== null) {
             yield* settle(parent, request, {
               outcome: "failed",
@@ -264,9 +485,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
             requestId,
             childThreadId: request.childThreadId,
             childMessageId: request.childMessageId,
-            // Never more access than the parent has now, whatever it had
-            // when it asked (an approval can come much later).
-            launch: clampLaunchToCeiling(launch, parent),
+            launch: allowedLaunch,
             fromThread: { threadId: parent.id, requestId, kind: "request" },
             requestCeiling: narrowerModeCeiling(
               request.requestCeiling,
@@ -350,6 +569,22 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
+  const childNeedsVerificationForTurn = (child: OrchestrationThread, turnId: TurnId) =>
+    Effect.gen(function* () {
+      if (
+        child.verification?.paused === true ||
+        child.interactionMode === "plan" ||
+        hasTerminalVerificationForTurn(child.verification, turnId)
+      ) {
+        return false;
+      }
+      const project = yield* snapshots.getProjectShellById(child.projectId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      return project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null;
+    });
+
   const settleIfStillQuiet = (parentId: ThreadId, childId: ThreadId, requestId: ChildRequestId) =>
     Effect.gen(function* () {
       const [parent, child] = [yield* readThread(parentId), yield* readThread(childId)];
@@ -360,11 +595,114 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       if (!isQuietCandidate(child, request) || familyWorkStopped(parent)) {
         return;
       }
+      if (
+        request.candidateTurnId !== undefined &&
+        Option.isSome(verificationReactorOption) &&
+        (yield* childNeedsVerificationForTurn(child, request.candidateTurnId))
+      ) {
+        yield* verificationReactorOption.value.ensureTurnVerified(
+          child.id,
+          request.candidateTurnId,
+        );
+        return;
+      }
       const delivery = childDeliveryForQuietCandidate(child, request);
       if (delivery !== null) {
         yield* dispatch(
           { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
           "deliver a quiet child's answer",
+        );
+      }
+    });
+
+  const onChildVerificationSettled = (childId: ThreadId, settledTurnId: TurnId | null) =>
+    Effect.gen(function* () {
+      const child = yield* readThread(childId);
+      if (child === undefined || child.parentThreadId === null) {
+        return;
+      }
+      const parent = yield* readThread(child.parentThreadId);
+      if (parent !== undefined && !familyWorkStopped(parent)) {
+        for (const request of parent.childRequests.open) {
+          if (
+            request.childThreadId !== child.id ||
+            request.remote !== undefined ||
+            request.status !== "awaiting_background"
+          ) {
+            continue;
+          }
+          if (!isQuietCandidate(child, request)) {
+            continue;
+          }
+          const delivery = childDeliveryForQuietCandidate(child, request);
+          if (delivery !== null) {
+            yield* dispatch(
+              { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
+              "deliver a child's verified answer",
+            );
+          }
+        }
+      }
+      const targetTurnId = settledTurnId ?? child.latestTurn?.turnId ?? null;
+      if (
+        targetTurnId !== null &&
+        child.latestTurn?.turnId === targetTurnId &&
+        child.latestTurn.state === "completed" &&
+        !childHasLiveWork(child) &&
+        (child.childRequests.owedReports ?? []).length > 0
+      ) {
+        const delivery = childReportForTurnEnd({
+          child,
+          end: { turnId: targetTurnId, outcome: "completed" },
+          pendingMessageId: null,
+          holdForVerification: false,
+        });
+        if (delivery !== null) {
+          yield* dispatch(
+            { ...delivery, threadId: child.id, createdAt: yield* nowIso },
+            "deliver a child's verified owed report",
+          );
+        }
+      }
+    });
+
+  const reconcileAwaitingBackgroundRequest = (parentId: ThreadId, requestId: ChildRequestId) =>
+    Effect.gen(function* () {
+      const parent = yield* readThread(parentId);
+      if (parent === undefined || familyWorkStopped(parent)) return;
+      const request = parent.childRequests.open.find(
+        (entry) =>
+          entry.requestId === requestId &&
+          entry.remote === undefined &&
+          entry.status === "awaiting_background",
+      );
+      if (request === undefined) return;
+      const child = yield* readThread(request.childThreadId);
+      if (child === undefined || !isQuietCandidate(child, request)) return;
+      if (
+        request.candidateTurnId !== undefined &&
+        Option.isSome(verificationReactorOption) &&
+        child.verification?.paused !== true &&
+        child.interactionMode !== "plan" &&
+        !hasTerminalVerificationForTurn(child.verification, request.candidateTurnId)
+      ) {
+        const project = yield* snapshots.getProjectShellById(child.projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null) {
+          yield* verificationReactorOption.value.ensureTurnVerified(
+            child.id,
+            request.candidateTurnId,
+          );
+          return;
+        }
+      }
+      const delivery = childDeliveryForQuietCandidate(child, request);
+      if (delivery !== null) {
+        yield* dispatch(
+          { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
+          "deliver a child's verified answer after awaiting_background landed",
         );
       }
     });
@@ -441,10 +779,14 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
+  const parentsWithOpenRequests = snapshots
+    .listThreadShells({ with: "openChildRequests", order: "snapshot" })
+    .pipe(Effect.orElseSucceed(() => [] as const));
+
   /** Approvals waiting for the user are taken back when the setting goes off. */
   const cancelAwaitingApprovals = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    for (const summary of shell?.threads ?? []) {
+    const parents = yield* parentsWithOpenRequests;
+    for (const summary of parents) {
       if (!summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       for (const request of parent?.childRequests.open ?? []) {
@@ -466,11 +808,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * runs with no one to read it.
    */
   const settleFromPreviousProcess = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
+    const parents = yield* parentsWithOpenRequests;
     const mode = agentThreadsMode(
       yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
     );
-    for (const summary of shell?.threads ?? []) {
+    for (const summary of parents) {
       if (summary.awaitedChildThreadCount === 0 && !summary.pendingChildApproval) continue;
       const parent = yield* readThread(summary.id);
       // A parent whose move stopped its agent is left as it is (familyWorkStopped).
@@ -547,15 +889,19 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    */
   const settleOwedReportsFromPreviousProcess = (startedAt: string) =>
     Effect.gen(function* () {
-      const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-      for (const summary of shell?.threads ?? []) {
-        if (summary.parentThreadId === null || !summary.attachedToParent) continue;
-        const child = yield* readThread(summary.id);
-        const owed = (child?.childRequests.owedReports ?? []).filter(
+      // Reading every child's history here can load gigabytes on a restart.
+      const childIds = yield* threads
+        .listChildIdsWithOwedReports()
+        .pipe(Effect.orElseSucceed(() => [] as const));
+      for (const childId of childIds) {
+        const child = yield* readThread(childId);
+        if (child === undefined || child.parentThreadId === null || !child.attachedToParent)
+          continue;
+        const owed = (child.childRequests.owedReports ?? []).filter(
           (entry) => entry.createdAt < startedAt,
         );
-        if (child === undefined || owed.length === 0) continue;
-        const parent = yield* readThread(summary.parentThreadId);
+        if (owed.length === 0) continue;
+        const parent = yield* readThread(child.parentThreadId);
         // A parent whose move stopped its family's work is left as it is.
         if (parent !== undefined && familyWorkStopped(parent)) continue;
         const childTurns = yield* turns
@@ -585,8 +931,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * come first (those wait for the user, as they always have).
    */
   const reportsQueuedBeforeRestart = Effect.gen(function* () {
-    const shell = yield* snapshots.getShellSnapshot().pipe(Effect.orElseSucceed(() => undefined));
-    return (shell?.threads ?? []).flatMap((summary) => {
+    const threadsWithQueue = yield* snapshots
+      .listThreadShells({ with: "queuedFollowUps", order: "snapshot" })
+      .pipe(Effect.orElseSucceed(() => [] as const));
+    return threadsWithQueue.flatMap((summary) => {
       const queued = summary.queuedFollowUps ?? [];
       // The first in line: one put back after its start died is at the front.
       const report = queued.find((entry) => entry.fromThread?.kind === "report");
@@ -632,6 +980,31 @@ export const makeChildThreadReactor = Effect.gen(function* () {
     Effect.gen(function* () {
       if (event.type === "thread.session-set") {
         yield* onChildSession(event.payload.threadId);
+        return;
+      }
+      if (event.type === "thread.verification-finished") {
+        if (!event.payload.willRetry) {
+          yield* onChildVerificationSettled(event.payload.threadId, event.payload.turnId);
+        }
+        return;
+      }
+      if (event.type === "thread.verification-skipped") {
+        yield* onChildVerificationSettled(event.payload.threadId, event.payload.run.turnId);
+        return;
+      }
+      if (event.type === "thread.verification-cancelled") {
+        yield* onChildVerificationSettled(event.payload.threadId, null);
+        return;
+      }
+      if (event.type === "thread.verification-retry-failed") {
+        yield* onChildVerificationSettled(event.payload.threadId, event.payload.turnId);
+        return;
+      }
+      if (
+        event.type === "thread.child-request-updated" &&
+        event.payload.status === "awaiting_background"
+      ) {
+        yield* reconcileAwaitingBackgroundRequest(event.payload.threadId, event.payload.requestId);
         return;
       }
       const startsNow =
@@ -680,7 +1053,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       Stream.runForEach(events, (event) =>
         event.type === "thread.child-request-submitted" ||
         event.type === "thread.child-request-updated" ||
-        event.type === "thread.session-set"
+        event.type === "thread.session-set" ||
+        event.type === "thread.verification-finished" ||
+        event.type === "thread.verification-skipped" ||
+        event.type === "thread.verification-cancelled" ||
+        event.type === "thread.verification-retry-failed"
           ? worker.enqueue(event)
           : Effect.void,
       ),
@@ -708,5 +1085,6 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 });
 
 export const ChildThreadReactorLive = Layer.effect(ChildThreadReactor, makeChildThreadReactor).pipe(
+  Layer.provide(ProjectionThreadRepositoryLive),
   Layer.provide(ProjectionTurnRepositoryLive),
 );

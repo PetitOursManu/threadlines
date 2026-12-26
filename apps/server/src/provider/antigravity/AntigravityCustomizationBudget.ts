@@ -28,7 +28,13 @@ import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
-import { COMPUTER_TOOLS } from "../../mcp/computerTools.ts";
+import {
+  computerToolsEnabled,
+  unixComputerTools,
+  windowsTools,
+  providerWindowsTools,
+} from "../../computerUse/platform.ts";
+import { COMPUTER_MCP_SERVER_NAME, computerToolsForPlatform } from "../../mcp/computerTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
@@ -44,11 +50,14 @@ import {
   THREAD_TOOL_NAMES,
 } from "../../mcp/roomToolAccess.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../../mcp/themeTools.ts";
-import { isLoadedUpFront } from "../../mcp/toolLoading.ts";
+import { isAntigravityLoadedUpFront, isLoadedUpFront } from "../../mcp/toolLoading.ts";
 import type { AntigravityInstalledPluginRecord } from "./AntigravityExtensions.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
-import { antigravitySupportsNativeLazyMcpVersion } from "./AntigravityRelease.ts";
+import {
+  antigravityExemptsBuiltinSkillsVersion,
+  antigravitySupportsNativeLazyMcpVersion,
+} from "./AntigravityRelease.ts";
 
 /** Hard eager customization token budget enforced by Antigravity CLI (`customization_token_budget`). */
 export const ANTIGRAVITY_EAGER_TOKEN_LIMIT = 20_000;
@@ -98,12 +107,12 @@ let cachedToolBytes: Readonly<{
   pagesNativeLazy: { readonly bytes: number; readonly count: number };
   commands: { readonly bytes: number; readonly count: number };
   device: { readonly bytes: number; readonly count: number };
-  computer: { readonly bytes: number; readonly count: number };
   roomTools: ReadonlyArray<{
     readonly name: string;
     readonly bytes: number;
     readonly lazyBytes: number;
     readonly upFront: boolean;
+    readonly antigravityUpFront: boolean;
   }>;
 }> | null = null;
 
@@ -117,7 +126,9 @@ function threadlinesToolBytesTable() {
     bytes: tools.reduce(
       (total, tool) =>
         total +
-        (isLoadedUpFront(tool) ? measureToolBytes(tool) : lazyMcpToolBytes(serverName, tool.name)),
+        (isAntigravityLoadedUpFront(tool)
+          ? measureToolBytes(tool)
+          : lazyMcpToolBytes(serverName, tool.name)),
       0,
     ),
     count: tools.length,
@@ -131,6 +142,7 @@ function threadlinesToolBytesTable() {
     bytes: measureToolBytes(tool),
     lazyBytes: lazyMcpToolBytes(ROOM_MCP_SERVER_NAME, tool.name),
     upFront: isLoadedUpFront(tool),
+    antigravityUpFront: isAntigravityLoadedUpFront(tool),
   }));
   const pageTools = [
     ShowPageTool,
@@ -155,7 +167,6 @@ function threadlinesToolBytesTable() {
     pagesNativeLazy: sumNativeLazy(PAGES_MCP_SERVER_NAME, pageTools),
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
-    computer: sumToolkit(COMPUTER_TOOLS),
     roomTools,
   };
   return cachedToolBytes;
@@ -163,11 +174,11 @@ function threadlinesToolBytesTable() {
 
 /**
  * Measures Threadlines' own MCP tools enabled by `settings` for a typical
- * Antigravity chat session. On `agy 1.5.26+` (`nativeLazyMcp: true`), only
- * up-front tools marked `_meta["antigravity/alwaysLoad"]: true` count their
- * full schemas while `loadedOnDemand` tools bill bare lazy names. Older
- * versions (`1.5.24-1.5.25`) force dynamic MCP servers eager and use compact
- * `tool_help` / `tool_call` dispatch on `threadlines_room` and `threadlines_pages`.
+ * Antigravity chat session. On `agy 1.5.26+` (`nativeLazyMcp: true`), tools
+ * marked `_meta["antigravity/alwaysLoad"]: true` count their full schemas while
+ * lazy tools bill bare lazy names. Older versions (`1.5.24-1.5.25`) force
+ * dynamic MCP servers eager and use compact `tool_help` / `tool_call` dispatch
+ * on `threadlines_room` and `threadlines_pages`.
  */
 export function measureThreadlinesEagerMcpTools(
   settings: ServerSettings | undefined,
@@ -195,9 +206,35 @@ export function measureThreadlinesEagerMcpTools(
     bytes += table.device.bytes;
     count += table.device.count;
   }
-  if (settings?.enableComputerUse === true || settings?.enableChromeControl === true) {
-    bytes += table.computer.bytes;
-    count += table.computer.count;
+  if (computerToolsEnabled(settings)) {
+    const selectedTools =
+      process.platform === "win32"
+        ? (() => {
+            const flags = providerWindowsTools();
+            const selected = windowsTools(
+              settings,
+              flags.inspection,
+              flags.interaction,
+              flags.foreground,
+              flags.launch,
+            );
+            return computerToolsForPlatform("win32", {
+              ...selected,
+              browser: selected.browser && flags.browser,
+            });
+          })()
+        : computerToolsForPlatform(
+            process.platform,
+            undefined,
+            unixComputerTools(settings, process.platform),
+          );
+    for (const tool of selectedTools) {
+      bytes +=
+        nativeLazyMcp && !isAntigravityLoadedUpFront(tool)
+          ? lazyMcpToolBytes(COMPUTER_MCP_SERVER_NAME, tool.name)
+          : measureToolBytes(tool);
+      count++;
+    }
   }
 
   const invitesOn = settings ? agentInvitesMode(settings) !== "off" : true;
@@ -211,7 +248,7 @@ export function measureThreadlinesEagerMcpTools(
     if (!invitesOn && INVITE_SET.has(tool.name)) continue;
     if (!threadsOn && (THREAD_SET.has(tool.name) || SCHEDULE_SET.has(tool.name))) continue;
     if (!noteWriteOn && tool.name === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
-    if (tool.upFront) {
+    if (nativeLazyMcp ? tool.antigravityUpFront : tool.upFront) {
       bytes += tool.bytes;
       count += 1;
     } else if (nativeLazyMcp) {
@@ -573,7 +610,7 @@ async function measureBuiltinAntigravitySkills(profileDir: string): Promise<{
  * optional project scope, breaking down Threadlines MCP tools, enabled
  * plugins, standalone skills, standalone workflows and custom agents,
  * standalone MCP servers (charging full schemas only for eager tools), and
- * built-in skills.
+ * built-in skills (excluded on Antigravity 1.5.30+).
  */
 export async function computeAntigravityCustomizationBudget(input: {
   readonly profileDir: string;
@@ -587,9 +624,12 @@ export async function computeAntigravityCustomizationBudget(input: {
   readonly scope: "machine" | "project";
 }): Promise<ProviderExtensionCustomizationBudget> {
   const nativeLazyMcp = antigravitySupportsNativeLazyMcpVersion(input.antigravityVersion);
+  const exemptBuiltinSkills = antigravityExemptsBuiltinSkillsVersion(input.antigravityVersion);
   const [threadlines, builtin, standaloneCustom] = await Promise.all([
     Promise.resolve(measureThreadlinesEagerMcpTools(input.serverSettings, { nativeLazyMcp })),
-    measureBuiltinAntigravitySkills(input.profileDir),
+    exemptBuiltinSkills
+      ? Promise.resolve({ bytes: 0, count: 0 })
+      : measureBuiltinAntigravitySkills(input.profileDir),
     measureStandaloneWorkflowsAndAgents({
       profileDir: input.profileDir,
       projectCwd: input.projectCwd,

@@ -11,6 +11,7 @@ import * as EffectAcpAgent from "effect-acp/agent";
 import * as AcpError from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/schema";
 
+const modern = process.env.T3_ACP_MODERN;
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 const exitLogPath = process.env.T3_ACP_EXIT_LOG_PATH;
 const emitToolCalls = process.env.T3_ACP_EMIT_TOOL_CALLS === "1";
@@ -39,7 +40,9 @@ const failLoadSession = process.env.T3_ACP_FAIL_LOAD_SESSION === "1";
 const agentInfo = process.env.T3_ACP_AGENT_INFO;
 /** Refuses the first prompt it gets, as an agent that errors before taking it does. */
 let failFirstPrompt =
-  process.env.T3_ACP_FAIL_FIRST_PROMPT === "1" || process.env.T3_ACP_FAIL_FIRST_PROMPT === "quota"
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "1" ||
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "quota" ||
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "overloaded"
     ? process.env.T3_ACP_FAIL_FIRST_PROMPT
     : undefined;
 /** Ends every prompt with this stop reason and no reply, as a refusing model does. */
@@ -62,6 +65,7 @@ const noModelChoice = process.env.T3_ACP_NO_MODEL === "1";
 const emitConfigOptionUpdate = process.env.T3_ACP_EMIT_CONFIG_OPTION_UPDATE === "1";
 const emitPromptSuggestionDuring = process.env.T3_ACP_EMIT_PROMPT_SUGGESTION_DURING;
 const emitPromptSuggestionAfter = process.env.T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER;
+const emitCompaction = process.env.T3_ACP_EMIT_COMPACTION === "1";
 const promptSuggestionAfterDelayMs = Number(
   process.env.T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS ?? "25",
 );
@@ -73,6 +77,7 @@ const sessionId = "mock-session-1";
 let signedIn = false;
 let clientOpensPages = false;
 let clientSupportsPromptSuggestions = false;
+let clientSupportsCompaction = false;
 let currentModeId = "ask";
 let currentModelId = "default";
 let parameterizedModelPicker = false;
@@ -288,11 +293,15 @@ const program = Effect.gen(function* () {
       clientSupportsPromptSuggestions =
         request.clientCapabilities?.session?.promptSuggestions !== undefined &&
         request.clientCapabilities.session.promptSuggestions !== null;
+      clientSupportsCompaction =
+        request.clientCapabilities?.session?.compaction !== undefined &&
+        request.clientCapabilities.session.compaction !== null;
       return {
         protocolVersion: 1,
         ...(agentInfo ? { agentInfo: JSON.parse(agentInfo) as AcpSchema.Implementation } : {}),
         agentCapabilities: {
           loadSession: true,
+          ...(modern ? { quota: {}, sessionCapabilities: { title: {} } } : {}),
           ...(advertiseHttpMcp ? { mcpCapabilities: { http: true } } : {}),
           ...(advertiseResume || advertiseAdditionalDirectories || advertiseFork
             ? {
@@ -390,6 +399,18 @@ const program = Effect.gen(function* () {
             },
           })
           .pipe(
+            Effect.andThen(
+              emitCompaction && clientSupportsCompaction
+                ? agent.client.sessionUpdate({
+                    sessionId: String(request.sessionId ?? sessionId),
+                    update: {
+                      sessionUpdate: "compaction_update",
+                      compactionId: "replayed-compaction",
+                      status: "completed",
+                    },
+                  })
+                : Effect.void,
+            ),
             Effect.as({
               modes: modeState(),
               configOptions: configOptions(),
@@ -467,16 +488,42 @@ const program = Effect.gen(function* () {
     }),
   );
 
+  if (modern) {
+    yield* agent.handleSetSessionTitle(({ title }) => Effect.succeed({ title: title.trim() }));
+    yield* agent.handleQuotaStatus(() =>
+      Effect.succeed({
+        pools: [
+          {
+            poolId: "plan",
+            url: "https://example.org/manage",
+            meters: [{ meterId: "week", usedPercent: 42 }],
+          },
+        ],
+      }),
+    );
+  }
+
   yield* agent.handlePrompt((request) =>
     Effect.gen(function* () {
       const requestedSessionId = String(request.sessionId ?? sessionId);
 
+      if (modern === "cancel") return yield* AcpError.AcpRequestError.requestCancelled();
+      if (modern) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: { sessionUpdate: "session_info_update", title: "New title" },
+        });
+        yield* agent.client.quotaStatusUpdate({ pools: [] });
+        return { stopReason: "end_turn" as const };
+      }
       if (failFirstPrompt !== undefined) {
         const mode = failFirstPrompt;
         failFirstPrompt = undefined;
         return yield* mode === "quota"
           ? AcpError.AcpRequestError.quotaExceeded("Cannot continue right now.")
-          : AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
+          : mode === "overloaded"
+            ? AcpError.AcpRequestError.overloaded("Service is temporarily busy.")
+            : AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
       }
 
       if (silentPromptStopReason) {
@@ -774,6 +821,135 @@ const program = Effect.gen(function* () {
           content: { type: "text", text: promptResponseText ?? "hello from mock" },
         },
       });
+
+      if (emitCompaction && clientSupportsCompaction) {
+        const promptText = request.prompt
+          .flatMap((block) => (block.type === "text" ? [block.text] : []))
+          .join("\n");
+        if (promptText.includes("__compaction_mid_turn__")) {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_summary_chunk",
+              compactionId: "cmp-mid-1",
+              content: { type: "text", text: "Summary part 1. " },
+            },
+          });
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "cmp-mid-1",
+              status: "in_progress",
+            },
+          });
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_summary_chunk",
+              compactionId: "cmp-mid-1",
+              content: { type: "text", text: "Summary part 2." },
+            },
+          });
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "cmp-mid-1",
+              status: "completed",
+            },
+          });
+          // Post-completion summary chunk and repeated update with the same ID must patch in place.
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_summary_chunk",
+              compactionId: "cmp-mid-1",
+              content: { type: "text", text: " Extra." },
+            },
+          });
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "cmp-mid-1",
+              status: "completed",
+            },
+          });
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "usage_update",
+              used: 18_000,
+              size: 200_000,
+            },
+          });
+        } else if (promptText.includes("__compaction_unfinished__")) {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "cmp-unfinished",
+              status: "in_progress",
+            },
+          });
+        } else if (
+          promptText.includes("__compaction_idle_overlap_start__") ||
+          promptText.includes("__compaction_idle_left_open__")
+        ) {
+          yield* Effect.sleep(15).pipe(
+            Effect.andThen(
+              agent.client.sessionUpdate({
+                sessionId: requestedSessionId,
+                update: {
+                  sessionUpdate: "compaction_update",
+                  compactionId: promptText.includes("__compaction_idle_left_open__")
+                    ? "cmp-idle-left-open"
+                    : "cmp-idle-overlap",
+                  status: "in_progress",
+                },
+              }),
+            ),
+            Effect.ignore,
+            Effect.forkDetach,
+          );
+        } else if (promptText.includes("__compaction_idle_overlap_finish__")) {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "cmp-idle-overlap",
+              status: "completed",
+            },
+          });
+        } else if (promptText.includes("__compaction_idle__")) {
+          yield* Effect.sleep(20).pipe(
+            Effect.andThen(
+              agent.client.sessionUpdate({
+                sessionId: requestedSessionId,
+                update: {
+                  sessionUpdate: "compaction_update",
+                  compactionId: "cmp-idle-1",
+                  status: "in_progress",
+                },
+              }),
+            ),
+            Effect.andThen(Effect.sleep(40)),
+            Effect.andThen(
+              agent.client.sessionUpdate({
+                sessionId: requestedSessionId,
+                update: {
+                  sessionUpdate: "compaction_update",
+                  compactionId: "cmp-idle-1",
+                  status: "completed",
+                },
+              }),
+            ),
+            Effect.ignore,
+            Effect.forkDetach,
+          );
+        }
+      }
 
       if (clientSupportsPromptSuggestions && emitPromptSuggestionDuring !== undefined) {
         yield* agent.client.sessionUpdate({

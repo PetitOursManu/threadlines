@@ -23,6 +23,7 @@ import {
 } from "@threadlines/shared/threadlinesMcpTools";
 import { isRoomAgentKey, isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
+import type { ScopedThreadRef } from "@threadlines/contracts";
 import type { WorkLogEntry, WorkLogStepBlock } from "../../session-logic";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { type RoomAgentNames, roomAgentNameByKey } from "../../rooms";
@@ -103,6 +104,8 @@ export interface ActivityStepFile {
 
 /** The exact call behind a step, shown when the reader opens it. */
 export interface ActivityStepDetail {
+  readonly threadRef?: ScopedThreadRef | null | undefined;
+  readonly webLinks?: WorkLogEntry["webLinks"];
   /** The shell command as it ran. */
   readonly command?: string | undefined;
   /** Any other call, in words: `Read apps/web/src/main.tsx`. */
@@ -113,6 +116,7 @@ export interface ActivityStepDetail {
 }
 
 export interface ActivityStep {
+  readonly retryKey?: string;
   readonly id: string;
   /** Looking around: folds into the group's summary sentence instead of
    *  taking a line of its own. */
@@ -143,6 +147,7 @@ export interface ActivityStep {
 // ---------------------------------------------------------------------------
 
 export interface ActivityStepOptions {
+  readonly threadRef?: ScopedThreadRef | null | undefined;
   readonly workspaceRoot?: string | undefined;
   /** Diff stats for an edit, when the caller has a better source than the
    *  entry's own (the turn's checkpoint diff). */
@@ -206,7 +211,7 @@ function withOutcome(
   if (!outcome.failed) {
     return { ...draft, detail };
   }
-  const errorText = output?.replace(/<\/?tool_use_error>/gu, "");
+  const errorText = (output && toolFailureText(output))?.replace(/<\/?tool_use_error>/gu, "");
   return {
     ...draft,
     label: failedPhrase(phrase(draft.label, draft.liveLabel ?? draft.label), null),
@@ -377,6 +382,8 @@ const BROWSER_TOOL_PHRASES: Readonly<Record<string, Phrase>> = {
   browser_open_tab: phrase("Opened a browser tab", "Opening a browser tab"),
   browser_press: phrase("Pressed a key in the page", "Pressing a key in the page"),
   browser_resize: phrase("Resized the page", "Resizing the page"),
+  browser_recording_start: phrase("Started a browser recording", "Starting a browser recording"),
+  browser_recording_stop: phrase("Saved a browser recording", "Saving a browser recording"),
   browser_screenshot: phrase("Took a screenshot", "Taking a screenshot"),
   browser_scroll: phrase("Scrolled the page", "Scrolling the page"),
   browser_select: phrase("Selected a form option", "Selecting a form option"),
@@ -436,10 +443,20 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
       return notable(phrase("Started threads", "Starting threads"));
     case "thread_send":
       return notable(phrase("Sent one of its threads a message", "Sending a thread a message"));
+    case "thread_peer_send":
+      return notable(
+        phrase("Requested a message to another thread", "Requesting a message to another thread"),
+      );
+    case "thread_peer_inbox":
+      return routine(phrase("Read quiet messages", "Reading quiet messages"));
     case "thread_stop":
       return notable(phrase("Stopped one of its threads", "Stopping a thread"));
     case "thread_wrap":
       return notable(phrase("Wrapped up its threads", "Wrapping up threads"));
+    case "thread_request_action":
+      return notable(phrase("Requested a thread action", "Requesting a thread action"));
+    case "thread_archived":
+      return routine(phrase("Checked archived threads", "Checking archived threads"));
     case "thread_agents":
       return routine(
         phrase("Checked which agents can run a thread", "Checking which agents can run a thread"),
@@ -464,6 +481,8 @@ function roomToolDraft(tool: string, agent: string | null): StepDraft | null {
     case "scheduled_run_finish":
       return routine(phrase("Finished the scheduled run", "Finishing the scheduled run"), "clock");
     // The app guide: an agent looking up how Threadlines works.
+    case "setup_status":
+      return routine(phrase("Checked worktree setup", "Checking worktree setup"));
     case "app_guide":
       return routine(
         phrase("Looked it up in the Threadlines guide", "Looking it up in the Threadlines guide"),
@@ -546,56 +565,56 @@ const DEVICE_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
 
 const COMPUTER_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
   computer_apps: {
-    past: "Checked open Mac apps",
-    live: "Checking open Mac apps",
+    past: "Checked open apps",
+    live: "Checking open apps",
     routine: true,
     icon: "list",
   },
   computer_snapshot: {
-    past: "Read a Mac app window",
-    live: "Reading a Mac app window",
+    past: "Read an app window",
+    live: "Reading an app window",
     routine: true,
     icon: "read",
   },
   computer_screenshot: {
-    past: "Took a Mac window screenshot",
-    live: "Taking a Mac window screenshot",
+    past: "Took a window screenshot",
+    live: "Taking a window screenshot",
     routine: true,
     icon: "image",
   },
   computer_click: {
-    past: "Clicked in a Mac app",
-    live: "Clicking in a Mac app",
+    past: "Clicked in an app",
+    live: "Clicking in an app",
     routine: false,
     icon: "tool",
   },
   computer_type: {
-    past: "Typed in a Mac app",
-    live: "Typing in a Mac app",
+    past: "Typed in an app",
+    live: "Typing in an app",
     routine: false,
     icon: "tool",
   },
   computer_press: {
-    past: "Pressed a key in a Mac app",
-    live: "Pressing a key in a Mac app",
+    past: "Pressed a key in an app",
+    live: "Pressing a key in an app",
     routine: false,
     icon: "tool",
   },
   computer_drag: {
-    past: "Dragged in a Mac app",
-    live: "Dragging in a Mac app",
+    past: "Dragged in an app",
+    live: "Dragging in an app",
     routine: false,
     icon: "tool",
   },
   computer_scroll: {
-    past: "Scrolled a Mac app window",
-    live: "Scrolling a Mac app window",
+    past: "Scrolled an app window",
+    live: "Scrolling an app window",
     routine: true,
     icon: "tool",
   },
   computer_app: {
-    past: "Controlled a Mac app",
-    live: "Controlling a Mac app",
+    past: "Controlled an app",
+    live: "Controlling an app",
     routine: false,
     icon: "tool",
   },
@@ -864,6 +883,17 @@ function roomToolAgent(
   call: Pick<ResolvedMcpCall, "args" | "structuredArgs">,
   roomAgentNames: ActivityStepOptions["roomAgentNames"],
 ): string | null {
+  const args = isRecord(call.structuredArgs)
+    ? call.structuredArgs
+    : parseJsonObject(call.args ?? "");
+  if (Array.isArray(args?.agents)) {
+    const names = args.agents.slice(0, 3).flatMap((agent) => {
+      if (typeof agent !== "string") return [];
+      const name = roomToolAgent({ structuredArgs: { agent }, args: null }, roomAgentNames);
+      return name ? [name] : [];
+    });
+    return names.length ? joinWords(names) : null;
+  }
   const named = agentArgument(call);
   if (named === null) return null;
   // An id in quotes or before a stray comma is still an id to whoever reads
@@ -1015,6 +1045,18 @@ export function mcpCallLiveLabel(name: string, detail?: string | null): string |
 
 function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): StepDraft {
   const call = unwrapCompactMcpCall(rawCall);
+  if (call.server === "codex_apps" && call.tool.startsWith("github.")) {
+    return mcpDraft(
+      {
+        ...call,
+        server: "github",
+        tool: call.tool.slice(7),
+        callText:
+          call.callText ?? `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}`,
+      },
+      options,
+    );
+  }
   const tool = call.tool.toLowerCase();
   const callText =
     call.callText ?? `${call.server} · ${call.tool}${call.args ? `: ${call.args}` : ""}`;
@@ -1058,13 +1100,17 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
   }
   if (call.server === "threadlines_computer") {
     const computer = COMPUTER_TOOL_WORDING[tool];
+    const launching =
+      tool === "computer_app" &&
+      (isRecord(call.structuredArgs) ? call.structuredArgs : parseJsonObject(call.args ?? ""))
+        ?.action === "launch";
     if (computer) {
       return {
         routine: computer.routine,
         ...(computer.routine ? { tallies: [{ tally: computer.tally ?? "tool" }] } : {}),
         icon: computer.icon,
-        label: computer.past,
-        liveLabel: computer.live,
+        label: launching ? "Launched an app" : computer.past,
+        liveLabel: launching ? "Launching an app" : computer.live,
         detail: { call: callText },
       };
     }
@@ -1125,7 +1171,7 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
       };
     }
   }
-  // A command card for the user (docs/terminal-command-runs.md): the card
+  // A command card for the user: the card
   // itself shows in the chat, so the step only says it was asked.
   if (call.server === "threadlines_commands" && tool === "ask_user_to_run") {
     const wording = phrase("Asked you to run a command", "Asking you to run a command");
@@ -1664,7 +1710,19 @@ export function activityStepFromWorkLogEntry(
   const draft = entry.blocked
     ? blockedDraft(entry, entryDraft(entry, options, false), entry.blocked)
     : entryDraft(entry, options, failed);
-  return finishStep(entry.id, draft, timing);
+  const step = finishStep(entry.id, draft, timing);
+  const command = entry.rawCommand ?? entry.command;
+  if (
+    step.icon === "command" &&
+    command &&
+    !entry.blocked &&
+    (failed || entry.executionState === "completed") &&
+    !command.endsWith("...") &&
+    !command.endsWith("…")
+  ) {
+    return { ...step, retryKey: JSON.stringify([entry.turnId, entry.commandCwd, command]) };
+  }
+  return step;
 }
 
 /**
@@ -1702,6 +1760,23 @@ function blockedDraft(
     liveLabel: wording.live,
     detail,
   };
+}
+
+function toolFailureText(text: string): string {
+  const result = parseJsonObject(text);
+  if (!result) return text;
+  const error = isRecord(result.error_data)
+    ? result.error_data
+    : isRecord(result.error)
+      ? result.error
+      : result;
+  const message = [error.message, error.detail, result.error, result.detail, result.message].find(
+    (value): value is string => typeof value === "string" && !!value.trim(),
+  );
+  const status = error.status ?? result.status;
+  return message && typeof status !== "object" && /^[45]\d\d$/u.test(String(status))
+    ? `HTTP ${String(status)}: ${message}`
+    : (message ?? text);
 }
 
 function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: boolean): StepDraft {
@@ -1764,7 +1839,36 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
     return editDraft(entry, options);
   }
 
-  const outcome = { failed, output: entry.outputPreview };
+  if (entry.toolResult && threadlinesRoomToolOf(entry) === "room_review") {
+    const result = parseJsonObject(entry.toolResult);
+    const reviews = Array.isArray(result?.reviews) ? result.reviews : [result];
+    const unavailable = reviews.filter(
+      (r) =>
+        isRecord(r) &&
+        ["refused", "busy", "failed", "stopped", "timeout"].includes(String(r.outcome)),
+    );
+    if (unavailable.length) {
+      const names = unavailable.flatMap((r) =>
+        isRecord(r.agent) && typeof r.agent.name === "string" ? [truncate(r.agent.name, 40)] : [],
+      );
+      const why = unavailable
+        .map((r) => r.detail)
+        .filter((d): d is string => typeof d === "string")
+        .join("\n");
+      return {
+        routine: false,
+        icon: "warning",
+        tone: "warning",
+        label: names.length ? `${joinWords(names)} couldn't review` : "Review unavailable",
+        note: why ? truncate(why, 160) : null,
+        detail: { output: why },
+      };
+    }
+  }
+  const outcome = {
+    failed,
+    output: failed ? (entry.toolResult ?? entry.outputPreview) : entry.outputPreview,
+  };
 
   if (entry.itemType === "image_view" || (entry.images?.length ?? 0) > 0) {
     const name = entry.detail && looksLikePath(entry.detail) ? pathBasename(entry.detail) : null;
@@ -1780,15 +1884,27 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
   }
 
   if (entry.itemType === "web_search") {
+    const viewed = entry.webLinks?.find((link) => link.viewed);
     const query = entry.detail ? truncate(entry.detail, 60) : null;
     return withOutcome(
       {
         routine: true,
         tallies: [{ tally: "web" }],
         icon: "web",
-        label: query ? `Searched the web for ${query}` : "Searched the web",
-        liveLabel: query ? `Searching the web for ${query}` : "Searching the web",
-        detail: entry.detail ? { call: entry.detail } : {},
+        label: viewed
+          ? `Opened ${new URL(viewed.url).hostname}`
+          : query
+            ? `Searched the web for ${query}`
+            : "Searched the web",
+        liveLabel: viewed
+          ? `Opening ${new URL(viewed.url).hostname}`
+          : query
+            ? `Searching the web for ${query}`
+            : "Searching the web",
+        detail: {
+          ...(entry.detail && !viewed ? { call: entry.detail } : {}),
+          ...(entry.webLinks ? { webLinks: entry.webLinks, threadRef: options.threadRef } : {}),
+        },
       },
       outcome,
     );
@@ -1826,6 +1942,19 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       },
       outcome,
     );
+  }
+
+  if (entry.activityKind === "context-compaction") {
+    const isFailed = failed || entry.tone === "error" || entry.tone === "warning";
+    return {
+      routine: false,
+      icon: isFailed ? "warning" : "info",
+      ...(isFailed ? { tone: "warning" as const } : {}),
+      label: truncate(label || (isFailed ? "Context compaction failed" : "Context compacted"), 120),
+      liveLabel: "Compacting context",
+      note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { call: entry.detail } : {},
+    };
   }
 
   if (entry.tone === "error" || failed) {
@@ -2284,7 +2413,10 @@ const OTHER_STEP_WORDS: Partial<Record<ActivityIcon, (count: number) => string>>
  * 1 of 12 tests failed"). A rerun check counts once, by its last result.
  * Failures stay red and blocks amber.
  */
-export function summarizeStretch(steps: ReadonlyArray<ActivityStep>): StretchPart[] {
+export function summarizeStretch(
+  steps: ReadonlyArray<ActivityStep>,
+  expanded = false,
+): StretchPart[] {
   const { routine, notable } = partitionActivitySteps(steps);
   const parts: Array<{
     id: string;
@@ -2341,11 +2473,38 @@ export function summarizeStretch(steps: ReadonlyArray<ActivityStep>): StretchPar
     if (step.tone === "fail")
       parts.push({ id: `check:${step.checkKey}`, text: step.label, tone: "fail" });
   }
-  const failures = notable.filter((step) => step.tone === "fail" && step.checkKey === null);
+  // Keep every attempt in the expanded list. Only an identical, completed
+  // command in this stretch can replace a failed attempt in the summary.
+  const reruns = new Map<string, ActivityStep>();
+  let recovered = 0;
+  for (const step of notable) {
+    if (!step.retryKey) continue;
+    if (step.tone !== "fail" && reruns.get(step.retryKey)?.tone === "fail") recovered++;
+    reruns.set(step.retryKey, step);
+  }
+  if (recovered > 0) {
+    parts.push({
+      id: "retries",
+      text: recovered === 1 ? "1 retry succeeded" : `${recovered} retries succeeded`,
+      tone: "neutral",
+    });
+  }
+  const failures = notable.filter(
+    (step) =>
+      step.tone === "fail" &&
+      step.checkKey === null &&
+      (!step.retryKey || reruns.get(step.retryKey) === step),
+  );
   if (failures.length > 0) {
     parts.push({
       id: "failures",
-      text: failures.length === 1 ? failures[0]!.label : `${failures.length} steps failed`,
+      // The expanded list already names the action and shows its error.
+      text:
+        failures.length === 1
+          ? expanded
+            ? "1 step failed"
+            : failures[0]!.label
+          : `${failures.length} steps failed`,
       tone: "fail",
     });
   }

@@ -36,6 +36,7 @@
     "test": "vp run -r --parallel --concurrency-limit 4 --cache test",
     "test:desktop-smoke": "vp run --filter @threadlines/desktop smoke-test",
     "test:shard-weights": "node scripts/update-test-shard-weights.ts",
+    "test:windows": "node scripts/windows-ci-tests.ts",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "build:contracts": "vp run --filter @threadlines/contracts build",
@@ -49,12 +50,12 @@
     "dist:desktop:win:x64": "node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64",
     "release:smoke": "node scripts/release-smoke.ts",
     "release:content": "node scripts/generate-release-content.ts",
-    "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules apps/*/dist apps/*/dist-electron packages/*/dist .vite-plus apps/*/.vite-plus packages/*/.vite-plus",
+    "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules apps/*/dist apps/*/dist-electron apps/server/dist-bundled packages/*/dist .vite-plus apps/*/.vite-plus packages/*/.vite-plus",
     "sync:vscode-icons": "node scripts/sync-vscode-icons.mjs"
   },
   "devDependencies": {
     "@effect/tsgo": "catalog:",
-    "@oxlint/plugins": "^1.96.0",
+    "@oxlint/plugins": "^1.98.0",
     "@types/node": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",

@@ -24,6 +24,17 @@ export const MuseTokenUsage = Schema.Struct({
 });
 export type MuseTokenUsage = typeof MuseTokenUsage.Type;
 
+const completionFields = {
+  finishReason: Schema.optional(Schema.String),
+  refusal: Schema.optional(
+    Schema.Struct({
+      category: Schema.optional(Schema.String),
+      replyHadOutput: Schema.optional(Schema.Boolean),
+      message: Schema.optional(Schema.String),
+    }),
+  ),
+};
+
 export const MuseOutputRef = Schema.Struct({
   id: NonEmptyString,
   availability: Schema.optional(Schema.String),
@@ -38,9 +49,11 @@ export const MuseWorkflowChild = Schema.Struct({
   attempt: Schema.optional(Schema.Number),
   status: Schema.optional(Schema.String),
   label: Schema.optional(Schema.String),
+  modelId: Schema.optional(Schema.String),
   terminal: Schema.optional(Schema.String),
   failureKind: Schema.optional(Schema.String),
   failureReason: Schema.optional(Schema.String),
+  usage: Schema.optional(MuseTokenUsage),
 });
 export type MuseWorkflowChild = typeof MuseWorkflowChild.Type;
 
@@ -95,6 +108,7 @@ export const MuseItem = Schema.Struct({
   finalSummary: Schema.optional(Schema.String),
   message: Schema.optional(Schema.String),
   // compaction
+  summarizerUsage: Schema.optional(MuseTokenUsage),
   outcome: Schema.optional(Schema.String),
   trigger: Schema.optional(Schema.String),
   reason: Schema.optional(Schema.String),
@@ -157,6 +171,7 @@ export const MuseApproval = Schema.Struct({
   rawArgs: Schema.optional(Schema.String),
   protectedWrite: Schema.optional(Schema.Boolean),
   judgeEscalated: Schema.optional(Schema.Boolean),
+  reviewerReason: Schema.optional(Schema.String),
   subagentOrigin: Schema.optional(
     Schema.Struct({
       subagentId: Schema.optional(Schema.String),
@@ -232,6 +247,7 @@ export const MuseTurnError = Schema.Struct({
 export type MuseTurnError = typeof MuseTurnError.Type;
 
 export const MuseTurnCompleted = Schema.Struct({
+  ...completionFields,
   sessionId: NonEmptyString,
   turnId: NonEmptyString,
   terminal: NonEmptyString,
@@ -240,6 +256,10 @@ export const MuseTurnCompleted = Schema.Struct({
   usage: Schema.optional(MuseTokenUsage),
 });
 export type MuseTurnCompleted = typeof MuseTurnCompleted.Type;
+
+export function museTurnSucceeded(turn: MuseTurnCompleted): boolean {
+  return turn.terminal === "completed" && turn.finishReason !== "content_filter";
+}
 
 export const MuseTurnUnqueued = Schema.Struct({
   sessionId: NonEmptyString,
@@ -266,6 +286,7 @@ export const MuseTurnRetry = Schema.Struct({
 });
 
 export const MuseTokenUsageEvent = Schema.Struct({
+  ...completionFields,
   sessionId: NonEmptyString,
   turnId: Schema.optional(Schema.String),
   modelId: Schema.optional(Schema.NullOr(Schema.String)),
@@ -303,6 +324,12 @@ export const MuseSessionClosed = Schema.Struct({
   reason: Schema.optional(Schema.String),
 });
 
+export function museSessionClosedMessage(reason: string | undefined): string {
+  return reason === "journalError"
+    ? "Muse Code closed this conversation because it could not write to its journal. Check disk space and file permissions."
+    : "Muse Code closed this conversation.";
+}
+
 export const MuseViewHealth = Schema.Struct({
   sessionId: NonEmptyString,
   health: Schema.String,
@@ -313,6 +340,17 @@ export const MuseModelChanged = Schema.Struct({
   sessionId: NonEmptyString,
   modelId: Schema.optional(Schema.NullOr(Schema.String)),
 });
+
+export const MuseGoal = Schema.Struct({
+  objective: NonEmptyString,
+  status: Schema.String,
+  percentComplete: Schema.Number,
+  createdAtMs: Schema.optional(Schema.Number),
+  updatedAtMs: Schema.optional(Schema.Number),
+  currentWork: Schema.optional(Schema.String),
+  nextWork: Schema.optional(Schema.String),
+});
+export type MuseGoal = typeof MuseGoal.Type;
 
 /** The session object lifecycle methods return. */
 export const MuseSession = Schema.Struct({
@@ -337,11 +375,25 @@ export const MuseSessionResult = Schema.Struct({
     Schema.Struct({
       mode: Schema.optional(Schema.String),
       noneReason: Schema.optional(Schema.String),
+      snapshot: Schema.optional(
+        Schema.NullOr(
+          Schema.Struct({
+            state: Schema.Struct({
+              goal: Schema.optional(Schema.NullOr(MuseGoal)),
+              /** The session's own effort, once one was set. */
+              reasoningEffort: Schema.optional(
+                Schema.NullOr(Schema.Struct({ reasoningEffort: Schema.String })),
+              ),
+            }),
+          }),
+        ),
+      ),
       items: Schema.optional(Schema.NullOr(Schema.Array(MuseItem))),
     }),
   ),
   lastTurn: Schema.optional(
     Schema.Struct({
+      ...completionFields,
       turnId: NonEmptyString,
       terminal: Schema.String,
       reason: Schema.optional(Schema.String),

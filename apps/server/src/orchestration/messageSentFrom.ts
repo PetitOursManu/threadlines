@@ -126,6 +126,7 @@ const USER_MESSAGE_COMMANDS = [
   "thread.follow-up.submit",
   "thread.fork",
   "thread.side-turn.start",
+  "thread.review.start",
   "thread.user-input.respond",
 ] as const satisfies ReadonlyArray<OrchestrationCommand["type"]>;
 
@@ -176,7 +177,12 @@ function isSlashCommand(text: string): boolean {
  * computer were heard by a conversation there.
  */
 export function previousMessageSentFrom(
-  messages: ReadonlyArray<OrchestrationMessage>,
+  messages: ReadonlyArray<
+    Pick<
+      OrchestrationMessage,
+      "id" | "role" | "sideTurnId" | "imported" | "participantId" | "sentFrom" | "text" | "turnId"
+    >
+  >,
   beforeMessageId: MessageId | null,
   participantId: ThreadParticipantId | null,
   options: { readonly answered: boolean } = { answered: true },

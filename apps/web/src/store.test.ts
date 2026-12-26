@@ -43,6 +43,7 @@ import {
   selectProjectsAcrossEnvironments,
   selectThreadByRef,
   selectThreadExistsByRef,
+  selectSidebarThreadSummaryByRef,
   selectSidebarThreadsForProjectRef,
   restoreThreadCheckout,
   selectThreadCheckout,
@@ -2139,6 +2140,7 @@ describe("incremental orchestration updates", () => {
   });
 
   it("follows a side answer live, from the question to its settle", () => {
+    const sideModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" };
     const threadId = ThreadId.make("thread-1");
     const sideTurnId = SideTurnId.make("side-live-1");
     const questionId = MessageId.make("side-question-1");
@@ -2172,7 +2174,7 @@ describe("incremental orchestration updates", () => {
           status: "starting",
           startedAt: "2026-02-27T00:00:02.000Z",
         },
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: DEFAULT_MODEL },
+        modelSelection: sideModel,
       }),
     );
     state = apply(
@@ -2186,6 +2188,8 @@ describe("incremental orchestration updates", () => {
     const answering = selectThreadByRef(state, ref);
     expect(answering?.messages[0]?.sideTurnId).toBe(sideTurnId);
     expect(answering?.sideTurns?.[0]?.status).toBe("running");
+    expect(answering?.sideTurns?.[0]?.modelSelection).toEqual(sideModel);
+    expect(selectSidebarThreadSummaryByRef(state, ref)?.roomSideModelSelection).toEqual(sideModel);
 
     state = apply(
       state,
@@ -3172,6 +3176,61 @@ describe("incremental orchestration updates", () => {
     const off = applyOrchestrationEvent(on, continueSet(4, null), localEnvironmentId);
     expect(threadsOf(off)[0]?.session?.continueAtReset).toBeUndefined();
     expect(threadsOf(off)[0]?.session?.lastErrorUsageLimit).toEqual({ window: "weekly", resetsAt });
+  });
+
+  it("consumes a pending switch on cancellation or fallback, only for the matching failure", () => {
+    const thread = makeThread();
+    const lastErrorAt = "2026-02-27T00:00:02.000Z";
+    const resetsAt = "2026-02-28T03:00:00.000Z";
+    const limit = { window: "weekly", resetsAt } as const;
+    const switching = (sequence: number, pendingSwitch: "only" | "orReset") =>
+      makeEvent(
+        "thread.session-set",
+        {
+          threadId: thread.id,
+          session: {
+            threadId: thread.id,
+            status: "error",
+            providerName: "claudeAgent",
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: "You've hit your weekly limit",
+            lastErrorAt,
+            lastErrorUsageLimit: { ...limit, pendingSwitch },
+            updatedAt: lastErrorAt,
+          },
+        },
+        { sequence },
+      );
+    const pending = applyOrchestrationEvents(
+      makeState(thread),
+      [switching(2, "only"), switching(3, "orReset")],
+      localEnvironmentId,
+    );
+    const session = threadsOf(pending)[0]?.session;
+    expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
+    expect(session?.continueAtReset).toBeUndefined();
+
+    const waiting = { resetsAt, at: "2026-02-28T03:01:00.000Z" };
+    const apply = (continueAtReset: typeof waiting | null, failure = lastErrorAt) =>
+      threadsOf(
+        applyOrchestrationEvent(
+          pending,
+          makeEvent(
+            "thread.continue-at-reset-set",
+            { threadId: thread.id, lastErrorAt: failure, continueAtReset, updatedAt: lastErrorAt },
+            { sequence: 4 },
+          ),
+          localEnvironmentId,
+        ),
+      )[0]?.session;
+    expect(apply(null, "2026-02-27T00:00:01.000Z")).toEqual(session);
+    const cancelled = apply(null);
+    expect(cancelled?.lastErrorUsageLimit).toEqual(limit);
+    expect(cancelled?.continueAtReset).toBeUndefined();
+    const fallback = apply(waiting);
+    expect(fallback?.lastErrorUsageLimit).toEqual(limit);
+    expect(fallback?.continueAtReset).toEqual(waiting);
   });
 
   it("keeps legacy assistant completion events non-terminal while their turn is active", () => {

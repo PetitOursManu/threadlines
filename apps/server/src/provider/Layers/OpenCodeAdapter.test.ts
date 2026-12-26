@@ -22,6 +22,8 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -29,7 +31,15 @@ import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../../config.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { stageOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
+import { openCodeRoomServerName, openCodeThreadToolKey } from "../opencode/OpenCodeRules.ts";
 import type { OpenCodeClient } from "../opencode/OpenCodeClient.ts";
+import { openCodeServerEnvironment } from "../opencode/OpenCodeServer.ts";
 import { decodeOpenCodeFrame } from "../opencode/OpenCodeEvents.ts";
 import type {
   OpenCodeServerManagerShape,
@@ -86,7 +96,11 @@ function fakeClient(
     model: { list: call("model.list", () => ({ data: [] })) },
     mcp: { list: call("mcp.list", () => ({ data: [] })) },
     experimental: {
-      mcp: { add: call("mcp.add"), remove: call("mcp.remove") },
+      mcp: {
+        app: { resource: call("mcp.app.resource"), call: call("mcp.app.call") },
+        add: call("mcp.add"),
+        remove: call("mcp.remove"),
+      },
       session: { instructions: { entry: { put: call("instructions.put") } } },
     },
     command: { list: call("command.list", () => ({ data: [] })) },
@@ -261,6 +275,239 @@ const testLayer = ServerConfig.layerTest(process.cwd(), { prefix: "opencode-adap
 );
 
 describe("OpenCodeAdapter", () => {
+  it("enables apps on managed servers and respects explicit OpenCode flag overrides", () => {
+    const flags = (value: string) =>
+      openCodeServerEnvironment({ OPENCODE_FLAGS: value }, "pw").OPENCODE_FLAGS;
+    expect(flags("")).toBe("mcp_apps");
+    expect(flags("rich_media")).toBe("rich_media,mcp_apps");
+    expect(flags("mcp_apps")).toBe("mcp_apps");
+    expect(flags("rich_media, -mcp_apps")).toBe("rich_media,-mcp_apps");
+  });
+
+  it.live("keeps app data separate from the model output and ignores ordinary tool results", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harnessWith({
+        "mcp.list": () => ({ data: [{ name: "charts" }] }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("chart"), input: "plot" });
+      const input = { region: "east" };
+      const resourceUri = "ui://charts/view";
+      const content = [{ type: "text", text: "model" }];
+      const app = {
+        server: "charts\u{1F4C8}v2",
+        resourceUri,
+        content: [{ type: "text", text: "view" }],
+        structuredContent: { count: 5 },
+        meta: { label: "private" },
+      };
+      const play = (id: string, name: string, metadata: unknown) =>
+        Effect.gen(function* () {
+          const base = { sessionID: ROOT, assistantMessageID: "msg_a", id };
+          yield* send("session.tool.input.started", { ...base, name });
+          yield* send("session.tool.called", { ...base, input, executed: false });
+          yield* send("session.tool.success", { ...base, content, metadata });
+          return yield* next((e) => e.type === "item.completed" && e.itemId === id);
+        });
+      const event = yield* play("app", "charts__v2_show_chart", { mcpApp: app });
+      expect(event.payload).toMatchObject({
+        itemType: "mcp_tool_call",
+        data: { server: app.server, tool: "show_chart", result: { content } },
+        mcpApp: {
+          server: app.server,
+          tool: "show_chart",
+          arguments: input,
+          resourceUri,
+          result: {
+            content: app.content,
+            structuredContent: app.structuredContent,
+            _meta: app.meta,
+          },
+        },
+      });
+      for (const [id, metadata] of Object.entries({
+        ordinary: {},
+        wrongServer: { mcpApp: app },
+        invalidUri: { mcpApp: { ...app, server: "charts", resourceUri: "https://example.org" } },
+        resultOnly: { _meta: { ui: { resourceUri } } },
+      })) {
+        const ordinary = yield* play(id, "charts_show", metadata);
+        expect(ordinary.payload).not.toHaveProperty("mcpApp");
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("reads app documents and calls tools on the session's server without a turn", () =>
+    Effect.gen(function* () {
+      const server = "charts";
+      const uri = "ui://charts/view";
+      const contents = [
+        {
+          type: "text",
+          uri,
+          text: "<main/>",
+          mimeType: "text/html;profile=mcp-app",
+          _meta: { ui: { prefersBorder: true } },
+        },
+        { type: "blob", uri, blob: "YQ==" },
+      ];
+      const result = {
+        content: [{ type: "text", text: "failed" }],
+        structuredContent: { count: 1 },
+        _meta: { code: 42 },
+        isError: true,
+      };
+      const { adapter, calls, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => ({ data: { server, uri, contents } }),
+        "mcp.app.call": () => ({ data: result }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      expect(yield* adapter.readMcpResource!(threadId, { server, uri })).toEqual(contents);
+      expect(
+        yield* adapter.callMcpTool!(threadId, { server, tool: "refresh", arguments: { page: 2 } }),
+      ).toEqual(result);
+      const target = { server, sessionID: ROOT, location: { directory: cwd } };
+      expect(
+        calls.filter((c) => c.method.startsWith("mcp.app.") || c.method === "session.prompt"),
+      ).toEqual([
+        { method: "mcp.app.resource", input: { ...target, uri } },
+        { method: "mcp.app.call", input: { ...target, name: "refresh", arguments: { page: 2 } } },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("rejects malformed documents and drops invalid optional tool fields", () =>
+    Effect.gen(function* () {
+      const { adapter, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => ({ data: { contents: [null] } }),
+        "mcp.app.call": () => ({
+          data: { content: [null, { type: "text", text: "ok" }], structuredContent: 7, _meta: [] },
+        }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      const server = "charts";
+      expect(
+        yield* Effect.flip(adapter.readMcpResource!(threadId, { server, uri: "ui://charts/view" })),
+      ).toMatchObject({
+        method: "mcp.app.resource",
+        detail: "Invalid MCP resource response.",
+      });
+      expect(
+        yield* adapter.callMcpTool!(threadId, { server, tool: "refresh", arguments: {} }),
+      ).toEqual({
+        content: [{ type: "text", text: "ok" }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("maps app request failures, rejects missing sessions and aborts stalled calls", () =>
+    Effect.gen(function* () {
+      let signal: AbortSignal | undefined;
+      const { adapter, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => Promise.reject({ _tag: "AppRefused", message: "disabled" }),
+        "mcp.app.call": (_, options) => {
+          signal = options?.signal;
+          return new Promise(() => {});
+        },
+      });
+      const read = () =>
+        adapter.readMcpResource!(threadId, { server: "charts", uri: "ui://charts/view" });
+      expect((yield* Effect.flip(read()))._tag).toBe("ProviderAdapterSessionNotFoundError");
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      expect(yield* Effect.flip(read())).toMatchObject({
+        _tag: "ProviderAdapterRequestError",
+        method: "mcp.app.resource",
+        detail: "AppRefused: disabled",
+      });
+      yield* Effect.gen(function* () {
+        const request = yield* adapter.callMcpTool!(threadId, {
+          server: "charts",
+          tool: "refresh",
+          arguments: {},
+        }).pipe(Effect.flip, Effect.forkScoped);
+        yield* TestClock.adjust("31 seconds");
+        expect(yield* Fiber.join(request)).toMatchObject({
+          _tag: "ProviderAdapterRequestError",
+          method: "mcp.app.call",
+          detail: "Timed out.",
+        });
+        expect(signal?.aborted).toBe(true);
+      }).pipe(Effect.provide(TestClock.layer()));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "confirms a staged peer send only from the active root using its own tool, exact arguments, and unused receipt",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, send, next, drain, threadId, cwd } = yield* harness;
+        yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access", roomTools: true });
+        const [scope] = yield* mcpSessionRegistry.sharingDirectory(cwd);
+        if (!scope) throw new Error("Test runtime has no MCP scope");
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          messageId: MessageId.make("peer"),
+          input: "send a notice",
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: "msg_tl_peer" });
+        const input = {
+          threadId: "destination",
+          targetProjectId: "destination-project",
+          message: "Build passed.",
+          mode: "quiet" as const,
+        };
+        const confirmed: string[] = [];
+        const receipt = stageOpenCodePeerSend(scope, input, (turnId) =>
+          Effect.sync(() => {
+            confirmed.push(turnId);
+            return { outcome: "asked_user", detail: "Approval requested." };
+          }),
+        );
+        expect(receipt).toBeTypeOf("string");
+        const content = [
+          { type: "text", text: JSON.stringify({ outcome: "awaiting_provider", receipt }) },
+        ];
+        const tool = `${openCodeRoomServerName(openCodeThreadToolKey(threadId))}_thread_peer_send`;
+        const call = (id: string, name: string, args: typeof input, sessionID = ROOT) =>
+          Effect.gen(function* () {
+            yield* send("session.tool.input.started", {
+              sessionID,
+              assistantMessageID: "assistant",
+              id,
+              name,
+            });
+            yield* send("session.tool.called", { sessionID, id, input: args });
+            yield* send("session.tool.success", { sessionID, id, content });
+            yield* drain;
+          });
+        yield* send("session.created", {
+          sessionID: "ses_child",
+          parentID: ROOT,
+          agent: "general",
+        });
+        yield* call("child-session", tool, input, "ses_child");
+        yield* call("wrong-server", "threadlines_r_deadbeef_thread_peer_send", input);
+        yield* call("wrong-args", tool, { ...input, message: "Different text." });
+        yield* call("wrong-project", tool, { ...input, targetProjectId: "different-project" });
+        expect(confirmed).toEqual([]);
+        yield* send("session.tool.input.started", {
+          sessionID: ROOT,
+          assistantMessageID: "assistant",
+          id: "real-call",
+          name: tool,
+        });
+        yield* send("session.tool.called", { sessionID: ROOT, id: "real-call", input });
+        yield* send("session.tool.success", { sessionID: ROOT, id: "real-call", content });
+        const result = yield* next((e) => e.type === "item.completed" && e.itemId === "real-call");
+        expect(result.payload).toMatchObject({ status: "completed" });
+        expect(JSON.stringify(result.payload)).toContain("Approval requested.");
+        expect(JSON.stringify(result.payload)).not.toContain(receipt!);
+        expect(confirmed).toEqual([turn.turnId]);
+        yield* call("replay", tool, input);
+        expect(confirmed).toEqual([turn.turnId]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
   it.live("keeps a turn open while steered input waits for the next execution", () =>
     Effect.gen(function* () {
       const { adapter, calls, send, next, drain, threadId, cwd } = yield* harness;
@@ -1085,11 +1332,74 @@ describe("OpenCodeAdapter", () => {
         reason: "auto",
         tokens: { input: 1200, output: 300, cache: { read: 500 } },
       });
+      const compactionCompleted = yield* next(
+        (event) =>
+          event.type === "item.completed" && event.payload.itemType === "context_compaction",
+      );
+      expect(compactionCompleted.payload).toMatchObject({
+        status: "completed",
+        data: { trigger: "auto", postTokens: 2000 },
+      });
       const usageEvent = yield* next((event) => event.type === "thread.token-usage.updated");
       expect(usageEvent.payload).toMatchObject({
         usage: { usedTokens: 2000, lastInputTokens: 1200, lastCachedInputTokens: 500 },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "tracks idle compaction busy/ready transitions, preserves failure errors, and assigns unique itemIds",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, send, next, threadId, cwd } = yield* harnessWith({});
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+        });
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "auto" });
+        const firstStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect((yield* adapter.listSessions())[0]?.status).toBe("running");
+
+        yield* send("session.compaction.failed", {
+          sessionID: ROOT,
+          reason: "auto",
+          error: {
+            type: "ApiError",
+            message: "Context summary failed upstream",
+          },
+        });
+        const firstFail = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(firstFail.itemId).toBe(firstStart.itemId);
+        expect(firstFail.payload).toMatchObject({
+          itemType: "context_compaction",
+          status: "failed",
+          detail: "Context summary failed upstream",
+          data: { trigger: "auto", error: "Context summary failed upstream" },
+        });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "manual" });
+        const secondStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondStart.itemId).not.toBe(firstStart.itemId);
+        yield* send("session.compaction.ended", { sessionID: ROOT, reason: "manual" });
+        const secondEnd = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondEnd.itemId).toBe(secondStart.itemId);
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.live("skips loopback MCP registration for remote external servers and warns gracefully", () =>
@@ -1946,6 +2256,23 @@ describe("OpenCodeAdapter", () => {
         yield* Effect.sleep(Duration.millis(20));
         expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
 
+        let queued = false;
+        const queuedTurn = yield* adapter.sendTurn({
+          threadId,
+          input: "Check the queue",
+          suggestNextMessage: true,
+          suggestionReady: Effect.sync(() => !queued),
+        });
+        queued = true;
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: queuedTurn.turnId });
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next(
+          (event) => event.type === "turn.completed" && event.turnId === queuedTurn.turnId,
+        );
+        yield* Effect.sleep(Duration.millis(20));
+        expect(calls.filter((call) => call.method === "session.generate")).toHaveLength(1);
+
         // 3. Failed turn -> zero extra session.generate calls.
         const failedTurn = yield* adapter.sendTurn({
           threadId,
@@ -2130,5 +2457,150 @@ describe("OpenCodeAdapter", () => {
         expect(completed.type).toBe("turn.completed");
         yield* legacy.adapter.stopSession(legacy.threadId);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "records token telemetry for root steps, child subagents, compactions, and prompt suggestions",
+    () => {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+      return Effect.gen(function* () {
+        const { adapter, send, next, threadId, cwd } = yield* harnessWith(
+          {
+            "session.generate": () => ({
+              text: "Run the test suite.",
+              tokens: {
+                input: 120,
+                output: 15,
+                reasoning: 5,
+                cache: { read: 40, write: 10 },
+              },
+            }),
+          },
+          {
+            promptSuggestions: { shouldSuggest: () => Effect.succeed(true) },
+          },
+        );
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          modelSelection: {
+            instanceId: INSTANCE_ID,
+            model: "anthropic/claude-sonnet-4-6",
+          },
+        });
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          input: "Check tokens",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: turn.turnId });
+
+        // Root step with reasoning tokens added into outputTokens.
+        yield* send("session.step.started", {
+          sessionID: ROOT,
+          assistantMessageID: "msg-root-1",
+          model: { providerID: "anthropic", id: "claude-sonnet-4-6" },
+        });
+        yield* send("session.step.ended", {
+          sessionID: ROOT,
+          assistantMessageID: "msg-root-1",
+          tokens: {
+            input: 400,
+            output: 70,
+            reasoning: 30,
+            cache: { read: 200, write: 50 },
+          },
+        });
+
+        // Child subagent session running on a distinct model.
+        yield* send("session.created", {
+          sessionID: "ses_child_tokens",
+          parentID: ROOT,
+          agent: "general",
+        });
+        yield* send("session.step.started", {
+          sessionID: "ses_child_tokens",
+          assistantMessageID: "msg-child-1",
+          model: { providerID: "anthropic", id: "claude-haiku-4-5" },
+        });
+        yield* send("session.step.ended", {
+          sessionID: "ses_child_tokens",
+          assistantMessageID: "msg-child-1",
+          tokens: {
+            input: 90,
+            output: 25,
+            cache: { read: 10 },
+          },
+        });
+
+        // Compaction summary tokens.
+        yield* send("session.compaction.ended", {
+          sessionID: ROOT,
+          reason: "auto",
+          tokens: { input: 300, output: 60, cache: { read: 100 } },
+        });
+
+        // Finish turn -> triggers session.generate prompt suggestion.
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next((event) => event.type === "turn.prompt-suggestion.updated");
+
+        expect(recorded).toEqual([
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 400,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 50,
+              outputTokens: 100,
+              reasoningTokens: 30,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-haiku-4-5",
+            totals: {
+              uncachedInputTokens: 90,
+              cachedInputTokens: 10,
+              cacheCreationTokens: 0,
+              outputTokens: 25,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 300,
+              cachedInputTokens: 100,
+              cacheCreationTokens: 0,
+              outputTokens: 60,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 120,
+              cachedInputTokens: 40,
+              cacheCreationTokens: 10,
+              outputTokens: 20,
+              reasoningTokens: 5,
+            },
+          },
+        ]);
+        yield* adapter.stopSession(threadId);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testLayer, telemetryLayer)));
+    },
   );
 });

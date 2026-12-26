@@ -7,6 +7,7 @@ import { render } from "vitest-browser-react";
 import monoFontUrl from "@fontsource-variable/cascadia-mono/files/cascadia-mono-latin-wght-normal.woff2?url";
 
 import { useAgentPageTheme } from "../components/chat/agentPageClient";
+import { StickyGroupHeader } from "../components/ui/StickyGroupHeader";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 import { resolveThemeTokens } from "@threadlines/shared/themeTokens";
 
@@ -148,41 +149,41 @@ describe("theme store, applied", () => {
     expect([0, 50, 75, 87.5, 100].map(glassClarity)).toEqual([0, 0, 0, 0.5, 1]);
   });
 
-  it("keeps a group's pinned header the group's own glass until it pins, then solid over what scrolls under", async () => {
-    const screen = await render(
-      <div data-testid="scroller" style={{ height: 120, overflow: "auto" }}>
-        <div style={{ height: 40 }} />
-        <div className="surface-group p-2.5">
-          <div data-sticky-group-header="" className="sticky top-2 z-10">
-            <div
-              data-sticky-group-fill=""
-              data-testid="fill"
-              className="absolute inset-x-0 -top-2 bottom-0 -z-10 surface-group-solid"
-            />
-            Turn changes
-          </div>
-          <div style={{ height: 400 }} />
-        </div>
-      </div>,
-    );
-    const visibility = () => getComputedStyle(screen.getByTestId("fill").element()).visibility;
-    try {
-      // Without glass the solid layer always shows, as before.
-      expect(visibility()).toBe("visible");
-      root().setAttribute("data-glass", "");
-      expect(visibility()).toBe("hidden");
-      // Whether the header is pinned is read when a frame is drawn, and a busy
-      // machine can take longer than the default second to draw one.
-      const onceDrawn = { timeout: 10_000 };
-      screen.getByTestId("scroller").element().scrollTop = 200;
-      await vi.waitFor(() => expect(visibility()).toBe("visible"), onceDrawn);
-      screen.getByTestId("scroller").element().scrollTop = 0;
-      await vi.waitFor(() => expect(visibility()).toBe("hidden"), onceDrawn);
-    } finally {
-      root().removeAttribute("data-glass");
-      await screen.unmount();
-    }
-  });
+  it.each(["default", "observer"])(
+    "shows a glass group's solid fill only while pinned (%s)",
+    async (mode) => {
+      // Chromium supports scroll-state. Exercise the other path there too.
+      const supports =
+        mode === "observer" ? vi.spyOn(CSS, "supports").mockReturnValue(false) : null;
+      try {
+        const screen = await render(
+          <div data-testid="scroller" style={{ height: 120, overflow: "auto" }}>
+            <div style={{ height: 40 }} />
+            <div className="surface-group p-2.5">
+              <StickyGroupHeader>Turn changes</StickyGroupHeader>
+              <div style={{ height: 400 }} />
+            </div>
+          </div>,
+        );
+        const scroller = screen.getByTestId("scroller").element();
+        const fill = scroller.querySelector("[data-sticky-group-fill]")!;
+        const visibility = () => getComputedStyle(fill).visibility;
+        expect(visibility()).toBe("visible");
+        root().setAttribute("data-glass", "");
+        expect(visibility()).toBe("hidden");
+
+        // Both the observer and scroll-state queries update when a frame is drawn.
+        const onceDrawn = { timeout: 10_000 };
+        scroller.scrollTop = 200;
+        await vi.waitFor(() => expect(visibility()).toBe("visible"), onceDrawn);
+        scroller.scrollTop = 0;
+        await vi.waitFor(() => expect(visibility()).toBe("hidden"), onceDrawn);
+      } finally {
+        supports?.mockRestore();
+        root().removeAttribute("data-glass");
+      }
+    },
+  );
 
   it("draws glass only for a theme with art: clear canvas layers, tinted surfaces, opaque sticky headers, no fades", async () => {
     const screen = await render(
@@ -245,7 +246,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("title")).toBe(0);
       expect(alpha("column")).toBe(0);
       expect(alpha("home")).toBe(0);
@@ -260,7 +263,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("column")).toBe(0);
 
       // The still image instead: each surface paints its floor, raised to the still's minimum.
@@ -268,7 +273,9 @@ describe("theme store, applied", () => {
         glassTintCss(
           cssGlassTints(floors, { kind: "still", reason: "motion", minimumTint: 0.65 }, false, 0),
         ),
+        false,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(false);
       expect(alpha("title")).toBeCloseTo(0.7, 2);
       expect(alpha("column")).toBeCloseTo(0.65, 2);
       // The home screen's text keeps a tint over the still too.
@@ -374,6 +381,83 @@ describe("theme store, applied", () => {
       endThemeTrial(second.id);
     } finally {
       await screen.unmount();
+    }
+  });
+
+  it("skips chrome reads and writes between threads until the shell or theme changes", () => {
+    chooseTheme({ kind: "builtin", id: "light" });
+    const inset = document.createElement("main");
+    inset.dataset.slot = "sidebar-inset";
+    inset.style.backgroundColor = "rgb(12, 34, 56)";
+    document.body.append(inset);
+    const page = document.createElement("div");
+    page.dataset.browserChromeSurface = "";
+    page.style.backgroundColor = "rgb(65, 43, 21)";
+    const syncRoute = () => syncBrowserChromeColor({ onlyIfChanged: true });
+    const reads = vi.spyOn(window, "getComputedStyle");
+    const writes = new MutationObserver(() => {});
+    try {
+      syncRoute();
+      expect(root().style.backgroundColor).toBe(inset.style.backgroundColor);
+      reads.mockClear();
+      writes.observe(root(), { attributes: true, subtree: true });
+      inset.replaceChildren(document.createElement("article"));
+      syncRoute();
+      expect(reads).not.toHaveBeenCalled();
+      expect(writes.takeRecords()).toHaveLength(0);
+
+      const rule = document.createElement("style");
+      rule.textContent =
+        "main[data-browser-chrome-surface] { background-color: rgb(20, 30, 40) !important }";
+      inset.append(rule);
+      inset.dataset.browserChromeSurface = "";
+      syncRoute();
+      expect(root().style.backgroundColor).toBe("rgb(20, 30, 40)");
+      delete inset.dataset.browserChromeSurface;
+      syncRoute();
+      expect(root().style.backgroundColor).toBe(inset.style.backgroundColor);
+
+      inset.append(page);
+      syncRoute();
+      expect(document.body.style.backgroundColor).toBe(page.style.backgroundColor);
+      inset.remove();
+      syncRoute();
+      const light = root().style.backgroundColor;
+      expect(light).not.toBe(page.style.backgroundColor);
+      root().classList.add("dark");
+      syncRoute();
+      expect(root().style.backgroundColor).not.toBe(light);
+    } finally {
+      writes.disconnect();
+      reads.mockRestore();
+      inset.remove();
+      root().classList.remove("dark");
+      syncBrowserChromeColor();
+    }
+  });
+
+  it("leaves matching custom fills and meta alone and clears the body for glass", async () => {
+    const trial = startThemeTrial({
+      choice: unsaved(HASH_A, "Winter night"),
+      manifest: darkTheme("#e7ecff"),
+    });
+    const writes = new MutationObserver(() => {});
+    try {
+      await vi.waitFor(() => expect(root().getAttribute("data-theme-version")).toBe(HASH_A));
+      syncBrowserChromeColor();
+      writes.observe(root(), { attributes: true, subtree: true });
+      syncBrowserChromeColor({ onlyIfChanged: true });
+      syncBrowserChromeColor();
+      expect(writes.takeRecords()).toHaveLength(0);
+      expect(document.body.style.backgroundColor).toBe("rgb(10, 16, 41)");
+      root().setAttribute("data-glass", "");
+      syncBrowserChromeColor({ onlyIfChanged: true });
+      expect(document.body.style.backgroundColor).toBe("");
+      expect(root().style.backgroundColor).toBe("rgb(10, 16, 41)");
+    } finally {
+      writes.disconnect();
+      root().removeAttribute("data-glass");
+      endThemeTrial(trial.id);
     }
   });
 

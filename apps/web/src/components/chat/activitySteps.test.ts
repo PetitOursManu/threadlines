@@ -46,6 +46,60 @@ function command(
 }
 
 describe("shell commands", () => {
+  it("uses the failure instead of progress, JSON or script source", () => {
+    expect(
+      command("cat > build <<'EOF'\nlet logos = []\nEOF\nbash build", {
+        executionState: "failed",
+        outputPreview:
+          '{"body":"Error: wrong error"}\nProgress: resolved 1\nbash: root: unbound variable',
+      }),
+    ).toMatchObject({ label: "Couldn't run a shell script", note: "bash: root: unbound variable" });
+    expect(command("cat > build <<'EOF'\nvp lint\nEOF\nvp run typecheck")?.label).toBe(
+      "Typecheck passed",
+    );
+    expect(
+      command("node build", {
+        executionState: "failed",
+        outputPreview: '{"request":"posted"}\nProgress: resolved 1',
+        exitCode: 1,
+      })?.note,
+    ).toBe("Exit code 1");
+    const result = JSON.stringify({
+      error_data: { status: "403", message: "Resource not accessible by integration" },
+    });
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "failed",
+          detail: "codex_apps · github.create_pull_request: title=Fix",
+          toolResult: result,
+        }),
+      ),
+    ).toMatchObject({
+      note: "HTTP 403: Resource not accessible by integration",
+      label: "Couldn't create pull request in GitHub",
+    });
+  });
+
+  it("keeps failures until the identical command finishes successfully", () => {
+    const failed = command("node build.mjs", { executionState: "failed" })!;
+    const hasFailure = (next: NonNullable<ReturnType<typeof command>>) =>
+      summarizeStretch([failed, next]).some((part) => part.tone === "fail");
+    expect(summarizeStretch([failed], true)).toMatchObject([
+      { text: "1 step failed", tone: "fail" },
+    ]);
+    expect(summarizeStretch([failed, command("node build.mjs")!])).toContainEqual(
+      expect.objectContaining({ text: "1 retry succeeded", tone: "neutral" }),
+    );
+    expect(hasFailure(command("node build.mjs")!)).toBe(false);
+    expect(hasFailure(command("node build.mjs", { commandCwd: "/other" })!)).toBe(true);
+    expect(hasFailure(command("node build.mjs", { rawCommand: "node build.mjs --dry-run" })!)).toBe(
+      true,
+    );
+    expect(hasFailure(command("node build.mjs --dry-run")!)).toBe(true);
+    expect(hasFailure(command("node build.mjs", { executionState: "running" })!)).toBe(true);
+  });
   it("folds a read-only lookup under the label the agent wrote", () => {
     const step = command(
       "cd /c/repo && gh pr view 292 --json number,headRefName && gh pr view 291 --json number",
@@ -460,6 +514,17 @@ describe("other steps", () => {
         entry({ itemType: "mcp_tool_call", executionState: "running", detail, ...overrides }),
       );
 
+    expect(
+      room("threadlines_room · room_review", {
+        executionState: "completed",
+        toolResult: JSON.stringify({
+          reviews: [
+            { outcome: "continuing", agent: { name: "Fable" } },
+            { outcome: "refused", agent: { name: "Gemini" }, detail: "Sign in first." },
+          ],
+        }),
+      }),
+    ).toMatchObject({ label: "Gemini couldn't review", tone: "warning", note: "Sign in first." });
     // Claude names the call `server · tool: args`.
     expect(room("threadlines_room · room_review: agent=GPT-6-Astra 2")).toMatchObject({
       routine: false,
@@ -478,6 +543,16 @@ describe("other steps", () => {
     expect(room("threadlines_room.app_guide: query=link my pc")).toMatchObject({
       routine: true,
       label: "Looked it up in the Threadlines guide",
+    });
+    for (const action of ["archive", "unarchive", "delete"]) {
+      expect(room(`threadlines_room.thread_request_action: action=${action}`)).toMatchObject({
+        routine: false,
+        label: "Requested a thread action",
+      });
+    }
+    expect(room("threadlines_room · thread_archived")).toMatchObject({
+      routine: true,
+      label: "Checked archived threads",
     });
     expect(room("threadlines_room.settings_change: place=appearance.theme")).toMatchObject({
       routine: false,
@@ -689,6 +764,44 @@ describe("other steps", () => {
       label: "Checked who's in the room",
       detail: { call: "threadlines_room · room_agents" },
     });
+  });
+
+  it.each([
+    ["computer_apps", "Checked open apps", "Checking open apps"],
+    ["computer_snapshot", "Read an app window", "Reading an app window"],
+    ["computer_screenshot", "Took a window screenshot", "Taking a window screenshot"],
+    ["computer_click", "Clicked in an app", "Clicking in an app"],
+    ["computer_type", "Typed in an app", "Typing in an app"],
+    ["computer_press", "Pressed a key in an app", "Pressing a key in an app"],
+    ["computer_drag", "Dragged in an app", "Dragging in an app"],
+    ["computer_scroll", "Scrolled an app window", "Scrolling an app window"],
+    ["computer_app", "Controlled an app", "Controlling an app"],
+  ])("describes %s without guessing the computer's OS", (tool, label, liveLabel) => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_computer", tool },
+        }),
+      ),
+    ).toMatchObject({ label, liveLabel });
+  });
+
+  it("names a launch without guessing the OS", () => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: {
+            server: "threadlines_computer",
+            tool: "computer_app",
+            arguments: { action: "launch", launchId: "opaque" },
+          },
+        }),
+      ),
+    ).toMatchObject({ label: "Launched an app", liveLabel: "Launching an app" });
   });
 
   it("words every Threadlines MCP tool in plain English", () => {
@@ -1294,5 +1407,44 @@ describe("agent transcripts", () => {
     );
     expect(plainAgentStep("Read the config")).toBe("Read the config");
     expect(plainAgentStep("Repaint building exterior art")).toBe("Repaint building exterior art");
+  });
+
+  it("formats context compaction steps with warning tone on failure and expandable details", () => {
+    const completed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "info",
+        label: "Context compacted",
+        detail: "Auto · 184k to 18.2k tokens",
+        executionState: "completed",
+      }),
+    );
+    const failed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "warning",
+        label: "Context compaction failed",
+        detail: "Auto · Rate limit exceeded",
+        executionState: "failed",
+      }),
+    );
+
+    expect(completed).toMatchObject({
+      routine: false,
+      icon: "info",
+      tone: "neutral",
+      label: "Context compacted",
+      liveLabel: "Compacting context",
+      note: "Auto · 184k to 18.2k tokens",
+      detail: { call: "Auto · 184k to 18.2k tokens" },
+    });
+    expect(failed).toMatchObject({
+      routine: false,
+      icon: "warning",
+      tone: "warning",
+      label: "Context compaction failed",
+      note: "Auto · Rate limit exceeded",
+      detail: { call: "Auto · Rate limit exceeded" },
+    });
   });
 });

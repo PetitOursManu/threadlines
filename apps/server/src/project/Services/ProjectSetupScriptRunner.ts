@@ -6,7 +6,13 @@ export interface ProjectSetupScriptRunnerResultNoScript {
   readonly status: "no-script";
 }
 
+export interface SetupCompletion {
+  readonly exitCode: number | null;
+  readonly output: string;
+}
+
 export interface ProjectSetupScriptRunnerResultStarted {
+  readonly recorded?: boolean;
   readonly status: "started";
   readonly scriptId: string;
   readonly scriptName: string;
@@ -24,6 +30,8 @@ export interface ProjectSetupScriptRunnerInput {
   readonly projectCwd?: string;
   readonly worktreePath: string;
   readonly preferredTerminalId?: string;
+  /** On restore, a concurrent edit must not substitute another command. */
+  readonly expectedCommand?: string;
 }
 
 export class ProjectSetupScriptRunnerError extends Data.TaggedError(

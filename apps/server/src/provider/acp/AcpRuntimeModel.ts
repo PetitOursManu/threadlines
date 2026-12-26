@@ -7,7 +7,10 @@ import type {
   UsageTokenTotals,
 } from "@threadlines/contracts";
 
-import { sanitizePromptSuggestion } from "../promptSuggestions.ts";
+import {
+  inspectPromptSuggestion,
+  type PromptSuggestionFilterReason,
+} from "../promptSuggestions.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -80,7 +83,109 @@ export interface AcpPermissionRequest {
   readonly toolCall?: AcpToolCallState;
 }
 
+export interface AcpCompactionState {
+  readonly compactionId: string;
+  readonly status: "inProgress" | "completed" | "failed" | "cancelled";
+  readonly summary?: string;
+  readonly error?: string;
+}
+
+export interface AcpCompactionPatch {
+  readonly isSummaryChunk?: true;
+  readonly clearSummary?: true;
+  readonly replaceSummary?: string;
+  readonly appendSummary?: string;
+  readonly clearError?: true;
+  readonly error?: string;
+}
+
+const ACP_COMPACTION_SUMMARY_MAX_CHARS = 4_000;
+const ACP_COMPACTION_ERROR_MAX_CHARS = 500;
+
+function extractAcpContentBlockText(block: EffectAcpSchema.ContentBlock): string {
+  return block.type === "text" ? block.text : "";
+}
+
+function extractAcpContentBlocksText(blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>): string {
+  return blocks
+    .map(extractAcpContentBlockText)
+    .filter((chunk) => chunk.length > 0)
+    .join("");
+}
+
+function boundCompactionSummary(
+  value: string,
+  options?: { readonly trim?: boolean },
+): string | undefined {
+  const normalized = options?.trim === false ? value : value.trim();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  return normalized.length <= ACP_COMPACTION_SUMMARY_MAX_CHARS
+    ? normalized
+    : `${normalized.slice(0, ACP_COMPACTION_SUMMARY_MAX_CHARS - 1)}…`;
+}
+
+function normalizeAcpCompactionStatus(
+  status: EffectAcpSchema.CompactionStatus,
+): AcpCompactionState["status"] {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return "inProgress";
+  }
+}
+
+export function mergeCompactionState(
+  previous: AcpCompactionState | undefined,
+  next: AcpCompactionState,
+  patch?: AcpCompactionPatch,
+): AcpCompactionState {
+  if (patch?.isSummaryChunk === true) {
+    const combinedRaw = `${previous?.summary ?? ""}${patch.appendSummary ?? ""}`;
+    const summary = boundCompactionSummary(combinedRaw, { trim: false });
+    return {
+      compactionId: next.compactionId,
+      status: previous?.status ?? "inProgress",
+      ...(summary !== undefined ? { summary } : {}),
+      ...(previous?.error !== undefined ? { error: previous.error } : {}),
+    };
+  }
+
+  const summary =
+    patch?.clearSummary === true
+      ? undefined
+      : patch?.replaceSummary !== undefined
+        ? boundCompactionSummary(patch.replaceSummary, {
+            trim: next.status !== "inProgress",
+          })
+        : previous?.summary !== undefined
+          ? next.status === "inProgress"
+            ? previous.summary
+            : boundCompactionSummary(previous.summary)
+          : undefined;
+  const error =
+    patch?.clearError === true
+      ? undefined
+      : patch?.error !== undefined
+        ? patch.error
+        : previous?.error;
+
+  return {
+    compactionId: next.compactionId,
+    status: next.status,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
 export type AcpParsedSessionEvent =
+  | { readonly _tag: "SessionTitle"; readonly title: string | null }
   | {
       readonly _tag: "ModeChanged";
       readonly modeId: string;
@@ -101,6 +206,12 @@ export type AcpParsedSessionEvent =
   | {
       readonly _tag: "ToolCallUpdated";
       readonly toolCall: AcpToolCallState;
+      readonly rawPayload: unknown;
+    }
+  | {
+      readonly _tag: "CompactionUpdated";
+      readonly compaction: AcpCompactionState;
+      readonly patch?: AcpCompactionPatch;
       readonly rawPayload: unknown;
     }
   | {
@@ -139,10 +250,15 @@ export type AcpParsedSessionEvent =
   | {
       /**
        * Predicted next user prompts from ACP `prompt_suggestions_update`.
-       * `null` withdraws any current suggestion (empty list or no usable text).
+       * `explicitWithdrawal` is true only when the agent sent an empty list
+       * (`[]`) to withdraw suggestions; a non-empty list whose candidates were
+       * all locally unsupported or rejected leaves `suggestion: null` with
+       * `explicitWithdrawal: false` so fallback sampling can still run.
        */
       readonly _tag: "PromptSuggestionsUpdated";
       readonly suggestion: string | null;
+      readonly explicitWithdrawal: boolean;
+      readonly filterReason?: PromptSuggestionFilterReason | "unsupported-block" | "empty-prompt";
       readonly rawPayload: unknown;
     };
 
@@ -754,9 +870,18 @@ function appendSuggestionSegment(
  * contain unadvertised block types (`image`, `audio`, `resource`) or carry no
  * text.
  */
-export function extractAcpPromptSuggestion(
+export type AcpPromptSuggestionFilterReason =
+  | PromptSuggestionFilterReason
+  | "unsupported-block"
+  | "empty-prompt";
+
+export function inspectAcpPromptSuggestions(
   suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>,
-): string | null {
+): {
+  readonly suggestion: string | null;
+  readonly filterReason?: AcpPromptSuggestionFilterReason;
+} {
+  let firstFilterReason: AcpPromptSuggestionFilterReason | undefined;
   for (const entry of suggestions) {
     let rendered = "";
     let hasText = false;
@@ -786,13 +911,30 @@ export function extractAcpPromptSuggestion(
       supported = false;
       break;
     }
-    if (!supported || !hasText) continue;
-    const sanitized = sanitizePromptSuggestion(rendered);
-    if (sanitized !== undefined) {
-      return sanitized;
+    if (!supported) {
+      firstFilterReason ??= "unsupported-block";
+      continue;
     }
+    if (!hasText) {
+      firstFilterReason ??= "empty-prompt";
+      continue;
+    }
+    const inspected = inspectPromptSuggestion(rendered);
+    if (inspected.accepted) {
+      return { suggestion: inspected.suggestion };
+    }
+    firstFilterReason ??= inspected.reason;
   }
-  return null;
+  return {
+    suggestion: null,
+    ...(firstFilterReason !== undefined ? { filterReason: firstFilterReason } : {}),
+  };
+}
+
+export function extractAcpPromptSuggestion(
+  suggestions: ReadonlyArray<EffectAcpSchema.PromptSuggestion>,
+): string | null {
+  return inspectAcpPromptSuggestions(suggestions).suggestion;
 }
 
 export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
@@ -875,6 +1017,8 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
     }
     case "session_info_update": {
+      if (upd.title !== undefined)
+        events.push({ _tag: "SessionTitle", title: upd.title?.trim() || null });
       // fx reports mid-turn model recovery (rate limits, retries) through
       // vendor metadata here; without it a retried turn looks like a hang
       // and an exhausted retry looks like a model refusal.
@@ -912,10 +1056,62 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       });
       break;
     }
+    case "compaction_update": {
+      const status = normalizeAcpCompactionStatus(upd.status);
+      const clearSummary =
+        upd.summary === null || (Array.isArray(upd.summary) && upd.summary.length === 0);
+      const replaceSummary =
+        !clearSummary && Array.isArray(upd.summary)
+          ? extractAcpContentBlocksText(upd.summary)
+          : undefined;
+      const clearError = upd.error === null;
+      const error =
+        typeof upd.error === "string" && upd.error.trim().length > 0
+          ? upd.error.trim().slice(0, ACP_COMPACTION_ERROR_MAX_CHARS)
+          : undefined;
+      const patch: AcpCompactionPatch = {
+        ...(clearSummary ? { clearSummary: true } : {}),
+        ...(replaceSummary !== undefined ? { replaceSummary } : {}),
+        ...(clearError ? { clearError: true } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+      events.push({
+        _tag: "CompactionUpdated",
+        compaction: mergeCompactionState(
+          undefined,
+          { compactionId: upd.compactionId, status },
+          patch,
+        ),
+        patch,
+        rawPayload: params,
+      });
+      break;
+    }
+    case "compaction_summary_chunk": {
+      const appendSummary = extractAcpContentBlockText(upd.content);
+      const patch: AcpCompactionPatch = {
+        isSummaryChunk: true,
+        appendSummary,
+      };
+      events.push({
+        _tag: "CompactionUpdated",
+        compaction: mergeCompactionState(
+          undefined,
+          { compactionId: upd.compactionId, status: "inProgress" },
+          patch,
+        ),
+        patch,
+        rawPayload: params,
+      });
+      break;
+    }
     case "prompt_suggestions_update": {
+      const inspected = inspectAcpPromptSuggestions(upd.suggestions);
       events.push({
         _tag: "PromptSuggestionsUpdated",
-        suggestion: extractAcpPromptSuggestion(upd.suggestions),
+        suggestion: inspected.suggestion,
+        explicitWithdrawal: upd.suggestions.length === 0,
+        ...(inspected.filterReason !== undefined ? { filterReason: inspected.filterReason } : {}),
         rawPayload: params,
       });
       break;

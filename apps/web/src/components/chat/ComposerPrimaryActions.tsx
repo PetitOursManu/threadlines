@@ -100,6 +100,7 @@ export interface ComposerRoomDelivery {
   readonly mode: "ask" | "queue";
   /** False when the picked agent's provider cannot answer on the side. */
   readonly canAsk: boolean;
+  readonly hasDestination?: boolean;
   readonly recipientName: string;
   readonly holderName: string;
 }
@@ -319,11 +320,15 @@ export const ComposerRoomSendButton = memo(function ComposerRoomSendButton({
           icon: <MessageCircleQuestionIcon />,
           hint: roomDelivery.canAsk
             ? "Answers now and can only read"
-            : "Can't answer while another agent works",
+            : roomDelivery.hasDestination
+              ? "Side answers can't message other chats"
+              : "Can't answer while another agent works",
           disabled: !roomDelivery.canAsk,
           title: roomDelivery.canAsk
             ? `${roomDelivery.recipientName} answers now and can only read, while ${roomDelivery.holderName} keeps working`
-            : `${roomDelivery.recipientName} can't answer while another agent works`,
+            : roomDelivery.hasDestination
+              ? "Side answers can't message other chats"
+              : `${roomDelivery.recipientName} can't answer while another agent works`,
         },
         {
           value: "queue",
@@ -479,7 +484,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           size="sm"
           className={cn("rounded-full", compact ? "h-9 px-3 sm:h-8" : "h-9 px-4 sm:h-8")}
           {...pointerFocusProps}
-          disabled={sendUnavailable}
+          disabled={sendUnavailable || !hasSendableContent}
         >
           {isConnecting || isSendBusy ? "Sending..." : "Refine"}
         </Button>
@@ -613,8 +618,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   );
 });
 
+// The transparent edge gives the 36px disk a 44px tap area on phones.
+// Keep its center aligned with Stop when the turn starts.
 const SEND_BUTTON_CLASS_NAME =
-  "flex h-9 w-9 enabled:cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors duration-150 hover:bg-primary-hover disabled:pointer-events-none disabled:opacity-30 sm:h-8 sm:w-8";
+  "flex h-9 w-9 enabled:cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors duration-150 hover:bg-primary-hover disabled:pointer-events-none disabled:opacity-30 sm:h-8 sm:w-8 phone:max-sm:-mx-1 phone:max-sm:size-11 phone:max-sm:border-4 phone:max-sm:border-transparent phone:max-sm:bg-clip-padding";
 
 function SendArrowIcon() {
   return (

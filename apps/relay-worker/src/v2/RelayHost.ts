@@ -9,12 +9,14 @@ import type {
   RelayJoinResult,
   RelayPipeId,
   RelayDeviceId,
+  RelayUsageToday,
   RelayWatchEvent,
 } from "@threadlines/contracts/relay";
 import {
   RELAY_CLOSE_CODE_ACCESS_REMOVED,
   RELAY_CLOSE_CODE_DAILY_LIMIT,
   RELAY_CLOSE_CODE_HOST_OFFLINE,
+  RELAY_ONLINE_WATCH,
   RELAY_CLOSE_CODE_PEER_UNAVAILABLE,
   RELAY_CLOSE_CODE_RELAY_BUSY,
   RELAY_CLOSE_CODE_REPLACED,
@@ -90,6 +92,7 @@ import {
   type HostEffect,
   type JoinInput,
   type PendingUsage,
+  utcDay,
 } from "./hostCore.ts";
 import { RELAY_LEDGER_NAME } from "./RelayLedger.ts";
 import { base64UrlField, hostErrorStatus, joinErrorStatus, parseJoinBody } from "./http.ts";
@@ -225,7 +228,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   private cachedPendingAwakeSeconds: number | null = null;
   /** Alerts this object is sending right now; more than a few waits for the next try. */
   private alertsInFlight = 0;
-  /** `deviceId alertKey` of each alert being sent now: a second copy waits for the first. */
+  /** `endpoint\nalertKey` of each alert being sent now: a second copy waits for the first. */
   private readonly alertKeysInFlight = new Set<string>();
   private readonly authorizeVapid = makeVapidAuthorizer();
 
@@ -428,6 +431,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       }
       if (section === "devices" && id && isAction) {
         if (action === "connect") return await this.handleDeviceConnect(request, id);
+        if (action === "watch-online") return await this.handleOnlineWatch(request, id);
         if (action === "status" && method === "GET")
           return await this.handleDeviceStatus(request, id);
         if (action === "revoke" && method === "POST") return await this.handleRevoke(request, id);
@@ -487,7 +491,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       type: "snapshot",
       requests: pending.result,
       devices: this.core.devices(now),
-      usage: this.core.usage(now, this.pendingUsage()),
+      usage: this.usageSnapshot(now),
     } satisfies RelayControlEvent);
     // Every delivery the host hasn't acknowledged comes again, oldest first.
     for (const event of this.core.hookReplay(now, HOOK_REPLAY_INLINE_BYTES)) {
@@ -496,6 +500,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     // Cancel any abnormal-drop grace timer and wake queued device connects now
     // that the host has received its snapshot.
     this.clearControlGraceTimer(server);
+    for (const watcher of this.ctx.getWebSockets("watch-online")) {
+      this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.online);
+    }
     return upgradeResponse(client, request);
   }
 
@@ -1165,7 +1172,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     if (!keyring.byKeyId.has(body.keyId)) {
       return json({ error: "That isn't a key this relay signs alerts with." }, 400);
     }
-    this.core.setDevicePush({
+    const registered = this.core.setDevicePush({
       deviceId,
       registrationId: body.registrationId,
       endpoint: body.endpoint.href,
@@ -1175,7 +1182,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       now: Date.now(),
     });
     // An older change than one already taken is ignored, not an error.
-    return json({ registered: true });
+    return json({ registered });
   }
 
   /**
@@ -1193,7 +1200,12 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       : null;
     if (!keyring) return alertResult("unavailable");
     if (this.alertsInFlight >= MAX_ALERTS_IN_FLIGHT) return alertResult("retry", 5);
-    const keyInFlight = body.alertKey ? `${deviceId} ${body.alertKey}` : null;
+    const check = { deviceId, registrationId: body.registrationId, kind: body.kind };
+    const initial = this.core.checkAlert(check);
+    if (initial.decision !== "ok") return alertResult(initial.decision);
+    // Guard concurrent sends by push endpoint + alertKey, not deviceId, so two
+    // legacy device rows sharing an endpoint cannot interleave past admitAlert.
+    const keyInFlight = body.alertKey ? `${initial.endpoint}\n${body.alertKey}` : null;
     if (keyInFlight !== null && this.alertKeysInFlight.has(keyInFlight)) {
       return alertResult("retry", 5);
     }
@@ -1201,7 +1213,6 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     this.alertsInFlight += 1;
     if (keyInFlight !== null) this.alertKeysInFlight.add(keyInFlight);
     try {
-      const check = { deviceId, registrationId: body.registrationId, kind: body.kind };
       const admitted = this.core.admitAlert({
         ...check,
         alertKey: body.alertKey,
@@ -1222,6 +1233,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       // since nothing has gone out yet.
       const recheck = this.core.checkAlert(check);
       if (recheck.decision !== "ok") return alertResult(recheck.decision);
+      if (recheck.endpoint !== admitted.endpoint || recheck.keyId !== admitted.keyId) {
+        return alertResult("stale");
+      }
       // A send whose answer never comes (a timeout, a dropped connection)
       // is retried, so the phone may show it twice. That beats losing it:
       // most such failures never reached the push service at all.
@@ -1235,7 +1249,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       const outcome = classifyPushResponse(response.status);
       // Recorded first: the push service took it, whatever the clean-up does.
       if (outcome === "sent" && body.alertKey) {
-        this.core.recordAlertSent(deviceId, body.alertKey, Date.now());
+        this.core.recordAlertSent(deviceId, body.alertKey, Date.now(), admitted.endpoint);
       }
       await response.body?.cancel().catch(() => undefined);
       if (outcome === "gone") this.core.forgetDevicePush(deviceId, body.registrationId);
@@ -1283,6 +1297,50 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       relayBusy: hostOnline && state !== "revoked" ? await this.isRelayBusy(now) : false,
       ...(usage.limited ? { resetsAt: usage.resetsAt } : {}),
     } satisfies RelayDeviceStatusResult);
+  }
+
+  private notifyOnlineWatch(
+    socket: WebSocket,
+    event: (typeof RELAY_ONLINE_WATCH)[keyof typeof RELAY_ONLINE_WATCH],
+  ): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(event);
+      if (event !== RELAY_ONLINE_WATCH.online) socket.close(1000);
+    } catch {
+      // A dropped listener must not interrupt host registration or revocation.
+    }
+  }
+
+  /** A hibernating socket needs no polling or data pipe. Only one per paired device. */
+  private async handleOnlineWatch(request: Request, deviceId: string): Promise<Response> {
+    if (!isWebSocketUpgrade(request)) return json({ error: "Expected WebSocket upgrade." }, 400);
+    const token = parseRelayTokenProtocol(request.headers.get("Sec-WebSocket-Protocol")).token;
+    if (!token) return json({ error: "Missing relay token." }, 401);
+    const hash = await sha256Base64Url(token);
+    if (this.core.authenticateDevice(deviceId, hash) === null)
+      return json({ error: "Unknown device." }, 401);
+    const now = Date.now();
+    if (!(await this.allowDeviceConnect(deviceId, now))) {
+      return json({ error: "Too many connection attempts." }, 429);
+    }
+    // The device could have been revoked while checking the rate limit.
+    if (this.core.authenticateDevice(deviceId, hash) !== "active")
+      return json({ error: "Unknown device." }, 401);
+    const tag = `watch-online:${deviceId}`;
+    for (const watcher of this.ctx.getWebSockets(tag)) {
+      this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.replaced);
+    }
+    const { client, server } = this.accept(
+      ["watch-online", tag],
+      { role: "watch", connectedAt: now, deviceId },
+      request,
+    );
+    // The host may have returned between the failed connection and this watch.
+    if (this.hasLeasedControlSocket(Date.now())) {
+      this.notifyOnlineWatch(server, RELAY_ONLINE_WATCH.online);
+    }
+    return upgradeResponse(client, request);
   }
 
   private async handleDeviceConnect(request: Request, deviceId: string): Promise<Response> {
@@ -1487,6 +1545,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     if (this.knownRelayBusy(now)) {
       this.commitPendingUsage(now);
       this.closePipe(pipeId, RELAY_CLOSE_CODE_RELAY_BUSY, "The relay is busy.");
+      this.notifyUsage(now);
       return;
     }
 
@@ -1819,6 +1878,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
           }
           break;
         case "close-device": {
+          for (const watcher of this.ctx.getWebSockets(`watch-online:${effect.deviceId}`)) {
+            this.notifyOnlineWatch(watcher, RELAY_ONLINE_WATCH.revoked);
+          }
           this.reservations.get(effect.deviceId)?.settle("revoked");
           const waiting = this.controlWaiters.get(effect.deviceId);
           if (waiting) {
@@ -1915,10 +1977,24 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     return true;
   }
 
+  private isCachedLedgerBusyForDay(now: number): boolean {
+    return (
+      this.ledgerBusy && this.ledgerCheckedAt > 0 && utcDay(this.ledgerCheckedAt) === utcDay(now)
+    );
+  }
+
+  private usageSnapshot(now: number): RelayUsageToday {
+    this.restoreLedgerAnswer();
+    return {
+      ...this.core.usage(now, this.pendingUsage()),
+      relayBusy: this.isCachedLedgerBusyForDay(now),
+    };
+  }
+
   private notifyUsage(now: number): void {
     const event: RelayControlEvent = {
       type: "usage",
-      usage: this.core.usage(now, this.pendingUsage()),
+      usage: this.usageSnapshot(now),
     };
     for (const socket of this.ctx.getWebSockets("control")) {
       this.send(socket, event);
@@ -1944,7 +2020,11 @@ export class RelayHost extends DurableObject<RelayV2Env> {
    */
   private knownRelayBusy(now: number): boolean {
     this.restoreLedgerAnswer();
-    if (now - this.ledgerCheckedAt >= LEDGER_BUSY_CACHE_MS && !this.ledgerRefreshing) {
+    if (
+      (now - this.ledgerCheckedAt >= LEDGER_BUSY_CACHE_MS ||
+        (this.ledgerCheckedAt > 0 && utcDay(this.ledgerCheckedAt) !== utcDay(now))) &&
+      !this.ledgerRefreshing
+    ) {
       this.ledgerRefreshing = true;
       this.ctx.waitUntil(
         this.isRelayBusy(now).finally(() => {
@@ -1952,12 +2032,18 @@ export class RelayHost extends DurableObject<RelayV2Env> {
         }),
       );
     }
-    return this.ledgerBusy;
+    return this.isCachedLedgerBusyForDay(now);
   }
 
   private async isRelayBusy(now: number): Promise<boolean> {
     this.restoreLedgerAnswer();
-    if (now - this.ledgerCheckedAt < LEDGER_BUSY_CACHE_MS) return this.ledgerBusy;
+    if (
+      now - this.ledgerCheckedAt < LEDGER_BUSY_CACHE_MS &&
+      this.ledgerCheckedAt > 0 &&
+      utcDay(this.ledgerCheckedAt) === utcDay(now)
+    ) {
+      return this.ledgerBusy;
+    }
     let busy: boolean;
     try {
       busy = await this.env.RELAY_LEDGER.getByName(RELAY_LEDGER_NAME).isBusy();
@@ -1965,7 +2051,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       // A ledger hiccup must not take devices offline.
       busy = false;
     }
-    this.rememberLedgerAnswer(busy, now);
+    const finishedAt = Date.now();
+    if (utcDay(now) !== utcDay(finishedAt)) return false;
+    this.rememberLedgerAnswer(busy, finishedAt);
     return busy;
   }
 
@@ -1987,7 +2075,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
    * relay just turned busy, ends the data connections already open.
    */
   private rememberLedgerAnswer(busy: boolean, checkedAt: number): void {
-    const turnedBusy = busy && !this.ledgerBusy;
+    this.restoreLedgerAnswer();
+    if (checkedAt < this.ledgerCheckedAt) return;
+    const turnedBusy = busy && !this.isCachedLedgerBusyForDay(checkedAt);
     this.ledgerBusy = busy;
     this.ledgerCheckedAt = checkedAt;
     for (const socket of this.ctx.getWebSockets("control")) {
@@ -2006,13 +2096,17 @@ export class RelayHost extends DurableObject<RelayV2Env> {
           readAttachment(socket)?.role === "device" ? readAttachment(socket)?.pipeId : null;
         if (pipeId) this.closePipe(pipeId, RELAY_CLOSE_CODE_RELAY_BUSY, "The relay is busy.");
       }
+      this.notifyUsage(checkedAt);
     }
   }
 
   private async reportToLedger(messages: number): Promise<void> {
+    const startedAt = Date.now();
     try {
       const { busy } = await this.env.RELAY_LEDGER.getByName(RELAY_LEDGER_NAME).report(messages);
-      this.rememberLedgerAnswer(busy, Date.now());
+      const finishedAt = Date.now();
+      if (utcDay(startedAt) !== utcDay(finishedAt)) return;
+      this.rememberLedgerAnswer(busy, finishedAt);
     } catch (error) {
       log("warn", "relay ledger report failed", {
         error: error instanceof Error ? error.message : String(error),

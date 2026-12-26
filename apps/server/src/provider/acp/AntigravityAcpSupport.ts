@@ -30,6 +30,11 @@
  *
  * @module provider/acp/AntigravityAcpSupport
  */
+import {
+  makeAntigravityReview,
+  supportsAntigravityReview,
+} from "../antigravity/AntigravityReview.ts";
+import { sweepStaleSideRuntimeHomes } from "../sideRuntimeHome.ts";
 import { spawn as spawnChild } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -66,6 +71,7 @@ import {
   antigravityMeetsVersionFloor,
   antigravitySupportsEmbeddedMediaVersion,
   antigravitySupportsNativeLazyMcpVersion,
+  antigravitySupportsTildeManifestPaths,
   type AntigravityPlatformRelease,
 } from "../antigravity/AntigravityRelease.ts";
 import type { AntigravityReleaseSource } from "../antigravity/AntigravityReleaseSource.ts";
@@ -92,6 +98,7 @@ import {
   ANTIGRAVITY_CATALOG_VERSION,
   acquireAntigravityTempDir,
   recordAntigravityAgent,
+  antigravityAppDataDirArg,
   antigravityEnvironment,
   type AntigravityCatalogCache,
   type AntigravityInstancePaths,
@@ -1629,6 +1636,7 @@ export function makeAntigravityDescriptor(
    */
   let lastAgentTag: string | undefined;
   let lastCustomVersion: string | undefined;
+  let sweptReviewHomes = false;
   const agentTag = (settings: AntigravitySettings) => {
     const custom = settings.binaryPath.trim();
     const read = custom
@@ -1683,6 +1691,44 @@ export function makeAntigravityDescriptor(
           compareSemverVersions(installed.version, offer.version) < 0
           ? { ...MANUAL_ONLY, update: runtimeAction(runtime, "Update", offer) }
           : MANUAL_ONLY;
+      }),
+    supportsReview: (settings) =>
+      Boolean(runtime) && supportsAntigravityReview(platform, settings.binaryPath, signIn),
+    sideRuntime: ({ settings, cwd, kind }) =>
+      Effect.gen(function* () {
+        if (
+          kind !== "review" ||
+          !runtime ||
+          !supportsAntigravityReview(platform, settings.binaryPath, signIn)
+        ) {
+          return yield* spawnFailure(
+            new Error("Independent reviews need managed Antigravity on a Mac with sandbox-exec."),
+          );
+        }
+        if (gate)
+          yield* holdLaunchGate(gate, () =>
+            spawnFailure(new Error("Antigravity is signing in or out.")),
+          );
+        const leased = yield* runtime.acquire.pipe(Effect.mapError(spawnFailure));
+        if (!runsSessions(leased))
+          return yield* spawnFailure(new Error(updateNeededMessage(leased)));
+        if (!sweptReviewHomes) {
+          sweptReviewHomes = true;
+          yield* sweepStaleSideRuntimeHomes.pipe(Effect.forkDetach);
+        }
+        const { spawn, approvals } = yield* makeAntigravityReview({
+          executable: leased.executable,
+          checkout: cwd,
+          profileDir: paths.profileDir,
+          signIn,
+          usage,
+        }).pipe(Effect.mapError(spawnFailure));
+        return {
+          spawn,
+          sessionCwd: spawn.cwd,
+          approvals,
+          verifyStarted: Effect.void,
+        };
       }),
     spawn: (settings, cwd, environment, launch) =>
       Effect.gen(function* () {
@@ -1794,7 +1840,12 @@ export function makeAntigravityDescriptor(
         sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
-          args: [...antigravityLaunchArgs(effectiveProfileDir)],
+          args: [
+            ...antigravityLaunchArgs(
+              effectiveProfileDir,
+              antigravityAppDataDirArg(effectiveProfileDir, paths.profileDir, platform),
+            ),
+          ],
           cwd,
           env: sessionEnv,
           inheritEnv: false,
@@ -1857,6 +1908,7 @@ export function makeAntigravityDescriptor(
     // a permanent cancellation notice and kills parked swarm workers. Explicit
     // Stop and revert already send `session/cancel`.
     skipCloseSessionOnTeardown: true,
+    compactsAutomatically: true,
     clientCapabilities: { elicitation: { form: {} } },
     classifyPermissionRequest: antigravityQuestion,
     classifyElicitationForm: extractAntigravityElicitationForm,
@@ -2060,6 +2112,7 @@ export function makeAntigravityDescriptor(
           profileDir: paths.profileDir,
           userHome,
           includeHomeAgentsSkills: antigravitySupportsHomeAgentsSkills(installedVersion),
+          expandHomeInManifests: antigravitySupportsTildeManifestPaths(installedVersion),
         });
       }),
     modelDiscoveryTimeoutMs: ANTIGRAVITY_DISCOVERY_TIMEOUT_MS,

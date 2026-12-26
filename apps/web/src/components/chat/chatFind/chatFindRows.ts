@@ -14,6 +14,7 @@ import type { InlineSkill } from "../../../lib/inlineMarkdownTokens";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "../../../proposedPlan";
 import type { ChatMessage } from "../../../types";
 import { type MessagesTimelineRow, timelineMessageView } from "../MessagesTimeline.logic";
+import { sideLive, sideResult } from "../sideAnswers";
 import { findableMarkdownBlocks, findableUserMessageBlocks } from "./chatFindText";
 
 /** What the timeline draws rows with, beyond the rows themselves. */
@@ -87,6 +88,8 @@ function messageBlocks(
     case "agent-message":
       // A hand-off's reply that repeats the answer above it shows one line.
       if (row.agentLine?.echoesAnswer) return null;
+      // A question on the side is one step of plain text.
+      if (message.sideTurnId !== undefined) return [message.text.trim()];
       // Markdown, its file links read against this thread's checkout; all of
       // it, folded or not.
       return cached(message, `${view}|${contextKey}`, () =>
@@ -179,6 +182,8 @@ export function findableRowBlocks(
   if (row.kind === "message") {
     return messageBlocks(row, context, contextKey);
   }
+  if (row.kind === "review-arrival") return landedRowBlocks(row);
+  if (row.kind === "review-group") return [row.members[0]!.view.question.text];
   if (row.kind === "proposed-plan") {
     const { planMarkdown } = row.proposedPlan;
     return cached(row.proposedPlan, `plan|${contextKey}`, () => [
@@ -202,5 +207,18 @@ export function findableRowBlocks(
 
 /** Whether a row is one find could still have to parse (not yet cached). */
 export function isFindableRowKind(row: MessagesTimelineRow): boolean {
-  return row.kind === "message" || row.kind === "proposed-plan";
+  return (
+    row.kind === "message" ||
+    row.kind === "proposed-plan" ||
+    row.kind === "review-group" ||
+    (row.kind === "review-arrival" && landedRowBlocks(row) !== null)
+  );
+}
+
+/**
+ * A side exchange's row shows its result only when there is no answer to
+ * show under it. A live one shows the step it is on.
+ */
+function landedRowBlocks(row: Extract<MessagesTimelineRow, { kind: "review-arrival" }>) {
+  return row.view.answer || sideLive(row.view) ? null : [sideResult(row.view)];
 }

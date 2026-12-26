@@ -165,7 +165,7 @@ export function createEnvironmentConnection(
   );
 
   // Tab lists and activity for every thread; output comes per thread, only
-  // where something shows it (docs/terminal.md).
+  // where something shows it.
   if (input.descriptor) {
     noteTerminalServerCapabilities(environmentId, input.descriptor.capabilities);
   }
@@ -175,6 +175,8 @@ export function createEnvironmentConnection(
 
   const cleanup = () => {
     disposed = true;
+    // No more snapshots can arrive to finish a pending reconnect.
+    bootstrapGate.reject(new Error("The computer disconnected before it finished connecting."));
     unsubShell();
     unsubTerminalEvent();
     unsubLifecycle();

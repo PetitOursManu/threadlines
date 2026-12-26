@@ -3645,6 +3645,42 @@ describe("deriveWorkLogEntries", () => {
     expect(entry?.detail).toBeUndefined();
   });
 
+  it("keeps safe, distinct search results and page visits from saved Codex activity", () => {
+    const row = (item: Record<string, unknown>) =>
+      deriveWorkLogEntries([
+        makeActivity({
+          kind: "tool.completed",
+          summary: "Web search",
+          payload: { itemType: "web_search", title: "Web search", data: { item } },
+        }),
+      ])[0];
+    expect(
+      row({
+        type: "webSearch",
+        query: "releases",
+        results: [
+          { title: "Releases", url: "https://example.org" },
+          { url: "https://example.org/" },
+          { url: "javascript:alert(1)" },
+          { url: "https://user:pass@example.org" },
+          { url: "https://[" },
+          null,
+          { truncated: true },
+        ],
+      }),
+    ).toMatchObject({
+      detail: "releases",
+      webLinks: [{ title: "Releases", url: "https://example.org/" }],
+    });
+    for (const type of ["open_page", "openPage", "findInPage", "find_in_page"]) {
+      expect(
+        row({ type: "web_search_call", action: { type, url: "https://example.org/doc" } })
+          ?.webLinks,
+      ).toEqual([{ url: "https://example.org/doc", viewed: true }]);
+    }
+    expect(row({ type: "webSearch", query: "nothing" })?.webLinks).toBeUndefined();
+  });
+
   it("uses grep raw output summaries instead of repeating the generic tool label", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({
@@ -4084,6 +4120,38 @@ describe("deriveWorkLogEntries", () => {
     expect(JSON.parse(codex!.toolResult!)).toEqual(answer);
     expect(JSON.parse(claude!.toolResult!)).toEqual(answer);
     expect(JSON.parse(acp!.toolResult!)).toEqual(answer);
+  });
+
+  it("keeps final command output and tool errors without a result", () => {
+    const [cmd, tool] = deriveWorkLogEntries([
+      makeActivity({
+        id: "cmd",
+        sequence: 1,
+        kind: "tool.completed",
+        payload: {
+          itemType: "command_execution",
+          title: "Ran command",
+          data: {
+            item: {
+              command: "vp install",
+              aggregatedOutput: "error: Package not found in workspace",
+            },
+          },
+        },
+      }),
+      makeActivity({
+        id: "tool",
+        sequence: 2,
+        kind: "tool.completed",
+        payload: {
+          itemType: "mcp_tool_call",
+          title: "MCP tool call",
+          data: { item: { error: { message: "HTTP 403" } } },
+        },
+      }),
+    ]);
+    expect(cmd?.outputPreview).toBe("error: Package not found in workspace");
+    expect(tool?.toolResult).toBe("HTTP 403");
   });
 
   it("keeps a long Claude call to one step, without its stored still-running pings", () => {
@@ -5522,6 +5590,89 @@ describe("deriveWorkLogEntries context window handling", () => {
     expect(entries[0]?.id).toBe("provider-context-compaction");
     expect(entries[0]?.label).toBe("Context compacted");
   });
+
+  it("formats trigger, token drop, and error details on context compaction entries", () => {
+    const entries = deriveWorkLogEntries([
+      makeActivity({
+        id: "compaction-auto",
+        createdAt: "2026-06-19T20:14:01.000Z",
+        turnId: "turn-1",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "auto",
+          preTokens: 184_000,
+          postTokens: 18_200,
+        },
+      }),
+      makeActivity({
+        id: "compaction-idle",
+        createdAt: "2026-06-19T20:14:02.000Z",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "idle",
+          preTokens: 240_000,
+          postTokens: 14_000,
+        },
+      }),
+      makeActivity({
+        id: "compaction-manual-pre-only",
+        createdAt: "2026-06-19T20:14:03.000Z",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "manual",
+          preTokens: 190_000,
+        },
+      }),
+      makeActivity({
+        id: "compaction-failed",
+        createdAt: "2026-06-19T20:14:04.000Z",
+        turnId: "turn-2",
+        kind: "context-compaction",
+        summary: "Context compaction failed",
+        tone: "warning",
+        payload: {
+          status: "failed",
+          trigger: "auto",
+          error: "Rate limit exceeded while summarizing",
+        },
+      }),
+      makeActivity({
+        id: "compaction-in-progress",
+        createdAt: "2026-06-19T20:14:05.000Z",
+        turnId: "turn-3",
+        kind: "context-compaction",
+        summary: "Compacting context...",
+        tone: "info",
+        payload: {
+          status: "inProgress",
+          detail: "status:compacting",
+        },
+      }),
+    ]);
+
+    expect(
+      entries.map((entry) => ({ id: entry.id, detail: entry.detail, tone: entry.tone })),
+    ).toEqual([
+      { id: "compaction-auto", detail: "Auto · 184k to 18.2k tokens", tone: "info" },
+      { id: "compaction-idle", detail: "Idle · 240k to 14k tokens", tone: "info" },
+      { id: "compaction-manual-pre-only", detail: "Manual · from 190k tokens", tone: "info" },
+      {
+        id: "compaction-failed",
+        detail: "Auto · Rate limit exceeded while summarizing",
+        tone: "warning",
+      },
+      { id: "compaction-in-progress", detail: undefined, tone: "info" },
+    ]);
+  });
 });
 
 describe("isLatestTurnSettled", () => {
@@ -6124,6 +6275,52 @@ describe("subagent task stream across a provider restart", () => {
 });
 
 describe("deriveSubagentProgressState", () => {
+  it("keeps parent waits separate from a child's explicit request for input", () => {
+    const wait = (status: string, agentsStates: Record<string, { status: string }>) =>
+      makeActivity({
+        id: `wait-${status}`,
+        kind: "tool.started",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        turnId: "turn-1",
+        payload: {
+          itemType: "collab_agent_tool_call",
+          data: {
+            item: {
+              id: `call-${status}`,
+              type: "collabAgentToolCall",
+              tool: "wait",
+              status,
+              receiverThreadIds: ["working", "question"],
+              agentsStates,
+            },
+          },
+        },
+      });
+    const progress = wait("inProgress", {
+      working: { status: "running" },
+      question: { status: "waiting" },
+    });
+    for (const status of ["inProgress", "completed", "failed", "interrupted"]) {
+      const empty = deriveSubagentProgressState({
+        activities: [wait(status, {})],
+        latestTurnId: TurnId.make("turn-1"),
+        latestTurnSettled: false,
+      });
+      expect(empty?.items ?? []).toEqual([]);
+      const state = deriveSubagentProgressState({
+        activities: [progress, wait(status, {})],
+        latestTurnId: TurnId.make("turn-1"),
+        latestTurnSettled: false,
+      });
+      expect(state?.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "working", status: "running" }),
+          expect.objectContaining({ id: "question", status: "waiting" }),
+        ]),
+      );
+    }
+  });
+
   it("tracks spawned agents through pending, running, and completed states", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

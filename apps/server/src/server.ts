@@ -60,10 +60,12 @@ import { requestPrivacy, requestTracingLayer } from "./httpRequestPrivacy.ts";
 import { WebhookTaskRepositoryLive } from "./scheduled/WebhookTaskRepository.ts";
 import * as ChildEnvironment from "./process/childEnvironment.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { ProjectionThreadPageRepositoryLive } from "./persistence/Layers/ProjectionThreadPages.ts";
 import { layerConfig as SqlitePersistenceLayerLive } from "./persistence/Layers/Sqlite.ts";
 import { ServerLifecycleEventsLive } from "./serverLifecycleEvents.ts";
 import { AnalyticsServiceLayerLive } from "./telemetry/Layers/AnalyticsService.ts";
 import { ProviderReadinessTelemetryLive } from "./telemetry/Layers/ProviderReadinessTelemetry.ts";
+import { TokenUsageTelemetryLive } from "./telemetry/TokenUsageTelemetry.ts";
 import { ProviderSessionDirectoryLive } from "./provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "./persistence/Layers/ProviderSessionRuntime.ts";
 import { ProviderAdapterRegistryLive } from "./provider/Layers/ProviderAdapterRegistry.ts";
@@ -101,6 +103,8 @@ import { RealtimeVoiceDevicesLive } from "./orchestration/Layers/RealtimeVoiceDe
 import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderCommandReactor.ts";
 import { ChildThreadReactorLive } from "./orchestration/Layers/ChildThreadReactor.ts";
 import { GoalWaitReactorLive } from "./orchestration/Layers/GoalWaitReactor.ts";
+import { VerificationReactorLive } from "./orchestration/Layers/VerificationReactor.ts";
+import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
@@ -220,6 +224,8 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ThreadCpuUsage from "./diagnostics/ThreadCpuUsage.ts";
 import * as StallMonitor from "./observability/StallMonitor.ts";
+import { timeStartupLayer } from "./observability/startupStepTimers.ts";
+import { databaseUntouchedSinceReboot, serverStartupSteps } from "./startupSteps.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer.ts";
 import { ThreadSearchLive } from "./orchestration/Layers/ThreadSearch.ts";
@@ -386,7 +392,7 @@ const PlatformServicesLive = ChildEnvironment.layer.pipe(
   ),
 );
 
-// Computer links (docs/design/fleet.md): this server's links to other
+// Computer links: this server's links to other
 // computers and what it does for computers linked to it. Each side's reactor
 // starts with the orchestration reactor; runtime ingestion hands turns that
 // end in a linked computer's thread to the ledger (RemoteRequestTurnEnds).
@@ -416,13 +422,13 @@ const ComputerLinksLayerLive = ComputerLinkReactorsLive.pipe(
 // shared by both layers below.
 const SystemWakeLayerLive = SystemWakeLive.pipe(Layer.provide(ProcessRunnerLive));
 
-// Scheduled tasks (docs/design/fleet.md, Part 6): this computer's tasks and
+// Scheduled tasks: this computer's tasks and
 // the scheduler that starts their runs, started with the other reactors;
 // runtime ingestion hands every turn's end to it (ScheduledRunTurnEnds), and
 // the provider command reactor reads agents' answers from it
 // (ScheduledTaskNotes).
 //
-// Event tasks (docs/design/event-tasks.md) ride on it: their storage, the
+// Event tasks ride on it: their storage, the
 // secret store for signing secrets and `gh` for "Add to GitHub". Their relay
 // hooks (RelayHooks) come from the relay layer, which RelayHostLive builds.
 const ScheduledTasksLayerLive = Layer.mergeAll(
@@ -442,11 +448,11 @@ const ScheduledTasksLayerLive = Layer.mergeAll(
   ),
 );
 
-// Setting up a project copied from another computer (docs/design/fleet.md,
-// Part 8): the reads for a copy of this computer's projects, and the jobs
+// Setting up a project copied from another computer:
+// the reads for a copy of this computer's projects, and the jobs
 // that make copies here. Jobs a restart cut short are finished or undone
 // as the layer starts.
-// A project's brief and notes (docs/design/project-brief-notes.md): the
+// A project's brief and notes: the
 // app's `projectContext.*` RPCs, the project_note_* tools, and the copy "Set
 // up on another computer" carries. An undone turn's note suggestions go.
 const ProjectContextLayerLive = ProjectNotesUndoLive.pipe(
@@ -463,7 +469,7 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
 );
 
 const ReactorLayerLive = Layer.empty.pipe(
-  // Phone alerts (docs/design/push-alerts.md) read the event log, threads and
+  // Phone alerts read the event log, threads and
   // the scheduler's waiting changes from the layers below, and send through
   // the relay; started with the other reactors. The assistants' event record
   // (docs/design/assistants.md) reads the same log with the same checks, from
@@ -471,8 +477,8 @@ const ReactorLayerLive = Layer.empty.pipe(
   // on exists.
   Layer.provideMerge(Layer.mergeAll(PushAlertsLive, AssistantEventsLive)),
   Layer.provideMerge(OrchestrationReactorLive),
-  Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
+  Layer.provideMerge(ProviderRuntimeIngestionLive),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
   // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
@@ -493,9 +499,11 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ComputerLinksLayerLive),
   Layer.provideMerge(ChildThreadReactorLive),
   Layer.provideMerge(
-    Layer.mergeAll(CheckpointReactorLive, ThreadStorageEstimatorLive).pipe(
-      Layer.provideMerge(ThreadDeletionReactorLive),
-    ),
+    Layer.mergeAll(
+      CheckpointReactorLive,
+      ThreadStorageEstimatorLive,
+      VerificationReactorLive.pipe(Layer.provide(VerificationRunnerLive)),
+    ).pipe(Layer.provideMerge(ThreadDeletionReactorLive)),
   ),
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),
   Layer.provideMerge(SleepInhibitorLive),
@@ -507,8 +515,7 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(
     // Adapters ask it before the provider's own scheduling tools (step 3 of
     // docs/design/assistants.md). The pull request watcher and the move share
-    // the action gate: no act for a thread lands across its freeze
-    // (docs/design/fleet.md, Part 3e).
+    // the action gate: no act for a thread lands across its freeze.
     Layer.mergeAll(
       ThreadPullRequestLinkerLive,
       OutsideWorkLookupLive,
@@ -531,11 +538,11 @@ const ProviderSessionDirectoryLayerLive = ProviderSessionDirectoryLive.pipe(
 const ProviderLayerLive = ProviderServiceLive.pipe(
   Layer.provide(ProviderAdapterRegistryLive),
   // Watched keys, read back from their files before any provider event
-  // passes the hook in ProviderService (docs/design/secret-scrubbing.md).
+  // passes the hook in ProviderService.
   // The registry itself sits at the bottom of the runtime, for every door.
   Layer.provide(SecretScrubber.loadSavedKeys),
   Layer.provideMerge(ProviderSessionDirectoryLayerLive),
-  // The session fence reads the thread's row (docs/design/fleet.md, Part 3b).
+  // The session fence reads the thread's row.
   Layer.provide(ThreadSessionAdmissionLive.pipe(Layer.provide(ProjectionThreadRepositoryLive))),
   // Every session starts with its project's brief, read as it starts.
   Layer.provide(
@@ -552,7 +559,7 @@ const ProviderLayerLive = ProviderServiceLive.pipe(
   ),
 );
 
-const PersistenceLayerLive = Layer.empty.pipe(Layer.provideMerge(SqlitePersistenceLayerLive));
+const PersistenceLayerLive = SqlitePersistenceLayerLive.pipe(timeStartupLayer("databaseMs"));
 
 const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
   Layer.provide(VcsProjectConfig.layer),
@@ -724,7 +731,7 @@ const AssistantsLayerLive = AssistantsLive.pipe(
   Layer.provide(ServerSecretStoreLive),
 );
 
-// Agents outside Threadlines (docs/design/outside-agents.md): their
+// Agents outside Threadlines: their
 // connections, which `/mcp/connect` checks every call against, and their
 // sign-in, behind the OAuth routes and the owner's `outsideAgents.*` RPCs.
 // Needs the outside_agent_connections table below and the signing key.
@@ -785,7 +792,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       // Answers to agents' requests for keys; it settles at startup what a
       // previous run left mid-save and sets saved files' expiry timers.
       AgentSecretRequests.layer.pipe(Layer.provide(ProcessRunnerLive)),
-      // Simulators and emulators (docs/design/devices.md): the service, the
+      // Simulators and emulators: the service, the
       // Device tab's channels to the hub, and the reactor that lets a thread
       // put away let go of its devices (and sweeps claims at startup).
       DeviceThreadReactor.layer.pipe(
@@ -799,7 +806,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       // Outside agents' starts and sends by request id (`/mcp/connect`);
       // building it marks the ones a restart cut off.
       OutsideAgentRequestsLive,
-      // The theme library (docs/design/custom-themes.md), over its own tables,
+      // The theme library, over its own tables,
       // and the Showcase, which shares from it and tells it which saves came
       // from the Showcase. Sharing posts through `gh`, like Report a problem.
       ThemeLibraryLive.pipe(
@@ -865,14 +872,18 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // through this layer. Built-in drivers come from `BUILT_IN_DRIVERS`;
   // `providerInstances` hydration merges `settings.providers.<kind>`
   // with explicit `providerInstances` entries on boot.
-  Layer.provideMerge(ProviderInstanceRegistryHydrationLive),
+  Layer.provideMerge(
+    ProviderInstanceRegistryHydrationLive.pipe(
+      Layer.provide(ProjectionThreadPageRepositoryLive.pipe(Layer.provide(PersistenceLayerLive))),
+    ),
+  ),
   // Shared native/canonical NDJSON writers used by both the per-instance
   // drivers (native stream, written from inside each `<X>Adapter`) and
   // `ProviderService` (canonical stream, written after event normalization).
   // Provided once at the runtime level so every consumer sees the same
   // logger instances.
   //
-  // Under them, the watched keys (docs/design/secret-scrubbing.md): one
+  // Under them, the watched keys: one
   // registry under every place that shows, stores or logs agent text, the
   // native log included. Filled by the provider layer's `loadSavedKeys` and
   // by Save.
@@ -895,7 +906,13 @@ const RuntimeDependenciesLive = RuntimeCoreDependenciesLive.pipe(
   Layer.provideMerge(ProcessDiagnosticsLayerLive),
   Layer.provideMerge(TraceDiagnostics.layer),
   // Same ServerSettingsLive instance as RuntimeCoreDependenciesLive: Effect memoizes it.
-  Layer.provideMerge(AnalyticsServiceLayerLive.pipe(Layer.provide(ServerSettingsLive))),
+  // TokenUsageTelemetry sits above AnalyticsService so shutdown flushes daily token buckets
+  // into AnalyticsService before AnalyticsService flushes batches to PostHog.
+  Layer.provideMerge(
+    TokenUsageTelemetryLive.pipe(
+      Layer.provideMerge(AnalyticsServiceLayerLive.pipe(Layer.provide(ServerSettingsLive))),
+    ),
+  ),
   Layer.provideMerge(ExternalLauncher.layer),
   Layer.provideMerge(ServerLifecycleEventsLive),
   Layer.provide(NetService.layer),
@@ -1008,7 +1025,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpComputerServer.layer,
   mcpElicitationRouteLayer,
   agentGitGuardRouteLayer,
-  // Outside agents' tools (docs/design/outside-agents.md).
+  // Outside agents' tools.
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).
   AssistantMcpServerLive,
@@ -1060,6 +1077,9 @@ export const makeRoutesLayer = Layer.mergeAll(
 export const makeServerLayer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig;
+
+    serverStartupSteps.markLoaded();
+    serverStartupSteps.setFirstRunSinceReboot(databaseUntouchedSinceReboot(config.dbPath));
 
     fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
 

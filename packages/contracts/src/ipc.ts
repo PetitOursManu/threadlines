@@ -1,3 +1,5 @@
+import type { SetupTelemetryEvent } from "./setupTelemetry.ts";
+import type { FleetUpdateRequest, FleetUpdateStatus } from "./fleetUpdates.ts";
 import type {
   VcsSwitchRefInput,
   VcsSwitchRefResult,
@@ -349,10 +351,15 @@ import type {
   OrchestrationGetRevertPlanResult,
   OrchestrationGetTurnActivitiesInput,
   OrchestrationGetTurnActivitiesResult,
+  OrchestrationReadArchivedThreadInput,
+  OrchestrationReadArchivedThreadResult,
   OrchestrationThreadSearchInput,
   OrchestrationThreadSearchResult,
   OrchestrationGetTurnDiffInput,
   OrchestrationWarmUpTurnInput,
+  ChoiceDraftKey,
+  ChoiceDraftSnapshot,
+  SetChoiceDraftInput,
   OrchestrationGetTurnDiffResult,
   OrchestrationShellSnapshot,
   OrchestrationShellStreamItem,
@@ -362,6 +369,7 @@ import type {
 import {
   EnvironmentId,
   IsoDateTime,
+  NonNegativeInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -491,8 +499,8 @@ export const DesktopThemeSchema = Schema.Literals(["light", "dark", "system"]);
 const DesktopWindowColorSchema = Schema.String.check(Schema.isPattern(/^#[0-9a-fA-F]{6}$/));
 
 /**
- * The window's own colors under a custom theme (docs/design/custom-themes.md,
- * "Desktop"): what shows before the page paints, and the Windows and Linux
+ * The window's own colors under a custom theme:
+ * what shows before the page paints, and the Windows and Linux
  * title bar buttons.
  */
 export const DesktopThemeColorsSchema = Schema.Struct({
@@ -513,8 +521,8 @@ export const DesktopThemeAppearanceSchema = Schema.Struct({
 export type DesktopThemeAppearance = typeof DesktopThemeAppearanceSchema.Type;
 
 /**
- * Power and heat, for a theme's live art (docs/design/custom-themes.md,
- * "Performance"): on battery it slows, and a `serious` or `critical` thermal
+ * Power and heat, for a theme's live art:
+ * on battery it slows, and a `serious` or `critical` thermal
  * state or a lowered CPU speed limit makes it still.
  */
 export const DesktopPowerStateSchema = Schema.Struct({
@@ -713,7 +721,7 @@ export const DesktopQuitConfirmationRequestSchema = Schema.Struct({
 });
 
 /**
- * "Move them to <computer> and quit" (docs/design/fleet.md, Part 3c): the
+ * "Move them to <computer> and quit": the
  * page queued the working threads as batch `batchId` (`moves.queueMany`) and
  * hands the quit's wait to the main process (`desktop:quit-after-moves`).
  * From then on hiding or closing the window doesn't answer the quit with no,
@@ -751,7 +759,7 @@ export type DesktopBackgroundOptionsPatch = typeof DesktopBackgroundOptionsPatch
 
 /**
  * The `threadlines` command on this computer's PATH, as the desktop app put
- * it there (docs/design/outside-agents.md, "Putting it on PATH"); Settings ›
+ * it there; Settings ›
  * Connections › Agents shows it.
  */
 export const DesktopCliCommandStatusSchema = Schema.Struct({
@@ -805,6 +813,14 @@ export interface DesktopMenuActionPayload {
  * thread, so it registers the pairing and the main process stays a dumb
  * executor that cannot act on a tab nobody claimed.
  */
+export const DesktopPreviewClipSchema = Schema.Struct({
+  webContentsId: Schema.Int,
+  token: Schema.String,
+  action: Schema.Literals(["start", "frame", "stop"]),
+  controlEpoch: Schema.optionalKey(Schema.Int),
+});
+export type DesktopPreviewClip = typeof DesktopPreviewClipSchema.Type;
+
 export const DesktopPreviewTargetSchema = Schema.Struct({
   webContentsId: Schema.Number,
 });
@@ -1082,6 +1098,22 @@ export const DesktopPreviewProfileInputSchema = Schema.Struct({
   loopbackTunnel: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopPreviewProfileInput = typeof DesktopPreviewProfileInputSchema.Type;
+
+export const DesktopPreviewStorageUsageSchema = Schema.Struct({
+  httpCacheBytes: NonNegativeInt,
+  codeCacheBytes: NonNegativeInt,
+  siteCacheBytes: NonNegativeInt,
+  otherBytes: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+});
+export type DesktopPreviewStorageUsage = typeof DesktopPreviewStorageUsageSchema.Type;
+
+export const DesktopPreviewClearCachesResultSchema = Schema.Struct({
+  usage: DesktopPreviewStorageUsageSchema,
+  freedBytes: NonNegativeInt,
+  failedSessions: NonNegativeInt,
+});
+export type DesktopPreviewClearCachesResult = typeof DesktopPreviewClearCachesResultSchema.Type;
 
 /** A browser partition, as handed out by `previewProfilePartition`. */
 export const DesktopPreviewPartitionSchema = Schema.Struct({
@@ -1521,6 +1553,15 @@ export const DesktopPreviewMemorySchema = Schema.Struct({
       workingSetKb: Schema.Number,
       webContentsIds: Schema.Array(Schema.Number),
     }),
+  ),
+  /** Current desktop lifecycle state of each live webview, when known. */
+  lifecycles: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        webContentsId: Schema.Number,
+        state: DesktopPreviewLifecycleState,
+      }),
+    ),
   ),
 });
 export type DesktopPreviewMemory = typeof DesktopPreviewMemorySchema.Type;
@@ -2081,6 +2122,7 @@ export interface DesktopBridge {
     input: DesktopPreviewImportCookiesInput,
   ) => Promise<DesktopPreviewImportCookiesResult>;
   /** Starts passive isolated-world flow event recording on a preview tab. */
+  previewClip?: (input: DesktopPreviewClip) => Promise<string>;
   previewStartFlowRecording?: (input: DesktopPreviewTarget) => Promise<void>;
   /** Stops flow recording on a preview tab and returns captured steps and errors. */
   previewStopFlowRecording?: (
@@ -2115,6 +2157,9 @@ export interface DesktopBridge {
   /** Clears cookies and site storage, then reloads the partition's open tabs. */
   previewClearBrowsingData?: (input: DesktopPreviewPartition) => Promise<void>;
   previewClearCache?: (input: DesktopPreviewPartition) => Promise<void>;
+  previewStorageUsage?: () => Promise<DesktopPreviewStorageUsage>;
+  /** Clears browser and offline caches across sessions, keeping cookies and site databases. */
+  previewClearCaches?: () => Promise<DesktopPreviewClearCachesResult>;
   /** Clears every remembered profile, plus the profile all projects used to share. */
   previewClearAllBrowsingData?: () => Promise<void>;
   setTheme: (appearance: DesktopThemeAppearance) => Promise<void>;
@@ -2314,6 +2359,7 @@ export interface LocalApi {
     getRepositoryStarStatus: () => Promise<RepositoryStarStatus>;
     /** Stars Threadlines on GitHub from the owner's verified GitHub account. */
     starRepository: (input: StarRepositoryInput) => Promise<StarRepositoryResult>;
+    recordSetupEvent: (input: SetupTelemetryEvent) => Promise<void>;
     /** Records an anonymous GitHub star prompt or external support link click. */
     recordGitHubStarEvent: (input: GitHubStarTelemetryEvent) => Promise<void>;
     updateSourceControlTool: (
@@ -2419,11 +2465,16 @@ export interface LocalApi {
  * `environmentId` rather than reaching through the local desktop bridge.
  */
 export interface EnvironmentApi {
+  fleetUpdate?: (input: FleetUpdateRequest) => Promise<FleetUpdateStatus | null>;
   /** Offers this client's browser panel as the page the agent acts on. */
   previewAutomation: {
     connect: (
       input: PreviewAutomationHost,
       listener: (message: PreviewAutomationHostMessage) => void,
+      options?: {
+        readonly onResubscribe?: () => void;
+        readonly onRetry?: (error: unknown, attempt: number) => void;
+      },
     ) => () => void;
     respond: (response: PreviewAutomationResponse) => Promise<void>;
     /** Only for servers that advertise `browserApprovalWait`. */
@@ -2432,8 +2483,11 @@ export interface EnvironmentApi {
     connectClient: (
       input: PreviewAutomationClientHost,
       listener: (message: PreviewAutomationHostMessage) => void,
-      /** Called when the subscription is made again after the connection dropped. */
-      options?: { readonly onResubscribe?: () => void },
+      /** Called when the subscription fails or is made again after the connection dropped. */
+      options?: {
+        readonly onResubscribe?: () => void;
+        readonly onRetry?: (error: unknown, attempt: number) => void;
+      },
     ) => () => void;
     claim: (claim: PreviewAutomationClaim) => Promise<void>;
     /** Only for servers that advertise `browserLoopbackTunnel`. */
@@ -2466,8 +2520,8 @@ export interface EnvironmentApi {
     ) => Promise<ComputerDisconnectChromeResult>;
   };
   /**
-   * Simulators and emulators on the environment's machine
-   * (docs/design/devices.md). Only for servers that advertise `devices`.
+   * Simulators and emulators on the environment's machine.
+   * Only for servers that advertise `devices`.
    */
   device: {
     list: (input: DeviceListInput) => Promise<DeviceServiceState>;
@@ -2579,7 +2633,7 @@ export interface EnvironmentApi {
      *  for the same reason. */
     readCommandOutput?: (input: ProviderCommandOutputInput) => Promise<ProviderCommandOutputResult>;
   };
-  /** MCP app cards (docs/mcp-apps.md). Optional so newer clients can still
+  /** MCP app cards. Optional so newer clients can still
    *  connect to older Threadlines servers. */
   mcpApps?: {
     load: (input: McpAppLoadInput) => Promise<McpAppLoadResult>;
@@ -2588,6 +2642,7 @@ export interface EnvironmentApi {
   /** Provider capabilities scoped to this backend environment. Optional so
    * newer clients can still connect to older Threadlines servers. */
   providers?: {
+    updateProvider?: (input: ServerProviderUpdateInput) => Promise<ServerProviderUpdatedPayload>;
     getExtensions: (
       input: ProviderExtensionsInventoryInput,
     ) => Promise<ProviderExtensionsInventoryResult>;
@@ -2680,7 +2735,7 @@ export interface EnvironmentApi {
     reportViewerTheme?: (input: AgentPageViewerThemeInput) => Promise<void>;
   };
   /**
-   * Suggested commands run from the chat (docs/terminal-command-runs.md).
+   * Suggested commands run from the chat.
    * Optional so newer clients can still connect to older servers; the
    * environment descriptor's `commandRuns` capability says it is there.
    */
@@ -2783,6 +2838,10 @@ export interface EnvironmentApi {
   };
   pullRequests: {
     list: (input: PullRequestListInput) => Promise<PullRequestListResult>;
+    streamList?: (
+      input: PullRequestListInput,
+      onProgress: (partial: PullRequestListResult) => void,
+    ) => Promise<PullRequestListResult>;
     lookup: (input: PullRequestLookupInput) => Promise<PullRequestLookupResult>;
     detail: (input: PullRequestDetailInput) => Promise<PullRequestDetail>;
     activity: (input: PullRequestActivityInput) => Promise<PullRequestActivity>;
@@ -2821,6 +2880,13 @@ export interface EnvironmentApi {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
     /** Fire and forget: see `OrchestrationWarmUpTurnInput`. */
     warmUpTurn: (input: OrchestrationWarmUpTurnInput) => Promise<void>;
+    /** A rejected update, for instance after another device submitted, returns null. */
+    setChoiceDraft: (input: SetChoiceDraftInput) => Promise<number | null>;
+    subscribeChoiceDraft: (
+      input: ChoiceDraftKey,
+      callback: (snapshot: ChoiceDraftSnapshot) => void,
+      options?: { onResubscribe?: () => void },
+    ) => () => void;
     /** Fire-and-forget zero-session standby warm-up on empty composer focus. */
     warmUpStandby?: (input: OrchestrationWarmUpTurnInput) => Promise<void>;
     getTurnDiff: (input: OrchestrationGetTurnDiffInput) => Promise<OrchestrationGetTurnDiffResult>;
@@ -2837,6 +2903,9 @@ export interface EnvironmentApi {
     getRevertPlan: (
       input: OrchestrationGetRevertPlanInput,
     ) => Promise<OrchestrationGetRevertPlanResult>;
+    readArchivedThread: (
+      input: OrchestrationReadArchivedThreadInput,
+    ) => Promise<OrchestrationReadArchivedThreadResult>;
     searchThreads: (
       input: OrchestrationThreadSearchInput,
     ) => Promise<OrchestrationThreadSearchResult>;

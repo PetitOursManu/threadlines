@@ -1,4 +1,5 @@
 import {
+  stableWindowsAppId,
   type AgentGitScope,
   type AgentInvitesMode,
   type AgentThreadsMode,
@@ -20,7 +21,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
-import { normalizeAgentGitBlockedScopes } from "./agentGitGuardrails.ts";
+import { normalizeAgentGitBlockedScopes } from "./agentGitScopes.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection } from "./model.ts";
 
@@ -141,6 +142,9 @@ export function applyServerSettingsPatch(
   const {
     automaticGitFetchInterval,
     computerAlwaysAllowedApps,
+    windowsAllowedApps,
+    removeWindowsAllowedApp,
+    windowsBlockedApps,
     computerBlockedApps,
     newThreadModelSelection,
     newThreadRoomAgents,
@@ -153,15 +157,38 @@ export function applyServerSettingsPatch(
     ...patchForMerge
   } = patch;
   const next = deepMerge(current, patchForMerge);
+  const blocked = new Map(
+    (windowsBlockedApps ?? current.windowsBlockedApps).map((app) => [app.bundleId, app]),
+  );
+  const allowed = new Map(
+    (windowsAllowedApps ?? current.windowsAllowedApps)
+      .filter(
+        (app) =>
+          app.bundleId !== removeWindowsAllowedApp &&
+          stableWindowsAppId(app.bundleId) &&
+          app.publisher?.trim() &&
+          !blocked.has(app.bundleId),
+      )
+      .map((app) => [app.bundleId, app]),
+  );
   // Whole values: merging would keep an old default's options in a new one,
   // and blocked scope arrays are deduplicated and canonically ordered.
   let nextWithReplacements = {
     ...next,
+    enableWindowsAppLaunch: next.enableWindowsAppInspection && next.enableWindowsAppLaunch,
+    enableWindowsForegroundControl:
+      next.enableWindowsAppInspection &&
+      next.enableWindowsAppInteraction &&
+      next.enableWindowsForegroundControl,
+    enableWindowsAppInteraction:
+      next.enableWindowsAppInspection && next.enableWindowsAppInteraction,
     ...(patch.providerInstances !== undefined
       ? { providerInstances: patch.providerInstances }
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(computerAlwaysAllowedApps !== undefined ? { computerAlwaysAllowedApps } : {}),
+    windowsBlockedApps: [...blocked.values()],
+    windowsAllowedApps: [...allowed.values()],
     ...(computerBlockedApps !== undefined ? { computerBlockedApps } : {}),
     ...(newThreadModelSelection !== undefined ? { newThreadModelSelection } : {}),
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),

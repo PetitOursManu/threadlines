@@ -1,4 +1,6 @@
 import {
+  CommandId,
+  RoomAgentRequestId,
   EventId,
   MessageId,
   type OrchestrationAgentRequest,
@@ -11,8 +13,17 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
+import { findableRowBlocks } from "./chatFind/chatFindRows";
 import { deriveMessagesTimelineRows, type MessagesTimelineRow } from "./MessagesTimeline.logic";
-import { deriveSideAnswers, sideExchangeRows, type SideAnswerView } from "./sideAnswers";
+import {
+  deriveSideAnswers,
+  foldedSideExchanges,
+  sideOpen,
+  sideResult,
+  sideStatus,
+  sideExchangeRows,
+  type SideAnswerView,
+} from "./sideAnswers";
 
 const astra = ThreadParticipantId.make("agent-astra");
 
@@ -92,6 +103,36 @@ describe("deriveSideAnswers", () => {
     ]);
   });
 
+  it("explains an older empty review using the denied read, skipping cancelled batch siblings", () => {
+    const id = SideTurnId.make("side-review");
+    const read = (file: string, rawOutput?: string): OrchestrationThreadActivity => ({
+      ...outcome(id, {
+        status: "failed",
+        detail: "/private/checkout/DuplicateWarning/" + file,
+        data: { kind: "read", rawOutput },
+      }),
+      id: EventId.make(file),
+      kind: "tool.completed",
+    });
+    const request = {
+      ...question(id, "2026-01-01T00:00:01Z"),
+      requestKind: "review" as const,
+      requestOutcome: "failed" as const,
+    };
+    const activities = [
+      read("index.tsx", "permission check failed for read_file: user denied permission"),
+      read("DuplicateWarning.tsx"),
+      outcome(id, { outcome: "completed" }),
+    ];
+    const view = (messages: ChatMessage[]) =>
+      deriveSideAnswers({ messages, activities, sideTurns: [] })[0];
+    expect(view([request])?.error).toBe(
+      "The reviewer was denied access to DuplicateWarning/index.tsx.",
+    );
+    expect(view([{ ...request, requestError: "Disconnected" }])?.error).toBe("Disconnected");
+    expect(view([{ ...request, requestKind: "ask" }])?.error).toBe("it ended without a reply.");
+  });
+
   it("keeps an agent's review tagged after it settles, read from its request message", () => {
     const sideTurnId = SideTurnId.make("side-review");
     const request: ChatMessage = {
@@ -124,9 +165,9 @@ describe("deriveSideAnswers", () => {
       askedAtMs: 0,
       publishedAtMs: null,
       compact: false,
-      expanded: false,
+      expanded: true,
     }).asked.find((row) => row.id === view!.answer?.id);
-    expect(answerRow).toMatchObject({ kind: "message", sideReview: request });
+    expect(answerRow).toMatchObject({ kind: "message", sideReview: request, sideDetail: request });
   });
 });
 
@@ -185,7 +226,9 @@ describe("side exchanges in the timeline", () => {
     sideAnswers: ReadonlyArray<SideAnswerView>,
     options: {
       readonly working?: boolean;
-      readonly expanded?: boolean;
+      /** The reader opened (true) or folded (false) the exchange's row. */
+      readonly opened?: boolean;
+      readonly pending?: boolean;
       /** The agent at work (default: the thread's own). */
       readonly agent?: ThreadParticipantId;
       readonly roomAgentNames?: ReadonlyMap<string, string>;
@@ -205,57 +248,64 @@ describe("side exchanges in the timeline", () => {
       turnDiffSummaryByAssistantMessageId: new Map(),
       revertTurnCountByUserMessageId: new Map(),
       sideAnswers,
-      expandedSideTurnIds: new Set(options.expanded ? [sideTurnId] : []),
+      pendingSideTurnIds: new Set(options.pending ? [sideTurnId] : []),
+      openedSideTurns: new Map(options.opened === undefined ? [] : [[sideTurnId, options.opened]]),
       workingParticipantId: options.agent ?? null,
     });
   const layout = (rows: ReadonlyArray<MessagesTimelineRow>) =>
-    rows.map((row) =>
-      row.kind === "side-status"
-        ? `${row.id} ${row.state}${row.compact ? " compact" : ""}`
-        : row.id,
-    );
+    rows.map((row) => (row.kind === "side-status" ? `${row.id} ${row.state}` : row.id));
 
   it("puts an agent's review right after the step that asked, and its later work below", () => {
     const rows = derive(
       [userEntry, step("read", 2), step("review-call", 4), step("edit", 10)],
       [exchange({ askedBy: { participantId: null }, answeredAt: 8 })],
     );
-    // The agent waited for the review, so it reads as one block.
+    // The agent waited for the answer, so the question and the reply's row
+    // read as one block. The row stays folded until the reader opens it.
     expect(layout(rows)).toEqual([
       "user-entry",
       "read",
       "question-side-1",
-      "side-answer:side-1",
+      "review-arrival:side-1",
       "edit",
       "working-indicator-row",
     ]);
+    expect(rows[3]).toMatchObject({ kind: "review-arrival", expanded: false });
+    const opened = derive(
+      [userEntry, step("read", 2), step("review-call", 4), step("edit", 10)],
+      [exchange({ askedBy: { participantId: null }, answeredAt: 8 })],
+      { opened: true },
+    );
+    expect(layout(opened).slice(2, 5)).toEqual([
+      "question-side-1",
+      "review-arrival:side-1",
+      "side-answer:side-1",
+    ]);
   });
 
-  it("answers a side question on one line while the agent works, then posts the answer below", () => {
+  it("leaves your side question's status to the box, then lands its row below, open", () => {
     const entries = [userEntry, step("read", 2), step("edit", 10)];
     const live = derive(entries, [exchange({})]);
+    // Nothing under the question while the box shows the row.
     expect(layout(live)).toEqual([
       "user-entry",
       "read",
       "question-side-1",
-      "side-status:side-1 answering compact",
       "edit",
       "working-indicator-row",
     ]);
-    // Opened, the line shows the answer being written right under it.
+    // The box owns live text, including when the reader watches it.
     const streaming = { ...answer(sideTurnId, at(9)), streaming: true };
-    expect(layout(derive(entries, [exchange({ answer: streaming })], { expanded: true }))).toEqual([
+    expect(layout(derive(entries, [exchange({ answer: streaming })], { opened: true }))).toEqual([
       "user-entry",
       "read",
       "question-side-1",
-      "side-status:side-1 answering compact",
-      "side-answer:side-1",
       "edit",
       "working-indicator-row",
     ]);
 
-    // Done after the agent went on: the line stays, and the answer is posted
-    // where the chat had got to, linked to its question.
+    // Done after the agent went on: a link under the question, and the row
+    // lands open where the chat had got to, with the answer under it.
     const done = derive([...entries, step("test", 14)], [exchange({ answeredAt: 12 })]);
     expect(layout(done)).toEqual([
       "user-entry",
@@ -263,16 +313,181 @@ describe("side exchanges in the timeline", () => {
       "question-side-1",
       "side-status:side-1 answered-below",
       "edit",
+      "review-arrival:side-1",
       "side-answer:side-1",
       "test",
       "working-indicator-row",
     ]);
+    expect(done.find((row) => row.kind === "side-status")).toMatchObject({
+      rowId: "review-arrival:side-1",
+    });
+    // It lands on the line of the agent that kept working, which runs on.
+    expect(done.find((row) => row.id === "review-arrival:side-1")).toMatchObject({
+      expanded: true,
+      agentLine: { placement: "through", agent: null },
+    });
+    expect(done.at(-1)?.agentLine).toMatchObject({ placement: "end", agent: null });
     expect(done.find((row) => row.id === "side-answer:side-1")).toMatchObject({
-      sideReplyTo: { id: "question-side-1" },
+      sideDetail: { id: "question-side-1" },
+    });
+    // Folded by the reader, the row stays and the answer goes.
+    expect(
+      layout(
+        derive([...entries, step("test", 14)], [exchange({ answeredAt: 12 })], { opened: false }),
+      ),
+    ).toEqual([
+      "user-entry",
+      "read",
+      "question-side-1",
+      "side-status:side-1 answered-below",
+      "edit",
+      "review-arrival:side-1",
+      "test",
+      "working-indicator-row",
+    ]);
+  });
+
+  const batchReview = (
+    id: SideTurnId,
+    overrides: Partial<SideAnswerView> = {},
+    batch = "round-1",
+  ): SideAnswerView => {
+    const askedBy = { participantId: null };
+    const participantId = id === sideTurnId ? astra : ThreadParticipantId.make("other");
+    return exchange({
+      sideTurnId: id,
+      participantId,
+      kind: "review",
+      askedBy,
+      question: {
+        ...question(id, at(5)),
+        participantId,
+        fromAgent: askedBy,
+        requestKind: "review",
+        requestId: RoomAgentRequestId.make("request-" + id),
+        reviewInput: {
+          batchId: CommandId.make(batch),
+          basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: at(5) },
+          diff: "+test",
+        },
+      },
+      ...overrides,
+    });
+  };
+
+  it("keeps separate batches apart and posts watched replies once at completion", () => {
+    const second = SideTurnId.make("side-2");
+    const views = [
+      batchReview(sideTurnId, {
+        state: "answered",
+        answer: { ...answer(sideTurnId, at(6)), completedAt: at(16) },
+      }),
+      batchReview(second, {
+        state: "answered",
+        answer: {
+          ...answer(second, at(8)),
+          participantId: ThreadParticipantId.make("other"),
+          completedAt: at(9),
+        },
+      }),
+      batchReview(SideTurnId.make("third"), { state: "failed", error: "Disconnected" }, "round-2"),
+      batchReview(SideTurnId.make("fourth"), { state: "stopped" }, "round-2"),
+    ];
+    const rows = derive([userEntry, step("test", 11)], views, { opened: true });
+    expect(layout(rows)).toEqual([
+      "user-entry",
+      "review-group:round-1",
+      "review-group:round-2",
+      "review-arrival:third",
+      "review-arrival:fourth",
+      "review-arrival:side-2",
+      "test",
+      "review-arrival:side-1",
+      "side-answer:side-1",
+      "working-indicator-row",
+    ]);
+    expect(
+      findableRowBlocks(rows[1]!, {
+        cwd: undefined,
+        skills: [],
+        visualizations: true,
+        sideAnswerRequests: new Set(),
+      }),
+    ).toEqual([views[0]!.question.text]);
+    expect(rows[2]).toMatchObject({
+      members: [
+        { view: { state: "failed", error: "Disconnected" } },
+        { view: { state: "stopped" } },
+      ],
+    });
+    expect(rows[5]).toMatchObject({ view: views[1] });
+    expect(rows[8]).toMatchObject({ sideReview: views[0]!.question });
+    expect(layout(derive([userEntry, step("test", 11)], views))).toEqual(
+      layout(rows).filter((id) => id !== "side-answer:side-1"),
+    );
+  });
+
+  it("keeps streaming text out of find and partial answers in the finished review", () => {
+    const live = batchReview(sideTurnId, {
+      answer: { ...answer(sideTurnId, at(6)), streaming: true },
+    });
+    const other = batchReview(SideTurnId.make("other"));
+    expect(layout(derive([userEntry], [live, other]))).not.toContain(live.answer!.id);
+    expect(layout(derive([userEntry], [live, other], { opened: true }))).not.toContain(
+      live.answer!.id,
+    );
+    const stopped = derive([userEntry], [{ ...live, state: "stopped" }, other]);
+    expect(layout(stopped)).toEqual([
+      "user-entry",
+      "review-group:round-1",
+      "review-arrival:side-1",
+      "working-indicator-row",
+    ]);
+  });
+
+  it("moves only recorded replies into the review and keeps cancellation visible", () => {
+    const first = batchReview(sideTurnId, { state: "answered", answer: answer(sideTurnId, at(7)) });
+    const views = [first, batchReview(SideTurnId.make("other"))];
+    const receipt = {
+      ...userEntry,
+      id: "receipt",
+      createdAt: at(8),
+      message: {
+        ...userEntry.message,
+        id: MessageId.make("receipt"),
+        createdAt: at(8),
+        fromAgent: { participantId: astra },
+        requestId: first.question.requestId,
+        requestKind: "reply" as const,
+      },
+    };
+    const sent = derive([userEntry, receipt], views);
+    expect(layout(sent)).not.toContain("receipt");
+    expect(sent.find((row) => row.kind === "review-arrival")).toMatchObject({
+      delivery: receipt.message,
+    });
+    const failed = derive(
+      [userEntry, receipt],
+      [{ ...first, state: "failed", answer: null, error: "offline", endedAt: at(9) }],
+    );
+    expect(failed.find((row) => row.kind === "review-arrival")).toMatchObject({
+      delivery: receipt.message,
+      createdAt: at(9),
+    });
+    const cancelled = derive(
+      [userEntry, { ...receipt, message: { ...receipt.message, requestOutcome: "cancelled" } }],
+      views,
+    );
+    expect(layout(cancelled)).toContain("receipt");
+    expect(cancelled.find((row) => row.kind === "review-arrival")).toMatchObject({
+      delivery: undefined,
+    });
+    expect(derive([userEntry], views).find((row) => row.kind === "review-arrival")).toMatchObject({
+      delivery: undefined,
     });
   });
 
-  it("names the step a side answer is on, on the working row or its own line", () => {
+  it("says who the working row waits for, and leaves the answerer's step to its row", () => {
     const roomAgentNames = new Map([
       ["primary", "Opus 5.5"],
       [astra, "GPT-6-Astra"],
@@ -304,137 +519,187 @@ describe("side exchanges in the timeline", () => {
     } satisfies WorkLogEntry;
     const review = (overrides: Parameters<typeof exchange>[0] = {}) =>
       exchange({ askedBy: { participantId: null }, kind: "review", ...overrides });
-    /** The working row's words, and the step the answer's own line names
-     *  (undefined: it has no line). */
+    /** The working row's words, and whether the reply has a row of its own
+     *  in the chat, which names its step (SideRow). */
     const live = (
       entries: Parameters<typeof derive>[0],
       sideAnswers: ReadonlyArray<SideAnswerView>,
       options: {
         readonly requests?: ReadonlyArray<OrchestrationAgentRequest>;
         readonly working?: boolean;
+        readonly names?: ReadonlyMap<string, string>;
       } = {},
     ) => {
       const rows = derive(entries, sideAnswers, {
-        roomAgentNames,
+        roomAgentNames: options.names ?? roomAgentNames,
         openAgentRequests: options.requests ?? [],
         working: options.working ?? true,
       });
       const working = rows.find((row) => row.kind === "working");
-      const line = rows.find((row) => row.kind === "side-status");
       return {
         label: working?.kind === "working" ? working.label : null,
         thought: working?.kind === "working" ? working.thought : null,
-        line: line?.kind === "side-status" ? line.liveStep : undefined,
+        row: rows.some((row) => row.kind === "review-arrival"),
       };
     };
 
-    // The review call has nothing to say while Astra works: Astra's step does,
-    // on the working row, so Astra's own line keeps its plain words.
-    expect(live([userEntry, call("review")], [review({ steps: [reading] })])).toEqual({
-      label: "GPT-6-Astra: Reading lock.ts",
-      thought: null,
-      line: null,
-    });
-    expect(live([userEntry, call("review")], [review({ steps: [thinking] })])).toEqual({
-      label: "GPT-6-Astra: Thinking",
-      thought: "The retry path never releases it.",
-      line: null,
-    });
-    // A thought it keeps to itself, as Codex's arrive, still reads as thinking
-    // while it is the newest thing Astra did.
-    const privateThought = { ...thinking, redactedThinking: true };
+    const batch = [batchReview(sideTurnId), batchReview(SideTurnId.make("other"))];
+    expect(live([userEntry, call("review")], batch).label).toBe("Opus 5.5 is waiting for reviews");
+    expect(live([userEntry], batch).label).toBe("Opus 5.5 is working");
+    for (const steps of [[reading], [thinking]]) {
+      expect(live([userEntry, call("review")], [review({ steps })])).toEqual({
+        label: "Opus 5.5 is waiting for reviews",
+        thought: null,
+        row: false,
+      });
+    }
+    // An agent's question: its reply's row names the answerer's step, so the
+    // working row only says who it waits for, with its own agent's thought.
+    for (const overrides of [
+      { steps: [reading] },
+      { steps: [thinking] },
+      { state: "stopping" as const },
+    ]) {
+      expect(live([userEntry, call("ask")], [review({ kind: "ask", ...overrides })])).toEqual({
+        label: "Opus 5.5 is waiting for GPT-6-Astra",
+        thought: null,
+        row: true,
+      });
+    }
     expect(
-      live([userEntry, call("review")], [review({ steps: [reading, privateThought] })]),
-    ).toMatchObject({ label: "GPT-6-Astra: Reading lock.ts", thought: null });
-    expect(live([userEntry, call("review")], [review({ steps: [privateThought] })])).toEqual({
-      label: "GPT-6-Astra: Thinking",
-      thought: null,
-      line: null,
-    });
+      live([userEntry, call("ask")], [review({ kind: "ask", steps: [reading] })], {
+        names: new Map([[astra, "GPT-6-Astra"]]),
+      }).label,
+    ).toBe("Waiting for GPT-6-Astra");
+    // With no name for the answerer, the row reads the call itself.
     expect(
-      live(
-        [userEntry, call("review")],
-        [review({ steps: [privateThought, { ...reading, executionState: "completed" }] })],
-      ),
-    ).toMatchObject({ label: "GPT-6-Astra is reviewing" });
-    expect(live([userEntry, call("ask")], [review({ kind: "ask", state: "stopping" })])).toEqual({
-      label: "GPT-6-Astra is stopping",
-      thought: null,
-      line: null,
-    });
+      live([userEntry, call("ask")], [review({ kind: "ask", steps: [reading] })], {
+        names: new Map([["primary", "Opus 5.5"]]),
+      }).label,
+    ).toBe("Asking GPT-6-Astra");
 
-    // Nobody waits on it from the working row: its own line names the step.
-    // A review whose caller stopped waiting goes on, and a later call is not
-    // waiting on it.
-    const detached = {
-      requestId: "request-1" as never,
-      kind: "review",
-      from: { participantId: null },
-      to: { participantId: astra },
-      callerTurnId: "turn-1" as never,
-      chainEpoch: 0,
-      status: "running",
-      requestMessageId: question(sideTurnId, at(5)).id,
-      sideTurnId,
-      replyAsMessage: true,
-      createdAt: at(5),
-    } satisfies OrchestrationAgentRequest;
-    expect(
-      live([userEntry, call("review")], [review({ steps: [reading] })], { requests: [detached] }),
-    ).toEqual({ label: "Asking GPT-6-Astra for a review", thought: null, line: "Reading lock.ts" });
-    expect(
-      live([userEntry, call("review")], [review({ steps: [reading] })], {
-        requests: [{ ...detached, replyAsMessage: false }],
-      }),
-    ).toMatchObject({ label: "GPT-6-Astra: Reading lock.ts", line: null });
     expect(live([userEntry, call("review", false)], [review({ steps: [reading] })])).toEqual({
-      label: "Working",
+      label: "Opus 5.5 is working",
       thought: null,
-      line: "Reading lock.ts",
+      row: false,
     });
-    expect(
-      live([userEntry, call("review", false)], [review({ steps: [reading] })], { working: false }),
-    ).toEqual({ label: null, thought: null, line: "Reading lock.ts" });
     // The user's own side question is not the one the call waits for.
     expect(live([userEntry, call("review")], [exchange({ steps: [reading] })])).toEqual({
       label: "Asking GPT-6-Astra for a review",
       thought: null,
-      line: "Reading lock.ts",
-    });
-    // Answered: the call's own words until it returns, and no line to name.
-    expect(live([userEntry, call("review")], [review({ answeredAt: 8 })])).toEqual({
-      label: "Asking GPT-6-Astra for a review",
-      thought: null,
-      line: undefined,
+      row: false,
     });
   });
 
-  it("keeps a side question on its one line even once the agent at work stops", () => {
-    // Whether an agent is working can change while the answer is written;
-    // the line must not open by itself when it does.
-    const rows = derive([userEntry, step("read", 2)], [exchange({})], { working: false });
+  it("uses a request and arrival for a single review and leaves the working row in place", () => {
+    const review = exchange({ kind: "review", askedBy: { participantId: null }, answeredAt: 8 });
+    const rows = derive([userEntry, step("work", 6)], [review]);
     expect(layout(rows)).toEqual([
       "user-entry",
-      "read",
-      "question-side-1",
-      "side-status:side-1 answering compact",
+      "review-group:side-1",
+      "work",
+      "review-arrival:side-1",
+      "working-indicator-row",
     ]);
+    expect(rows[3]?.agentLine?.placement).toBe("through");
+    expect(rows[4]?.padTop).toBe(false);
+    const final = {
+      ...userEntry,
+      id: "final",
+      createdAt: at(7),
+      message: {
+        ...userEntry.message,
+        createdAt: at(7),
+        role: "assistant" as const,
+        turnId: "turn-1" as never,
+      },
+    };
+    const settled = derive([userEntry, step("work", 6), final], [review], { working: false });
+    expect(settled.at(-1)?.agentLine).toBeUndefined();
   });
 
-  it("keeps an answer the reader watched under its question when it is done", () => {
+  it("keeps the same work groups through lift-off and only then links the answer", () => {
+    const entries = [userEntry, step("read", 6), step("edit", 10)];
+    const view = exchange({ answeredAt: 8 });
+    const waiting = derive(entries, [view], { pending: true });
+    expect(layout(waiting)).toEqual([
+      "user-entry",
+      "question-side-1",
+      "read",
+      "edit",
+      "working-indicator-row",
+    ]);
+    const landed = derive(entries, [view]);
+    expect(layout(landed)).toContain("side-status:side-1 answered-below");
+    expect(layout(landed)).toContain("review-arrival:side-1");
+    const groups = (rows: MessagesTimelineRow[]) =>
+      rows.flatMap((row) =>
+        row.kind === "work"
+          ? [{ id: row.id, folded: row.folded, entries: row.groupedEntries }]
+          : [],
+      );
+    expect(groups(waiting)).toEqual(groups(landed));
+    // Ended before it said anything: a note under the question, and no row.
+    const stopped = derive(entries, [exchange({ state: "stopped", outcome: "stopped" })]);
+    expect(layout(stopped)).toContain("side-status:side-1 stopped");
+    expect(layout(stopped)).not.toContain("side-answer:side-1");
+    expect(layout(stopped)).not.toContain("review-arrival:side-1");
+    const failed = derive(entries, [exchange({ state: "failed", error: "offline" })]);
+    expect(layout(failed)).toContain("side-status:side-1 failed");
+    expect(layout(failed)).not.toContain("review-arrival:side-1");
+  });
+
+  it("only branches from the requesting agent and ends its last branch there", () => {
+    const entries = [userEntry, step("read", 6)];
+    const review = exchange({ kind: "review", askedBy: { participantId: null }, answeredAt: 8 });
+    const findArrival = (rows: MessagesTimelineRow[]) =>
+      rows.find((r) => r.kind === "review-arrival")!;
+    expect(
+      findArrival(derive(entries, [review], { agent: ThreadParticipantId.make("different") }))
+        .agentLine,
+    ).toBeUndefined();
+    expect(findArrival(derive(entries, [{ ...review, askedBy: null }])).agentLine).toBeUndefined();
+    const end = derive(entries, [review], { working: false, opened: true });
+    expect(findArrival(end).agentLine?.placement).toBe("end");
+    expect(end.at(-1)?.agentLine).toMatchObject({ placement: "past", nested: "end", heads: false });
+  });
+
+  it("shows only known outcomes, preserving partial text", () => {
+    const review = batchReview(sideTurnId);
+    const partial = { ...answer(sideTurnId, at(8)), text: "**One issue**\nmore" };
+    const read = (q: ChatMessage, messages: ChatMessage[] = []) =>
+      sideResult(
+        deriveSideAnswers({ messages: [q, ...messages], activities: [], sideTurns: [] })[0]!,
+      );
+    expect(read(review.question)).toBe("Ended");
+    expect(read(review.question, [partial])).toBe("One issue");
+    expect(
+      read({ ...review.question, requestOutcome: "failed", requestError: "offline" }, [partial]),
+    ).toBe("Failed · offline · One issue");
+  });
+
+  it("keeps a side question's live answer in the box even once the agent at work stops", () => {
+    // Whether an agent is working can change while the answer is written;
+    // the answer must not show in the chat by itself when it does.
+    const rows = derive([userEntry, step("read", 2)], [exchange({})], { working: false });
+    expect(layout(rows)).toEqual(["user-entry", "read", "question-side-1"]);
+  });
+
+  it("posts a watched answer at completion", () => {
     const rows = derive(
       [userEntry, step("read", 2), step("edit", 10), step("test", 14)],
       [exchange({ answeredAt: 12 })],
-      { expanded: true },
+      { opened: true },
     );
     expect(layout(rows)).toEqual([
       "user-entry",
       "read",
       "question-side-1",
-      "side-status:side-1 answered compact",
-      "side-answer:side-1",
-      // The agent's later steps, one group below it.
+      "side-status:side-1 answered-below",
       "edit",
+      "review-arrival:side-1",
+      "side-answer:side-1",
+      "test",
       "working-indicator-row",
     ]);
   });
@@ -451,6 +716,7 @@ describe("side exchanges in the timeline", () => {
       "read",
       "question-side-1",
       "side-status:side-1 answered-below",
+      "review-arrival:side-1",
       "side-answer:side-1",
       "edit",
       "working-indicator-row",
@@ -486,6 +752,7 @@ describe("side exchanges in the timeline", () => {
       "response-entry",
       "question-side-1",
       "side-status:side-1 answered-below",
+      "review-arrival:side-1",
       "side-answer:side-1",
     ]);
   });
@@ -534,6 +801,7 @@ describe("side exchanges in the timeline", () => {
       "read",
       "question-side-1",
       "side-status:side-1 answered-below",
+      "review-arrival:side-1",
       "side-answer:side-1",
       "edit",
       "page-entry",
@@ -564,17 +832,16 @@ describe("side exchanges in the timeline", () => {
         "user-entry",
         "read",
         "question-side-1",
-        "side-answer:side-1",
+        "review-arrival:side-1",
         "edit",
         "working-indicator-row",
       ]);
-      // The question stays on the asker's line; the answer is set in under
-      // it, named by who answered.
+      // The question and the reply's row stay on the asker's line.
       expect(lines(rows)).toEqual([
         null,
         "start own named",
         "through own",
-        "through agent-astra named nested-single",
+        "through own",
         "through own",
         "end own",
       ]);
@@ -598,20 +865,30 @@ describe("side exchanges in the timeline", () => {
         }),
       ];
       const entries = [userEntry, step("read", 2), step("ask-call", 4)];
+      // Folded, the reply is one row under the question.
       expect(layout(derive(entries, asked))).toEqual([
         "user-entry",
         "read",
         "question-side-1",
+        "review-arrival:side-1",
+        "working-indicator-row",
+      ]);
+      expect(layout(derive(entries, asked, { opened: true }))).toEqual([
+        "user-entry",
+        "read",
+        "question-side-1",
+        "review-arrival:side-1",
         "side-steps:side-1",
         "side-answer:side-1",
-        "side-status:side-1 answering",
         "working-indicator-row",
       ]);
       // Its steps are the stretch it is on for as long as it answers, notes
       // already written or not: they keep landing under the same one answer.
       // They fold once it is done.
       const sideStepsFolded = (views: typeof asked) => {
-        const row = derive(entries, views).find((row) => row.id === "side-steps:side-1");
+        const row = derive(entries, views, { opened: true }).find(
+          (row) => row.id === "side-steps:side-1",
+        );
         return row?.kind === "work" ? row.folded : undefined;
       };
       expect(sideStepsFolded(asked)).toBe(false);
@@ -625,23 +902,23 @@ describe("side exchanges in the timeline", () => {
           }),
         ]),
       ).toBe(true);
-      // Set in under the question, from its name down into the line that
-      // says it is answering, while the working agent's line runs past.
-      expect(lines(derive(entries, asked))).toEqual([
+      // Open, its steps and answer hang off the reply's row, while the
+      // working agent's line runs past.
+      expect(lines(derive(entries, asked, { opened: true }))).toEqual([
         null,
         "start own named",
         "through own",
-        "through agent-astra named nested-start",
+        "through own",
         "through agent-astra nested-through",
-        "through own nested-end",
+        "through agent-astra nested-end",
         "end own",
       ]);
-      // Done, its line bends into its answer instead.
       const answered = [
         exchange({ askedBy: { participantId: null }, question, steps: [sideStep], answeredAt: 8 }),
       ];
-      expect(lines(derive(entries, answered)).slice(3)).toEqual([
-        "through agent-astra named nested-start",
+      expect(lines(derive(entries, answered, { opened: true })).slice(3)).toEqual([
+        "through own",
+        "through agent-astra nested-through",
         "through agent-astra nested-end",
         "end own",
       ]);
@@ -677,18 +954,15 @@ describe("side exchanges in the timeline", () => {
         "user-entry",
         "read",
         "question-side-1",
-        "side-steps:side-1",
-        "side-answer:side-1",
+        "review-arrival:side-1",
         "working-indicator-row",
       ]);
-      // Astra's line runs past; the answer set in under its question is the
-      // thread's own agent's, named as such.
+      // Astra's line runs past the question and the reply's row.
       expect(lines(rows)).toEqual([
         null,
         "start agent-astra named",
         "through agent-astra",
-        "through own named nested-start",
-        "through own nested-end",
+        "through agent-astra",
         "end agent-astra",
       ]);
     });
@@ -805,7 +1079,7 @@ describe("side exchanges in the timeline", () => {
       ]);
     });
 
-    it("names a side answer posted after the stretch at its first step", () => {
+    it("lands a side answer posted after the stretch on a row of its own", () => {
       const response = {
         id: "response-entry",
         kind: "message" as const,
@@ -832,6 +1106,7 @@ describe("side exchanges in the timeline", () => {
         "question-side-1",
         "side-status:side-1 answered-below",
         "response-entry",
+        "review-arrival:side-1",
         "side-steps:side-1",
         "side-answer:side-1",
       ]);
@@ -841,8 +1116,10 @@ describe("side exchanges in the timeline", () => {
         "through own",
         "through own",
         "end own",
-        // Its own stretch: named at its steps, bending into its answer.
-        "start agent-astra named",
+        // Off the main agent's line: the row names the answerer, and its
+        // steps and answer hang under it.
+        null,
+        "through agent-astra",
         "end agent-astra",
       ]);
     });
@@ -859,13 +1136,106 @@ describe("side exchanges in the timeline", () => {
         [exchange({ askedBy: { participantId: null }, question: asked, answeredAt: 8 })],
         { working: false },
       );
-      expect(layout(rows)).toEqual(["user-entry", "read", "question-side-1", "side-answer:side-1"]);
-      expect(lines(rows)).toEqual([
-        null,
-        "start own named",
-        "through own",
-        "through agent-astra named nested-single",
+      expect(layout(rows)).toEqual([
+        "user-entry",
+        "read",
+        "question-side-1",
+        "review-arrival:side-1",
       ]);
+      expect(lines(rows)).toEqual([null, "start own named", "through own", "end own"]);
     });
+  });
+});
+
+describe("side exchange rows", () => {
+  const view = (overrides: Partial<SideAnswerView>): SideAnswerView => {
+    const sideTurnId = overrides.sideTurnId ?? SideTurnId.make("side-1");
+    return {
+      sideTurnId,
+      participantId: astra,
+      kind: "ask",
+      askedBy: null,
+      question: question(sideTurnId, "2026-01-01T00:00:01Z"),
+      answer: answer(sideTurnId, "2026-01-01T00:00:05Z"),
+      steps: [],
+      state: "answered",
+      error: null,
+      ...overrides,
+    };
+  };
+
+  it("opens your question's row by default and folds reviews and agents' questions", () => {
+    const yours = view({});
+    const agents = view({ sideTurnId: SideTurnId.make("agent"), askedBy: { participantId: null } });
+    const review = view({
+      sideTurnId: SideTurnId.make("review"),
+      kind: "review",
+      askedBy: { participantId: null },
+    });
+    const none = new Map<SideTurnId, boolean>();
+    expect([yours, agents, review].map((v) => sideOpen(v, none))).toEqual([true, false, false]);
+    // The reader's choice wins either way.
+    const flipped = new Map([
+      [yours.sideTurnId, false],
+      [agents.sideTurnId, true],
+    ]);
+    expect([yours, agents, review].map((v) => sideOpen(v, flipped))).toEqual([false, true, false]);
+    // Find opens what is folded, a live agent's question included. A review
+    // still running has no row yet.
+    const liveReview = { ...review, state: "answering" as const };
+    expect(foldedSideExchanges([yours, agents, review, liveReview], none)).toEqual([
+      agents.sideTurnId,
+      review.sideTurnId,
+    ]);
+    expect(
+      foldedSideExchanges(
+        [yours, { ...agents, state: "answering" }],
+        new Map([[yours.sideTurnId, false]]),
+      ),
+    ).toEqual([yours.sideTurnId, agents.sideTurnId]);
+  });
+
+  it("names how an exchange ended apart from its answer", () => {
+    expect(sideStatus(view({}))).toBeNull();
+    expect(sideStatus(view({ state: "stopped", outcome: "stopped" }))).toBe("Stopped");
+    expect(sideStatus(view({ state: "failed", error: "offline" }))).toBe("Failed · offline");
+    expect(sideStatus(view({ state: "failed", outcome: "timeout" }))).toBe("Timed out");
+    expect(sideResult(view({ state: "failed", outcome: "timeout" }))).toBe(
+      "Timed out · Yes, except when the write fails.",
+    );
+  });
+
+  it("finds an agent's question as its plain text, and a live reply's row not at all", () => {
+    const context = {
+      cwd: undefined,
+      skills: [],
+      visualizations: true,
+      sideAnswerRequests: new Set<never>(),
+    };
+    const sideTurnId = SideTurnId.make("agent");
+    const asked = {
+      ...question(sideTurnId, "2026-01-01T00:00:01Z"),
+      text: "  Is `release()` called on **every** path?\n",
+      fromAgent: { participantId: null },
+      requestKind: "ask" as const,
+    };
+    const rows = sideExchangeRows({
+      view: view({
+        sideTurnId,
+        askedBy: { participantId: null },
+        question: asked,
+        answer: null,
+        state: "answering",
+      }),
+      askedAtMs: 0,
+      publishedAtMs: null,
+      compact: false,
+      expanded: false,
+    }).asked;
+    expect(rows.map((row) => row.kind)).toEqual(["message", "review-arrival"]);
+    expect(findableRowBlocks(rows[0]!, context)).toEqual([
+      "Is `release()` called on **every** path?",
+    ]);
+    expect(findableRowBlocks(rows[1]!, context)).toBeNull();
   });
 });

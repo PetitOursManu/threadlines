@@ -19,6 +19,9 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsAppsToolInput,
+  WindowsLaunchInput,
+  WindowsActionInputs,
   ComputerAppsToolInput,
   ComputerAppToolInput,
   ComputerClickToolInput,
@@ -32,6 +35,14 @@ import {
 import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
+import {
+  enabledUnixTool,
+  enabledWindowsTool,
+  providerUnixComputerTools,
+  providerWindowsTools,
+  type UnixComputerTools,
+  type WindowsTools,
+} from "../computerUse/platform.ts";
 import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
 
 export const COMPUTER_MCP_SERVER_NAME = "threadlines_computer";
@@ -83,10 +94,20 @@ export const COMPUTER_TOOL_NAMES = [
   CHROME_RELEASE_TOOL_NAME,
 ] as const;
 
-export const CLAUDE_COMPUTER_TOOL_IDS = COMPUTER_TOOL_NAMES.map(
-  (name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`,
-);
-
+export function claudeComputerToolIds(
+  platform: NodeJS.Platform = process.platform,
+  flags = providerWindowsTools(),
+  unixFlags: UnixComputerTools = providerUnixComputerTools(platform),
+) {
+  return COMPUTER_TOOL_NAMES.filter((name) =>
+    platform === "win32"
+      ? enabledWindowsTool(name, flags)
+      : enabledUnixTool(name, {
+          browser: unixFlags.browser,
+          nativeApps: platform === "darwin" && unixFlags.nativeApps,
+        }),
+  ).map((name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`);
+}
 const GenericResult = Schema.Record(Schema.String, Schema.Unknown);
 
 export const ComputerAppsTool = loadedUpFront(
@@ -107,7 +128,7 @@ export const ComputerSnapshotTool = loadedUpFront(
   Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
     description:
       "Read an approved macOS window's Accessibility tree with [ref=eN] and snapshotId. Pass ocr=true for canvas or PDF apps using Apple Vision OCR.",
-    parameters: ComputerSnapshotToolInput,
+    parameters: Schema.Struct({ ...ComputerSnapshotToolInput.fields, windowId: Schema.Int }),
     success: GenericResult,
   })
     .annotate(Tool.Title, "Snapshot Mac window")
@@ -121,7 +142,7 @@ export const ComputerScreenshotTool = loadedOnDemand(
   Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
     description:
       "Capture one approved macOS window (or a logical-point crop inside it) via ScreenCaptureKit, excluding overlapping windows and scaled 1:1 to logical screen points.",
-    parameters: ComputerScreenshotToolInput,
+    parameters: Schema.Struct({ ...ComputerScreenshotToolInput.fields, windowId: Schema.Int }),
     success: GenericResult,
   })
     .annotate(Tool.Title, "Screenshot Mac window")
@@ -216,7 +237,7 @@ export const ComputerAppTool = loadedOnDemand(
 export const ChromeConnectTool = loadedUpFront(
   Tool.make(CHROME_CONNECT_TOOL_NAME, {
     description:
-      "Ask the user to pick and share one already-open tab from their real Chrome browser. Use chrome_open_tab instead when you want to open a specific URL in a new background tab. Returns a single-tab grantId once approved.",
+      "Only when the user asks for their real Chrome/Brave/Edge browser, refers to a tab already open there, or hits a sign-in, passkey, or extension wall in threadlines_browser: share one open tab from their real browser. Always allow selects the active or only eligible tab; otherwise the user picks. Returns a single-tab grantId.",
     parameters: ChromeConnectToolInput,
     success: GenericResult,
   })
@@ -227,10 +248,10 @@ export const ChromeConnectTool = loadedUpFront(
     .annotate(Tool.OpenWorld, true),
 );
 
-export const ChromeOpenTabTool = loadedUpFront(
+export const ChromeOpenTabTool = loadedOnDemand(
   Tool.make(CHROME_OPEN_TAB_TOOL_NAME, {
     description:
-      "Ask the user to approve opening a specific http or https URL in a new background tab in their real Chrome browser without bringing Chrome to the front. Use this when the page is not already open or when you need a different origin than an existing grant. Returns a single-tab grantId locked to that URL's origin once approved.",
+      "Only when the user asks to open a URL in their real Chrome/Brave/Edge browser, when threadlines_browser cannot handle a site's existing session, passkey, or extension, or when moving to another origin from an active Chrome grant: open an http or https URL in a new background tab in their real browser. Asks for approval unless Always allow is on. Default to threadlines_browser (browser_open_tab) for ordinary web pages. Returns a single-tab grantId locked to the destination origin.",
     parameters: ChromeOpenTabToolInput,
     success: GenericResult,
   })
@@ -402,3 +423,195 @@ export const COMPUTER_TOOLS = [
   ChromeSelectTool,
   ChromeReleaseTool,
 ];
+
+const pickerHelp =
+  "Pass a listed windowId for apps with multiple windows. Reuse windowId and grantId across approved actions and reads on that window.";
+const windowsActionTarget = {
+  bundleId: ComputerClickToolInput.fields.bundleId,
+  pid: Schema.Int,
+  windowId: Schema.Int,
+  ref: Schema.NonEmptyString,
+  snapshotId: Schema.NonEmptyString,
+  grantId: ComputerClickToolInput.fields.grantId,
+};
+const interactionHelp =
+  " Use a fresh eN control ref. Reuse the grantId for this approved window. Inspect after acting and never replay an uncertain action.";
+const foregroundDescriptions = {
+  click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
+  type: "Fill empty fields in the background without clicking first. After success, reuse the snapshotId for untouched eN refs. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
+  scroll:
+    "Scroll by ref in the background. Foreground accepts a point or ref and one signed delta up to 1200.",
+  press:
+    "Press Enter, Tab, Shift+Tab, Space, Escape, Backspace, Delete, Home, End, Left, Right, Up, Down, PageUp or PageDown on the focused ref.",
+  drag: "Drag between two points in one window.",
+  app: "Focus or restore an existing approved window. Cannot launch or quit an app.",
+};
+const windowsForegroundTools = Object.entries(WindowsActionInputs).map(([action, parameters]) =>
+  loadedOnDemand(
+    Tool.make(`computer_${action}`, {
+      description:
+        foregroundDescriptions[action as keyof typeof foregroundDescriptions] +
+        " Reuse the window grantId. Foreground requires mode=foreground and local approval. Never auto-escalate or replay." +
+        (["click", "type", "scroll"].includes(action)
+          ? " Background requires a fresh eN ref."
+          : "") +
+        (["click", "scroll", "drag"].includes(action)
+          ? " For points use snapshotId with window coordinates or frameId with screenshot pixels."
+          : ""),
+      parameters,
+      success: GenericResult,
+    })
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+);
+const windowsBackgroundTools = [
+  loadedOnDemand(
+    Tool.make(COMPUTER_CLICK_TOOL_NAME, {
+      description: "Activate a Windows control once in the background." + interactionHelp,
+      parameters: Schema.Struct(windowsActionTarget),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Activate Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_TYPE_TOOL_NAME, {
+      description:
+        "Fill empty Windows fields in the background without clicking first. After success, reuse the grantId and snapshotId for untouched eN refs. Use clear=true only to replace text. Cannot submit. Never replay an uncertain action.",
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        text: Schema.String,
+        clear: Schema.optionalKey(Schema.Boolean),
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Fill Windows field")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_SCROLL_TOOL_NAME, {
+      description:
+        "Scroll a Windows control in the background. Use signed deltaX or deltaY. Magnitudes of 100 or more request a large step." +
+        interactionHelp,
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        deltaX: ComputerScrollToolInput.fields.deltaX,
+        deltaY: ComputerScrollToolInput.fields.deltaY,
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Scroll Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Idempotent, false),
+  ),
+];
+const launchApps = loadedUpFront(
+  Tool.make(COMPUTER_APPS_TOOL_NAME, {
+    description:
+      "List running Windows apps. Set includeInstalled=true and optional query to find signed apps and launchIds.",
+    parameters: WindowsAppsToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "List Windows apps")
+    .annotate(Tool.Readonly, true),
+);
+const windowsAppTool = ({ launch, foreground, interaction }: WindowsTools) =>
+  loadedOnDemand(
+    Tool.make(COMPUTER_APP_TOOL_NAME, {
+      description: [
+        interaction && "Choose a background menuPath such as ['View','Refresh'] with action=menu.",
+        foreground && "Focus or restore with mode=foreground.",
+        (interaction || foreground) && "Use bundleId, pid, windowId and grantId.",
+        launch && "Launch signed apps by launchId only. Local thread approval covers relaunches.",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      parameters:
+        !interaction && !foreground
+          ? WindowsLaunchInput
+          : Schema.Struct({
+              action: Schema.Literals([
+                ...(interaction ? ["menu"] : []),
+                ...(foreground ? ["focus", "restore"] : []),
+                ...(launch ? ["launch"] : []),
+              ]),
+              ...(launch
+                ? {
+                    launchId: Schema.optionalKey(Schema.NonEmptyString),
+                    reason: WindowsLaunchInput.fields.reason,
+                  }
+                : {}),
+              bundleId: launch ? Schema.optionalKey(Schema.NonEmptyString) : Schema.NonEmptyString,
+              pid: launch ? Schema.optionalKey(Schema.Int) : Schema.Int,
+              windowId: launch ? Schema.optionalKey(Schema.Int) : Schema.Int,
+              grantId: WindowsActionInputs.app.fields.grantId,
+              ...(interaction ? { menuPath: WindowsActionInputs.app.fields.menuPath } : {}),
+              ...(foreground ? { mode: WindowsActionInputs.app.fields.mode } : {}),
+            }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  );
+const windowsInspectionTools = [
+  loadedUpFront(
+    Tool.make(COMPUTER_APPS_TOOL_NAME, {
+      description:
+        "List running Windows apps with their app identifier, PID, publisher and window count. Always allowed apps include eligible windows and IDs.",
+      parameters: ComputerAppsToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "List Windows apps")
+      .annotate(Tool.Readonly, true),
+  ),
+  loadedUpFront(
+    Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
+      description:
+        "Read Windows UI Automation controls. Set ocr=true for WebView2, Electron, canvas or PDF text. In the host or verified WebView2 panes, use foreground click or scroll with the latest ocrItems refs (tN) or points. Drag uses points. Other embedded processes are read-only. " +
+        pickerHelp,
+      parameters: ComputerSnapshotToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Read Windows controls")
+      .annotate(Tool.Readonly, true),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
+      description: "Capture one approved Windows window. " + pickerHelp,
+      parameters: ComputerScreenshotToolInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Capture Windows window")
+      .annotate(Tool.Readonly, true),
+  ),
+];
+export function computerToolsForPlatform(
+  platform: NodeJS.Platform,
+  flags: WindowsTools = providerWindowsTools(),
+  unixFlags: UnixComputerTools = providerUnixComputerTools(platform),
+) {
+  if (platform !== "win32") {
+    const effective: UnixComputerTools = {
+      browser: unixFlags.browser,
+      nativeApps: platform === "darwin" && unixFlags.nativeApps,
+    };
+    return COMPUTER_TOOLS.filter((tool) => enabledUnixTool(tool.name, effective));
+  }
+  return [
+    ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools).filter(
+      (t) => t.name !== COMPUTER_APP_TOOL_NAME,
+    ),
+    ...windowsInspectionTools,
+    windowsAppTool(flags),
+    ...COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")),
+  ]
+    .filter((t) => enabledWindowsTool(t.name, flags))
+    .map((t) => (flags.launch && t.name === COMPUTER_APPS_TOOL_NAME ? launchApps : t));
+}

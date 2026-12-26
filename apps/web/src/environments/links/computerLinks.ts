@@ -1,5 +1,5 @@
 /**
- * Computer links as this app sees them (docs/design/fleet.md, Rev 4).
+ * Computer links as this app sees them.
  *
  * Every connected computer whose server reports `computerLinks` streams its
  * links snapshot (`links.subscribe`): its own links to other computers
@@ -153,6 +153,7 @@ export function startComputerLinksSync(): () => void {
       streams.set(
         environmentId,
         connection.client.links.subscribe((snapshot) => store().put(environmentId, snapshot), {
+          onRetry: () => store().markStale(environmentId),
           onResubscribe: () => store().markStale(environmentId),
         }),
       );

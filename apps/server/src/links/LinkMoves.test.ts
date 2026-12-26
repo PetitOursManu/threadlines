@@ -6,6 +6,7 @@ import * as path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChildRequestId,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -170,7 +171,7 @@ interface CarryRecord {
   readonly forgotten?: Array<ThreadId>;
   /** The engine fails to create the moved thread. */
   readonly failImport?: boolean;
-  /** What the agent here keeps of a moved thread (docs/design/fleet.md, Part 3e). */
+  /** What the agent here keeps of a moved thread. */
   readonly capabilities?: Partial<ProviderAdapterCapabilities>;
   /** This computer's General Chats folder, for a general chat that moves here. */
   readonly generalChatsRoot?: string;
@@ -501,6 +502,65 @@ const filesUnder = (root: string): string[] =>
     : [];
 
 describe("LinkMoves", () => {
+  it.live("moves a recording with its reply and remaps its attachment link", () => {
+    const repos = makeRepos();
+    const dispatched: OrchestrationCommand[] = [];
+    const thread = movingThread();
+    const name = "thread-a-12345678-1234-1234-1234-123456789abc.mp4";
+    fs.mkdirSync(path.join(repos.root, "attachments"), { recursive: true });
+    fs.writeFileSync(path.join(repos.root, "attachments", name), "recording");
+    return Effect.gen(function* () {
+      const { manifest, payload } = yield* pack(repos, null, undefined, {
+        thread: {
+          ...thread,
+          messages: [{ ...thread.messages[0]!, text: "![Demo](/attachments/" + name + ")" }],
+        },
+      });
+      const state = yield* deliver(manifest, payload);
+      assert.equal(state.status, "committed", state.reason);
+      const command = dispatched.find((entry) => entry.type === "thread.import");
+      assert(command?.type === "thread.import");
+      const newName = command.messages[0]?.text.match(/\/attachments\/([\w-]+\.mp4)/)?.[1];
+      assert(newName && newName !== name);
+      const config = yield* ServerConfig;
+      assert.equal(fs.readFileSync(path.join(config.attachmentsDir, newName), "utf8"), "recording");
+    }).pipe(Effect.provide(testLayer(repos, dispatched)));
+  });
+  it.live(
+    "moves a peer wake's sender as transcript history without its approval or ceiling",
+    () => {
+      const repos = makeRepos();
+      const dispatched: OrchestrationCommand[] = [];
+      const thread = movingThread();
+      const peerAuthor = {
+        threadId: ThreadId.make("sender"),
+        requestId: ChildRequestId.make("peer-request"),
+      };
+      const wake = {
+        ...thread.messages[0]!,
+        fromThread: {
+          ...peerAuthor,
+          kind: "request" as const,
+          peer: true as const,
+          ceiling: { runtimeMode: "full-access" as const, interactionMode: "default" as const },
+        },
+      };
+      return Effect.gen(function* () {
+        const { manifest, payload } = yield* pack(repos, null, undefined, {
+          thread: { ...thread, messages: [wake] },
+        });
+        assert.deepEqual(manifest.thread.messages[0]?.peerAuthor, peerAuthor);
+        assert.isUndefined(manifest.thread.messages[0]?.fromThread);
+        const state = yield* deliver(manifest, payload);
+        assert.equal(state.status, "committed", state.reason);
+        const command = dispatched.find((entry) => entry.type === "thread.import");
+        assert(command?.type === "thread.import");
+        assert.deepEqual(command.messages[0]?.peerAuthor, peerAuthor);
+        assert.isUndefined(command.messages[0]?.fromThread);
+      }).pipe(Effect.provide(testLayer(repos, dispatched)));
+    },
+  );
+
   it.live("rebuilds the moved checkout in a worktree of its own and imports the thread", () => {
     const repos = makeRepos();
     const dispatched: OrchestrationCommand[] = [];

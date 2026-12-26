@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as Tracer from "effect/Tracer";
+import * as TestClock from "effect/testing/TestClock";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -13,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
+import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
@@ -23,6 +27,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
@@ -31,6 +36,8 @@ import { PROJECT_BRIEF_CLEARED_NOTE, projectBriefHash } from "../projectBriefPre
 import {
   buildPermissionsApprovalResponse,
   buildTurnStartParams,
+  buildTurnSteerParams,
+  canIgnoreModelRefreshFailure,
   classifyCodexStderrLine,
   codexRequestTimeoutError,
   enrichCollabAgentToolPayload,
@@ -38,6 +45,7 @@ import {
   isRecoverableThreadResumeError,
   makeCodexStderrLineClassifier,
   makeCodexSessionRuntime,
+  type CodexSessionRuntimeShape,
   openCodexThread,
   readCollabChildThreadMetadata,
   readCollabParentTurnId,
@@ -231,17 +239,79 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
+  const panelContext = {
+    threadlines_controls: {
+      kind: "application",
+      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
+    },
+  };
+
+  it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
+    for (const mode of ["default", "plan", undefined] as const) {
+      const params = Effect.runSync(
+        buildTurnStartParams({
+          threadId: "provider-thread-controls",
+          runtimeMode: "full-access",
+          ...(mode ? { interactionMode: mode } : {}),
+          computerTools: true,
+        }),
+      );
+      const controls = params.additionalContext?.threadlines_controls;
+      assert.equal(controls?.kind, "application");
+      assert.ok(controls?.value.includes("mcp__threadlines_browser__browser_snapshot"));
+      assert.ok(controls?.value.includes("threadlines-place:plugins.connections"));
+      assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
+      assert.equal(
+        controls?.value.includes("mcp__threadlines_computer__computer_apps"),
+        process.platform === "darwin",
+      );
+      assert.equal(
+        Boolean(params.additionalContext?.threadlines_browser_demos),
+        mode === "default",
+      );
+    }
+  });
+
+  it("preserves native audio on starts and steers and sends Persistent as a Codex effort", () => {
+    const attachments = [{ type: "localAudio", path: "/tmp/clip.wav" }] as const;
+    const threadId = "provider-audio";
+    const start = Effect.runSync(
+      buildTurnStartParams({
+        threadId,
+        runtimeMode: "approval-required",
+        model: "gpt-6.3-astra",
+        effort: "persistent",
+        interactionMode: "default",
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(start.input, attachments);
+    assert.equal(start.effort, "persistent");
+    assert.equal(start.collaborationMode?.settings.reasoning_effort, "persistent");
+    const steer = Effect.runSync(
+      buildTurnSteerParams({
+        threadId,
+        expectedTurnId: TurnId.make("turn-audio"),
+        attachments,
+      }),
+    );
+    assert.deepStrictEqual(steer.input, attachments);
+  });
+
   it("keeps a side answer read-only with no approvals, whatever the thread's mode", () => {
     const params = Effect.runSync(
       buildTurnStartParams({
         threadId: "provider-thread-side",
         runtimeMode: "full-access",
         prompt: "What does this do?",
+        interactionMode: "default",
+        computerTools: true,
         lockdown: true,
       }),
     );
     assert.equal(params.approvalPolicy, "never");
     assert.deepStrictEqual(params.sandboxPolicy, { type: "readOnly" });
+    assert.deepStrictEqual(params.additionalContext, {});
   });
 
   it("includes plan collaboration mode when requested", () => {
@@ -257,6 +327,11 @@ describe("buildTurnStartParams", () => {
       }),
     );
 
+    assert.ok(
+      !params.collaborationMode?.settings.developer_instructions?.includes(
+        "browser_recording_start",
+      ),
+    );
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       clientUserMessageId: "message-user-1",
@@ -272,12 +347,13 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
+      additionalContext: panelContext,
       collaborationMode: {
         mode: "plan",
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -303,6 +379,7 @@ describe("buildTurnStartParams", () => {
     assert.deepStrictEqual(params, {
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "workspaceWrite",
       },
@@ -316,12 +393,16 @@ describe("buildTurnStartParams", () => {
           url: "data:image/png;base64,abc",
         },
       ],
+      additionalContext: {
+        ...panelContext,
+        threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
+      },
       model: "gpt-5.3-codex",
       collaborationMode: {
         mode: "default",
         settings: {
           model: "gpt-5.3-codex",
-          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
+          developer_instructions: `${CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS}\n\n${FILE_LINK_INSTRUCTIONS}`,
         },
       },
     });
@@ -376,7 +457,7 @@ describe("buildTurnStartParams", () => {
 
     const normal = instructionsOf({});
     assert.ok(normal.includes("`mcp__threadlines_room__schedule_create`"));
-    assert.ok(normal.includes("<threadlines_browser>"));
+    assert.ok(!normal.includes("<threadlines_browser>"));
 
     const lockedDown = instructionsOf({ lockdown: true });
     assert.ok(!lockedDown.includes("<threadlines_schedules>"));
@@ -412,8 +493,10 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
+      approvalsReviewer: "user",
       sandboxPolicy: {
         type: "readOnly",
       },
@@ -436,6 +519,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
+      additionalContext: panelContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
@@ -947,8 +1031,6 @@ describe("isRecoverableThreadResumeError", () => {
 
 describe("classifyCodexStderrLine", () => {
   it("filters benign Codex startup stderr noise", () => {
-    const modelRefreshWarning =
-      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: timeout while fetching models";
     const mcpWorkerClosedWarning =
       "2026-05-27T03:14:38.810814Z ERROR mcp-transport-worker: worker quit with fatal: Transport channel closed, when attempting to receive initialized notification";
     const currentMcpWorkerClosedWarning =
@@ -956,10 +1038,43 @@ describe("classifyCodexStderrLine", () => {
     const rmcpWorkerClosedWarning =
       '2026-06-01T18:44:20.841238Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer error=\\"invalid_request\\"", error_description=\\"No access token was provided in this request\\"" })';
 
-    assert.equal(classifyCodexStderrLine(modelRefreshWarning), null);
     assert.equal(classifyCodexStderrLine(mcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(currentMcpWorkerClosedWarning), null);
     assert.equal(classifyCodexStderrLine(rmcpWorkerClosedWarning), null);
+  });
+
+  it("hides model refresh network errors only with a readable, populated model cache", async () => {
+    const prefix =
+      "2026-05-27T03:14:34.196768Z ERROR codex_models_manager::manager: failed to refresh available models: ";
+    const cached = Effect.succeed('{"models":[{"slug":"gpt-6.3-astra"}]}');
+    for (const reason of [
+      "timeout while fetching models",
+      "request timed out",
+      "Connection failed: error sending request",
+      "stream disconnected before completion: connection reset by peer",
+    ]) {
+      const classified = classifyCodexStderrLine(prefix + reason);
+      assert.ok(classified);
+      assert.equal(
+        await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cached)),
+        true,
+      );
+      for (const cache of [
+        Effect.fail("missing"),
+        Effect.succeed("{"),
+        Effect.succeed('{"models":[]}'),
+        Effect.succeed('{"models":[{"slug":""}]}'),
+      ]) {
+        assert.equal(
+          await Effect.runPromise(canIgnoreModelRefreshFailure(classified.message, cache)),
+          false,
+        );
+      }
+    }
+    assert.equal(
+      await Effect.runPromise(canIgnoreModelRefreshFailure(prefix + "401 Unauthorized", cached)),
+      false,
+    );
   });
 
   it("keeps actionable Codex stderr lines visible", () => {
@@ -1025,6 +1140,61 @@ describe("classifyCodexStderrLine", () => {
 });
 
 describe("openCodexThread", () => {
+  it("allows slow project instructions and pins manual approvals on a resume", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const opened = yield* openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(
+              method: M,
+              params: CodexRpc.ClientRequestParamsByMethod[M],
+            ) => {
+              assert.equal(method, "thread/resume");
+              assert.equal(params.approvalsReviewer, "user");
+              return Effect.sleep("5 minutes").pipe(
+                Effect.as(
+                  makeThreadOpenResponse("resumed") as CodexRpc.ClientRequestResponsesByMethod[M],
+                ),
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "auto-accept-edits",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "resumed",
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 minutes");
+        assert.equal((yield* Fiber.join(opened)).thread.id, "resumed");
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  it("does not discard a carried session when its resume times out", async () => {
+    const calls: string[] = [];
+    const error = codexRequestTimeoutError("resume a Codex thread");
+    const result = await Effect.runPromise(
+      openCodexThread({
+        client: {
+          request: (method) => {
+            calls.push(method);
+            return Effect.fail(error);
+          },
+        },
+        threadId: ThreadId.make("thread-1"),
+        runtimeMode: "approval-required",
+        cwd: "/tmp/project",
+        requestedModel: undefined,
+        serviceTier: undefined,
+        resumeThreadId: "carried",
+        resumePath: "/tmp/session",
+      }).pipe(Effect.result),
+    );
+    assert.equal(result._tag, "Failure");
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
   it("falls back to thread/start when resume fails recoverably", async () => {
     const calls: Array<{
       method: "thread/start" | "thread/resume" | "thread/fork";
@@ -1151,6 +1321,33 @@ describe("openCodexThread", () => {
       ),
       (error: unknown) =>
         isCodexAppServerRequestError(error) && error.errorMessage === "thread not found",
+    );
+    assert.deepStrictEqual(calls, ["thread/resume"]);
+  });
+
+  it("rejects a different conversation when native resume is required", async () => {
+    const calls: string[] = [];
+    await assert.rejects(
+      Effect.runPromise(
+        openCodexThread({
+          client: {
+            request: <M extends "thread/start" | "thread/resume" | "thread/fork">(method: M) => {
+              calls.push(method);
+              return Effect.succeed(
+                makeThreadOpenResponse("different") as CodexRpc.ClientRequestResponsesByMethod[M],
+              );
+            },
+          },
+          threadId: ThreadId.make("thread-1"),
+          runtimeMode: "full-access",
+          cwd: "/tmp/project",
+          requestedModel: undefined,
+          serviceTier: undefined,
+          resumeThreadId: "original",
+          resumeRequired: true,
+        }),
+      ),
+      /different conversation/,
     );
     assert.deepStrictEqual(calls, ["thread/resume"]);
   });
@@ -1893,6 +2090,25 @@ describe("Codex room tools", () => {
       return { runtime, args: (spawned?.args ?? []).map(String), token };
     });
 
+  it("looks up audio on later catalog pages and follows the last turn's model for steers", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { runtime } = yield* spawnRuntime({
+          threadId: ThreadId.make("audio-thread"),
+          serverPort: 0,
+          runtimeMode: "approval-required",
+        });
+        yield* runtime.start();
+        assert.equal(yield* runtime.supportsAudio(), false);
+        assert.equal(yield* runtime.supportsAudio("gpt-6.3-astra"), true);
+        assert.equal(yield* runtime.supportsAudio("custom-model"), false);
+        yield* runtime.sendTurn({ input: "Listen", model: "gpt-6.3-astra" });
+        assert.equal(yield* runtime.supportsAudio(), true);
+        yield* runtime.close;
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+    );
+  });
+
   it("a conversation it couldn't reopen starts fresh and says so, so the thread is given its history", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
@@ -2015,6 +2231,7 @@ const opened = (id) => ({
   },
 });
 let rest = "";
+let goal = null;
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   rest += chunk;
@@ -2033,11 +2250,29 @@ process.stdin.on("data", (chunk) => {
     } else if (method === "thread/start") {
       write({ id, result: opened("thread-new") });
     } else if (method === "thread/resume") {
-      write({ id, result: opened(params.threadId) });
+      if (params.threadId === "missing-conversation") write({ id, error: { code: -32603, message: "thread not found" } });
+      else write({ id, result: opened(params.threadId) });
     } else if (method === "thread/fork") {
       write({ id, result: opened("thread-forked") });
     } else if (method === "thread/inject_items") {
       write({ id, result: {} });
+    } else if (method === "model/list" && process.env.PEER_SETTINGS === "no-models") {
+      write({ id, error: { code: -32603, message: "models are unavailable" } });
+    } else if (method === "model/list") {
+      const model = (id, defaultReasoningEffort) => ({ id, model: id, displayName: id, description: "", hidden: false, isDefault: false, defaultReasoningEffort, supportedReasoningEfforts: [] });
+      write({ id, result: { data: [model("gpt-6.3-astra", "medium"), model("gpt-6.2-sol", "low")] } });
+    } else if (method === "thread/settings/update" && process.env.PEER_SETTINGS !== "unsupported") {
+      if (process.env.PEER_SETTINGS === "fail") write({ id, error: { code: -32603, message: "settings are locked" } });
+      else write({ id, result: {} });
+    } else if (method === "thread/settings/update") {
+      write({ id, error: { code: -32600, message: "Invalid request: unknown variant \`thread/settings/update\`, expected one of \`initialize\`" } });
+    } else if (method === "thread/goal/set") {
+      goal = { createdAt: 0, updatedAt: 0, objective: params.objective ?? goal?.objective, status: params.status ?? goal?.status ?? "active", threadId: params.threadId, timeUsedSeconds: 0, tokenBudget: params.tokenBudget ?? null, tokensUsed: 0 };
+      write({ id, result: { goal } });
+    } else if (method === "thread/goal/get") {
+      write({ id, result: { goal } });
+    } else if (method === "turn/start") {
+      write({ id, result: { turn: { id: "turn-1", items: [], status: "inProgress", error: null } } });
     } else {
       write({ id, error: { code: -32601, message: "Unhandled request: " + method } });
     }
@@ -2046,12 +2281,18 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
   const BRIEF = "Use pnpm here. Never touch the generated folder.";
+  type PeerSettings = "unsupported" | "fail" | "no-models";
   type PeerRequest = { readonly method: string; readonly params: Record<string, unknown> };
 
   /** Start a runtime against the peer; returns its session and the requests the peer got. */
   const startAgainstPeer = (
     config: "own" | "none" | "fail",
     options: Omit<Parameters<typeof makeCodexSessionRuntime>[0], "binaryPath" | "cwd">,
+    warmResume?: string,
+    afterStart?: {
+      readonly settings?: PeerSettings;
+      readonly use: (runtime: CodexSessionRuntimeShape) => Effect.Effect<unknown>;
+    },
   ) =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2070,12 +2311,21 @@ process.stdin.on("end", () => process.exit(0));
           spawn: () =>
             spawner.spawn(
               ChildProcess.make(process.execPath, ["-e", PEER], {
-                env: { ...process.env, PEER_LOG: log, PEER_CONFIG: config },
+                env: {
+                  ...process.env,
+                  PEER_LOG: log,
+                  PEER_CONFIG: config,
+                  PEER_SETTINGS: afterStart?.settings ?? "",
+                },
               }),
             ),
         }),
       );
-      const session = yield* runtime.start();
+      if (warmResume) yield* runtime.initializeOnly!();
+      const session = yield* runtime.start(
+        warmResume ? { resumeCursor: { threadId: warmResume } } : undefined,
+      );
+      if (afterStart) yield* afterStart.use(runtime);
       yield* runtime.close;
       const requests = readFileSync(log, "utf8")
         .trim()
@@ -2099,6 +2349,261 @@ process.stdin.on("end", () => process.exit(0));
           }>,
       )
       .map((item) => `${item.role}: ${item.content.map((part) => part.text).join("")}`);
+
+  describe("goal model", () => {
+    type Goal = Parameters<CodexSessionRuntimeShape["setGoal"]>[0];
+    /** Sets each goal or sends a message in turn; returns how each ended, the
+     *  session's model, and what the peer got. */
+    const setGoals = (steps: ReadonlyArray<Goal | "message">, settings?: PeerSettings) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const outcomes: string[] = [];
+          let model: string | undefined;
+          const { requests } = yield* startAgainstPeer(
+            "none",
+            { threadId: ThreadId.make("goal-model"), serverPort: 0, runtimeMode: "full-access" },
+            undefined,
+            {
+              ...(settings !== undefined ? { settings } : {}),
+              use: (runtime) =>
+                Effect.gen(function* () {
+                  for (const step of steps) {
+                    outcomes.push(
+                      yield* (
+                        step === "message"
+                          ? runtime.sendTurn({ input: "Hello" }).pipe(Effect.as("sent"))
+                          : runtime.setGoal(step).pipe(Effect.as("set"))
+                      ).pipe(Effect.catch((error) => Effect.succeed(error.message))),
+                    );
+                  }
+                  model = (yield* runtime.getSession).model;
+                }),
+            },
+          );
+          return {
+            outcomes,
+            model,
+            sent: requests.filter(({ method }) =>
+              [
+                "thread/inject_items",
+                "thread/settings/update",
+                "thread/goal/set",
+                "turn/start",
+              ].includes(method),
+            ),
+          };
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+      );
+    const goal = (settings?: Goal["settings"]): Goal => ({
+      objective: "Ship it",
+      origin: "user",
+      ...(settings !== undefined ? { settings } : {}),
+    });
+
+    it("sets the model before the goal, with its default effort when none was picked", async () => {
+      const { outcomes, model, sent } = await setGoals([
+        goal({ model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" }),
+        // A resume.
+        { origin: "user", status: "active", settings: { model: "gpt-6.2-sol" } },
+        goal(),
+      ]);
+
+      assert.deepEqual(outcomes, ["set", "set", "set"]);
+      assert.equal(model, "gpt-6.2-sol");
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        [
+          "thread/settings/update",
+          "thread/goal/set",
+          "thread/settings/update",
+          "thread/goal/set",
+          "thread/goal/set",
+        ],
+      );
+      const threadId = "thread-new";
+      assert.deepEqual(sent[0]?.params, {
+        threadId,
+        model: "gpt-6.3-astra",
+        effort: "high",
+        serviceTier: "fast",
+      });
+      // The fast tier sticks to the thread until it is cleared.
+      assert.deepEqual(sent[2]?.params, {
+        threadId,
+        model: "gpt-6.2-sol",
+        effort: "low",
+        serviceTier: null,
+      });
+    });
+
+    it("changes nothing when a goal Codex already holds is edited", async () => {
+      const { outcomes, model, sent } = await setGoals([
+        goal({ model: "gpt-6.3-astra", effort: "high" }),
+        { ...goal({ model: "gpt-6.2-sol" }), tokenBudget: 5000 },
+      ]);
+
+      assert.deepEqual(outcomes, ["set", "set"]);
+      assert.equal(model, "gpt-6.3-astra");
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        ["thread/settings/update", "thread/goal/set", "thread/goal/set"],
+      );
+    });
+
+    it("never leaves the last model's effort in place when the default can't be read", async () => {
+      const { sent } = await setGoals([goal({ model: "gpt-6.2-sol" })], "no-models");
+
+      assert.equal(sent[0]?.params.effort, "medium");
+    });
+
+    it("sets the model last, right before the goal", async () => {
+      const { sent } = await setGoals([
+        { ...goal({ model: "gpt-6.3-astra", effort: "high" }), context: "You lead this chat." },
+      ]);
+
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        ["thread/inject_items", "thread/settings/update", "thread/goal/set"],
+      );
+    });
+
+    it("forgets a fast tier the app-server refused", async () => {
+      const { outcomes, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" }), "message"],
+        "unsupported",
+      );
+
+      assert.deepEqual(outcomes, ["set", "sent"]);
+      assert.equal(sent.at(-1)?.method, "turn/start");
+      assert.ok(!("serviceTier" in (sent.at(-1)?.params ?? {})));
+    });
+
+    it("still sets the goal on an app-server that can't change the model", async () => {
+      const { outcomes, model, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high" })],
+        "unsupported",
+      );
+
+      assert.deepEqual(outcomes, ["set"]);
+      assert.equal(model, "gpt-5.6-sol");
+      assert.equal(sent.at(-1)?.method, "thread/goal/set");
+    });
+
+    it("doesn't start the goal on the wrong model when the change fails", async () => {
+      const { outcomes, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high" })],
+        "fail",
+      );
+
+      assert.match(outcomes[0] ?? "", /settings are locked/);
+      assert.ok(sent.every(({ method }) => method !== "thread/goal/set"));
+    });
+  });
+
+  it("traces only the startup steps executed, with fixed thread open modes", async () => {
+    const spans: Tracer.NativeSpan[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (options.name.startsWith("CodexSessionRuntime.")) spans.push(span);
+        return span;
+      },
+    });
+    const input = {
+      threadId: ThreadId.make("startup-trace"),
+      serverPort: 0,
+      runtimeMode: "full-access" as const,
+    };
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* startAgainstPeer("own", {
+          ...input,
+          projectInstructions: BRIEF,
+          resumeCursor: { threadId: "thread-old" },
+        });
+        const phases = [
+          "spawn",
+          "connect",
+          "initialize",
+          "initialized",
+          "configRead",
+          "threadOpen",
+          "applyProjectBrief",
+        ].map((name) => "CodexSessionRuntime." + name);
+        assert.deepEqual(
+          spans.map((span) => span.name).filter((name) => phases.includes(name)),
+          phases,
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("none", input, "missing-conversation");
+        yield* startAgainstPeer("none", {
+          ...input,
+          forkFrom: { providerThreadId: "thread-source" },
+        });
+        assert.ok(
+          !spans.some(
+            (span) =>
+              span.name === "CodexSessionRuntime.configRead" ||
+              span.name === "CodexSessionRuntime.applyProjectBrief",
+          ),
+        );
+        assert.deepEqual(
+          spans
+            .filter((span) => span.name === "CodexSessionRuntime.threadOpen")
+            .map((span) => Object.fromEntries(span.attributes)),
+          [
+            { "codex.thread_open_mode": "resume", "codex.failed": true },
+            { "codex.thread_open_mode": "start" },
+            { "codex.thread_open_mode": "fork" },
+          ],
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("fail", { ...input, projectInstructions: BRIEF });
+        const failed = spans.find((span) => span.name === "CodexSessionRuntime.configRead");
+        assert.ok(failed);
+        const record = spanToTraceRecord(failed);
+        assert.deepEqual(record.attributes, { "codex.failed": true });
+        assert.ok(!JSON.stringify(record).includes("config.toml is invalid"));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.withTracer(tracer)),
+    );
+  });
+
+  it("resumes an idle thread after standby initialization without opening a new one", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-thread"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "saved-conversation",
+        );
+        assert.equal(requests.filter((r) => r.method === "initialize").length, 1);
+        assert.equal(paramsOf(requests, "thread/resume")?.threadId, "saved-conversation");
+        assert.equal(paramsOf(requests, "thread/start"), undefined);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
+
+  it("reports a failed resume on a parked process so the reactor restores history", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { session, requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-fallback"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "missing-conversation",
+        );
+        assert.equal(session.resumeFailed, true);
+        assert.equal(requests.filter((r) => r.method === "thread/start").length, 1);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
 
   it("opens a thread with the user's developer instructions, then the brief, and keeps its hash", async () => {
     await Effect.runPromise(

@@ -37,6 +37,7 @@ export type AlertSoundSnapshot = ReadonlyMap<string, AlertSoundThread>;
 const PHASE_BY_STATUS: Record<ThreadStatusPill["label"], AlertSoundPhase> = {
   Working: "working",
   Starting: "working",
+  Verifying: "working",
   Answering: "working",
   Waiting: "working",
   "Pending Approval": "needs-you",
@@ -44,10 +45,12 @@ const PHASE_BY_STATUS: Record<ThreadStatusPill["label"], AlertSoundPhase> = {
   "Plan Ready": "needs-you",
   "Goal Blocked": "needs-you",
   "Goal Budget": "needs-you",
+  "Checks Failed": "failed",
   Failed: "failed",
   Completed: "finished",
   "Checking back": "quiet",
   "Continues at reset": "quiet",
+  "Switching accounts": "quiet",
 };
 
 /**

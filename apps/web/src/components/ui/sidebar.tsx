@@ -4,6 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { PanelLeftCloseIcon, PanelLeftIcon } from "lucide-react";
 import * as React from "react";
 import { isIosHomeScreenApp } from "~/env";
+import { isKeyboardOwnedByDialog } from "~/commands/shortcutBlock";
 import { useScreenEdgeClaimed } from "~/screenEdgeClaims";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
@@ -177,6 +178,50 @@ function useSwitchingMode(overlay: boolean): boolean {
   return switching;
 }
 
+/**
+ * True during the 220 ms slide while a floating (`overlay`) sidebar opens or
+ * closes on desktop, so glass mode can keep the panel's top-left corner clipped
+ * round across intermediate animation frames and drop back to zero panel-sized
+ * mask layers as soon as the drawer settles.
+ */
+function useOverlaySliding(
+  overlay: boolean,
+  state: "expanded" | "collapsed",
+  animateLayout: boolean,
+) {
+  const [slide, setSlide] = React.useState({ active: false, id: 0 });
+  const [prev, setPrev] = React.useState({ overlay, state });
+  if (prev.overlay !== overlay || prev.state !== state) {
+    const startedSlide = animateLayout && overlay && prev.overlay && prev.state !== state;
+    setPrev({ overlay, state });
+    setSlide((current) =>
+      startedSlide
+        ? { active: true, id: current.id + 1 }
+        : current.active
+          ? { active: false, id: current.id }
+          : current,
+    );
+  }
+  React.useEffect(() => {
+    if (!slide.active) return undefined;
+    const activeId = slide.id;
+    const timer = window.setTimeout(
+      () =>
+        setSlide((current) =>
+          current.active && current.id === activeId ? { active: false, id: current.id } : current,
+        ),
+      260,
+    );
+    return () => window.clearTimeout(timer);
+  }, [slide.active, slide.id]);
+  const onTransitionEnd = React.useCallback((event: React.TransitionEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget && event.propertyName === "left") {
+      setSlide((current) => (current.active ? { active: false, id: current.id } : current));
+    }
+  }, []);
+  return { sliding: slide.active, onTransitionEnd };
+}
+
 function SidebarProvider({
   defaultOpen = true,
   open: openProp,
@@ -273,6 +318,21 @@ function SidebarProvider({
   );
 }
 
+function shouldReturnMobileSidebarFocus(popup: HTMLElement | null): boolean {
+  if (isKeyboardOwnedByDialog()) return false;
+  const active = document.activeElement;
+  if (
+    active !== null &&
+    active !== document.body &&
+    active !== document.documentElement &&
+    popup !== null &&
+    !popup.contains(active)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function Sidebar({
   side = "left",
   variant = "sidebar",
@@ -281,6 +341,7 @@ function Sidebar({
   motion = "animated",
   className,
   children,
+  onTransitionEnd,
   ...props
 }: React.ComponentProps<"div"> & {
   side?: "left" | "right";
@@ -294,8 +355,11 @@ function Sidebar({
   const animateLayout = motion === "animated";
   const floatsOpen = overlay && state === "expanded" && !isMobile;
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const mobilePopupRef = React.useRef<HTMLDivElement | null>(null);
   useFloatingListDismiss(rootRef, floatsOpen, setOpen);
   const switchingMode = useSwitchingMode(overlay);
+  const { sliding: overlaySliding, onTransitionEnd: handleOverlayTransitionEnd } =
+    useOverlaySliding(overlay, state, animateLayout);
   const resolvedResizable = React.useMemo<SidebarResolvedResizableOptions | null>(() => {
     if (isMobile || collapsible === "none" || !resizable) {
       return null;
@@ -349,10 +413,12 @@ function Sidebar({
             <DrawerSwipeArea side={side} className="top-[var(--chat-header-bottom,4rem)]" />
           ) : null}
           <DrawerPopup
+            ref={mobilePopupRef}
             className={cn("w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground", className)}
             data-mobile="true"
             data-sidebar="sidebar"
             data-slot="sidebar"
+            finalFocus={() => shouldReturnMobileSidebarFocus(mobilePopupRef.current)}
             side={side}
             style={
               {
@@ -364,7 +430,7 @@ function Sidebar({
             <DrawerDescription className="sr-only">Displays the mobile sidebar.</DrawerDescription>
             <div
               className={cn(
-                "flex h-full w-full flex-col pb-safe pt-safe",
+                "flex h-full w-full flex-col pb-safe pt-safe [&:has([data-slot=sidebar-footer]:not(:empty))]:pb-0",
                 side === "left" ? "pl-safe" : "pr-safe",
               )}
             >
@@ -383,6 +449,7 @@ function Sidebar({
         className="group peer hidden text-sidebar-foreground desktop:block"
         data-collapsible={state === "collapsed" ? collapsible : ""}
         data-overlay={overlay ? "" : undefined}
+        data-sliding={overlaySliding ? "" : undefined}
         data-mode-switch={switchingMode ? "" : undefined}
         data-side={side}
         data-slot="sidebar"
@@ -426,6 +493,10 @@ function Sidebar({
             className,
           )}
           data-slot="sidebar-container"
+          onTransitionEnd={(event) => {
+            handleOverlayTransitionEnd(event);
+            onTransitionEnd?.(event);
+          }}
           {...props}
         >
           <div
@@ -814,9 +885,14 @@ function SidebarHeader({ className, ...props }: React.ComponentProps<"div">) {
 }
 
 function SidebarFooter({ className, ...props }: React.ComponentProps<"div">) {
+  const { isMobile } = useSidebar();
   return (
     <div
-      className={cn("flex flex-col gap-2 p-2", className)}
+      className={cn(
+        "flex flex-col gap-2 p-2",
+        isMobile && "pb-[max(var(--safe-area-bottom),0.5rem)]",
+        className,
+      )}
       data-sidebar="footer"
       data-slot="sidebar-footer"
       {...props}

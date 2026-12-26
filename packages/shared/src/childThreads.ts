@@ -1,10 +1,11 @@
 /**
  * Child threads: threads an agent starts, the answers they owe it, and the
- * family they form in the sidebar (docs/design/child-threads.md). The
+ * family they form in the sidebar. The
  * decider enforces these rules; the room MCP server reads the same ones first
  * so a refused call gets a precise outcome instead of a bare rejection, and
  * the projections and the web store fold events through one reducer.
  */
+import { waitsForUsage, type UsageWaitFields } from "./usageLimits.ts";
 import {
   CHILD_REQUEST_NOTE_LIMIT,
   CHILD_THREADS_PER_CALL,
@@ -120,7 +121,7 @@ export function childStartRefusal(
   if (caller !== null) {
     return caller;
   }
-  // No fan-out (docs/design/lead-chat.md): one message in a lead chat must
+  // No fan-out: one message in a lead chat must
   // not start threads through every thread it is passed to. Messaging this
   // thread's own children still works, within the pass's ceiling
   // (childSendRefusal).
@@ -347,7 +348,7 @@ export interface LeadPassTarget {
 
 /**
  * Why the project's lead chat may not pass a message to `target`, a thread it
- * did not start (docs/design/lead-chat.md, "Tools"), or null. The caller has
+ * did not start, or null. The caller has
  * already sent a thread it started down the child path. `isLead` is whether
  * the caller is its project's lead chat now.
  */
@@ -480,14 +481,18 @@ export function requestCeilingRefusal(
 export function passCeilingRefusal(
   message: {
     readonly fromThread?:
-      | { readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined }
+      | {
+          readonly ceiling?: Parameters<typeof withinModeCeiling>[1] | undefined;
+          readonly peer?: boolean | undefined;
+        }
       | undefined;
   },
   thread: Parameters<typeof withinModeCeiling>[0],
 ): string | null {
   const ceiling = message.fromThread?.ceiling;
-  return ceiling === undefined || withinModeCeiling(thread, ceiling)
-    ? null
+  if (ceiling === undefined || withinModeCeiling(thread, ceiling)) return null;
+  return message.fromThread?.peer === true
+    ? "Not run: this thread now has more access than the sender was approved to use."
     : "Not run: this thread has more access than the lead chat.";
 }
 
@@ -620,7 +625,7 @@ export const remoteChildStartsOf = (
 /**
  * Whether a request is a start on this computer that is still setting its
  * child up: the child's thread is made only when its start commits, with its
- * first turn (docs/design/thread-setup-state.md), which moves the request on.
+ * first turn, which moves the request on.
  */
 export const isSettingUpChildStart = (request: OrchestrationChildRequest): boolean =>
   request.kind === "start" && request.remote === undefined && request.status === "starting";
@@ -692,7 +697,14 @@ export const childRequestStateOn = {
           ...state,
           open: state.open.map((entry) => {
             if (!changes(entry)) return entry;
-            const { candidateTurnId: _previous, ...rest } = entry;
+            // On a usage continuation the previous provider's failure can
+            // arrive after this update but before the new turn starts. That
+            // old turn no longer answers the request for the new message.
+            const { candidateTurnId: _previous, answeringTurnId: previousTurn, ...rest } = entry;
+            const changedMessage =
+              update.childMessageId !== undefined && update.childMessageId !== entry.childMessageId;
+            const answeringTurnId =
+              update.answeringTurnId ?? (changedMessage ? undefined : previousTurn);
             return {
               ...rest,
               status: update.status,
@@ -703,9 +715,7 @@ export const childRequestStateOn = {
               ...(update.childMessageId !== undefined
                 ? { childMessageId: update.childMessageId }
                 : {}),
-              ...(update.answeringTurnId !== undefined
-                ? { answeringTurnId: update.answeringTurnId }
-                : {}),
+              ...(answeringTurnId !== undefined ? { answeringTurnId } : {}),
             };
           }),
         }
@@ -1040,6 +1050,8 @@ export interface StillGoingInput {
   readonly waitsForReset: boolean;
   /** A room agent answering on the side. */
   readonly sideAnswerRunning: boolean;
+  /** A project verification check or pending verification retry. */
+  readonly verificationRunning?: boolean | undefined;
   readonly checkBacks?: ReadonlyArray<{ readonly dormant?: true | undefined }> | undefined;
 }
 
@@ -1059,6 +1071,7 @@ export function isStillGoing(thread: StillGoingInput): boolean {
     thread.openRequestCount > 0 ||
     thread.waitsForReset ||
     thread.sideAnswerRunning ||
+    thread.verificationRunning === true ||
     hasLiveCheckBack(thread)
   );
 }
@@ -1069,12 +1082,13 @@ export function isStillGoing(thread: StillGoingInput): boolean {
  */
 export function stillGoingInputOfShell(
   shell: SideTurnFields & {
-    readonly session: {
-      readonly status: string;
-      readonly pendingBackgroundTaskCount?: number | undefined;
-      readonly awaitedBackgroundTaskCount?: number | undefined;
-      readonly continueAtReset?: unknown;
-    } | null;
+    readonly session:
+      | (UsageWaitFields & {
+          readonly status: string;
+          readonly pendingBackgroundTaskCount?: number | undefined;
+          readonly awaitedBackgroundTaskCount?: number | undefined;
+        })
+      | null;
     readonly latestTurn: { readonly state: string } | null;
     readonly queuedFollowUps?: ReadonlyArray<unknown> | undefined;
     readonly hasPendingApprovals: boolean;
@@ -1082,6 +1096,7 @@ export function stillGoingInputOfShell(
     readonly hasActionableProposedPlan: boolean;
     readonly awaitedChildThreadCount?: number | undefined;
     readonly pendingChildApproval?: boolean | undefined;
+    readonly verificationStatus?: string | null | undefined;
     readonly checkBacks?: StillGoingInput["checkBacks"];
   },
 ): StillGoingInput {
@@ -1098,8 +1113,9 @@ export function stillGoingInputOfShell(
       (session?.pendingBackgroundTaskCount ?? 0) > 0 ||
       (session?.awaitedBackgroundTaskCount ?? 0) > 0,
     openRequestCount: (shell.awaitedChildThreadCount ?? 0) + (shell.pendingChildApproval ? 1 : 0),
-    waitsForReset: (session?.continueAtReset ?? null) !== null,
+    waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(shell),
+    verificationRunning: shell.verificationStatus === "running",
     checkBacks: shell.checkBacks,
   };
 }

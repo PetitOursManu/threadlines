@@ -1,9 +1,11 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { assert, it } from "@effect/vitest";
+import { parse as parseYaml } from "yaml";
 
 import { evaluateRequiredChecks } from "./verify-release-ci.ts";
+import { WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
 
 const CHECK = "Format, Lint, Typecheck, Test, Build";
 
@@ -193,6 +195,58 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   assert.equal(wrangler.observability?.logs?.invocation_logs, false);
   assert.equal(wrangler.workers_dev, true);
 
+  // Windows CI guardrails must stay active in ci.yml (gated by quality_gate),
+  // desktop-smoke.yml must include a Windows build smoke job, and every curated
+  // Windows server regression test path must exist on disk.
+  type Step = { uses?: string; run?: string; if?: string };
+  const { jobs } = parseYaml(repoFile(".github/workflows/ci.yml")) as {
+    jobs: {
+      windows_test: { "runs-on": string; steps: Step[] };
+      quality_gate: { needs: string[] };
+    };
+  };
+  assert.equal(jobs.windows_test["runs-on"], "windows-latest");
+  assert.include(jobs.quality_gate.needs, "windows_test");
+
+  const { steps } = jobs.windows_test;
+  const setup = steps.findIndex((step) => step.uses === "./.github/actions/setup-vp");
+  const install = steps.findIndex((step) => step.run === "node scripts/ensure-electron-binary.ts");
+  const browserSmoke = steps.findIndex(
+    (step) => step.run === "vp run '@threadlines/desktop#smoke-test:browser'",
+  );
+  const tests = steps.findIndex((step) => step.run === "node scripts/windows-ci-tests.ts");
+  assert.isAtLeast(setup, 0);
+  assert.isAbove(install, setup, "Windows CI must install Electron after dependencies");
+  assert.isAbove(
+    browserSmoke,
+    install,
+    "Windows CI must run browser smoke after installing Electron",
+  );
+  assert.equal(
+    steps[browserSmoke]?.if,
+    steps[install]?.if,
+    "Reuse the same PR verdict for browser smoke",
+  );
+  assert.isAbove(tests, install, "Windows CI must install Electron before parallel tests");
+  assert.equal(steps[install]?.if, steps[tests]?.if, "Skip both steps when reusing PR checks");
+
+  const desktopSmokeWorkflow = repoFile(".github/workflows/desktop-smoke.yml");
+  assert.match(
+    desktopSmokeWorkflow,
+    /windows-build:[\s\S]*?runs-on:\s*windows-latest/,
+    "desktop-smoke.yml must define a windows-build smoke job on windows-latest",
+  );
+  assert.isAbove(WINDOWS_SERVER_TEST_FILES.length, 0);
+  for (const relativeTestPath of WINDOWS_SERVER_TEST_FILES) {
+    const absoluteTestPath = fileURLToPath(
+      new URL(`../apps/server/${relativeTestPath}`, import.meta.url),
+    );
+    assert.isTrue(
+      existsSync(absoluteTestPath),
+      `Windows CI server test file missing: apps/server/${relativeTestPath}`,
+    );
+  }
+
   // Claude Code loader shim stays pointed at AGENTS.md, and kept agent docs stay within byte budgets.
   assert.equal(repoFile("CLAUDE.md").trim(), "@AGENTS.md");
   assert.isAtMost(
@@ -209,5 +263,71 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     Buffer.byteLength(repoFile("docs/design/polish-checklist.md"), "utf8"),
     4_096,
     "Keep docs/design/polish-checklist.md under 4 KB",
+  );
+});
+
+it("authenticates Windows release signing with Azure OIDC instead of a client secret", () => {
+  const releaseWorkflowRaw = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)),
+    "utf8",
+  );
+  assert.notInclude(
+    releaseWorkflowRaw,
+    "AZURE_CLIENT_SECRET",
+    "release.yml must use Azure OIDC instead of an expiring AZURE_CLIENT_SECRET",
+  );
+
+  type ReleaseStep = {
+    name?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    env?: Record<string, unknown>;
+    run?: string;
+  };
+  const releaseWorkflow = parseYaml(releaseWorkflowRaw) as {
+    jobs: {
+      windows: {
+        environment?: string;
+        permissions?: Record<string, string>;
+        steps: ReleaseStep[];
+      };
+    };
+  };
+  const { windows } = releaseWorkflow.jobs;
+
+  assert.equal(
+    windows.environment,
+    "windows-signing",
+    "windows job must use the windows-signing environment so main dispatches and v*.*.* tags share one OIDC subject",
+  );
+  assert.equal(windows.permissions?.contents, "write");
+  assert.equal(windows.permissions?.["id-token"], "write");
+
+  const loginIndex = windows.steps.findIndex((step) =>
+    /^azure\/login@[0-9a-f]{40}$/.test(step.uses ?? ""),
+  );
+  assert.isAtLeast(loginIndex, 0, "windows job must pin azure/login to a full commit SHA");
+  const loginStep = windows.steps[loginIndex];
+  assert.equal(loginStep?.with?.["client-id"], "${{ secrets.AZURE_CLIENT_ID }}");
+  assert.equal(loginStep?.with?.["tenant-id"], "${{ secrets.AZURE_TENANT_ID }}");
+  assert.equal(loginStep?.with?.["allow-no-subscriptions"], true);
+
+  const warmTokenIndex = windows.steps.findIndex((step) =>
+    (step.run ?? "").includes(
+      "az account get-access-token --resource https://codesigning.azure.net --output none",
+    ),
+  );
+  const buildIndex = windows.steps.findIndex((step) =>
+    (step.run ?? "").includes("dist:desktop:artifact"),
+  );
+  assert.isAbove(
+    warmTokenIndex,
+    loginIndex,
+    "windows job must warm the signing access token after azure/login",
+  );
+  assert.isAbove(
+    buildIndex,
+    warmTokenIndex,
+    "windows job must warm the signing access token before building the installer",
   );
 });

@@ -91,6 +91,13 @@ export interface AcpAgentShape {
       payload: AcpSchema.SessionNotification,
     ) => Effect.Effect<void, AcpError.AcpError>;
     /**
+     * Sends a `quota/status_update` notification to the client.
+     * @see https://agentclientprotocol.com/protocol/schema#quota/status_update
+     */
+    readonly quotaStatusUpdate: (
+      payload: AcpSchema.QuotaStatusUpdateNotification,
+    ) => Effect.Effect<void, AcpError.AcpError>;
+    /**
      * Sends an `elicitation/complete` notification to the client.
      * @see https://agentclientprotocol.com/protocol/schema#elicitation/complete
      */
@@ -156,6 +163,16 @@ export interface AcpAgentShape {
     handler: (
       request: AcpSchema.ForkSessionRequest,
     ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>,
+  ) => Effect.Effect<void>;
+  readonly handleSetSessionTitle: (
+    handler: (
+      request: AcpSchema.SetSessionTitleRequest,
+    ) => Effect.Effect<AcpSchema.SetSessionTitleResponse, AcpError.AcpError>,
+  ) => Effect.Effect<void>;
+  readonly handleQuotaStatus: (
+    handler: (
+      request: AcpSchema.QuotaStatusRequest,
+    ) => Effect.Effect<AcpSchema.QuotaStatusResponse, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   readonly handleResumeSession: (
     handler: (
@@ -233,6 +250,12 @@ interface AcpCoreAgentRequestHandlers {
   forkSession?: (
     request: AcpSchema.ForkSessionRequest,
   ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>;
+  setSessionTitle?: (
+    request: AcpSchema.SetSessionTitleRequest,
+  ) => Effect.Effect<AcpSchema.SetSessionTitleResponse, AcpError.AcpError>;
+  quotaStatus?: (
+    request: AcpSchema.QuotaStatusRequest,
+  ) => Effect.Effect<AcpSchema.QuotaStatusResponse, AcpError.AcpError>;
   resumeSession?: (
     request: AcpSchema.ResumeSessionRequest,
   ) => Effect.Effect<AcpSchema.ResumeSessionResponse, AcpError.AcpError>;
@@ -339,6 +362,10 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
         runHandler(coreHandlers.listSessions, payload, AGENT_METHODS.session_list),
       [AGENT_METHODS.session_fork]: (payload) =>
         runHandler(coreHandlers.forkSession, payload, AGENT_METHODS.session_fork),
+      [AGENT_METHODS.session_set_title]: (payload) =>
+        runHandler(coreHandlers.setSessionTitle, payload, AGENT_METHODS.session_set_title),
+      [AGENT_METHODS.quota_status]: (payload) =>
+        runHandler(coreHandlers.quotaStatus, payload, AGENT_METHODS.quota_status),
       [AGENT_METHODS.session_resume]: (payload) =>
         runHandler(coreHandlers.resumeSession, payload, AGENT_METHODS.session_resume),
       [AGENT_METHODS.session_close]: (payload) =>
@@ -413,6 +440,7 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
           ),
         ),
       sessionUpdate: (payload) => transport.notify(CLIENT_METHODS.session_update, payload),
+      quotaStatusUpdate: (payload) => transport.notify(CLIENT_METHODS.quota_status_update, payload),
       elicitationComplete: (payload) =>
         transport.notify(CLIENT_METHODS.elicitation_complete, payload),
       extRequest: transport.request,
@@ -451,6 +479,16 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
     handleForkSession: (handler) =>
       Effect.suspend(() => {
         coreHandlers.forkSession = handler;
+        return Effect.void;
+      }),
+    handleSetSessionTitle: (handler) =>
+      Effect.suspend(() => {
+        coreHandlers.setSessionTitle = handler;
+        return Effect.void;
+      }),
+    handleQuotaStatus: (handler) =>
+      Effect.suspend(() => {
+        coreHandlers.quotaStatus = handler;
         return Effect.void;
       }),
     handleResumeSession: (handler) =>

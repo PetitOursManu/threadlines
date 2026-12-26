@@ -205,6 +205,8 @@ export type GitResolvedPullRequest = typeof GitResolvedPullRequest.Type;
 // RPC Inputs
 
 export const VcsStatusInput = Schema.Struct({
+  /** Subscribe to checkout changes without starting a remote monitor. */
+  localOnly: Schema.optionalKey(Schema.Boolean),
   cwd: TrimmedNonEmptyStringSchema,
 });
 export type VcsStatusInput = typeof VcsStatusInput.Type;
@@ -894,11 +896,14 @@ const VcsStatusLocalShape = {
    * statuses from servers that predate the distinction.
    */
   pathMissing: Schema.optional(Schema.Boolean),
+  storedWorktreeThreadId: Schema.optional(Schema.String),
   /** Resolved repository root used for status and source-control actions. */
   repositoryRoot: Schema.optional(TrimmedNonEmptyStringSchema),
   /** Whether the opened working directory is the repository root or a nested path within it. */
   repositoryRootRelation: Schema.optional(Schema.Literals(["same", "ancestor"])),
   sourceControlProvider: Schema.optional(SourceControlProviderInfo),
+  /** Git config maps this local branch to another branch or repository. */
+  requiresCheckoutPrLookup: Schema.optionalKey(Schema.Boolean),
   /** Repository web URL derived from the tracked remote, e.g. `https://github.com/owner/repo`. */
   remoteWebUrl: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   hasPrimaryRemote: Schema.Boolean,

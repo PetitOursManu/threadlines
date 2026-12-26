@@ -2,7 +2,7 @@
  * MuseAdapter — `ProviderAdapterShape` for Muse Code over `muse serve` (the
  * Muse Session Protocol, JSON-RPC over stdio).
  *
- * One host process per thread (docs/providers/muse-code-plan.md): Muse takes
+ * One host process per thread: Muse takes
  * one client command at a time, and a host holds the lease on every session
  * it loaded until it exits, so threads never share one. A host's flags and
  * permission profile are fixed for its life; a change of access level, plan
@@ -34,6 +34,7 @@ import {
   type ProviderInstanceEnvironment,
   type ProviderInstanceId,
   type ProviderRuntimeEvent,
+  type RuntimeThreadGoalSnapshot,
   type ProviderSession,
   type ProviderSubagentTranscriptEntry,
   type ProviderUserInputAnswers,
@@ -105,6 +106,13 @@ import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAcces
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+  tokenTotalsFromDisjointInput,
+  tokenTotalsFromInclusiveInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import type { UsageTokenTotals } from "@threadlines/contracts";
 import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import {
   ProviderAdapterProcessError,
@@ -114,8 +122,11 @@ import {
   steerRejectedError,
 } from "../Errors.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
+import { supportsMuse15 } from "../muse/MuseBinary.ts";
+import { rewindMuse } from "../muse/MuseRewind.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import {
+  museMethodUnavailable,
   describeMuseExit,
   type MuseHost,
   type MuseHostError,
@@ -147,20 +158,24 @@ import {
   MuseItemEvent,
   museItemDeclined,
   museItemFailed,
+  MuseGoal,
   MuseModelChanged,
   MuseReadOutputResult,
   museRequestType,
   MuseSessionClosed,
+  museSessionClosedMessage,
   type MuseSessionResult,
   MuseSessionResult as MuseSessionResultSchema,
   MuseSubscriptionUsage,
   MuseTodoList,
+  type MuseTokenUsage,
   MuseTokenUsageEvent,
   type MuseTurnCompleted,
   MuseTurnCompleted as MuseTurnCompletedSchema,
   MuseTurnForegroundCompleted,
   MuseTurnRetry,
   MuseTurnStarted,
+  museTurnSucceeded,
   MuseTurnStartResult,
   MuseTurnUnqueued,
   type MuseUserInput,
@@ -215,7 +230,38 @@ function museStopCommand(item: {
   return null;
 }
 
+// Muse ranks these descriptions and returns an optional id. Only the
+// matching display text belongs in the composer.
+const MUSE_HINTS = [
+  {
+    id: "test",
+    description: "A code change still needs verification",
+    text: "Run the relevant tests",
+  },
+  {
+    id: "fix",
+    description: "The last reply identified a concrete bug and has not fixed it",
+    text: "Fix the issue",
+  },
+  {
+    id: "review",
+    description: "A completed change is ready for review",
+    text: "Review the changes",
+  },
+  {
+    id: "explain",
+    description: "A diagnosis needs an explanation of its cause",
+    text: "Explain what caused this",
+  },
+  {
+    id: "compare",
+    description: "The reply offers alternatives without a recommendation",
+    text: "Which option do you recommend?",
+  },
+] as const;
+
 export interface MuseAdapterOptions {
+  readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: MuseSettings;
   /** The binary, looked up each time (a one-click install lands off PATH). */
@@ -258,6 +304,7 @@ type Terminal =
   | { readonly kind: "interrupted"; readonly reason: string };
 
 interface HostState {
+  promptHintUnsupported?: boolean;
   readonly generation: number;
   readonly host: MuseHost;
   readonly scope: Scope.Closeable;
@@ -271,6 +318,7 @@ interface HostState {
 }
 
 interface ActiveTurn {
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   readonly turnId: TurnId;
   readonly origin: "user" | "provider";
   readonly plan: boolean;
@@ -314,6 +362,8 @@ interface PendingQuestion {
 }
 
 interface SessionContext {
+  readonly suggestionsAllowed: boolean;
+  suggestionTurnId?: TurnId | undefined;
   readonly threadId: ThreadId;
   session: ProviderSession;
   readonly directory: string;
@@ -331,9 +381,16 @@ interface SessionContext {
   readonly managedWorktree: boolean;
   readonly mcpToken: string;
   museSessionId: string;
+  readonly projectInstructions: string | undefined;
+  goal: RuntimeThreadGoalSnapshot | null;
+  goalChanged?: ((goal: RuntimeThreadGoalSnapshot | null) => Effect.Effect<void>) | undefined;
+  nativeGoals: boolean;
   host: HostState | undefined;
   nextGeneration: number;
   model: string | undefined;
+  /** The effort of turns Muse starts itself, as a goal's are; null is its
+   *  default, and undefined is not known. */
+  effort: string | null | undefined;
   pendingSeed: string | undefined;
   /** Threadlines' instructions still have to reach this conversation. */
   instructionsPending: boolean;
@@ -366,6 +423,18 @@ interface SessionContext {
    * after a delivery gap must not reopen a turn that has ended.
    */
   readonly startedTurnIds: Set<string>;
+  readonly activeCompactions: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+      readonly trigger: string;
+    }
+  >;
+  /** Event cursors already counted for token telemetry, preventing gap-recovery double-counts. */
+  readonly recordedTokenUsageCursors: Set<string>;
+  /** High-water cumulative totals already counted for child items (subagents, workflows, reminder children). */
+  readonly recordedItemUsage: Map<string, UsageTokenTotals>;
   readonly lifecycle: Semaphore.Semaphore;
   stopped: boolean;
 }
@@ -373,12 +442,21 @@ interface SessionContext {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** The effort a reopened session still holds for its own turns. Muse can leave
+ *  the snapshot out of a long conversation, which then says nothing. */
+const savedEffort = (session: MuseSessionResult): string | null | undefined => {
+  const snapshot = session.history?.snapshot;
+  return snapshot ? (snapshot.state.reasoningEffort?.reasoningEffort ?? null) : undefined;
+};
+
 /** The session's resume cursor: its Muse conversation, and the brief's hash it holds. */
 const museResumeCursor = (ctx: {
   readonly museSessionId: string;
+  readonly instructionsPending: boolean;
   readonly projectBriefHash: string | undefined;
 }) => ({
   schemaVersion: RESUME_SCHEMA_VERSION,
+  ...(ctx.instructionsPending ? { instructionsPending: true } : {}),
   sessionId: ctx.museSessionId,
   ...(ctx.projectBriefHash !== undefined ? { projectBriefHash: ctx.projectBriefHash } : {}),
 });
@@ -421,16 +499,26 @@ const decodeReadOutput = decodeWith(MuseReadOutputResult);
 const decodeSubscriptionUsage = decodeWith(MuseSubscriptionUsage);
 const decodeAccountState = decodeWith(MuseAccountState);
 
-/** Why a Muse turn failed, when its error says so: a usage quota or a sign-in. */
+/** Why a Muse turn failed, when the provider tells us. */
 export function museFailureCategory(
   completed: MuseTurnCompleted,
 ): ProviderFailureCategory | undefined {
+  if (completed.finishReason === "content_filter") return "refusal";
   if (completed.error?.quota) return "rate_limit";
   return completed.error?.kind === "authRequired" ? "auth" : undefined;
 }
 
 /** A Muse turn error in the words the chat shows. */
 export function museTurnErrorMessage(completed: MuseTurnCompleted): string {
+  if (completed.finishReason === "content_filter") {
+    const refusal = completed.refusal;
+    const summary = refusal?.replyHadOutput
+      ? "Muse Code's safety filter cut the reply short"
+      : "Muse Code's safety filter blocked the reply";
+    const category = refusal?.category?.trim();
+    const message = refusal?.message?.trim();
+    return `${summary}${category ? ` (${category})` : ""}.${message ? ` ${message}` : ""}`;
+  }
   const error = completed.error;
   if (error?.quota) {
     const resets = new Date(error.quota.resetsAtMs);
@@ -466,6 +554,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const boundInstanceId = options.instanceId;
     const runtimeEvents = yield* PubSub.unbounded<ProviderRuntimeEvent>();
     const sessions = new Map<ThreadId, SessionContext>();
@@ -474,7 +563,6 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     /** Pooled standby Muse host (`muse serve` + `initialize` + `account/read`, before `session/start`). */
     const standbyHosts = yield* makeStandbyRegistry<{
       readonly host: MuseHost;
-      readonly accountEmail: string | undefined;
     }>({ maxEntries: 1 });
     let poolWarmedByThreadId: ThreadId | undefined;
     const isRelativeMuseBinaryPath = (binaryPath: string): boolean => {
@@ -576,13 +664,16 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly origin: ActiveTurn["origin"];
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly plan: boolean;
       },
     ) =>
       Effect.gen(function* () {
+        ctx.suggestionTurnId = undefined;
         const turn: ActiveTurn = {
           turnId: input.turnId,
           origin: input.origin,
+          suggestionReady: input.suggestionReady,
           plan: input.plan,
           done: yield* Deferred.make<void>(),
           stopRequested: false,
@@ -639,6 +730,56 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           yield* resolveQuestion(ctx, requestId, {});
         }
       });
+
+    const suggestNextMessage = (
+      ctx: SessionContext,
+      turnId: TurnId,
+      ready: Effect.Effect<boolean>,
+    ) =>
+      Effect.gen(function* () {
+        const state = ctx.host;
+        if (
+          !state?.host.initialize.experimentalApi ||
+          state.promptHintUnsupported ||
+          !options.promptSuggestions
+        )
+          return;
+        const current = () =>
+          ctx.host === state &&
+          !state.closing &&
+          !ctx.stopped &&
+          !ctx.activeTurn &&
+          ctx.queued.size === 0 &&
+          ctx.suggestionTurnId === turnId;
+        if (!(yield* options.promptSuggestions) || !(yield* ready) || !current()) return;
+        const result = yield* state.host
+          .request(
+            "session/promptHint",
+            {
+              sessionId: ctx.museSessionId,
+              candidates: MUSE_HINTS.map(({ id, description }) => ({ id, description })),
+            },
+            { timeout: Duration.seconds(15) },
+          )
+          .pipe(
+            Effect.catch((error) => {
+              // Some older hosts support experimental methods but lack promptHint.
+              if (error.code === -32601) state.promptHintUnsupported = true;
+              return Effect.logDebug("Muse returned no prompt hint", {
+                code: error.code,
+                kind: error.kind,
+              }).pipe(Effect.as(undefined));
+            }),
+          );
+        if (!result) return;
+        const suggestion = MUSE_HINTS.find(({ id }) => id === result.hintId)?.text;
+        if (!suggestion || !(yield* options.promptSuggestions) || !current()) return;
+        yield* emit({
+          type: "turn.prompt-suggestion.updated",
+          ...(yield* eventBase(ctx, turnId)),
+          payload: { suggestion },
+        });
+      }).pipe(Effect.withSpan("MuseAdapter.suggestNextMessage"));
 
     const finishTurn = (ctx: SessionContext, turn: ActiveTurn, terminal: Terminal) =>
       Effect.gen(function* () {
@@ -703,6 +844,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   }
                 : { state: "interrupted", stopReason: terminal.reason },
         });
+        if (terminal.kind === "completed" && turn.suggestionReady) {
+          ctx.suggestionTurnId = turn.turnId;
+          yield* suggestNextMessage(ctx, turn.turnId, turn.suggestionReady).pipe(
+            Effect.forkIn(ctx.scope),
+          );
+        }
         yield* Deferred.succeed(turn.done, undefined);
       });
 
@@ -988,8 +1135,26 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               return;
             }
             case "compaction": {
+              const trigger = item.trigger ?? "auto";
               if (!state.started) {
                 state.started = true;
+                ctx.activeCompactions.set(item.itemId, {
+                  itemId,
+                  turnId: state.turnId,
+                  trigger,
+                });
+                if (!ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed") {
+                  ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+                  yield* emit({
+                    type: "session.state.changed",
+                    ...(yield* eventBase(ctx, undefined)),
+                    payload: {
+                      state: "waiting",
+                      reason: "status:compacting",
+                      detail: { trigger, projectedByItem: true },
+                    },
+                  });
+                }
                 yield* emit({
                   type: "item.started",
                   ...base,
@@ -997,13 +1162,17 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   payload: {
                     itemType: "context_compaction",
                     status: "inProgress",
-                    data: { trigger: item.trigger ?? "auto" },
+                    data: { trigger },
                   },
                 });
               }
               if (!finished) return;
               state.completed = true;
+              ctx.activeCompactions.delete(item.itemId);
               const failed = museItemFailed(item);
+              const error = failed
+                ? item.failureReason?.trim() || item.reason?.trim() || undefined
+                : undefined;
               yield* emit({
                 type: "item.completed",
                 ...base,
@@ -1012,15 +1181,26 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   itemType: "context_compaction",
                   status: failed ? "failed" : "completed",
                   ...(failed ? { title: "Context compaction failed" } : {}),
-                  data: { trigger: item.trigger ?? "auto" },
+                  ...(error ? { detail: error } : {}),
+                  data: {
+                    trigger,
+                    ...(item.summarizerUsage ? { summarizerUsage: item.summarizerUsage } : {}),
+                    ...(error ? { error } : {}),
+                  },
                 },
               });
-              if (!failed) {
+              if (!ctx.activeTurn && ctx.activeCompactions.size === 0 && !ctx.stopped) {
+                if (ctx.session.status === "running") {
+                  ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+                }
                 yield* emit({
-                  type: "thread.state.changed",
-                  ...base,
-                  payload: { state: "compacted" },
-                } as ProviderRuntimeEvent);
+                  type: "session.state.changed",
+                  ...(yield* eventBase(ctx, undefined)),
+                  payload: {
+                    state: "ready",
+                    reason: failed ? "status:compact_failed" : "status:compacted",
+                  },
+                });
               }
               return;
             }
@@ -1235,8 +1415,100 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         }
       });
 
-    const applyItem = (ctx: SessionContext, item: MuseItem) =>
+    const recordMuseCumulativeItemUsage = (
+      ctx: SessionContext,
+      key: string,
+      raw: typeof MuseTokenUsage.Type | undefined,
+      model: string | null | undefined,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) => {
+      if (raw === undefined || Option.isNone(tokenTelemetry)) return;
+      const current = tokenTotalsFromInclusiveInput({
+        inputTokens: raw.inputTokens,
+        cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+        cacheCreationTokens: raw.cacheWriteTokens,
+        outputTokens: raw.outputTokens,
+        reasoningTokens: raw.reasoningTokens,
+      });
+      if (current === null) return;
+      const prev = ctx.recordedItemUsage.get(key);
+      const nextHighWater: UsageTokenTotals = prev
+        ? {
+            uncachedInputTokens: Math.max(prev.uncachedInputTokens, current.uncachedInputTokens),
+            cachedInputTokens: Math.max(prev.cachedInputTokens, current.cachedInputTokens),
+            cacheCreationTokens: Math.max(prev.cacheCreationTokens, current.cacheCreationTokens),
+            outputTokens: Math.max(prev.outputTokens, current.outputTokens),
+            reasoningTokens: Math.max(prev.reasoningTokens, current.reasoningTokens),
+          }
+        : current;
+      ctx.recordedItemUsage.set(key, nextHighWater);
+      const delta = prev
+        ? tokenTotalsFromDisjointInput({
+            uncachedInputTokens: nextHighWater.uncachedInputTokens - prev.uncachedInputTokens,
+            cachedInputTokens: nextHighWater.cachedInputTokens - prev.cachedInputTokens,
+            cacheCreationTokens: nextHighWater.cacheCreationTokens - prev.cacheCreationTokens,
+            outputTokens: nextHighWater.outputTokens - prev.outputTokens,
+            reasoningTokens: nextHighWater.reasoningTokens - prev.reasoningTokens,
+          })
+        : current;
+      if (delta !== null) {
+        tokenTelemetry.value.record(
+          {
+            provider: PROVIDER,
+            model: model ?? ctx.model,
+            totals: delta,
+          },
+          consentSnapshot,
+        );
+      }
+    };
+
+    const recordMuseItemTelemetry = (
+      ctx: SessionContext,
+      item: MuseItem,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) => {
+      if (item.kind === "subagent" && !item.workflowRunId) {
+        recordMuseCumulativeItemUsage(
+          ctx,
+          `subagent:${item.itemId}`,
+          item.usage,
+          ctx.model,
+          consentSnapshot,
+        );
+        return;
+      }
+      if (item.kind === "reminderChild") {
+        recordMuseCumulativeItemUsage(
+          ctx,
+          `reminderChild:${item.itemId}`,
+          item.usage,
+          ctx.model,
+          consentSnapshot,
+        );
+        return;
+      }
+      if (item.kind === "workflow" && item.children) {
+        const runKey = item.workflowRunId ?? item.itemId;
+        for (const child of item.children) {
+          recordMuseCumulativeItemUsage(
+            ctx,
+            `workflow:${runKey}:${child.childId}:${child.attempt ?? 0}`,
+            child.usage,
+            child.modelId ?? ctx.model,
+            consentSnapshot,
+          );
+        }
+      }
+    };
+
+    const applyItem = (
+      ctx: SessionContext,
+      item: MuseItem,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) =>
       Effect.gen(function* () {
+        recordMuseItemTelemetry(ctx, item, consentSnapshot);
         const completedRevision = ctx.completedItemRevisions.get(item.itemId);
         if (completedRevision !== undefined) {
           if (item.revision > completedRevision) {
@@ -1579,6 +1851,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ctx.approvalIds.set(approval.approvalId, requestId);
         const requestType = museRequestType(approval.subject);
         const detail = museApprovalDetail(approval);
+        const reason = approval.reviewerReason?.trim();
         yield* emit({
           type: "request.opened",
           ...(yield* eventBase(ctx, turnId, approval.subagentOrigin?.childSessionId)),
@@ -1587,6 +1860,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           payload: {
             requestType,
             ...(detail ? { detail: detail.slice(0, 2_000) } : {}),
+            ...(reason ? { reason } : {}),
             availableDecisions: museAvailableDecisions(approval.availableChoices),
             args: {
               kind: approval.subject.kind,
@@ -1653,6 +1927,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     /** Pages the durable events a delivery gap dropped and applies them like live ones. */
     const fillGap = (ctx: SessionContext, gap: typeof MuseViewGap.Type, generation: number) =>
       Effect.gen(function* () {
+        const consentSnapshot = Option.isSome(tokenTelemetry)
+          ? tokenTelemetry.value.captureConsent()
+          : null;
         let cursor: string = gap.after;
         for (let page = 0; page < 200; page += 1) {
           const raw = yield* sessionRequest(ctx, "view/page", {
@@ -1664,7 +1941,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           for (const event of events) {
             if (!isRecord(event) || typeof event.method !== "string") continue;
             const params = isRecord(event.params) ? event.params : {};
-            yield* handleNotification(ctx, generation, { method: event.method, params });
+            yield* handleNotification(
+              ctx,
+              generation,
+              { method: event.method, params },
+              consentSnapshot,
+            );
             if (params.viewCursor === gap.next) return;
           }
           const next = typeof raw.nextCursor === "string" ? raw.nextCursor : undefined;
@@ -1688,10 +1970,46 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ),
       );
 
+    const decodeGoal = decodeWith(Schema.NullOr(MuseGoal));
+    const applyGoal = (ctx: SessionContext, goal: MuseGoal | null) =>
+      Effect.gen(function* () {
+        const base = yield* eventBase(ctx, undefined);
+        if (!goal) {
+          ctx.goal = null;
+          yield* emit({ ...base, type: "goal.cleared", payload: {} });
+        } else {
+          if (!goal.objective.trim()) return;
+          const iso = (ms: number | undefined) =>
+            ms !== undefined && Number.isFinite(new Date(ms).getTime())
+              ? new Date(ms).toISOString()
+              : undefined;
+          const status =
+            goal.status === "paused" || goal.status === "blocked" || goal.status === "active"
+              ? goal.status
+              : goal.status === "completed" || goal.status === "complete" || goal.status === "done"
+                ? "complete"
+                : "blocked";
+          ctx.goal = {
+            objective: goal.objective.trim(),
+            status,
+            createdAt: iso(goal.createdAtMs) ?? ctx.goal?.createdAt ?? base.createdAt,
+            updatedAt: iso(goal.updatedAtMs) ?? base.createdAt,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            lastCheck: [`${goal.percentComplete}%`, goal.currentWork, goal.nextWork]
+              .filter(Boolean)
+              .join(" "),
+          };
+          yield* emit({ ...base, type: "goal.updated", payload: { goal: ctx.goal } });
+        }
+        if (ctx.goalChanged) yield* ctx.goalChanged(ctx.goal);
+      });
+
     const handleNotification = (
       ctx: SessionContext,
       generation: number,
       notification: MuseNotification,
+      consentSnapshot?: TokenUsageConsentSnapshot,
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (ctx.stopped || ctx.host?.generation !== generation) return;
@@ -1726,6 +2044,11 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         }
         if (params.sessionId !== ctx.museSessionId) return;
         switch (method) {
+          case "session/goalChanged": {
+            const goal = decodeGoal(params.goal);
+            if (Option.isSome(goal)) yield* applyGoal(ctx, goal.value);
+            return;
+          }
           case "turn/started": {
             const started = decodeTurnStarted(params);
             if (Option.isNone(started)) return;
@@ -1761,7 +2084,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             yield* finishTurn(
               ctx,
               turn,
-              value.terminal === "completed"
+              museTurnSucceeded(value)
                 ? { kind: "completed" }
                 : value.terminal === "cancelled" || turn.stopRequested
                   ? {
@@ -1815,7 +2138,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           case "item/updated":
           case "item/completed": {
             const event = decodeItemEvent(params);
-            if (Option.isSome(event)) yield* applyItem(ctx, event.value.item);
+            if (Option.isSome(event)) yield* applyItem(ctx, event.value.item, consentSnapshot);
             return;
           }
           case "item/delta": {
@@ -1882,6 +2205,38 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             const output = Math.round(raw.outputTokens ?? 0);
             const used = prompt + output;
             if (used <= 0) return;
+            if (Option.isSome(tokenTelemetry)) {
+              const dedupeCursor =
+                typeof params.viewCursor === "string" && params.viewCursor.length > 0
+                  ? params.viewCursor
+                  : typeof params.eventId === "string" && params.eventId.length > 0
+                    ? params.eventId
+                    : undefined;
+              const alreadyCounted =
+                dedupeCursor !== undefined && ctx.recordedTokenUsageCursors.has(dedupeCursor);
+              if (!alreadyCounted) {
+                if (dedupeCursor !== undefined) {
+                  ctx.recordedTokenUsageCursors.add(dedupeCursor);
+                }
+                const totals = tokenTotalsFromInclusiveInput({
+                  inputTokens: prompt,
+                  cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+                  cacheCreationTokens: raw.cacheWriteTokens,
+                  outputTokens: output,
+                  reasoningTokens: raw.reasoningTokens,
+                });
+                if (totals !== null) {
+                  tokenTelemetry.value.record(
+                    {
+                      provider: PROVIDER,
+                      model: usage.value.modelId ?? ctx.model,
+                      totals,
+                    },
+                    consentSnapshot,
+                  );
+                }
+              }
+            }
             yield* emit({
               type: "thread.token-usage.updated",
               ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
@@ -1935,7 +2290,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           case "session/closed": {
             const closed = decodeSessionClosed(params);
             if (Option.isSome(closed) && ctx.host && !ctx.host.closing) {
-              yield* onHostLost(ctx, ctx.host, "Muse Code closed this conversation.");
+              yield* onHostLost(ctx, ctx.host, museSessionClosedMessage(closed.value.reason));
             }
             return;
           }
@@ -2204,11 +2559,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               exited: Effect.asVoid(host.exited),
             });
           }
-          const hostAccountEmail = adopted ? adopted.value.accountEmail : yield* checkBilling(host);
+          const hostAccountEmail = yield* checkBilling(host);
           const config = mcpConfig(ctx, host.initialize.grantedCapabilities);
           const permission = profile.permissionProfile
             ? { permissionProfile: profile.permissionProfile }
             : {};
+          ctx.nativeGoals = supportsMuse15(host.initialize.serverVersion);
           const load = (() => {
             switch (input.mode.kind) {
               case "resume": {
@@ -2217,7 +2573,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                 return host
                   .command("session/resume", {
                     sessionId,
-                    excludeItems: true,
+                    ...(ctx.nativeGoals ? { history: "snapshot" } : { excludeItems: true }),
                     ...permission,
                     ...(config ? { config } : {}),
                   })
@@ -2323,6 +2679,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             });
           }
           if (session.session.modelId) ctx.model = session.session.modelId;
+          ctx.effort = input.mode.kind === "new" ? null : savedEffort(session);
           const state: HostState = {
             generation,
             host,
@@ -2335,6 +2692,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           };
           installedState = state;
           ctx.host = state;
+          const restoredGoal = session.history?.snapshot?.state.goal;
+          if (restoredGoal !== undefined && (restoredGoal || ctx.goal))
+            yield* applyGoal(ctx, restoredGoal);
           yield* Stream.merge(
             host.notifications.pipe(
               Stream.map((n) => ({ kind: "notification" as const, value: n })),
@@ -2412,6 +2772,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           current.plan === plan &&
           !museHostProfilesDiffer(current.profile, wanted)
         ) {
+          // A login can switch a host from a subscription to a per-use key.
+          if (!options.settings.allowApiKeyBilling)
+            current.accountEmail = yield* checkBilling(current.host);
           return;
         }
         if (current && !canRecycle(ctx)) {
@@ -2450,6 +2813,24 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           });
           yield* Deferred.succeed(turn.done, undefined);
         }
+        for (const compaction of Array.from(ctx.activeCompactions.values())) {
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, compaction.turnId)),
+            itemId: compaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: failure ?? "Session stopped during context compaction.",
+              data: {
+                trigger: compaction.trigger,
+                error: failure ?? "Session stopped during context compaction.",
+              },
+            },
+          });
+        }
+        ctx.activeCompactions.clear();
         for (const state of ctx.items.values()) {
           if (state.background) yield* endBackground(ctx, state, "interrupted");
         }
@@ -2599,14 +2980,19 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             managedWorktree,
             mcpToken: credential.token,
             museSessionId: "",
+            projectInstructions: input.projectInstructions,
+            goal: null,
+            nativeGoals: false,
             host: undefined,
             nextGeneration: 1,
             model: boundSelection?.model,
+            effort: null,
             pendingSeed: undefined,
             instructionsPending: true,
             projectBrief: { text: undefined, hash: undefined },
             projectBriefHash: undefined,
             activeTurn: undefined,
+            suggestionsAllowed: input.promptSuggestions !== false,
             queued: new Set(),
             joined: new Map(),
             items: new Map(),
@@ -2619,6 +3005,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             stoppedWork: new Set(),
             turns: [],
             startedTurnIds: new Set(),
+            activeCompactions: new Map(),
+            recordedTokenUsageCursors: new Set(),
+            recordedItemUsage: new Map(),
             lifecycle: yield* Semaphore.make(1),
             stopped: false,
           };
@@ -2701,8 +3090,11 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               ctx.pendingSeed = renderThreadContextSeed(input.contextSeed);
             }
           } else {
-            // A resumed or forked conversation already holds Threadlines' instructions.
-            ctx.instructionsPending = false;
+            // A rewind can remove the turn that carried the instructions.
+            ctx.instructionsPending =
+              ctx.museSessionId === resumeId &&
+              isRecord(input.resumeCursor) &&
+              input.resumeCursor.instructionsPending === true;
           }
           // The brief is sent again whenever it changed, resumed or not: a
           // fork's copy is taken not to hold this thread's.
@@ -2822,6 +3214,34 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       return descriptor.options.some((option) => option.id === effort) ? effort : undefined;
     };
 
+    /** Set the effort of the turns Muse starts itself. A message carries its own. */
+    const setSessionEffort = (ctx: SessionContext, picked: string | undefined) =>
+      Effect.gen(function* () {
+        const effort = picked ?? null;
+        if (effort === ctx.effort) return;
+        const method = "session/setReasoningEffort";
+        const state = yield* requireHost(ctx, method);
+        // Not known until Muse answers: a change that timed out can still land.
+        ctx.effort = undefined;
+        yield* state.host
+          .command(method, { sessionId: ctx.museSessionId, reasoningEffort: effort })
+          .pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                ctx.effort = effort;
+              }),
+            ),
+            // A Muse Code without it still runs the goal, on its default effort.
+            Effect.catchIf(museMethodUnavailable, (cause) =>
+              Effect.logWarning("muse cannot set the effort for a goal", {
+                threadId: ctx.threadId,
+                cause,
+              }),
+            ),
+            Effect.mapError(requestError(method)),
+          );
+      });
+
     const sendTurn: MuseAdapterShape["sendTurn"] = (input) =>
       Effect.flatMap(requireSession(input.threadId), (ctx) =>
         ctx.lifecycle.withPermit(
@@ -2859,6 +3279,18 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               ctx.session = { ...ctx.session, model: selection.model };
             }
             const effort = reasoningEffortFor(selection);
+            // A goal goes on with the message's effort, as it does with its
+            // model. The message has its own, so it goes out either way.
+            if (selection && (ctx.goal || ctx.effort)) {
+              yield* setSessionEffort(ctx, effort).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("muse did not take the effort for its goal", {
+                    threadId: ctx.threadId,
+                    cause,
+                  }),
+                ),
+              );
+            }
             const host = yield* requireHost(ctx, "turn/start");
             const turnId = TurnId.make(host.host.mintCommandId());
             // The device note is a part of its own, so Muse shows only the
@@ -2873,7 +3305,15 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             const userText = ctx.pendingSeed
               ? withContextSeedPreamble(ctx.pendingSeed, content.text)
               : content.text;
-            const turn = yield* beginTurn(ctx, { turnId, origin: "user", plan });
+            const turn = yield* beginTurn(ctx, {
+              turnId,
+              origin: "user",
+              plan,
+              suggestionReady:
+                ctx.suggestionsAllowed && input.suggestNextMessage && !plan
+                  ? (input.suggestionReady ?? Effect.succeed(true))
+                  : undefined,
+            });
             const sent = yield* sessionCommand(
               ctx,
               "turn/start",
@@ -2903,8 +3343,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               if (projectBrief.text !== undefined) {
                 ctx.projectBrief = { text: undefined, hash: projectBrief.hash };
                 ctx.projectBriefHash = projectBrief.hash;
-                ctx.session = { ...ctx.session, resumeCursor: museResumeCursor(ctx) };
               }
+              ctx.session = { ...ctx.session, resumeCursor: museResumeCursor(ctx) };
             }
             return { threadId: input.threadId, turnId, resumeCursor: ctx.session.resumeCursor };
           }),
@@ -2961,6 +3401,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const interruptTurn: MuseAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        if (turnId === undefined || ctx.suggestionTurnId === turnId)
+          ctx.suggestionTurnId = undefined;
         const turn = ctx.activeTurn;
         // A stop that arrives late, for a turn that already ended, must not stop the next one.
         if (turnId !== undefined && turn?.turnId !== turnId) return;
@@ -3104,7 +3546,25 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const compactContext: NonNullable<MuseAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
-        const raw = yield* sessionCommand(ctx, "session/compact", {});
+        const markedRunning = !ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed";
+        if (markedRunning) {
+          ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+        }
+        const raw = yield* sessionCommand(ctx, "session/compact", {}).pipe(
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              if (
+                markedRunning &&
+                !ctx.activeTurn &&
+                ctx.activeCompactions.size === 0 &&
+                !ctx.stopped &&
+                ctx.session.status === "running"
+              ) {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+              }
+            }),
+          ),
+        );
         const result = decodeCompactResult(raw);
         if (Option.isSome(result) && result.value.status === "noop") {
           yield* emit({
@@ -3112,13 +3572,137 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
             payload: { message: "Muse Code had nothing to compact yet." },
           } as ProviderRuntimeEvent);
+          if (!ctx.activeTurn && ctx.activeCompactions.size === 0 && !ctx.stopped) {
+            if (ctx.session.status === "running") {
+              ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+            }
+            yield* emit({
+              type: "session.state.changed",
+              ...(yield* eventBase(ctx, undefined)),
+              payload: { state: "ready", reason: "status:compact_noop" },
+            });
+          }
         }
       });
 
-    /** Threadlines trims its own turn list; Muse still remembers the reverted turns. */
+    // Goal replies only acknowledge admission. The change may arrive before the reply.
+    const changeGoal = (ctx: SessionContext, method: string, objective?: string) =>
+      Effect.gen(function* () {
+        const state = yield* requireHost(ctx, method);
+        const changed = yield* Deferred.make<void>();
+        ctx.goalChanged = (goal) => {
+          const matches =
+            method === "goal/clear"
+              ? goal === null
+              : method === "goal/pause"
+                ? goal?.status === "paused"
+                : method === "goal/resume"
+                  ? goal !== null && goal.status !== "paused"
+                  : goal?.objective === objective;
+          return matches ? Deferred.succeed(changed, undefined).pipe(Effect.asVoid) : Effect.void;
+        };
+        const failed = (detail: string) =>
+          new ProviderAdapterRequestError({ provider: PROVIDER, method, detail });
+        return yield* Effect.gen(function* () {
+          const ack = yield* state.host
+            .command(method, { sessionId: ctx.museSessionId, ...(objective ? { objective } : {}) })
+            .pipe(
+              Effect.tapError((error) =>
+                Effect.sync(() => {
+                  if (museMethodUnavailable(error)) ctx.nativeGoals = false;
+                }),
+              ),
+              Effect.mapError((error) =>
+                museMethodUnavailable(error) && method === "goal/set"
+                  ? new ProviderAdapterRequestError({
+                      provider: PROVIDER,
+                      method,
+                      code: "nativeGoalUnavailable",
+                      detail: error.detail,
+                    })
+                  : requestError(method)(error),
+              ),
+            );
+          if (ack.status !== "accepted")
+            return yield* failed("Muse Code did not accept the goal change.");
+          const result = yield* Deferred.await(changed).pipe(
+            Effect.timeoutOption(Duration.seconds(10)),
+          );
+          if (Option.isNone(result))
+            return yield* failed("Muse Code did not confirm the goal change.");
+          return ctx.goal;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              ctx.goalChanged = undefined;
+            }),
+          ),
+        );
+      });
+
+    const setThreadGoal: NonNullable<MuseAdapterShape["setThreadGoal"]> = (input) =>
+      Effect.flatMap(requireSession(input.threadId), (ctx) =>
+        ctx.lifecycle.withPermit(
+          Effect.gen(function* () {
+            const objective = input.objective?.trim();
+            const invalid = (issue: string) =>
+              new ProviderAdapterValidationError({
+                provider: PROVIDER,
+                operation: "setThreadGoal",
+                issue,
+              });
+            if (input.tokenBudget != null)
+              return yield* invalid("Muse Code goals do not support a token budget.");
+            if (input.objective !== undefined && !objective)
+              return yield* invalid("Enter a goal objective.");
+            if (!objective && !ctx.goal) return yield* invalid("No Muse Code goal to update.");
+            if (
+              input.status !== undefined &&
+              input.status !== "active" &&
+              input.status !== "paused"
+            )
+              return yield* invalid("Muse Code can only pause or resume a goal.");
+            if (objective || input.status === "active") {
+              yield* ensureHost(ctx, ctx.host?.plan ?? false);
+              ctx.stoppedWork.clear();
+              const selection =
+                input.modelSelection?.instanceId === boundInstanceId
+                  ? input.modelSelection
+                  : undefined;
+              if (selection && selection.model !== ctx.model) {
+                yield* sessionCommand(ctx, "session/setModel", {
+                  model: { modelId: selection.model, providerId: options.providerId ?? "meta" },
+                });
+                ctx.model = selection.model;
+                ctx.session = { ...ctx.session, model: selection.model };
+              }
+              if (selection && ctx.nativeGoals) {
+                yield* setSessionEffort(ctx, reasoningEffortFor(selection));
+              }
+            }
+            if (objective && objective !== ctx.goal?.objective)
+              yield* changeGoal(ctx, ctx.goal ? "goal/edit" : "goal/set", objective);
+            if (input.status === "paused" && ctx.goal?.status !== "paused")
+              yield* changeGoal(ctx, "goal/pause");
+            if (input.status === "active" && ctx.goal?.status === "paused")
+              yield* changeGoal(ctx, "goal/resume");
+            if (!ctx.goal) return yield* invalid("Muse Code cleared the goal.");
+            return ctx.goal;
+          }),
+        ),
+      );
+
+    const clearThreadGoal: NonNullable<MuseAdapterShape["clearThreadGoal"]> = (threadId) =>
+      Effect.flatMap(requireSession(threadId), (ctx) =>
+        ctx.lifecycle.withPermit(
+          Effect.suspend(() =>
+            ctx.goal ? Effect.asVoid(changeGoal(ctx, "goal/clear")) : Effect.void,
+          ),
+        ),
+      );
+
     const rollbackThread: MuseAdapterShape["rollbackThread"] = (threadId, numTurns) =>
       Effect.gen(function* () {
-        const ctx = yield* requireSession(threadId);
         if (!Number.isInteger(numTurns) || numTurns < 1) {
           return yield* new ProviderAdapterValidationError({
             provider: PROVIDER,
@@ -3126,8 +3710,87 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             issue: "numTurns must be an integer >= 1.",
           });
         }
-        ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
-        return { threadId, turns: ctx.turns.map((turn) => ({ id: turn.id, items: [] })) };
+
+        // Checkpoint revert already restored the files. Report what Muse still
+        // remembers so the revert can finish even if the host exited.
+        const ctx = sessions.get(threadId);
+        const snapshot = (conversationRolledBack: boolean) => ({
+          threadId,
+          conversationRolledBack,
+          turns: ctx?.turns.map((turn) => ({ id: turn.id, items: [] })) ?? [],
+        });
+        if (!ctx) return snapshot(false);
+        return yield* ctx.lifecycle.withPermit(
+          Effect.gen(function* () {
+            const state = ctx.host;
+            if (!state || state.closing || ctx.stopped || !canRecycle(ctx)) return snapshot(false);
+            const { host, profile } = state;
+            const config = mcpConfig(ctx, host.initialize.grantedCapabilities);
+            const child = yield* rewindMuse(host, ctx.museSessionId, numTurns, ctx.turns, {
+              ...(profile.permissionProfile
+                ? { permissionProfile: profile.permissionProfile }
+                : {}),
+              ...(config ? { config } : {}),
+            }).pipe(Effect.orElseSucceed(() => undefined));
+            if (child) {
+              if (ctx.host !== state || ctx.stopped) return snapshot(false);
+              if (
+                profile.permissionProfile &&
+                child.session.permissionState?.profileId &&
+                child.session.permissionState.profileId !== profile.permissionProfile
+              ) {
+                // A child with different permissions must not serve the next turn.
+                yield* closeHost(ctx);
+                return snapshot(false);
+              }
+              if (child.session.approvalMode?.mode !== profile.approvalMode) {
+                const changed = yield* host
+                  .command("session/setApprovalMode", {
+                    sessionId: child.session.sessionId,
+                    mode: profile.approvalMode,
+                  })
+                  .pipe(Effect.result);
+                if (ctx.host !== state || ctx.stopped) return snapshot(false);
+                if (changed._tag === "Failure") {
+                  yield* closeHost(ctx);
+                  return snapshot(false);
+                }
+              }
+              ctx.museSessionId = child.session.sessionId;
+              ctx.model = child.session.modelId ?? undefined;
+              ctx.effort = savedEffort(child);
+              ctx.instructionsPending = true;
+              ctx.projectBriefHash = undefined;
+              ctx.projectBrief = projectBriefPreface({
+                projectInstructions: ctx.projectInstructions,
+                sentHash: undefined,
+              });
+              ctx.items.clear();
+              ctx.completedItemRevisions.clear();
+              ctx.startedTurnIds.clear();
+              ctx.storedPatches.clear();
+              ctx.stoppedWork.clear();
+              ctx.queued.clear();
+              ctx.joined.clear();
+              ctx.approvals.clear();
+              ctx.approvalIds.clear();
+              ctx.questions.clear();
+              ctx.questionIds.clear();
+              ctx.session = {
+                ...ctx.session,
+                providerThreadId: ctx.museSessionId,
+                resumeCursor: museResumeCursor(ctx),
+                updatedAt: yield* nowIso,
+                ...(ctx.model ? { model: ctx.model } : {}),
+              };
+              const goal = child.history?.snapshot?.state.goal;
+              if (goal || ctx.goal) yield* applyGoal(ctx, goal ?? null);
+              ctx.suggestionTurnId = undefined;
+              ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
+            }
+            return snapshot(!!child);
+          }),
+        );
       });
 
     /** A subagent's conversation, when Muse can read its session; else its brief and result. */
@@ -3330,8 +3993,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(Scope.Scope, standbyScope),
             );
-            const accountEmail = yield* checkBilling(host);
-            return { host, accountEmail };
+            yield* checkBilling(host);
+            return { host };
           }),
         );
       }).pipe(Effect.ignoreCause({ log: false }));
@@ -3378,7 +4041,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         manualContextCompaction: "supported",
         activeTurnSteering: "supported",
         nativeThreadFork: "supported",
-        conversationRollback: "none",
+        conversationRollback: "native",
+        threadGoals: "supported",
         threadGoalBudget: "supported",
       },
       // A preface part of its own (sendTurn).
@@ -3410,6 +4074,22 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           threadId,
           turns: ctx.turns.map((turn) => ({ id: turn.id, items: [] })),
         })),
+      needsManagedGoal: (threadId, context?: string, tokenBudget?: number | null) => {
+        const ctx = sessions.get(threadId);
+        return (
+          !!ctx &&
+          !ctx.goal &&
+          (!ctx.nativeGoals ||
+            ctx.instructionsPending ||
+            !!ctx.pendingSeed ||
+            !!ctx.projectBrief.text ||
+            !!context ||
+            tokenBudget != null)
+        );
+      },
+      getThreadGoal: (threadId) => Effect.map(requireSession(threadId), (ctx) => ctx.goal),
+      setThreadGoal,
+      clearThreadGoal,
       rollbackThread,
       readSubagentTranscript,
       stopAll,

@@ -1,5 +1,5 @@
 /**
- * Which orchestration events are worth a phone alert (docs/design/push-alerts.md).
+ * Which orchestration events are worth a phone alert.
  * Pure: an event in, the alerts it starts, cancels or rules out. Every alert
  * has a stable id built from what it is about (a request, a turn, a side
  * answer), so reading the same event twice, or two events about the same
@@ -22,11 +22,13 @@ export type PushAlertReason =
   | "schedule"
   | "settings"
   | "secret"
+  | "peer-message"
   | "finished"
   | "error"
   | "restart"
   | "start-failed"
-  | "side-failed";
+  | "side-failed"
+  | "verification-failed";
 
 export interface PushAlertIntent {
   readonly alertId: string;
@@ -77,6 +79,7 @@ export const sideTurnAlertId = (sideTurnId: string) => `side:${sideTurnId}`;
 export const scheduleRequestAlertId = (requestId: string) => `schedule:${requestId}`;
 export const settingsRequestAlertId = (requestId: string) => `settings:${requestId}`;
 export const secretRequestAlertId = (requestId: string) => `secret:${requestId}`;
+const peerMessageAlertId = (requestId: string) => `peer-message:${requestId}`;
 
 const add = (intent: PushAlertIntent): PushAlertAction => ({ type: "add", intent });
 
@@ -163,6 +166,15 @@ export function pushAlertActionsForEvent(
             }),
           ];
         case "provider.turn.start.failed":
+          // Verification retries emit their own `verification-retry:<runId>` alert
+          // via `thread.verification-retry-failed`, so avoid alerting twice.
+          if (
+            typeof activity.payload === "object" &&
+            activity.payload !== null &&
+            (activity.payload as { verificationRetry?: unknown }).verificationRetry === true
+          ) {
+            return [];
+          }
           return [
             add({
               occurredAt: event.occurredAt,
@@ -199,6 +211,48 @@ export function pushAlertActionsForEvent(
       const { threadId, turnId, state } = event.payload;
       if (state === "interrupted") return [];
       return turnEndAlert(event.occurredAt, threadId, turnId, state === "completed");
+    }
+    case "thread.verification-finished": {
+      const { threadId, runId, turnId, status, willRetry, exitCode, timedOut } = event.payload;
+      if (status !== "failed" || willRetry) return [];
+      const detail = timedOut
+        ? "Check timed out"
+        : exitCode !== null
+          ? `Exit code ${exitCode}`
+          : null;
+      return [
+        ...(turnId !== null
+          ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
+          : []),
+        add({
+          occurredAt: event.occurredAt,
+          alertId: `verification:${runId}`,
+          threadId,
+          kind: "failed",
+          reason: "verification-failed",
+          subjectId: runId,
+          detail,
+          holdMs: FAILED_HOLD_MS,
+        }),
+      ];
+    }
+    case "thread.verification-retry-failed": {
+      const { threadId, runId, turnId, detail } = event.payload;
+      return [
+        ...(turnId !== null
+          ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
+          : []),
+        add({
+          occurredAt: event.occurredAt,
+          alertId: `verification-retry:${runId}`,
+          threadId,
+          kind: "failed",
+          reason: "verification-failed",
+          subjectId: runId,
+          detail: detail ?? "Retry turn could not start",
+          holdMs: FAILED_HOLD_MS,
+        }),
+      ];
     }
     case "thread.side-turn-settled": {
       const { threadId, sideTurnId, outcome, error } = event.payload;
@@ -260,6 +314,25 @@ export function pushAlertActionsForEvent(
     case "thread.secret-request-claimed":
     case "thread.secret-request-settled":
       return [{ type: "cancel", alertId: secretRequestAlertId(event.payload.requestId) }];
+    case "thread.peer-message-proposed": {
+      const { threadId, proposal } = event.payload;
+      return [
+        add({
+          occurredAt: event.occurredAt,
+          alertId: peerMessageAlertId(proposal.requestId),
+          threadId,
+          kind: "needs_you",
+          reason: "peer-message",
+          subjectId: proposal.requestId,
+          detail: null,
+          holdMs: 0,
+        }),
+      ];
+    }
+    case "thread.peer-message-resolved":
+      return [
+        { type: "cancel", alertId: peerMessageAlertId(event.payload.receipt.proposal.requestId) },
+      ];
     case "thread.child-request-settled":
       // The child's result went to the parent thread, whose agent carries on
       // with it: the parent's own alert is the one that counts.
@@ -295,11 +368,13 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   schedule: "Wants to change a scheduled task",
   settings: "Wants to change your settings",
   secret: "Wants a key from you",
+  "peer-message": "Wants to send a message to another thread",
   finished: "Finished",
   error: "Stopped with an error",
   restart: "Stopped when Threadlines restarted",
   "start-failed": "Couldn't start",
   "side-failed": "Couldn't finish a side answer",
+  "verification-failed": "Verification checks failed",
 };
 
 /** An alert's reason in the words a phone shows it; a reason these rules don't know reads as itself. */
@@ -315,8 +390,11 @@ const clip = (text: string, max: number) => {
 };
 
 /**
- * The alert as the phone shows it: Declarative Web Push's shape, which iOS
- * 18.4+ shows by itself, and which the service worker shows elsewhere.
+ * The alert as the phone shows it. Sent as a standard Web Push payload (not
+ * immutable Declarative Web Push `web_push: 8030`) so iOS 18.4+ routes every
+ * alert through `push-sw.js`: that gives us per-thread tag replacement,
+ * duplicate-retry suppression, and in-app thread switching on tap without
+ * reloading the Home Screen web app.
  */
 export function alertPayload(input: {
   readonly threadTitle: string;
@@ -325,16 +403,18 @@ export function alertPayload(input: {
   readonly computerLabel: string | null;
   /** Where a tap opens the thread, on the phone's own app. */
   readonly navigate: string;
+  /** Stable opaque id for this alert so the service worker can spot retried duplicates. */
+  readonly alertId?: string;
 }): string {
   const build = (titleMax: number, detailMax: number) => {
     const where = input.computerLabel ? ` · ${clip(input.computerLabel, 40)}` : "";
     const detail = input.detail && detailMax > 0 ? `: ${clip(input.detail, detailMax)}` : "";
     return JSON.stringify({
-      web_push: 8030,
       notification: {
         title: clip(input.threadTitle || "Thread", titleMax),
         body: `${REASON_TEXT[input.reason]}${detail}${where}`,
         navigate: input.navigate,
+        ...(input.alertId !== undefined ? { alertId: input.alertId } : {}),
       },
     });
   };
@@ -356,7 +436,6 @@ export function testAlertPayload(input: {
   readonly navigate: string;
 }): string {
   return JSON.stringify({
-    web_push: 8030,
     notification: {
       title: "Threadlines",
       body: input.computerLabel

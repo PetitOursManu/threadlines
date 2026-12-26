@@ -1,8 +1,9 @@
 /**
- * The backdrop frame (docs/design/custom-themes.md, "The backdrop runtime"):
+ * The backdrop frame:
  * the document the app loads into a sandboxed iframe behind the window. It
  * holds only Threadlines' own runtime (backdropRuntime.ts, with the tint math
- * from backdropTint.ts and the worker prelude from backdropWorkerPrelude.ts):
+ * from backdropTint.ts, glassFloors.ts's `opaqueGlassCovers` and the worker
+ * prelude from backdropWorkerPrelude.ts):
  * no theme content is ever written into it. The theme's script arrives in
  * the `init` message and runs in a dedicated worker the frame can terminate.
  *
@@ -57,6 +58,7 @@ import {
 } from "./backdropRuntime.ts";
 import { backdropTintMath } from "./backdropTint.ts";
 import { backdropWorkerPrelude } from "./backdropWorkerPrelude.ts";
+import { opaqueGlassCovers } from "./glassFloors.ts";
 
 /** The iframe's sandbox: scripts only, so the frame has an opaque origin. */
 export const BACKDROP_FRAME_SANDBOX = "allow-scripts";
@@ -72,8 +74,7 @@ export const BACKDROP_FRAME_CONTENT_SECURITY_POLICY =
   "default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; img-src data: blob:";
 
 /**
- * How the runtime paces and judges the art (docs/design/custom-themes.md,
- * "Performance").
+ * How the runtime paces and judges the art.
  *
  * - Frame rate: the theme's own maximum while the window is in front and
  *   for `burstMs` after a finished turn; behind another app, `idleFps` with
@@ -106,13 +107,16 @@ export const BACKDROP_FRAME_CONTENT_SECURITY_POLICY =
  * - Energy label from the work per second over the budget window: light
  *   under `energyMediumMsPerSecond`, heavy from `energyHeavyMsPerSecond`,
  *   medium between (1.5% and 6% of one core).
- * - Tint follows the frost every frame, patch by patch (TINT_MAP_FS).
+ * - Tint follows the frost patch by patch (TINT_MAP_FS). While the art runs,
+ *   the patches are worked out again at most every `tintMapMs`; a change of
+ *   zones, window, text or glass, a fade, and the frame the art stops on each
+ *   work them out at once.
  * - The visible canvas draws at most at `maxFrameDpr` and
  *   `maxFrameDevicePixels` (a 4K screen's worth).
  */
 export const BACKDROP_RUNTIME_TIMING: BackdropRuntimeTiming = {
-  idleFps: 10,
-  workingFps: 15,
+  idleFps: 4,
+  workingFps: 6,
   batteryFps: 20,
   burstMs: 2_000,
   busyResumeMs: 400,
@@ -132,8 +136,9 @@ export const BACKDROP_RUNTIME_TIMING: BackdropRuntimeTiming = {
   energyMediumMsPerSecond: 15,
   energyHeavyMsPerSecond: 60,
   maxFrameDevicePixels: 3_840 * 2_160,
-  maxFrameDpr: 2,
+  maxFrameDpr: 1,
   minFps: 1,
+  tintMapMs: 120,
 };
 
 const LIMITS: BackdropRuntimeLimits = {
@@ -177,7 +182,7 @@ export function buildBackdropFrameDocument(options?: BackdropFrameDocumentOption
     limits: LIMITS,
     timing: BACKDROP_RUNTIME_TIMING,
   };
-  const script = `(${backdropFrameRuntime.toString()})((${backdropTintMath.toString()})(), ${scriptLiteral(runtimeOptions)});`;
+  const script = `(${backdropFrameRuntime.toString()})((${backdropTintMath.toString()})(), ${scriptLiteral(runtimeOptions)}, (${opaqueGlassCovers.toString()}));`;
   // The source goes into a <script> element as is: it must not be able to end it.
   if (/<\/script|<!--/i.test(script)) {
     throw new Error("The backdrop runtime's source can't be inlined into its frame.");

@@ -28,12 +28,15 @@ interface BrowserWsRpcHarnessOptions {
 
 const STREAM_METHODS = new Set<string>([
   ORCHESTRATION_WS_METHODS.subscribeShell,
+  ORCHESTRATION_WS_METHODS.subscribeChoiceDraft,
   ORCHESTRATION_WS_METHODS.subscribeThread,
   WS_METHODS.gitRunStackedAction,
   WS_METHODS.subscribeVcsStatus,
   WS_METHODS.subscribeTerminalEvents,
   WS_METHODS.subscribeServerConfig,
+  WS_METHODS.subscribeAuthAccess,
   WS_METHODS.subscribeServerLifecycle,
+  WS_METHODS.presenceSuggestionRetry,
   WS_METHODS.providerAuthSubscribe,
   WS_METHODS.dictationSubscribeStatus,
   WS_METHODS.scheduledTasksSubscribe,
@@ -72,8 +75,14 @@ function asEffect(result: UnaryResolverResult): Effect.Effect<unknown, Error> {
   return Effect.succeed(result);
 }
 
+type StreamPubSubEntry = {
+  readonly value: unknown;
+  readonly match?: ((request: NormalizedWsRpcRequestBody) => boolean) | undefined;
+};
+
 export class BrowserWsRpcHarness {
   readonly requests: Array<NormalizedWsRpcRequestBody> = [];
+  readonly activeStreams = new Set<NormalizedWsRpcRequestBody>();
 
   private readonly parser = RpcSerialization.json.makeUnsafe();
   private client: BrowserWsClient | null = null;
@@ -83,7 +92,7 @@ export class BrowserWsRpcHarness {
   private getInitialStreamValues: NonNullable<
     BrowserWsRpcHarnessOptions["getInitialStreamValues"]
   > = () => [];
-  private streamPubSubs = new Map<string, PubSub.PubSub<unknown>>();
+  private streamPubSubs = new Map<string, PubSub.PubSub<StreamPubSubEntry>>();
 
   async reset(options?: BrowserWsRpcHarnessOptions): Promise<void> {
     await this.disconnect();
@@ -124,7 +133,10 @@ export class BrowserWsRpcHarness {
 
   private initializeStreamPubSubs(): void {
     this.streamPubSubs = new Map(
-      Array.from(STREAM_METHODS, (method) => [method, Effect.runSync(PubSub.unbounded<unknown>())]),
+      Array.from(STREAM_METHODS, (method) => [
+        method,
+        Effect.runSync(PubSub.unbounded<StreamPubSubEntry>()),
+      ]),
     );
   }
 
@@ -146,12 +158,16 @@ export class BrowserWsRpcHarness {
     }
   }
 
-  emitStreamValue(method: string, value: unknown): void {
+  emitStreamValue(
+    method: string,
+    value: unknown,
+    match?: (request: NormalizedWsRpcRequestBody) => boolean,
+  ): void {
     const pubsub = this.streamPubSubs.get(method);
     if (!pubsub) {
       throw new Error(`No stream registered for ${method}`);
     }
-    Effect.runSync(PubSub.publish(pubsub, value));
+    Effect.runSync(PubSub.publish(pubsub, { value, match }));
   }
 
   private makeLayer() {
@@ -192,8 +208,25 @@ export class BrowserWsRpcHarness {
     if (!pubsub) {
       throw new Error(`No stream registered for ${method}`);
     }
-    return Stream.fromIterable(this.getInitialStreamValues(request) ?? []).pipe(
-      Stream.concat(Stream.fromPubSub(pubsub)),
+    const getInitialStreamValues = this.getInitialStreamValues;
+    // Subscribe before reading initial values so an event emitted while the
+    // initial snapshot is still in flight is queued strictly behind it.
+    return Stream.unwrap(
+      Effect.gen(function* () {
+        const subscription = yield* PubSub.subscribe(pubsub);
+        const initial = getInitialStreamValues(request) ?? [];
+        return Stream.fromIterable(initial).pipe(
+          Stream.concat(
+            Stream.fromSubscription(subscription).pipe(
+              Stream.filter((entry) => entry.match === undefined || entry.match(request)),
+              Stream.map((entry) => entry.value),
+            ),
+          ),
+        );
+      }),
+    ).pipe(
+      Stream.onStart(Effect.sync(() => this.activeStreams.add(request))),
+      Stream.ensuring(Effect.sync(() => this.activeStreams.delete(request))),
     );
   }
 }

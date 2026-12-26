@@ -175,6 +175,13 @@ export function resolveMainParticipantId(
     : null;
 }
 
+/** A number already assigned by nextRoomAgentName, if the model name matches. */
+export function numberedRoomHandle(modelName: string, handle?: string): string | undefined {
+  if (!handle?.toLowerCase().startsWith(`${modelName.toLowerCase()} `)) return undefined;
+  const suffix = handle.slice(modelName.length + 1);
+  return /^[1-9]\d*$/.test(suffix) && suffix !== "1" ? `${modelName} ${suffix}` : undefined;
+}
+
 /**
  * The name for an agent joining a room: its model's name, numbered when an
  * agent with that name is already here ("GPT-6 Astra 2"). The web's room
@@ -275,6 +282,7 @@ export function applyRoomAgentUpdate(
     readonly participantId: ThreadParticipantId | null;
     readonly role?: string | null | undefined;
     readonly modelSelection?: ModelSelection | undefined;
+    readonly pendingUsageSwitch?: OrchestrationThreadParticipant["pendingUsageSwitch"] | null;
     /** The agent's name for its new model, with a model change. */
     readonly handle?: string | undefined;
     /** A guest joins the thread as a member. */
@@ -314,6 +322,12 @@ export function applyRoomAgentUpdate(
             ...(update.modelSelection !== undefined
               ? { modelSelection: update.modelSelection }
               : {}),
+            ...(update.pendingUsageSwitch !== undefined
+              ? { pendingUsageSwitch: update.pendingUsageSwitch ?? undefined }
+              : entry.pendingUsageSwitch &&
+                  update.modelSelection?.instanceId === entry.pendingUsageSwitch
+                ? { pendingUsageSwitch: undefined }
+                : {}),
             ...(update.handle !== undefined ? { handle: update.handle } : {}),
             ...(update.nativeSession !== undefined ? { nativeSession: update.nativeSession } : {}),
           },

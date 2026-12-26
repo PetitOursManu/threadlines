@@ -1,6 +1,6 @@
 /**
  * PiAdapter — `ProviderAdapterShape` for Pi over `pi --mode rpc` (JSONL over
- * stdio). Design: docs/providers/pi-plan.md.
+ * stdio).
  *
  * One Pi process per thread, with the Threadlines extension loaded. The
  * extension gates tool calls by access level and plan mode, bridges
@@ -102,6 +102,11 @@ import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
 import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+  tokenTotalsFromDisjointInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterSessionNotFoundError,
@@ -124,6 +129,8 @@ import {
   PI_MODE_COMMAND,
   PI_PLAN_MODE_REASON,
   PI_TURN_COMMAND,
+  PI_SUGGESTION_PREFIX,
+  PI_SUGGESTION_USAGE_PREFIX,
   type PiApprovalRequest,
   piExtensionFileName,
   piModeCommandText,
@@ -166,7 +173,7 @@ import {
   PiSessionStats,
   PiState,
   PiToolExecution,
-  type PiUsage,
+  PiUsage,
   piContentText,
 } from "../pi/PiProtocol.ts";
 import {
@@ -185,6 +192,8 @@ import {
 } from "../pi/PiToolItems.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
+import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
+import { PROMPT_SUGGESTION_MAX_MESSAGES, sanitizePromptSuggestion } from "../promptSuggestions.ts";
 import type { PiAdapterShape } from "../Services/PiAdapter.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
@@ -205,6 +214,7 @@ interface PiModelRef {
 }
 
 export interface PiAdapterOptions {
+  readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   /** How to run Pi, looked up for each process and held for as long as it runs. */
@@ -258,6 +268,7 @@ interface ProcessState {
 }
 
 interface ActiveTurn {
+  readonly suggestionReady?: Effect.Effect<boolean> | undefined;
   readonly turnId: TurnId;
   readonly origin: "user" | "provider";
   readonly plan: boolean;
@@ -307,6 +318,9 @@ interface PendingDialog {
 }
 
 interface SessionContext {
+  readonly suggestionsAllowed: boolean;
+  suggestionTurnId?: TurnId | undefined;
+  readonly suggestionConsentByTurnId: Map<string, TokenUsageConsentSnapshot>;
   readonly threadId: ThreadId;
   session: ProviderSession;
   readonly directory: string;
@@ -342,6 +356,13 @@ interface SessionContext {
   readonly tools: Map<string, ToolState>;
   readonly dialogs: Map<ApprovalRequestId, PendingDialog>;
   readonly dialogIds: Map<string, ApprovalRequestId>;
+  activeCompaction:
+    | {
+        readonly itemId: RuntimeItemId;
+        readonly turnId: TurnId | undefined;
+        readonly trigger: "manual" | "auto";
+      }
+    | undefined;
   readonly turns: Array<{ readonly id: TurnId }>;
   /** True once `ctx.turns` has been hydrated from Pi's history (or started fresh). */
   turnsSeeded: boolean;
@@ -390,7 +411,9 @@ export function makePiAdapter(options: PiAdapterOptions) {
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig;
+    const readSuggestionPages = yield* makeSuggestionPageReader(serverConfig.pagesDir);
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const boundInstanceId = options.instanceId;
     const runtimeEvents = yield* PubSub.unbounded<ProviderRuntimeEvent>();
     const sessions = new Map<ThreadId, SessionContext>();
@@ -570,14 +593,17 @@ export function makePiAdapter(options: PiAdapterOptions) {
       input: {
         readonly turnId: TurnId;
         readonly origin: ActiveTurn["origin"];
+        readonly suggestionReady?: Effect.Effect<boolean> | undefined;
         readonly plan: boolean;
         readonly promptPending: boolean;
       },
     ) =>
       Effect.gen(function* () {
+        ctx.suggestionTurnId = undefined;
         const turn: ActiveTurn = {
           turnId: input.turnId,
           origin: input.origin,
+          suggestionReady: input.suggestionReady,
           plan: input.plan,
           done: yield* Deferred.make<void>(),
           stopRequested: false,
@@ -742,11 +768,36 @@ export function makePiAdapter(options: PiAdapterOptions) {
         // Where the turn ended, before the next turn can start (it waits for
         // `done`): a fork "through this turn" copies exactly up to here. `done`
         // resolves however this ends, or the next send would wait forever.
-        yield* Effect.suspend(() => {
+        yield* Effect.gen(function* () {
           const proc = ctx.proc;
-          return proc && !proc.closing
-            ? markTurn(ctx, proc, turn.turnId, "end").pipe(Effect.asVoid)
-            : Effect.void;
+          if (!proc || proc.closing) return;
+          const suggest =
+            terminal.kind === "completed" &&
+            turn.suggestionReady !== undefined &&
+            options.promptSuggestions !== undefined &&
+            (yield* options.promptSuggestions) &&
+            (yield* turn.suggestionReady) &&
+            !ctx.stopped &&
+            !ctx.activeTurn &&
+            ctx.proc === proc;
+          if (suggest) {
+            ctx.suggestionTurnId = turn.turnId;
+            ctx.suggestionConsentByTurnId.set(
+              String(turn.turnId),
+              Option.isSome(tokenTelemetry) ? tokenTelemetry.value.captureConsent() : null,
+            );
+            if (ctx.suggestionConsentByTurnId.size > 4) {
+              const oldest = ctx.suggestionConsentByTurnId.keys().next().value;
+              if (oldest !== undefined) ctx.suggestionConsentByTurnId.delete(oldest);
+            }
+          }
+          const pages = suggest
+            ? yield* readSuggestionPages(
+                ctx.threadId,
+                ctx.turns.slice(-PROMPT_SUGGESTION_MAX_MESSAGES).map((turn) => turn.id),
+              )
+            : undefined;
+          yield* markTurn(ctx, proc, turn.turnId, "end", suggest, pages);
         }).pipe(Effect.ensuring(Deferred.succeed(turn.done, undefined)));
         yield* reportContextUsage(ctx, { requireIdle: true }).pipe(
           Effect.ignore,
@@ -842,8 +893,52 @@ export function makePiAdapter(options: PiAdapterOptions) {
         });
       });
 
-    const reportMessageUsage = (ctx: SessionContext, usage: PiUsage | undefined) =>
+    const recordPiTokenUsage = (
+      ctx: SessionContext,
+      message: {
+        readonly provider?: string | undefined;
+        readonly model?: string | undefined;
+        readonly usage?: PiUsage | undefined;
+      },
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) => {
+      const usage = message.usage;
+      if (Option.isNone(tokenTelemetry) || usage === undefined) return;
+      const totals = tokenTotalsFromDisjointInput({
+        uncachedInputTokens: usage.input,
+        cachedInputTokens: usage.cacheRead,
+        cacheCreationTokens: usage.cacheWrite,
+        outputTokens: usage.output,
+        reasoningTokens: usage.reasoning,
+      });
+      if (totals === null) return;
+      const messageModel =
+        message.model && message.model.trim().length > 0
+          ? message.provider && message.provider.trim().length > 0
+            ? `${message.provider.trim()}/${message.model.trim()}`
+            : message.model.trim()
+          : ctx.model;
+      tokenTelemetry.value.record(
+        {
+          provider: PROVIDER,
+          model: messageModel,
+          totals,
+        },
+        consentSnapshot,
+      );
+    };
+
+    const reportMessageUsage = (
+      ctx: SessionContext,
+      message: {
+        readonly provider?: string | undefined;
+        readonly model?: string | undefined;
+        readonly usage?: PiUsage | undefined;
+      },
+    ) =>
       Effect.gen(function* () {
+        recordPiTokenUsage(ctx, message);
+        const usage = message.usage;
         const input = Math.round(usage?.input ?? 0);
         const cached = Math.round(usage?.cacheRead ?? 0);
         const output = Math.round(usage?.output ?? 0);
@@ -936,6 +1031,10 @@ export function makePiAdapter(options: PiAdapterOptions) {
     const applyMessageEnd = (ctx: SessionContext, event: typeof PiMessageEvent.Type) =>
       Effect.gen(function* () {
         const message = event.message;
+        if (message.role === "toolResult") {
+          recordPiTokenUsage(ctx, message);
+          return;
+        }
         if (message.role !== "assistant") return;
         const turn = ctx.activeTurn;
         const state = ctx.message;
@@ -952,7 +1051,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
           turn.failure = message.errorMessage ?? "The model request failed.";
         }
         yield* closeMessage(ctx, message.stopReason === "error");
-        yield* reportMessageUsage(ctx, message.usage);
+        yield* reportMessageUsage(ctx, message);
       });
 
     const toolKey = (turnId: TurnId | undefined, toolCallId: string) =>
@@ -1263,6 +1362,72 @@ export function makePiAdapter(options: PiAdapterOptions) {
           case "extension_ui_request": {
             const dialog = decodePi(PiExtensionUiRequest)(record);
             if (Option.isNone(dialog)) return;
+            const turnId = ctx.suggestionTurnId;
+            if (
+              dialog.value.method === "notify" &&
+              dialog.value.message?.startsWith(PI_SUGGESTION_USAGE_PREFIX)
+            ) {
+              const body = dialog.value.message.slice(PI_SUGGESTION_USAGE_PREFIX.length);
+              const sep = body.indexOf(":");
+              if (sep > 0) {
+                const usageTurnId = body.slice(0, sep);
+                const payloadRaw = body.slice(sep + 1);
+                if (ctx.suggestionConsentByTurnId.has(usageTurnId)) {
+                  const consentSnapshot = ctx.suggestionConsentByTurnId.get(usageTurnId) ?? null;
+                  ctx.suggestionConsentByTurnId.delete(usageTurnId);
+                  try {
+                    const parsed = JSON.parse(payloadRaw) as {
+                      readonly provider?: unknown;
+                      readonly model?: unknown;
+                      readonly usage?: unknown;
+                    };
+                    const decodedUsage = decodePi(PiUsage)(parsed.usage);
+                    if (Option.isSome(decodedUsage)) {
+                      recordPiTokenUsage(
+                        ctx,
+                        {
+                          provider:
+                            typeof parsed.provider === "string" ? parsed.provider : undefined,
+                          model: typeof parsed.model === "string" ? parsed.model : undefined,
+                          usage: decodedUsage.value,
+                        },
+                        consentSnapshot,
+                      );
+                    }
+                  } catch {
+                    // Malformed suggestion usage notice; ignore.
+                  }
+                }
+              }
+              return;
+            }
+            if (
+              dialog.value.method === "notify" &&
+              turnId &&
+              dialog.value.message?.startsWith(PI_SUGGESTION_PREFIX + turnId + ":")
+            ) {
+              const suggestion = sanitizePromptSuggestion(
+                dialog.value.message.slice(PI_SUGGESTION_PREFIX.length + turnId.length + 1),
+              );
+              if (
+                suggestion &&
+                options.promptSuggestions &&
+                (yield* options.promptSuggestions) &&
+                ctx.suggestionTurnId === turnId &&
+                !ctx.activeTurn &&
+                !ctx.stopped &&
+                ctx.proc === proc &&
+                !proc.closing
+              ) {
+                ctx.suggestionTurnId = undefined;
+                yield* emit({
+                  type: "turn.prompt-suggestion.updated",
+                  ...(yield* eventBase(ctx, turnId)),
+                  payload: { suggestion },
+                });
+              }
+              return;
+            }
             if (PI_DIALOG_METHODS.has(dialog.value.method)) {
               yield* openDialog(ctx, proc, dialog.value);
             } else if (
@@ -1281,14 +1446,33 @@ export function makePiAdapter(options: PiAdapterOptions) {
           case "compaction_start": {
             const event = decodePi(PiCompactionStart)(record);
             if (Option.isNone(event)) return;
+            const trigger = event.value.reason === "manual" ? "manual" : "auto";
+            const itemId = RuntimeItemId.make(`pi-compaction:${yield* randomUUIDv4}`);
+            ctx.activeCompaction = {
+              itemId,
+              turnId: ctx.activeTurn?.turnId,
+              trigger,
+            };
+            if (!ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed") {
+              ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+              yield* emit({
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, undefined)),
+                payload: {
+                  state: "waiting",
+                  reason: "status:compacting",
+                  detail: { trigger, projectedByItem: true },
+                },
+              });
+            }
             yield* emit({
               type: "item.started",
               ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
-              itemId: RuntimeItemId.make(`${ctx.activeTurn?.turnId ?? "idle"}:compaction`),
+              itemId,
               payload: {
                 itemType: "context_compaction",
                 status: "inProgress",
-                data: { trigger: event.value.reason === "manual" ? "manual" : "auto" },
+                data: { trigger },
               },
             });
             return;
@@ -1297,29 +1481,80 @@ export function makePiAdapter(options: PiAdapterOptions) {
             const event = decodePi(PiCompactionEnd)(record);
             if (Option.isNone(event)) return;
             const value = event.value;
+            if (value.result?.usage !== undefined) {
+              recordPiTokenUsage(ctx, { usage: value.result.usage });
+            }
             const failed = value.errorMessage !== undefined || value.aborted === true;
+            const active = ctx.activeCompaction;
+            ctx.activeCompaction = undefined;
             const turn = ctx.activeTurn;
             if (turn && value.willRetry) turn.failure = undefined;
-            const base = yield* eventBase(ctx, turn?.turnId);
+            const turnId = active !== undefined ? active.turnId : turn?.turnId;
+            const itemId =
+              active?.itemId ?? RuntimeItemId.make(`pi-compaction:${yield* randomUUIDv4}`);
+            const trigger = value.reason === "manual" ? "manual" : (active?.trigger ?? "auto");
+            const error = failed
+              ? value.errorMessage?.trim().slice(0, 200) ||
+                (value.aborted ? "Context compaction aborted." : undefined)
+              : undefined;
+            const preTokens =
+              typeof value.result?.tokensBefore === "number" &&
+              Number.isFinite(value.result.tokensBefore) &&
+              value.result.tokensBefore > 0
+                ? Math.round(value.result.tokensBefore)
+                : undefined;
+            const postTokens =
+              typeof value.result?.estimatedTokensAfter === "number" &&
+              Number.isFinite(value.result.estimatedTokensAfter) &&
+              value.result.estimatedTokensAfter > 0
+                ? Math.round(value.result.estimatedTokensAfter)
+                : undefined;
+            const base = yield* eventBase(ctx, turnId);
             yield* emit({
               type: "item.completed",
               ...base,
-              itemId: RuntimeItemId.make(`${turn?.turnId ?? "idle"}:compaction`),
+              itemId,
               payload: {
                 itemType: "context_compaction",
                 status: failed ? "failed" : "completed",
-                ...(failed
-                  ? { title: value.errorMessage?.slice(0, 200) ?? "Context compaction failed" }
-                  : {}),
-                data: { trigger: value.reason === "manual" ? "manual" : "auto" },
+                ...(failed ? { title: "Context compaction failed" } : {}),
+                ...(error ? { detail: error } : {}),
+                data: {
+                  trigger,
+                  ...(preTokens !== undefined ? { preTokens } : {}),
+                  ...(postTokens !== undefined ? { postTokens } : {}),
+                  ...(error ? { error } : {}),
+                },
               },
             });
-            if (!failed) {
+            if (!failed && postTokens !== undefined) {
               yield* emit({
-                type: "thread.state.changed",
-                ...base,
-                payload: { state: "compacted" },
-              } as ProviderRuntimeEvent);
+                type: "thread.token-usage.updated",
+                ...(yield* eventBase(ctx, turnId)),
+                payload: {
+                  usage: {
+                    usedTokens: postTokens,
+                    lastUsedTokens: postTokens,
+                    ...(ctx.contextWindow && ctx.contextWindow > 0
+                      ? { maxTokens: ctx.contextWindow }
+                      : {}),
+                    compactsAutomatically: true,
+                  },
+                },
+              });
+            }
+            if (!ctx.activeTurn && !ctx.stopped) {
+              if (ctx.session.status === "running") {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+              }
+              yield* emit({
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, undefined)),
+                payload: {
+                  state: "ready",
+                  reason: failed ? "status:compact_failed" : "status:compacted",
+                },
+              });
             }
             return;
           }
@@ -1598,12 +1833,14 @@ export function makePiAdapter(options: PiAdapterOptions) {
       proc: ProcessState,
       turnId: TurnId,
       mark: PiTurnMark | undefined,
+      suggest = false,
+      pages?: ReadonlyMap<TurnId, string>,
     ) =>
       proc.rpc
         .request(
           {
             type: "prompt",
-            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark }),
+            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark, suggest, pages }),
             streamingBehavior: "steer",
           },
           { timeout: STOP_STEP_TIMEOUT },
@@ -1671,6 +1908,25 @@ export function makePiAdapter(options: PiAdapterOptions) {
         sessions.delete(ctx.threadId);
         for (const requestId of Array.from(ctx.dialogs.keys())) {
           yield* resolveDialog(ctx, requestId, "cancel");
+        }
+        const activeCompaction = ctx.activeCompaction;
+        if (activeCompaction !== undefined) {
+          ctx.activeCompaction = undefined;
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, activeCompaction.turnId)),
+            itemId: activeCompaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: failure ?? "Session stopped during context compaction.",
+              data: {
+                trigger: activeCompaction.trigger,
+                error: failure ?? "Session stopped during context compaction.",
+              },
+            },
+          });
         }
         const turn = ctx.activeTurn;
         if (turn) {
@@ -1919,12 +2175,15 @@ export function makePiAdapter(options: PiAdapterOptions) {
             contextWindow: undefined,
             pendingSeed: undefined,
             activeTurn: undefined,
+            suggestionsAllowed: input.promptSuggestions !== false,
+            suggestionConsentByTurnId: new Map(),
             lastTurn: undefined,
             pendingTombstones: [],
             message: undefined,
             tools: new Map(),
             dialogs: new Map(),
             dialogIds: new Map(),
+            activeCompaction: undefined,
             turns: [],
             turnsSeeded: true,
             seedFiber: undefined,
@@ -2332,6 +2591,10 @@ export function makePiAdapter(options: PiAdapterOptions) {
               origin: "user",
               plan,
               promptPending: true,
+              suggestionReady:
+                ctx.suggestionsAllowed && input.suggestNextMessage && !plan
+                  ? (input.suggestionReady ?? Effect.succeed(true))
+                  : undefined,
             });
             yield* sendPrompt(ctx, proc, turn, { text, images: content.images });
             ctx.pendingSeed = undefined;
@@ -2403,6 +2666,8 @@ export function makePiAdapter(options: PiAdapterOptions) {
     const interruptTurn: PiAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        if (turnId === undefined || ctx.suggestionTurnId === turnId)
+          ctx.suggestionTurnId = undefined;
         const turn = ctx.activeTurn;
         if (turnId !== undefined && turn?.turnId !== turnId) return;
         if (turn) turn.stopRequested = true;
@@ -2488,21 +2753,51 @@ export function makePiAdapter(options: PiAdapterOptions) {
     const compactContext: NonNullable<PiAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        const markedRunning = !ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed";
+        if (markedRunning) {
+          ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+        }
+        let rejected = false;
         // Compaction runs a model call; its reply is the finished summary.
         yield* piRequest(ctx, { type: "compact" }, { timeout: null }).pipe(
           Effect.catch((error) =>
             error.code === "rejected"
               ? Effect.gen(function* () {
+                  rejected = true;
                   yield* emit({
                     type: "runtime.warning",
                     ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
                     payload: { message: `Pi did not compact: ${error.detail}` },
                   } as ProviderRuntimeEvent);
                 })
-              : Effect.fail(error),
+              : Effect.gen(function* () {
+                  if (
+                    markedRunning &&
+                    !ctx.activeTurn &&
+                    ctx.activeCompaction === undefined &&
+                    !ctx.stopped &&
+                    ctx.session.status === "running"
+                  ) {
+                    ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+                  }
+                  return yield* Effect.fail(error);
+                }),
           ),
         );
         yield* reportContextUsage(ctx);
+        if (!ctx.activeTurn && ctx.activeCompaction === undefined && !ctx.stopped) {
+          if (ctx.session.status === "running") {
+            ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+          }
+          yield* emit({
+            type: "session.state.changed",
+            ...(yield* eventBase(ctx, undefined)),
+            payload: {
+              state: "ready",
+              reason: rejected ? "status:compact_rejected" : "status:compacted",
+            },
+          });
+        }
       });
 
     /**
@@ -2520,6 +2815,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             issue: "numTurns must be an integer >= 1.",
           });
         }
+        ctx.suggestionTurnId = undefined;
         return yield* ctx.lifecycle.withPermit(
           Effect.gen(function* () {
             yield* ensureTurnsSeeded(ctx);

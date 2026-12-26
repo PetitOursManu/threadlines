@@ -7,6 +7,7 @@ import {
 import { applyPullRequestDismissed } from "@threadlines/shared/pullRequestDismissals";
 import { sameAwaitedBackgroundTasks } from "@threadlines/shared/awaitedBackgroundTasks";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
+import { clearPendingSwitch } from "@threadlines/shared/usageLimits";
 import type {
   EnvironmentId,
   OrchestrationAgentRequestState,
@@ -21,6 +22,7 @@ import type {
   OrchestrationCommandRun,
   OrchestrationReadModel,
   OrchestrationSecretRequest,
+  PeerMessageState,
   OrchestrationSettingsChangeRequest,
   OrchestrationShellSnapshot,
   OrchestrationShellStreamEvent,
@@ -30,6 +32,7 @@ import type {
   OrchestrationSubagent,
   OrchestrationThread,
   OrchestrationThreadShell,
+  OrchestrationThreadVerificationState,
   OrchestrationWorkflowRun,
   OrchestrationThreadActivity,
   OrchestrationCheckBack,
@@ -150,10 +153,17 @@ import {
   hasPendingSettingsChange,
   settingsChangeStateOn,
 } from "@threadlines/shared/settingsChangeState";
+import { EMPTY_PEER_MESSAGE_STATE } from "@threadlines/contracts";
+import { applyPeerMessageEvent } from "@threadlines/shared/peerMessageState";
 import {
   applySecretRequestEvent,
   hasPendingSecretRequest,
 } from "@threadlines/shared/secretRequestState";
+import {
+  applyVerificationEvent,
+  pruneVerificationRunsForRevert,
+  sidebarVerificationStatusOf,
+} from "@threadlines/shared/threadVerification";
 const isProviderDriverKindValue = Schema.is(ProviderDriverKind);
 
 export interface EnvironmentState {
@@ -211,7 +221,7 @@ export interface EnvironmentState {
    * loads; activity events fold into it the way the server projects them.
    */
   subagentsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSubagent>>;
-  /** Suggested commands per thread (docs/terminal-command-runs.md); absent until a thread's detail loads. */
+  /** Suggested commands per thread; absent until a thread's detail loads. */
   commandRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationCommandRequest>>;
   commandRunsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationCommandRun>>;
   /**
@@ -224,10 +234,13 @@ export interface EnvironmentState {
   threadDetailLoadedById?: Record<ThreadId, true>;
   /** Child threads: what each thread's agent asked of the threads it started. */
   childRequestsByThreadId: Record<ThreadId, OrchestrationChildRequestState>;
-  /** Settings changes agents asked for (docs/design/agent-settings-changes.md); absent until a thread's detail loads. */
+  /** Settings changes agents asked for; absent until a thread's detail loads. */
   settingsRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSettingsChangeRequest>>;
-  /** Keys agents asked the user for (docs/design/secret-requests.md); absent until a thread's detail loads. Never a value. */
+  /** Keys agents asked the user for; absent until a thread's detail loads. Never a value. */
   secretRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSecretRequest>>;
+  peerMessagesByThreadId?: Record<ThreadId, PeerMessageState>;
+  /** Project verification check runs and pause state; absent until a thread's detail loads. */
+  verificationByThreadId?: Record<ThreadId, OrchestrationThreadVerificationState | null>;
 
   // ---------------------------------------------------------------------------
   // Sidebar summary — written by the shell stream and provisionally by the
@@ -282,6 +295,8 @@ const initialEnvironmentState: EnvironmentState = {
   childRequestsByThreadId: {},
   settingsRequestsByThreadId: {},
   secretRequestsByThreadId: {},
+  peerMessagesByThreadId: {},
+  verificationByThreadId: {},
   sidebarThreadSummaryById: {},
   bootstrapComplete: false,
 };
@@ -546,6 +561,15 @@ function settingsChangePending(thread: {
     : (thread.pendingSettingsChange ?? false);
 }
 
+function peerMessagePending(thread: {
+  readonly peerMessages?: PeerMessageState | undefined;
+  readonly pendingPeerMessage?: boolean | undefined;
+}): boolean {
+  return thread.peerMessages
+    ? thread.peerMessages.pending.length > 0
+    : (thread.pendingPeerMessage ?? false);
+}
+
 /** Whether a key its agent asked for waits on the user, or is being saved: as settingsChangePending. */
 function secretRequestPending(thread: {
   readonly secretRequests?: ReadonlyArray<OrchestrationSecretRequest> | undefined;
@@ -557,7 +581,7 @@ function secretRequestPending(thread: {
 }
 
 /**
- * The parts of a thread's family it has no thread for (docs/design/fleet.md):
+ * The parts of a thread's family it has no thread for:
  * the thread on another computer whose agent started it, and on a parent its
  * children on linked computers and the ones it started here (one being set up
  * has no thread yet). A loaded thread's open requests know them first-hand;
@@ -677,7 +701,7 @@ function remoteChildStartsEqual(
 }
 
 /**
- * A thread's move either way (docs/design/fleet.md, Part 3): leaving for a
+ * A thread's move either way: leaving for a
  * linked computer, or arrived from one. Nulls are left out, so two copies of
  * the same thread compare alike.
  */
@@ -940,6 +964,8 @@ function mapThread(thread: OrchestrationThread, environmentId: EnvironmentId): T
     pendingSettingsChange: hasPendingSettingsChange(thread.settingsRequests),
     secretRequests: thread.secretRequests ?? [],
     pendingSecretRequest: hasPendingSecretRequest(thread.secretRequests),
+    peerMessages: thread.peerMessages ?? EMPTY_PEER_MESSAGE_STATE,
+    pendingPeerMessage: peerMessagePending(thread),
     ...threadLineage(thread),
     ...childRequestCounts(thread),
     ...(thread.remoteOrigin ? { remoteOrigin: thread.remoteOrigin } : {}),
@@ -960,6 +986,12 @@ function mapThread(thread: OrchestrationThread, environmentId: EnvironmentId): T
     activities: thread.activities.map((activity) => ({ ...activity })),
     subagents: thread.subagents ?? [],
     workflowRuns: thread.workflowRuns ?? [],
+    verification: thread.verification ?? null,
+    verificationStatus: sidebarVerificationStatusOf(
+      thread.verification,
+      thread.latestTurn?.turnId ?? null,
+    ),
+    verificationPaused: thread.verification?.paused ?? false,
   };
 }
 
@@ -1003,6 +1035,7 @@ function mapThreadShell(
     pendingChildApproval: thread.pendingChildApproval,
     pendingSettingsChange: thread.pendingSettingsChange,
     pendingSecretRequest: thread.pendingSecretRequest,
+    pendingPeerMessage: thread.pendingPeerMessage ?? false,
     ...remoteFamily(thread),
     ...threadMoves(thread),
     doneOverride: thread.doneOverride,
@@ -1015,6 +1048,8 @@ function mapThreadShell(
     ...(thread.checkBacks && thread.checkBacks.length > 0 ? { checkBacks: thread.checkBacks } : {}),
     voiceActive: thread.voiceActive ?? false,
     diffStatBaselineTurnCount: thread.diffStatBaselineTurnCount ?? 0,
+    verificationStatus: thread.verificationStatus ?? null,
+    verificationPaused: thread.verificationPaused ?? false,
   };
   const session = thread.session ? mapSession(thread.session) : null;
   const turnState: ThreadTurnState = {
@@ -1058,7 +1093,10 @@ function mapThreadShell(
     roomSideRole: roomSideRole(thread),
     pendingSettingsChange: thread.pendingSettingsChange,
     pendingSecretRequest: thread.pendingSecretRequest,
+    pendingPeerMessage: thread.pendingPeerMessage ?? false,
     goalStatus: thread.goal?.status ?? null,
+    verificationStatus: thread.verificationStatus ?? null,
+    verificationPaused: thread.verificationPaused ?? false,
     ...sidebarLineage(shell),
   };
   return {
@@ -1099,6 +1137,7 @@ function toThreadShell(thread: Thread): ThreadShell {
     ...childRequestCounts(thread),
     pendingSettingsChange: settingsChangePending(thread),
     pendingSecretRequest: secretRequestPending(thread),
+    pendingPeerMessage: peerMessagePending(thread),
     ...remoteFamily(thread),
     ...threadMoves(thread),
     doneOverride: thread.doneOverride,
@@ -1111,6 +1150,14 @@ function toThreadShell(thread: Thread): ThreadShell {
     ...(thread.checkBacks && thread.checkBacks.length > 0 ? { checkBacks: thread.checkBacks } : {}),
     voiceActive: thread.voiceActive ?? false,
     diffStatBaselineTurnCount: thread.diffStatBaselineTurnCount ?? 0,
+    verificationStatus:
+      thread.verification !== undefined
+        ? sidebarVerificationStatusOf(thread.verification, thread.latestTurn?.turnId ?? null)
+        : (thread.verificationStatus ?? null),
+    verificationPaused:
+      thread.verification !== undefined
+        ? (thread.verification?.paused ?? false)
+        : (thread.verificationPaused ?? false),
   };
 }
 
@@ -1226,7 +1273,16 @@ function toSidebarThreadSummary(
     roomSideRole: roomSideRole(thread),
     pendingSettingsChange: settingsChangePending(thread),
     pendingSecretRequest: secretRequestPending(thread),
+    pendingPeerMessage: peerMessagePending(thread),
     goalStatus: thread.goal?.status ?? null,
+    verificationStatus:
+      thread.verification !== undefined
+        ? sidebarVerificationStatusOf(thread.verification, thread.latestTurn?.turnId ?? null)
+        : (thread.verificationStatus ?? previous?.verificationStatus ?? null),
+    verificationPaused:
+      thread.verification !== undefined
+        ? (thread.verification?.paused ?? false)
+        : (thread.verificationPaused ?? previous?.verificationPaused ?? false),
     ...sidebarLineage({
       ...threadLineage(thread),
       ...childRequestCounts(thread),
@@ -1289,6 +1345,7 @@ function threadSessionsEqual(
     left.lastErrorDismissedAt === right.lastErrorDismissedAt &&
     left.lastErrorUsageLimit?.window === right.lastErrorUsageLimit?.window &&
     left.lastErrorUsageLimit?.resetsAt === right.lastErrorUsageLimit?.resetsAt &&
+    left.lastErrorUsageLimit?.pendingSwitch === right.lastErrorUsageLimit?.pendingSwitch &&
     left.continueAtReset?.resetsAt === right.continueAtReset?.resetsAt &&
     left.continueAtReset?.at === right.continueAtReset?.at &&
     left.pendingBackgroundTaskCount === right.pendingBackgroundTaskCount &&
@@ -1506,8 +1563,11 @@ function sidebarThreadSummariesEqual(
     (left.pendingChildApproval ?? false) === (right.pendingChildApproval ?? false) &&
     (left.pendingSettingsChange ?? false) === (right.pendingSettingsChange ?? false) &&
     (left.pendingSecretRequest ?? false) === (right.pendingSecretRequest ?? false) &&
+    (left.pendingPeerMessage ?? false) === (right.pendingPeerMessage ?? false) &&
     (left.pendingScheduleApproval ?? false) === (right.pendingScheduleApproval ?? false) &&
     (left.goalStatus ?? null) === (right.goalStatus ?? null) &&
+    (left.verificationStatus ?? null) === (right.verificationStatus ?? null) &&
+    (left.verificationPaused ?? false) === (right.verificationPaused ?? false) &&
     (left.queuedFollowUpCount ?? 0) === (right.queuedFollowUpCount ?? 0) &&
     scheduledRunsEqual(left.scheduledRun, right.scheduledRun) &&
     worktreeOriginsEqual(left.worktreeOrigin, right.worktreeOrigin) &&
@@ -1678,6 +1738,7 @@ function threadShellsEqual(left: ThreadShell | undefined, right: ThreadShell): b
     (left.pendingChildApproval ?? false) === (right.pendingChildApproval ?? false) &&
     (left.pendingSettingsChange ?? false) === (right.pendingSettingsChange ?? false) &&
     (left.pendingSecretRequest ?? false) === (right.pendingSecretRequest ?? false) &&
+    (left.pendingPeerMessage ?? false) === (right.pendingPeerMessage ?? false) &&
     scheduledRunsEqual(left.scheduledRun, right.scheduledRun) &&
     worktreeOriginsEqual(left.worktreeOrigin, right.worktreeOrigin) &&
     outsideOriginsEqual(left.outsideOrigin, right.outsideOrigin) &&
@@ -1698,6 +1759,8 @@ function threadShellsEqual(left: ThreadShell | undefined, right: ThreadShell): b
     left.effectiveCwd === right.effectiveCwd &&
     left.voiceActive === right.voiceActive &&
     left.diffStatBaselineTurnCount === right.diffStatBaselineTurnCount &&
+    (left.verificationStatus ?? null) === (right.verificationStatus ?? null) &&
+    (left.verificationPaused ?? false) === (right.verificationPaused ?? false) &&
     threadGoalsEqual(left.goal, right.goal) &&
     checkBackListsEqual(left.checkBacks, right.checkBacks)
   );
@@ -2073,6 +2136,30 @@ function writeThreadState(
       },
     };
   }
+  if (
+    nextThread.peerMessages !== undefined &&
+    previousThread?.peerMessages !== nextThread.peerMessages
+  ) {
+    nextState = {
+      ...nextState,
+      peerMessagesByThreadId: {
+        ...nextState.peerMessagesByThreadId,
+        [nextThread.id]: nextThread.peerMessages,
+      },
+    };
+  }
+  if (
+    nextThread.verification !== undefined &&
+    previousThread?.verification !== nextThread.verification
+  ) {
+    nextState = {
+      ...nextState,
+      verificationByThreadId: {
+        ...nextState.verificationByThreadId,
+        [nextThread.id]: nextThread.verification,
+      },
+    };
+  }
 
   if (previousThread?.turnDiffSummaries !== nextThread.turnDiffSummaries) {
     const nextTurnDiffSlice = buildTurnDiffSlice(nextThread);
@@ -2231,6 +2318,10 @@ function removeThreadState(state: EnvironmentState, threadId: ThreadId): Environ
     state.settingsRequestsByThreadId ?? {};
   const { [threadId]: _removedSecretRequests, ...secretRequestsByThreadId } =
     state.secretRequestsByThreadId ?? {};
+  const { [threadId]: _removedPeerMessages, ...peerMessagesByThreadId } =
+    state.peerMessagesByThreadId ?? {};
+  const { [threadId]: _removedVerification, ...verificationByThreadId } =
+    state.verificationByThreadId ?? {};
   const { [threadId]: _removedSidebarSummary, ...sidebarThreadSummaryById } =
     state.sidebarThreadSummaryById;
 
@@ -2257,6 +2348,8 @@ function removeThreadState(state: EnvironmentState, threadId: ThreadId): Environ
     childRequestsByThreadId,
     settingsRequestsByThreadId,
     secretRequestsByThreadId,
+    peerMessagesByThreadId,
+    verificationByThreadId,
     sidebarThreadSummaryById,
   };
 }
@@ -2599,7 +2692,7 @@ function updateSecretRequests(
 }
 
 /**
- * Apply one move event (docs/design/fleet.md, Parts 3 to 3c) to a thread's
+ * Apply one move event to a thread's
  * queued move, move and last outcome by the server's own rule
  * (@threadlines/shared/threadMoveProjection), so the store reads what the
  * server projects, live. Each event names its request or transfer, so a late
@@ -2718,6 +2811,14 @@ function syncEnvironmentShellSnapshot(
       state.secretRequestsByThreadId ?? {},
       nextThreadIds,
     ),
+    peerMessagesByThreadId: retainThreadScopedRecord(
+      state.peerMessagesByThreadId ?? {},
+      nextThreadIds,
+    ),
+    verificationByThreadId: retainThreadScopedRecord(
+      state.verificationByThreadId ?? {},
+      nextThreadIds,
+    ),
     shellSnapshotCount: (state.shellSnapshotCount ?? 0) + 1,
     bootstrapComplete: true,
   };
@@ -2832,6 +2933,8 @@ export function markThreadDetailUnloaded(state: AppState, threadRef: ScopedThrea
     environmentState.secretRequestsByThreadId,
     threadId,
   );
+  const peerMessagesByThreadId = omitThreadKey(environmentState.peerMessagesByThreadId, threadId);
+  const verificationByThreadId = omitThreadKey(environmentState.verificationByThreadId, threadId);
 
   invalidateThreadDerivationCache(environmentState.threadShellById[threadId]);
   clearThreadDerivationMemos(scopedThreadKey(threadRef));
@@ -2852,7 +2955,9 @@ export function markThreadDetailUnloaded(state: AppState, threadRef: ScopedThrea
     commandRunsByThreadId === environmentState.commandRunsByThreadId &&
     childRequestsByThreadId === environmentState.childRequestsByThreadId &&
     settingsRequestsByThreadId === environmentState.settingsRequestsByThreadId &&
-    secretRequestsByThreadId === environmentState.secretRequestsByThreadId
+    secretRequestsByThreadId === environmentState.secretRequestsByThreadId &&
+    peerMessagesByThreadId === environmentState.peerMessagesByThreadId &&
+    verificationByThreadId === environmentState.verificationByThreadId
   ) {
     return state;
   }
@@ -2875,6 +2980,8 @@ export function markThreadDetailUnloaded(state: AppState, threadRef: ScopedThrea
     ...(commandRunsByThreadId !== undefined ? { commandRunsByThreadId } : {}),
     ...(settingsRequestsByThreadId !== undefined ? { settingsRequestsByThreadId } : {}),
     ...(secretRequestsByThreadId !== undefined ? { secretRequestsByThreadId } : {}),
+    ...(peerMessagesByThreadId !== undefined ? { peerMessagesByThreadId } : {}),
+    ...(verificationByThreadId !== undefined ? { verificationByThreadId } : {}),
   });
 }
 
@@ -3525,7 +3632,7 @@ function applyEnvironmentOrchestrationEvent(
         ) {
           return thread;
         }
-        const { continueAtReset: _previous, ...session } = thread.session;
+        const { continueAtReset: _previous, ...session } = clearPendingSwitch(thread.session);
         return {
           ...thread,
           session:
@@ -3660,7 +3767,7 @@ function applyEnvironmentOrchestrationEvent(
         return pages === current ? thread : { ...thread, pages };
       });
 
-    // Suggested commands (docs/terminal-command-runs.md).
+    // Suggested commands.
     case "thread.command-requested":
       return updateThreadState(state, event.payload.threadId, (thread) => ({
         ...thread,
@@ -3844,6 +3951,9 @@ function applyEnvironmentOrchestrationEvent(
           ),
         );
 
+        const verification =
+          pruneVerificationRunsForRevert(thread.verification, retainedTurnIds) ?? null;
+
         return {
           ...thread,
           turnDiffSummaries,
@@ -3855,6 +3965,12 @@ function applyEnvironmentOrchestrationEvent(
           activities,
           subagents,
           workflowRuns,
+          verification,
+          verificationStatus: sidebarVerificationStatusOf(
+            verification,
+            latestCheckpoint?.turnId ?? null,
+          ),
+          verificationPaused: verification?.paused ?? false,
           pendingSourceProposedPlan: undefined,
           latestTurn:
             latestCheckpoint === null
@@ -3912,7 +4028,10 @@ function applyEnvironmentOrchestrationEvent(
         }
         return {
           ...thread,
-          sideTurns: [...sideTurns, event.payload.sideTurn],
+          sideTurns: [
+            ...sideTurns,
+            { ...event.payload.sideTurn, modelSelection: event.payload.modelSelection },
+          ],
           updatedAt: event.occurredAt,
         };
       });
@@ -3980,7 +4099,7 @@ function applyEnvironmentOrchestrationEvent(
         ),
         event.payload.threadId,
         (thread) => {
-          const { requestMessageId, outcome, error } = event.payload;
+          const { requestMessageId, outcome, error, notSent } = event.payload;
           const requestMessage = thread.messages.find((message) => message.id === requestMessageId);
           return requestMessage === undefined || requestMessage.requestOutcome === outcome
             ? thread
@@ -3991,6 +4110,7 @@ function applyEnvironmentOrchestrationEvent(
                     ? {
                         ...message,
                         requestOutcome: outcome,
+                        ...(notSent ? { notSent: true as const } : {}),
                         ...(error !== undefined ? { requestError: error } : {}),
                       }
                     : message,
@@ -4042,6 +4162,12 @@ function applyEnvironmentOrchestrationEvent(
       );
 
     case "thread.lead-pass-recorded": {
+      if (event.payload.peerFeedback) {
+        return updateThreadState(state, event.payload.threadId, (thread) => ({
+          ...thread,
+          peerMessages: applyPeerMessageEvent(thread.peerMessages, event),
+        }));
+      }
       const next = updateChildRequestState(state, event.payload.threadId, (current) =>
         childRequestStateOn.leadPass(current, event.payload),
       );
@@ -4058,7 +4184,7 @@ function applyEnvironmentOrchestrationEvent(
           }));
     }
 
-    // Agents' settings changes (docs/design/agent-settings-changes.md),
+    // Agents' settings changes,
     // folded through the reducer the server's projector uses.
     case "thread.settings-change-requested":
       return updateSettingsRequests(state, event.payload.threadId, (current) =>
@@ -4085,7 +4211,16 @@ function applyEnvironmentOrchestrationEvent(
         settingsChangeStateOn.notesDelivered(current, event.payload),
       );
 
-    // Agents' requests for keys (docs/design/secret-requests.md), folded
+    case "thread.peer-message-proposed":
+    case "thread.peer-message-resolved":
+    case "thread.peer-message-notes-delivered":
+    case "thread.peer-message-received":
+      return updateThreadState(state, event.payload.threadId, (thread) => {
+        const peerMessages = applyPeerMessageEvent(thread.peerMessages, event);
+        return peerMessages === thread.peerMessages ? thread : { ...thread, peerMessages };
+      });
+
+    // Agents' requests for keys, folded
     // through the reducer the server's projector uses. No event holds a value.
     case "thread.secret-request-created":
     case "thread.secret-request-claimed":
@@ -4096,7 +4231,7 @@ function applyEnvironmentOrchestrationEvent(
         applySecretRequestEvent(current, event),
       );
 
-    // Children on linked computers (docs/design/fleet.md), kept on the parent.
+    // Children on linked computers, kept on the parent.
     case "thread.remote-child-updated":
       return updateChildRequestState(state, event.payload.threadId, (current) =>
         childRequestStateOn.remoteChildUpdated(current, event.payload.child, event.payload.removed),
@@ -4112,7 +4247,7 @@ function applyEnvironmentOrchestrationEvent(
         childRequestStateOn.remoteCancelsDelivered(current, event.payload.requestIds),
       );
 
-    // Moving to a linked computer (docs/design/fleet.md, Part 3): its "Couldn't
+    // Moving to a linked computer: its "Couldn't
     // move" and "Didn't move" activities arrive on their own.
     case "thread.move-started":
     case "thread.move-queued":
@@ -4166,6 +4301,27 @@ function applyEnvironmentOrchestrationEvent(
               },
       );
     }
+
+    case "thread.verification-requested":
+    case "thread.verification-started":
+    case "thread.verification-finished":
+    case "thread.verification-skipped":
+    case "thread.verification-cancelled":
+    case "thread.verification-retry-failed":
+    case "thread.verification-pause-set":
+      return updateThreadState(state, event.payload.threadId, (thread) => {
+        const verification = applyVerificationEvent(thread.verification, event);
+        if (verification === thread.verification) return thread;
+        return {
+          ...thread,
+          verification,
+          verificationStatus: sidebarVerificationStatusOf(
+            verification,
+            thread.latestTurn?.turnId ?? null,
+          ),
+          verificationPaused: verification?.paused ?? false,
+        };
+      });
 
     case "thread.approval-response-requested":
     case "thread.user-input-response-requested":
@@ -4433,7 +4589,8 @@ export function isSidebarThreadRunning(thread: SidebarThreadSummary): boolean {
     thread.session?.status === "running" ||
     thread.session?.orchestrationStatus === "running" ||
     isWaitingOnBackgroundTasks(thread.latestTurn, thread.session) ||
-    hasLiveSideTurn(thread)
+    hasLiveSideTurn(thread) ||
+    thread.verificationStatus === "running"
   );
 }
 

@@ -3,18 +3,22 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  ApprovalRequestId,
   CursorSettings,
+  type ProviderApprovalDecision,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderRuntimeEvent,
   ThreadId,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -22,6 +26,12 @@ import { NodeServices } from "@effect/platform-node";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ServerConfig } from "../../config.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import {
+  makeTokenUsageTelemetryLayer,
+  PROVIDER_TOKENS_PROCESSED_EVENT,
+  TokenUsageTelemetry,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import {
@@ -33,6 +43,7 @@ import type {
   CursorSdkMethod,
   CursorSdkModelListItem,
   CursorSdkRequestMap,
+  CursorSdkToolApprovalRequest,
   CursorSdkWorkerEvent,
 } from "../cursorSdk/CursorSdkProtocol.ts";
 import {
@@ -40,12 +51,14 @@ import {
   type CursorSdkWorkerClientShape,
 } from "../cursorSdk/CursorSdkWorkerClient.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
-import { isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
+import { cursorPresentation, isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
 import {
+  classifyWireErrorCategory,
   cursorSdkUsageLimitFromError,
   extractTurnCostUsdFromAgentUsage,
   isCursorSdkPlanUsageLimitError,
   makeCursorSdkAdapter,
+  runtimeModeToSdkFlags,
 } from "./CursorSdkAdapter.ts";
 
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
@@ -153,6 +166,600 @@ const CATALOG: ReadonlyArray<CursorSdkModelListItem> = [
     ],
   },
 ];
+
+describe("Grok Build tool approvals and URL prompts", () => {
+  it("only offers Supervised when the installed or next SDK supports it", () => {
+    const supported = ["approval-required", "auto", "full-access"];
+    expect(cursorPresentation(undefined).supportedRuntimeModes).toEqual(supported);
+    for (const version of ["1.5.4", "1.6.0-beta.1", "invalid"]) {
+      expect(cursorPresentation(version).supportedRuntimeModes).toEqual(["auto", "full-access"]);
+    }
+    const smart = { autoReview: true, sandboxEnabled: process.platform !== "win32" };
+    for (const version of ["1.5.4", undefined]) {
+      expect(runtimeModeToSdkFlags("approval-required", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: false,
+      });
+      expect(runtimeModeToSdkFlags("auto", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: false,
+      });
+    }
+    for (const version of ["1.6.0", "1.10.0", "2.0.0"]) {
+      expect(cursorPresentation(version).supportedRuntimeModes).toEqual(supported);
+      expect(runtimeModeToSdkFlags("auto", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: true,
+      });
+      const supervised = { autoReview: false, sandboxEnabled: false, toolApprovalEnabled: true };
+      expect(runtimeModeToSdkFlags("approval-required", version)).toEqual(supervised);
+      expect(runtimeModeToSdkFlags("auto-accept-edits", version)).toEqual(supervised);
+      expect(runtimeModeToSdkFlags("full-access", version)).toEqual({
+        ...supervised,
+        toolApprovalEnabled: false,
+      });
+    }
+  });
+
+  const elicitation = {
+    serverName: "calendar",
+    toolCallId: "call",
+    toolName: "list",
+    mode: "url" as const,
+    elicitationId: "server-id",
+    host: "example.org",
+    url: "https://example.org/login",
+    message: "Sign in",
+  };
+  const start = (
+    cwd: string,
+    runtimeMode: "approval-required" | "full-access" = "approval-required",
+  ) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("approval-thread");
+      const run = { sessionKey: threadId, runId: "run" };
+      let runNumber = 0;
+      const releaseReply = yield* Deferred.make<void>();
+      let failReply = true;
+      const worker = yield* makeFakeWorker({
+        pid: 12345,
+        onRequest: (method, params, emit) => {
+          if (method === "agent.create") return Effect.succeed({ agentId: "agent" } as never);
+          if (method === "agent.rewind") return Effect.succeed({ rolledBack: true } as never);
+          if (method === "agent.resume")
+            return Effect.succeed({ resumed: true, agentId: "agent" } as never);
+          if (method === "agent.send") {
+            run.runId = "run-" + ++runNumber;
+            if (runtimeMode === "full-access") {
+              emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "early",
+                request: elicitation,
+              });
+              return Effect.yieldNow.pipe(Effect.as({ runId: run.runId } as never));
+            }
+            if (runNumber > 1) return Effect.succeed({ runId: run.runId } as never);
+            emit({
+              ...run,
+              type: "run.delta",
+              update: {
+                type: "tool-call-started",
+                callId: "call",
+                toolCall: { type: "shell", args: { command: "pwd" } },
+              },
+            });
+            emit({
+              ...run,
+              type: "run.approval_request",
+              approvalId: "early",
+              request: {
+                kind: "shell",
+                command: "pwd",
+                workingDirectory: cwd,
+                reason: "Check directory",
+                toolCallId: "call",
+              },
+            });
+            return Effect.yieldNow.pipe(Effect.as({ runId: run.runId } as never));
+          }
+          if (method === "agent.approval.respond" || method === "agent.elicitation.respond") {
+            const id =
+              method === "agent.approval.respond"
+                ? (params as CursorSdkRequestMap["agent.approval.respond"]["params"]).approvalId
+                : (params as CursorSdkRequestMap["agent.elicitation.respond"]["params"])
+                    .elicitationRequestId;
+            if (id === "retry" && failReply) {
+              failReply = false;
+              return Deferred.await(releaseReply).pipe(
+                Effect.andThen(
+                  Effect.fail(new CursorSdkWorkerError({ method, message: "Timed out" })),
+                ),
+              );
+            }
+            return Effect.succeed({ resolved: id !== "stale" } as never);
+          }
+          return Effect.succeed({} as never);
+        },
+      });
+      const adapter = yield* makeCursorSdkAdapter({
+        instanceId: ProviderInstanceId.make("cursor"),
+        settings: decodeCursorSettings({ enabled: true }),
+        worker: worker.client,
+        catalog: () => CATALOG,
+        sdkVersion: () => "1.6.0",
+      });
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => Queue.offer(queue, event)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const next = <T extends ProviderRuntimeEvent["type"]>(type: T) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(queue);
+            if (event.type === type) return event as Extract<ProviderRuntimeEvent, { type: T }>;
+            expect(event.type).not.toMatch(/^(request|user-input)[.]/);
+          }
+        }).pipe(Effect.timeout("2 seconds"));
+      const { attachmentsDir } = yield* ServerConfig;
+      const path = NodePath.join(attachmentsDir, "staged.txt");
+      yield* Effect.promise(async () => {
+        await NodeFS.mkdir(attachmentsDir, { recursive: true });
+        await NodeFS.writeFile(path, "notes");
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode });
+      expect(worker.calls.find((c) => c.method === "agent.create")?.params).toMatchObject({
+        autoReview: false,
+        sandboxEnabled: false,
+        toolApprovalEnabled: runtimeMode === "approval-required",
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "test",
+        attachments: [
+          {
+            type: "file",
+            kind: "text",
+            id: "staged",
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: 5,
+          },
+        ],
+      });
+      const ask = (approvalId: string, request: CursorSdkToolApprovalRequest) =>
+        worker.emit({ ...run, type: "run.approval_request", approvalId, request });
+      const reply = (requestId: string, decision: ProviderApprovalDecision) =>
+        adapter.respondToRequest(threadId, ApprovalRequestId.make(requestId), decision);
+      return { adapter, worker, threadId, run, next, path, ask, reply, releaseReply };
+    });
+
+  const testLayer = (dir: string) =>
+    ServerConfig.layerTest(dir, { prefix: "cursor-approvals-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+  it("routes early URL prompts in Full Access and declines unsafe links", async () => {
+    const cwd = await makeTempDir("cursor-url-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, adapter, threadId, run, next } = yield* start(cwd, "full-access");
+        const replies = () =>
+          worker.calls.filter((c) => c.method === "agent.elicitation.respond").map((c) => c.params);
+        const ask = (id: string, url = elicitation.url) =>
+          worker.emit({
+            ...run,
+            type: "run.elicitation_request",
+            elicitationRequestId: id,
+            request: { ...elicitation, url },
+          });
+        ask("unsafe", "file:///etc/passwd");
+        ask("second");
+        ask("third");
+        const prompts = yield* Effect.forEach(["early", "second", "third"], (id) =>
+          Effect.gen(function* () {
+            const opened = yield* next("user-input.requested");
+            expect(opened).toMatchObject({
+              requestId: id,
+              payload: {
+                questions: [],
+                isBlocking: true,
+                elicitation: {
+                  mode: "url",
+                  serverName: "calendar",
+                  message: "Sign in",
+                  url: elicitation.url,
+                },
+              },
+            });
+            expect(opened.turnId).toBeDefined();
+            return opened;
+          }),
+        );
+        for (const [opened, action] of [
+          [prompts[2]!, "cancel"],
+          [prompts[0]!, "accept"],
+          [prompts[1]!, "decline"],
+        ] as const) {
+          const id = opened.requestId!;
+          const answers = action === "cancel" ? {} : { action };
+          yield* adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), answers);
+          expect(replies()).toContainEqual({
+            sessionKey: threadId,
+            elicitationRequestId: id,
+            response: { action },
+          });
+          expect(yield* next("user-input.resolved")).toMatchObject({
+            requestId: id,
+            turnId: opened.turnId,
+            payload: { answers },
+          });
+        }
+        expect(replies()).toContainEqual({
+          sessionKey: threadId,
+          elicitationRequestId: "unsafe",
+          response: { action: "decline" },
+        });
+        expect(replies()).toHaveLength(4);
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps URL prompts retryable after invalid, overlapping and failed responses", async () => {
+    const cwd = await makeTempDir("cursor-url-retry-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, adapter, threadId, run, next, releaseReply } = yield* start(
+          cwd,
+          "full-access",
+        );
+        const reply = (id: string, action: string) =>
+          adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), { action });
+        yield* next("user-input.requested");
+        yield* reply("early", "cancel");
+        yield* next("user-input.resolved");
+        worker.emit({
+          ...run,
+          type: "run.elicitation_request",
+          elicitationRequestId: "retry",
+          request: elicitation,
+        });
+        yield* next("user-input.requested");
+        expect(yield* reply("retry", "bad").pipe(Effect.flip)).toMatchObject({
+          detail: "Choose Accept, Decline, or Cancel.",
+        });
+        const first = yield* reply("retry", "accept").pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* reply("retry", "decline").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("already being sent"),
+        });
+        yield* Deferred.succeed(releaseReply, undefined);
+        expect(yield* Fiber.join(first)).toMatchObject({ detail: "Timed out" });
+        yield* reply("retry", "decline");
+        expect(yield* next("user-input.resolved")).toMatchObject({
+          requestId: "retry",
+          payload: { answers: { action: "decline" } },
+        });
+        expect(worker.calls.filter((c) => c.method === "agent.elicitation.respond")).toHaveLength(
+          3,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it.each(["abort", "complete", "stop", "exit", "interrupt", "stale"])(
+    "closes URL prompts on %s",
+    async (action) => {
+      const cwd = await makeTempDir("cursor-url-close-");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const { worker, adapter, threadId, run, next } = yield* start(cwd, "full-access");
+          const reply = (id: string) =>
+            adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), { action: "accept" });
+          let id = (yield* next("user-input.requested")).requestId!;
+          switch (action) {
+            case "abort":
+              worker.emit({ ...run, type: "run.elicitation_aborted", elicitationRequestId: id });
+              break;
+            case "complete":
+              worker.emit({ ...run, type: "run.completed", status: "finished" });
+              break;
+            case "stop":
+              yield* adapter.stopSession(threadId);
+              break;
+            case "exit":
+              worker.emit({ type: "worker.exited", detail: "Exited" });
+              break;
+            case "interrupt":
+              yield* adapter.interruptTurn(threadId);
+              worker.emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "late",
+                request: elicitation,
+              });
+              worker.emit({ ...run, type: "run.completed", status: "cancelled" });
+              break;
+            case "stale":
+              yield* reply(id);
+              yield* next("user-input.resolved");
+              worker.emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "stale",
+                request: elicitation,
+              });
+              id = (yield* next("user-input.requested")).requestId!;
+              expect(yield* reply(id).pipe(Effect.flip)).toMatchObject({
+                detail: "Unknown pending user-input request: stale",
+              });
+              break;
+          }
+          expect(yield* next("user-input.resolved")).toMatchObject({
+            requestId: id,
+            payload: {
+              answers: {},
+              reason:
+                action === "abort" || action === "interrupt"
+                  ? "turn-interrupted"
+                  : "session-stopped",
+            },
+          });
+          expect(yield* reply(id).pipe(Effect.flip)).toMatchObject({
+            detail: "Unknown pending user-input request: " + id,
+          });
+          if (action === "interrupt") {
+            yield* next("turn.completed");
+            expect(
+              worker.calls.find((c) => c.method === "agent.elicitation.respond")?.params,
+            ).toMatchObject({ elicitationRequestId: "late", response: { action: "cancel" } });
+          }
+        }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+      );
+    },
+  );
+
+  it("links early approvals, passes decisions once and limits automatic grants to attached servers and files", async () => {
+    const cwd = await makeTempDir("cursor-approval-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, run, next, path, ask, reply } = yield* start(cwd);
+        const responses = () =>
+          worker.calls.filter((c) => c.method === "agent.approval.respond").map((c) => c.params);
+        const check = (
+          approvalId: string,
+          requestType: string,
+          detail: string,
+          decision: ProviderApprovalDecision,
+          expected: unknown,
+        ) =>
+          Effect.gen(function* () {
+            const event = yield* next("request.opened");
+            expect(event.payload).toMatchObject({
+              requestType,
+              detail,
+              availableDecisions: ["accept", "decline", "cancel"],
+            });
+            expect(event.requestId).toBeTruthy();
+            yield* reply(event.requestId!, decision);
+            expect(responses().at(-1)).toEqual({
+              sessionKey: run.sessionKey,
+              approvalId,
+              decision: expected,
+            });
+            expect(yield* next("request.resolved")).toMatchObject({
+              requestId: event.requestId,
+              payload: { requestType, decision },
+            });
+            return event;
+          });
+        const approved = { kind: "approved" };
+        const rejected = { kind: "rejected", reason: "Rejected by user." };
+        const shell = yield* check(
+          "early",
+          "command_execution_approval",
+          "pwd",
+          "accept",
+          approved,
+        );
+        expect(shell).toMatchObject({
+          itemId: "call",
+          payload: {
+            reason: "Check directory",
+            args: { kind: "shell", cwd, workingDirectory: cwd, command: "pwd" },
+          },
+        });
+        expect(yield* reply(shell.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("Unknown pending approval request"),
+        });
+        const mcp = { kind: "mcp", toolName: "query", args: { key: "value" } } as const;
+        ask("browser", { ...mcp, serverName: "threadlines_browser" });
+        ask("file", { kind: "read", path });
+        ask("external", { ...mcp, serverName: "other" });
+        const external = yield* check(
+          "external",
+          "dynamic_tool_call",
+          "other/query",
+          "decline",
+          rejected,
+        );
+        expect(external.payload.args).toMatchObject({
+          toolName: "other/query",
+          tool: "query",
+          input: mcp.args,
+        });
+        expect(responses().slice(1, 3)).toEqual(
+          ["browser", "file"].map((approvalId) => ({
+            sessionKey: run.sessionKey,
+            approvalId,
+            decision: approved,
+          })),
+        );
+        ask("unattached", { ...mcp, serverName: "threadlines_device" });
+        yield* check(
+          "unattached",
+          "dynamic_tool_call",
+          "threadlines_device/query",
+          "decline",
+          rejected,
+        );
+        const write = { kind: "write", path, isNewFile: true, diff: "+hello" } as const;
+        ask("create", write);
+        expect(
+          (yield* check(
+            "create",
+            "file_change_approval",
+            "Create " + path,
+            "acceptForSession",
+            approved,
+          )).payload.args,
+        ).toEqual(write);
+        ask("edit", { ...write, isNewFile: false });
+        yield* check("edit", "file_change_approval", "Edit " + path, "decline", rejected);
+        ask("delete", { kind: "delete", path });
+        yield* check("delete", "file_change_approval", "Delete " + path, "decline", rejected);
+        yield* Effect.promise(async () => {
+          await NodeFS.unlink(path);
+          if (process.platform !== "win32") await NodeFS.symlink(cwd, path);
+        });
+        ask("read", { kind: "read", path });
+        expect(
+          (yield* check("read", "file_read_approval", path, "decline", rejected)).payload
+            .blockedPath,
+        ).toBe(path);
+        ask("future", { kind: "unknown", original: { kind: "future" } });
+        yield* check(
+          "future",
+          "permissions_approval",
+          "Allow Grok Build to use future?",
+          "cancel",
+          { kind: "rejected", reason: "Cancelled by user.", interrupt: true },
+        );
+        ask("late", { kind: "delete", path });
+        worker.emit({ ...run, type: "run.completed", status: "finished" });
+        expect((yield* next("turn.completed")).payload.state).toBe("interrupted");
+        expect(responses().at(-1)).toMatchObject({
+          approvalId: "late",
+          decision: { kind: "rejected" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps an approval retryable after overlapping responses and a failed delivery", async () => {
+    const cwd = await makeTempDir("cursor-approval-retry-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { next, ask, reply, releaseReply } = yield* start(cwd);
+        yield* reply((yield* next("request.opened")).requestId!, "accept");
+        yield* next("request.resolved");
+        ask("retry", { kind: "delete", path: "file" });
+        const id = (yield* next("request.opened")).requestId!;
+        const first = yield* reply(id, "decline").pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* reply(id, "accept").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("already being sent"),
+        });
+        yield* Deferred.succeed(releaseReply, undefined);
+        expect(yield* Fiber.join(first)).toMatchObject({ detail: "Timed out" });
+        yield* reply(id, "decline");
+        expect(yield* next("request.resolved")).toMatchObject({
+          requestId: id,
+          payload: { decision: "decline" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps only the staged file grants from turns retained by rollback", async () => {
+    const cwd = await makeTempDir("cursor-approval-rollback-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { adapter, threadId, worker, run, next, path, ask, reply } = yield* start(cwd);
+        yield* reply((yield* next("request.opened")).requestId!, "accept");
+        yield* next("request.resolved");
+        const complete = () => {
+          worker.emit({ ...run, type: "run.completed", status: "finished" });
+          return next("turn.completed");
+        };
+        yield* complete();
+        const removed = NodePath.join(NodePath.dirname(path), "removed.txt");
+        yield* Effect.promise(() => NodeFS.writeFile(removed, "more"));
+        yield* adapter.sendTurn({
+          threadId,
+          input: "second",
+          attachments: [
+            {
+              type: "file",
+              kind: "text",
+              id: "removed",
+              name: "removed.txt",
+              mimeType: "text/plain",
+              sizeBytes: 4,
+            },
+          ],
+        });
+        yield* complete();
+        expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(true);
+        yield* adapter.sendTurn({ threadId, input: "again" });
+        ask("kept", { kind: "read", path });
+        ask("removed", { kind: "read", path: removed });
+        expect((yield* next("request.opened")).payload.blockedPath).toBe(removed);
+        expect(
+          worker.calls.findLast((c) => c.method === "agent.approval.respond")?.params,
+        ).toMatchObject({ approvalId: "kept", decision: { kind: "approved" } });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it.each(["abort", "complete", "stop", "exit", "stale"])(
+    "closes pending approvals on %s",
+    async (action) => {
+      const cwd = await makeTempDir("cursor-approval-close-");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const { worker, threadId, adapter, run, next, ask, reply } = yield* start(cwd);
+          let event = yield* next("request.opened");
+          switch (action) {
+            case "abort":
+              worker.emit({ ...run, type: "run.approval_aborted", approvalId: "early" });
+              break;
+            case "complete":
+              worker.emit({ ...run, type: "run.completed", status: "finished" });
+              break;
+            case "stop":
+              yield* adapter.stopSession(threadId);
+              break;
+            case "exit":
+              worker.emit({ type: "worker.exited", detail: "Exited" });
+              break;
+            case "stale":
+              yield* reply(event.requestId!, "accept");
+              yield* next("request.resolved");
+              ask("stale", { kind: "delete", path: "notes.txt" });
+              event = yield* next("request.opened");
+              expect(yield* reply(event.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+                detail: expect.stringContaining("Unknown pending approval request"),
+              });
+              break;
+          }
+          expect(yield* next("request.resolved")).toMatchObject({
+            requestId: event.requestId,
+            payload: { reason: action === "abort" ? "turn-interrupted" : "session-stopped" },
+          });
+          expect(yield* reply(event.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+            detail: expect.stringContaining("Unknown pending approval request"),
+          });
+        }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+      );
+    },
+  );
+});
 
 describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
   it("handles startSession, legacy ACP cursor rejection, warmUpStandby, streaming turn, steer, compact, rollback, deleteStoredSession, and listProcesses", async () => {
@@ -326,6 +933,7 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
             instanceId,
             settings: decodeCursorSettings({ enabled: true }),
             worker: worker.client,
+            sdkVersion: () => "1.6.0",
             catalog: () => CATALOG,
           });
 
@@ -438,6 +1046,10 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           // 6. Native rollback calls agent.rewind and re-resumes
           const rolledBack = yield* adapter.rollbackThread(threadId, 1);
           expect(rolledBack.conversationRolledBack).toBe(true);
+          expect(worker.calls.findLast((c) => c.method === "agent.resume")?.params).toMatchObject({
+            autoReview: true,
+            toolApprovalEnabled: true,
+          });
           expect(worker.calls.some((c) => c.method === "agent.rewind")).toBe(true);
 
           // Stopping a used session keeps it on disk (deleteFromStore: false) and releases worker lease
@@ -705,6 +1317,12 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
         }),
       ),
     );
+  });
+
+  it("classifies an invalid local model as a validation failure without an HTTP status", () => {
+    expect(
+      classifyWireErrorCategory({ name: "InvalidLocalModelError", message: "Unknown local model" }),
+    ).toBe("validation");
   });
 
   it("distinguishes plan usage limit exhaustion from ordinary 429 RPM throttles", () => {
@@ -1428,5 +2046,337 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
         t0 + thirtyMin,
       ),
     ).toBe(true);
+  });
+
+  it("maps mid-turn summary updates to context_compaction items and settles open summaries on failure", async () => {
+    const repoDir = await makeTempDir("cursor-adapter-summary-");
+    const instanceId = ProviderInstanceId.make("cursor");
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-adapter-summary-state-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          let runSeq = 0;
+          const worker = yield* makeFakeWorker({
+            pid: 43211,
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-agent-summary" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string; text: string };
+                  const runId = `run-${++runSeq}`;
+                  setTimeout(() => {
+                    if (runSeq === 1) {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-started" },
+                      });
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-completed" },
+                      });
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                      });
+                    } else {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-started" },
+                      });
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "error",
+                        error: { name: "Error", message: "Summary interrupted" },
+                      });
+                    }
+                  }, 10);
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            sdkVersion: () => "1.6.0",
+            catalog: () => CATALOG,
+          });
+          const events: Array<ProviderRuntimeEvent> = [];
+          const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.sync(() => {
+              events.push(event);
+            }),
+          ).pipe(Effect.forkChild);
+
+          const threadId = ThreadId.make("thread-cursor-summary");
+          yield* adapter.startSession({
+            threadId,
+            provider: ProviderDriverKind.make("cursor"),
+            cwd: repoDir,
+            runtimeMode: "full-access",
+          });
+
+          yield* adapter.sendTurn({ threadId, input: "first turn" });
+          yield* Effect.sleep(Duration.millis(50));
+          yield* adapter.sendTurn({ threadId, input: "second turn" });
+          yield* Effect.sleep(Duration.millis(50));
+          yield* Fiber.interrupt(collector);
+
+          const started = events.filter(
+            (event): event is Extract<ProviderRuntimeEvent, { type: "item.started" }> =>
+              event.type === "item.started" && event.payload.itemType === "context_compaction",
+          );
+          const completed = events.filter(
+            (event): event is Extract<ProviderRuntimeEvent, { type: "item.completed" }> =>
+              event.type === "item.completed" && event.payload.itemType === "context_compaction",
+          );
+
+          expect(started).toHaveLength(2);
+          expect(completed).toHaveLength(2);
+          expect(started[0]?.itemId).toBe(completed[0]?.itemId);
+          expect(started[1]?.itemId).toBe(completed[1]?.itemId);
+          expect(started[0]?.itemId).not.toBe(started[1]?.itemId);
+          expect(completed[0]?.payload).toMatchObject({
+            status: "completed",
+            data: { trigger: "auto" },
+          });
+          expect(completed[1]?.payload).toMatchObject({
+            status: "failed",
+            detail: "Summary interrupted",
+            data: { trigger: "auto", error: "Summary interrupted" },
+          });
+
+          yield* adapter.stopSession(threadId);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+  });
+
+  it("records Cursor run and textgen tokens and drops pre-opt-out async agent.usage completions", async () => {
+    const repoDir = await makeTempDir("cursor-token-telemetry-");
+    const instanceId = ProviderInstanceId.make("cursor");
+
+    let enabled = true;
+    const disabledListeners = new Set<() => void>();
+    const recordedEvents: Array<{
+      readonly event: string;
+      readonly properties: Record<string, unknown>;
+    }> = [];
+
+    const analyticsLayer = Layer.succeed(AnalyticsService, {
+      record: (event, properties = {}) =>
+        Effect.sync(() => {
+          recordedEvents.push({ event, properties });
+        }),
+      flush: Effect.void,
+      consent: {
+        isEnabledSync: () => enabled,
+        onDisabled: (listener) => {
+          disabledListeners.add(listener);
+          return () => {
+            disabledListeners.delete(listener);
+          };
+        },
+      },
+    });
+    const toggleConsent = (next: boolean) => {
+      enabled = next;
+      if (!next) {
+        for (const listener of disabledListeners) listener();
+      }
+    };
+
+    const telemetryLayer = makeTokenUsageTelemetryLayer({ interval: Duration.days(1) }).pipe(
+      Layer.provide(analyticsLayer),
+    );
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-tokens-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provideMerge(telemetryLayer),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const telemetry = yield* TokenUsageTelemetry;
+          let runSeq = 0;
+          let usageCallCount = 0;
+          const releaseSecondUsage = yield* Deferred.make<void>();
+          const secondUsageStarted = yield* Deferred.make<void>();
+
+          const worker = yield* makeFakeWorker({
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-tokens-1" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string };
+                  const runId = `run-tokens-${++runSeq}`;
+                  setTimeout(() => {
+                    emit({
+                      type: "run.completed",
+                      sessionKey: p.sessionKey,
+                      runId,
+                      status: "finished",
+                      result: "Done",
+                      modelId: "composer-2",
+                      usage: {
+                        inputTokens: 500,
+                        outputTokens: 80,
+                        cacheReadTokens: 200,
+                        cacheWriteTokens: 50,
+                        reasoningTokens: 20,
+                      },
+                    });
+                  }, 5);
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.usage": {
+                  usageCallCount += 1;
+                  const runUsage = {
+                    inputTokens: 500,
+                    outputTokens: 80,
+                    cacheReadTokens: 200,
+                    cacheWriteTokens: 50,
+                    reasoningTokens: 20,
+                  };
+                  if (usageCallCount === 1) {
+                    return Effect.succeed({
+                      usage: runUsage,
+                      runUsageRef: "u-1",
+                      runs: [
+                        {
+                          runId: "u-1",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                      ],
+                    } as never);
+                  }
+                  return Deferred.succeed(secondUsageStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSecondUsage)),
+                    Effect.as({
+                      usage: runUsage,
+                      runUsageRef: "u-2",
+                      runs: [
+                        {
+                          runId: "u-1",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                        {
+                          runId: "u-2",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                      ],
+                    } as never),
+                  );
+                }
+                case "textgen.run":
+                  return Effect.succeed({
+                    text: JSON.stringify({ title: "Fix telemetry" }),
+                    usage: {
+                      inputTokens: 300,
+                      outputTokens: 40,
+                      cacheReadTokens: 100,
+                      cacheWriteTokens: 0,
+                      reasoningTokens: 10,
+                    },
+                  } as never);
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            catalog: () => CATALOG,
+            recordTurnUsage: () => Effect.void,
+          });
+          const threadId = ThreadId.make("cursor-tokens-thread");
+          yield* adapter.startSession({
+            threadId,
+            cwd: repoDir,
+            runtimeMode: "full-access",
+            modelSelection: { instanceId, model: "composer-2" },
+          });
+
+          // Turn 1: completes normally while opted in.
+          yield* adapter.sendTurn({ threadId, input: "Turn 1" });
+          yield* Effect.sleep(Duration.millis(25));
+
+          // Text generation (used by snapshot reviews too): records tokens from textgen.run.
+          const textGen = yield* makeCursorSdkTextGeneration({
+            label: "Cursor",
+            worker: worker.client,
+            catalog: () => CATALOG,
+          });
+          yield* textGen.generateThreadTitle({
+            cwd: repoDir,
+            message: "Fix telemetry",
+            modelSelection: { instanceId, model: "composer-2" },
+          });
+
+          // Flush Turn 1 + TextGen before testing opt-out race on Turn 2.
+          yield* telemetry.flush;
+          expect(recordedEvents).toEqual([
+            {
+              event: PROVIDER_TOKENS_PROCESSED_EVENT,
+              properties: {
+                provider: "cursor",
+                model: "composer-2",
+                modelKind: "known",
+                modelFamily: "cursor",
+                totalTokens: 920,
+                uncachedInputTokens: 450,
+                cachedInputTokens: 300,
+                cacheCreationTokens: 50,
+                outputTokens: 120,
+                reasoningTokens: 30,
+              },
+            },
+          ]);
+          recordedEvents.length = 0;
+
+          // Turn 2: starts opted in, then user disables AND re-enables telemetry while
+          // async agent.usage is in flight. Turn 2's pre-opt-out usage MUST be dropped!
+          yield* adapter.sendTurn({ threadId, input: "Turn 2" });
+          yield* Deferred.await(secondUsageStarted);
+          toggleConsent(false);
+          toggleConsent(true);
+          yield* Deferred.succeed(releaseSecondUsage, undefined);
+          yield* Effect.sleep(Duration.millis(25));
+          yield* telemetry.flush;
+
+          expect(recordedEvents).toEqual([]);
+          yield* adapter.stopSession(threadId);
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
   });
 });

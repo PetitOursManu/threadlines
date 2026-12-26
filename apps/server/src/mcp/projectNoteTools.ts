@@ -1,6 +1,6 @@
 /**
  * `project_note_read` and `project_note_write`: the project notes later
- * threads in a project read (docs/design/project-brief-notes.md, "Tools").
+ * threads in a project read.
  * Served on the room endpoint wherever `app_guide` is, never to a side
  * runtime. `project_note_write` is not listed while "Notes agents write" is
  * off. Agents cannot remove a note or change the brief.
@@ -56,7 +56,10 @@ export const ProjectNoteWriteTool = loadedOnDemand(
   Tool.make(PROJECT_NOTE_WRITE_TOOL_NAME, {
     description: `Save a durable project note for future threads (non-repo gotchas, test setup; no thread progress or secrets). Depending on settings it is kept or awaits user approval (tell the user). Existing title suggests a replacement. Limits: title ${PROJECT_NOTE_TITLE_MAX_CHARS}, summary ${PROJECT_NOTE_SUMMARY_MAX_CHARS}, text ${PROJECT_NOTE_TEXT_MAX_CHARS} chars.`,
     parameters: Schema.Struct({
-      title: Schema.String.annotate({ description: "Short searchable title." }),
+      title: Schema.String.annotate({
+        description:
+          "Short searchable title that says when the note applies; in a long list agents see only this.",
+      }),
       summary: Schema.String.annotate({ description: "One-line summary shown in lists." }),
       text: Schema.String.annotate({ description: "Note body." }),
     }),

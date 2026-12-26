@@ -1,6 +1,5 @@
 /**
- * The thread tools, described to a model (child threads,
- * docs/design/child-threads.md, "Agent tools").
+ * The thread tools, described to a model (child threads).
  *
  * They live on the room endpoint beside the room tools and follow the same
  * house rules (roomTools.ts): every decision is an `outcome`, never an
@@ -15,6 +14,7 @@ import {
   AgentThreadStatusWord,
   AgentThreadSummary,
   CHILD_THREADS_PER_CALL,
+  NonNegativeInt,
   RuntimeMode,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
@@ -127,10 +127,12 @@ export const ThreadReadResult = AgentThreadReadResult;
 export type ThreadReadResult = typeof ThreadReadResult.Type;
 
 export const ThreadSendResult = Schema.Struct({
-  /** `sent`: it started on it. `queued`: it is busy and takes it next. */
+  /** A lead's one-way pass may require a decision before it enters the target's queue. */
   outcome: Schema.Literals([
     "sent",
     "queued",
+    "asked_user",
+    "denied",
     "not_yours",
     "off",
     "not_allowed",
@@ -139,9 +141,10 @@ export const ThreadSendResult = Schema.Struct({
   ]),
   detail: Schema.optional(Schema.String),
   threadId: Schema.optional(Schema.String),
+  requestId: Schema.optional(Schema.String),
   /**
    * False for a lead chat's pass to a thread it did not start
-   * (docs/design/lead-chat.md): nothing comes back from it.
+   * because the reply stays in the destination thread.
    */
   reportsBack: Schema.optional(Schema.Boolean),
 });
@@ -178,6 +181,28 @@ export const ThreadWrapResult = Schema.Struct({
   ),
 });
 export type ThreadWrapResult = typeof ThreadWrapResult.Type;
+
+/** A recorded request still needs the user's answer in the app. */
+export const ThreadRequestActionResult = Schema.Struct({
+  outcome: Schema.Literals(["requested", "off", "not_allowed", "refused", "failed"]),
+  detail: Schema.String,
+});
+export type ThreadRequestActionResult = typeof ThreadRequestActionResult.Type;
+
+/** Just enough to distinguish archived threads without reading their messages. */
+export const ThreadArchivedResult = Schema.Struct({
+  outcome: Schema.Literals(["ok", "off", "not_allowed", "refused", "failed"]),
+  detail: Schema.optional(Schema.String),
+  threads: Schema.Array(
+    Schema.Struct({
+      threadId: Schema.String,
+      title: Schema.String,
+      archivedAt: Schema.String,
+    }),
+  ),
+  nextOffset: Schema.optional(NonNegativeInt),
+});
+export type ThreadArchivedResult = typeof ThreadArchivedResult.Type;
 
 export const ThreadMoveResult = Schema.Struct({
   /** `queued`: it moves once this turn ends. */
@@ -282,6 +307,7 @@ export const ThreadStartTool = loadedOnDemand(
       success: ThreadStartResult,
     }).annotate(Tool.Title, "Start threads"),
   ),
+  { antigravityUpFront: true },
 );
 
 export const ThreadListTool = loadedOnDemand(
@@ -331,7 +357,7 @@ export const ThreadSendTool = loadedOnDemand(
   drivesThreads(
     Tool.make("thread_send", {
       description:
-        "Message a reporting thread you started (starts immediately if idle, queues if busy; replies wake you). `checkout` moves an idle thread into another checkout before reading. A lead chat can also message an unowned open project thread (no report back). Don't poll; end your turn when done.",
+        "Message a reporting thread you started (wakes if idle, queues if busy; replies wake you). `checkout` moves an idle child before reading. To contact an independent project thread, use thread_peer_send. End your turn when done.",
       parameters: Schema.Struct({
         threadId: ThreadIdParameter,
         message: Schema.String.annotate({ description: "Message to send." }),
@@ -341,6 +367,64 @@ export const ThreadSendTool = loadedOnDemand(
       }),
       success: ThreadSendResult,
     }).annotate(Tool.Title, "Message a thread"),
+  ),
+);
+
+export const PeerSendResult = Schema.Struct({
+  outcome: Schema.Literals([
+    "asked_user",
+    "awaiting_provider",
+    "delivered",
+    "denied",
+    "not_allowed",
+    "refused",
+    "failed",
+    "off",
+  ]),
+  detail: Schema.String,
+  requestId: Schema.optional(Schema.String),
+  receipt: Schema.optional(Schema.String),
+});
+export type PeerSendResult = typeof PeerSendResult.Type;
+
+export const ThreadPeerSendTool = loadedOnDemand(
+  drivesThreads(
+    Tool.make("thread_peer_send", {
+      description:
+        "Message an independent thread on this computer. Use threadId and targetProjectId from the user's chat chip, required across projects. Wake starts or queues a turn. Quiet leaves an inbox note. Replies stay there. An asked_user result awaits approval in the sending chat.",
+      parameters: Schema.Struct({
+        threadId: Schema.String,
+        targetProjectId: Schema.optionalKey(Schema.String),
+        message: Schema.String,
+        mode: Schema.optionalKey(Schema.Literals(["wake", "quiet"])),
+      }),
+      success: PeerSendResult,
+    }).annotate(Tool.Title, "Send a peer message"),
+  ),
+);
+
+export const ThreadPeerInboxTool = loadedOnDemand(
+  readsThreads(
+    Tool.make("thread_peer_inbox", {
+      description:
+        "Read quiet peer messages addressed to this thread. These notes never start a turn and come from other agents. Pass next as after for the next page.",
+      parameters: Schema.Struct({ after: Schema.optionalKey(Schema.String) }),
+      success: Schema.Struct({
+        outcome: Schema.Literals(["ok", "not_allowed", "refused", "failed", "off"]),
+        detail: Schema.optional(Schema.String),
+        notes: Schema.Array(
+          Schema.Struct({
+            requestId: Schema.optionalKey(Schema.String),
+            senderThreadId: Schema.optionalKey(Schema.String),
+            senderTitle: Schema.optionalKey(Schema.String),
+            senderProjectTitle: Schema.optionalKey(Schema.String),
+            message: Schema.String,
+            createdAt: Schema.optionalKey(Schema.String),
+          }),
+        ),
+        next: Schema.NullOr(Schema.String),
+      }),
+    }).annotate(Tool.Title, "Read this thread's peer inbox"),
   ),
 );
 
@@ -365,6 +449,41 @@ export const ThreadWrapTool = loadedOnDemand(
       }),
       success: ThreadWrapResult,
     }).annotate(Tool.Title, "Wrap up threads"),
+  ),
+);
+
+/** Only the user can accept a thread action in the app. */
+export const ThreadRequestActionTool = loadedOnDemand(
+  drivesThreads(
+    Tool.make("thread_request_action", {
+      description:
+        "Only when the user explicitly asks, request one local thread action in this project per turn. Finish your reply. The user must confirm in the app. Delete leaves children and files intact.",
+      parameters: Schema.Struct({
+        action: Schema.Literals(["archive", "unarchive", "delete"]),
+        threadId: Schema.String.annotate({
+          description:
+            "Use self or an exact thread_list id to archive or delete. Use an exact thread_archived id to unarchive or delete.",
+        }),
+      }),
+      success: ThreadRequestActionResult,
+    }).annotate(Tool.Title, "Request archive, restore or deletion"),
+  ),
+);
+
+/** Find archived threads locally with an optional title fragment. */
+export const ThreadArchivedTool = loadedOnDemand(
+  readsThreads(
+    Tool.make("thread_archived", {
+      description:
+        "Find archived threads in this project when the user asks. Lists ids, titles and archive dates, newest first. Use nextOffset for more. Ask about ambiguous matches.",
+      parameters: Schema.Struct({
+        title: Schema.optionalKey(
+          Schema.String.annotate({ description: "Part of the title, ignoring case." }),
+        ),
+        offset: Schema.optionalKey(NonNegativeInt),
+      }),
+      success: ThreadArchivedResult,
+    }).annotate(Tool.Title, "Find archived threads"),
   ),
 );
 
@@ -395,7 +514,11 @@ export const ThreadToolkit = Toolkit.make(
   ThreadListTool,
   ThreadReadTool,
   ThreadSendTool,
+  ThreadPeerSendTool,
+  ThreadPeerInboxTool,
   ThreadStopTool,
   ThreadWrapTool,
+  ThreadRequestActionTool,
+  ThreadArchivedTool,
   ThreadMoveTool,
 );

@@ -1,6 +1,6 @@
 /**
- * Runs a theme's live art behind the window (docs/design/custom-themes.md,
- * "The backdrop runtime" and "Performance"), from the app's side: it mounts
+ * Runs a theme's live art behind the window,
+ * from the app's side: it mounts
  * the backdrop host (ThemeRuntime.tsx mounts this while the active theme has
  * art, so its code loads only then) and feeds it what it needs, all
  * computed here from the live app:
@@ -10,7 +10,8 @@
  * - conditions: motion (the Motion setting, Reduce Motion, the desktop
  *   watchdog, and phones, which always draw one frame at their own size and
  *   stand on it), visibility (the window, and whether a chat is on screen),
- *   busy (resizing the window, dragging a divider: the art holds), idle
+ *   busy (resizing the window, dragging a divider: the art holds), hold
+ *   (the window is behind another, or opaque glass hides all of the art), idle
  *   (two minutes without input or agent work), power and heat (desktop, else
  *   the Battery API);
  * - activity: working and waiting agents across every computer, and a
@@ -36,10 +37,16 @@ import {
 } from "../components/theme/backdrop/ThemeBackdropHost";
 import { useIsMobile, useMediaQuery } from "../hooks/useMediaQuery";
 import { useSettings } from "../hooks/useSettings";
-import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
 import {
-  selectRunningSidebarThreadsAcrossEnvironments,
+  isPageAttended,
+  onPageAttentionChange,
+  onPageUseChange,
+  pageIdleMs,
+} from "../lib/pageAttention";
+import {
+  isSidebarThreadRunning,
   selectSidebarThreadsAcrossEnvironments,
+  type AppState,
   useStore,
 } from "../store";
 import {
@@ -47,7 +54,15 @@ import {
   type MeasuredBackdropLayout,
   sameBackdropZones,
 } from "./backdropZones";
-import { cssGlassTints, glassClarity, glassFloors, glassTextRatio, glassTintCss } from "./glass";
+import { opaqueGlassCovers } from "@threadlines/shared/themeGlassFloors";
+import {
+  cssGlassTints,
+  glassClarity,
+  glassFloors,
+  glassTextRatio,
+  glassTintCss,
+  isGlassFramed,
+} from "./glass";
 import { useGlassLevel } from "./glassLevel";
 import { GLASS_PAGE_SELECTOR } from "./glassPage";
 import { applyGlassTints } from "./themeApply";
@@ -64,6 +79,9 @@ const ZONE_MIN_INTERVAL_MS = 100;
 /** Remeasure once more after this, for layout that moves by transition (the list's slide). */
 const ZONE_SETTLE_MS = 300;
 const IDLE_AFTER_MS = 2 * 60 * 1000;
+/** Brief grace after losing focus so Spotlight or quick Cmd-Tab switches don't freeze the art. */
+const UNFOCUSED_HOLD_MS = 1_500;
+const UNFOCUSED_PAUSE_MS = 30_000;
 const IDLE_CHECK_MS = 15_000;
 
 let hostHandle: ThemeBackdropHostHandle | null = null;
@@ -93,10 +111,11 @@ export function ThemeBackdropLayer(props: {
   const phone = useIsMobile();
 
   // The tints the surfaces paint themselves while the art isn't running.
+  const framed = isGlassFramed(status, tooHeavy);
   const tintCss = glassTintCss(cssGlassTints(floors, status, tooHeavy, clarity));
   useLayoutEffect(() => {
-    applyGlassTints(tintCss);
-  }, [tintCss]);
+    applyGlassTints(tintCss, framed);
+  }, [tintCss, framed]);
   // A layout cleanup: a theme switch unmounts this layer and mounts the next
   // in one commit, and this must run before the next one's setup, not after.
   // (The store clears the host's status itself whenever the theme changes.)
@@ -114,16 +133,17 @@ export function ThemeBackdropLayer(props: {
     tooHeavy,
     slowdown,
     artShown: layout.artShown,
-    working: activity.working,
+    artCovered: layout.artCovered,
     phone,
   });
 
-  // Match the backdrop frame's own mayRun() gate so the main-process 2s CPU
-  // watchdog stops waking up when the user is idle or thermally throttled.
+  // Match the backdrop frame's active drawing gate so the main-process 2s CPU
+  // watchdog stops waking up while held unfocused, idle, or thermally throttled.
   const liveArtActive =
     conditions.motion === "live" &&
     conditions.visible &&
     !conditions.idle &&
+    conditions.hold !== true &&
     conditions.thermal !== "serious" &&
     conditions.thermal !== "critical";
   useEffect(() => {
@@ -174,7 +194,12 @@ export function ThemeBackdropLayer(props: {
 // ---------------------------------------------------------------------------
 // Zones
 
-const EMPTY_LAYOUT: MeasuredBackdropLayout = { zones: [], artShown: true };
+interface BackdropLayout extends MeasuredBackdropLayout {
+  /** Opaque glass hides every bit of the art: Solid, where the zones fill the window. */
+  readonly artCovered: boolean;
+}
+
+const EMPTY_LAYOUT: BackdropLayout = { zones: [], artShown: true, artCovered: false };
 
 /** The new-thread screen: its zones are patches around its text. */
 const DRAFT_SCREEN_SELECTOR = "[data-draft-stacked]";
@@ -202,22 +227,45 @@ const MEASURED_SELECTORS = [
   ".thread-terminal-drawer",
 ].join(", ");
 
-function recordsAffectBackdropLayout(records: readonly MutationRecord[]): boolean {
-  for (const record of records) {
-    if (record.type !== "childList") return true;
-    const target = record.target;
-    if (!(target instanceof Element) || target.closest("[data-timeline-root]") === null) {
-      return true;
-    }
+/**
+ * The thread list and the rail: each one zone whatever its rows hold, its box
+ * watched by the resize observer. Rows tick, sort and open menus all day
+ * without moving any glass.
+ */
+const SINGLE_ZONE_SELECTOR = '[data-slot="sidebar-inner"], [data-slot="navigation-rail"]';
+
+/** Where text gets patches of its own, so text changing in place can move one (backdropZones.ts). */
+const PATCHED_TEXT_SELECTOR = "[data-chat-column], [data-empty-home]";
+
+const holdsMeasuredElement = (node: Node): boolean =>
+  node instanceof Element &&
+  (node.matches(MEASURED_SELECTORS) || node.querySelector(MEASURED_SELECTORS) !== null);
+
+/** Whether a change to the page can move a zone, add one or remove one. */
+function recordAffectsBackdropLayout(record: MutationRecord, textPatches: boolean): boolean {
+  const { target } = record;
+  const element = target instanceof Element ? target : target.parentElement;
+  if (record.type === "characterData") {
+    return textPatches && element?.closest(PATCHED_TEXT_SELECTOR) != null;
   }
-  return false;
+  if (element === null) return true;
+  if (element.closest(SINGLE_ZONE_SELECTOR) !== null) {
+    // Only the zone's own element, or one measured for itself inside it.
+    return record.type === "attributes"
+      ? holdsMeasuredElement(element)
+      : [...record.addedNodes, ...record.removedNodes].some(holdsMeasuredElement);
+  }
+  if (record.type === "childList" && !textPatches) {
+    return element.closest("[data-timeline-root]") === null;
+  }
+  return true;
 }
 
-function useBackdropLayout(
+export function useBackdropLayout(
   tokens: ThemeTokens,
   floors: ReturnType<typeof glassFloors>,
-): MeasuredBackdropLayout {
-  const [layout, setLayout] = useState<MeasuredBackdropLayout>(EMPTY_LAYOUT);
+): BackdropLayout {
+  const [layout, setLayout] = useState<BackdropLayout>(EMPTY_LAYOUT);
 
   useEffect(() => {
     let frame = 0;
@@ -268,18 +316,17 @@ function useBackdropLayout(
     const measure = () => {
       frame = 0;
       lastRun = performance.now();
-      const next = measureBackdropZones(
-        document,
-        { width: window.innerWidth, height: window.innerHeight },
-        tokens,
-        floors,
-      );
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      const measured = measureBackdropZones(document, viewport, tokens, floors);
+      const next = { ...measured, artCovered: opaqueGlassCovers(measured.zones, viewport) };
       draftPatches = document.querySelector(DRAFT_SCREEN_SELECTOR) !== null;
       syncTextPatchObservers(
         draftPatches || document.querySelector(TEXT_PATCH_SCREEN_SELECTOR) !== null,
       );
       setLayout((previous) =>
-        previous.artShown === next.artShown && sameBackdropZones(previous.zones, next.zones)
+        previous.artShown === next.artShown &&
+        previous.artCovered === next.artCovered &&
+        sameBackdropZones(previous.zones, next.zones)
           ? previous
           : next,
       );
@@ -331,10 +378,9 @@ function useBackdropLayout(
 
     const resizeObserver = new ResizeObserver(schedule);
     const mutationObserver = new MutationObserver((records) => {
-      if (!watchingTextPatchScreen && !recordsAffectBackdropLayout(records)) {
-        return;
+      if (records.some((record) => recordAffectsBackdropLayout(record, watchingTextPatchScreen))) {
+        schedule();
       }
-      schedule();
     });
     window.addEventListener("resize", schedule);
     // A phone's keyboard shrinks and pans the visible page without resizing the window.
@@ -380,27 +426,150 @@ function useWindowFocused(): boolean {
   return useSyncExternalStore(onPageAttentionChange, isPageAttended);
 }
 
-function useIdle(working: number): boolean {
-  const [idle, setIdle] = useState(false);
-  const lastInputRef = useRef(0);
+const WAKE_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
+
+export interface BackdropAttentionState {
+  readonly hold: boolean;
+  readonly idle: boolean;
+}
+
+/**
+ * Holds and pauses the live backdrop when the user stops interacting with this
+ * window, regardless of background or remote Fleet agent activity:
+ * - Focused: pauses after `IDLE_AFTER_MS` (2 min) of inactivity, counting both
+ *   host-page input and desktop system idle (for embedded `<webview>` browser
+ *   panels) via `pageAttention.ts`.
+ * - Unfocused (behind or beside another app): keeps running smoothly during a
+ *   `UNFOCUSED_HOLD_MS` (1.5 s) grace window so Spotlight or quick Cmd-Tab
+ *   switches do not freeze it, then enters warm `hold` (stops ticks while
+ *   keeping the worker alive for instant exact-spot resume), and finally
+ *   transitions to `idle` at `UNFOCUSED_PAUSE_MS` (30 s from blur) to shut
+ *   down the worker and free memory.
+ */
+export function useBackdropAttentionState(focused: boolean): BackdropAttentionState {
+  const [state, setState] = useState<{
+    readonly focused: boolean;
+    readonly hold: boolean;
+    readonly idle: boolean;
+  }>({ focused, hold: false, idle: false });
+  // Reconcile focus transitions during render so a quick blur -> refocus round
+  // trip never resurrects a stale focused-idle or held state, and blurring an
+  // already-idle window stays paused instead of briefly waking.
+  const effectiveHold = state.focused === focused ? state.hold : false;
+  const effectiveIdle = state.focused === focused ? state.idle : focused ? false : state.idle;
+  if (state.focused !== focused) {
+    setState({ focused, hold: effectiveHold, idle: effectiveIdle });
+  }
+  const activeSinceRef = useRef(0);
+  const checkEpochRef = useRef(0);
+
   useEffect(() => {
-    lastInputRef.current = Date.now();
-    const note = () => {
-      lastInputRef.current = Date.now();
-      setIdle(false);
+    if (!focused) {
+      // Measure both thresholds from blur. An already-idle window stays paused
+      // and never regresses back to `hold`.
+      const holdTimer = setTimeout(() => {
+        setState((prev) =>
+          prev.focused || prev.idle || prev.hold
+            ? prev
+            : { focused: false, hold: true, idle: false },
+        );
+      }, UNFOCUSED_HOLD_MS);
+      const pauseTimer = setTimeout(() => {
+        setState((prev) =>
+          prev.focused || prev.idle ? prev : { focused: false, hold: false, idle: true },
+        );
+      }, UNFOCUSED_PAUSE_MS);
+      return () => {
+        clearTimeout(holdTimer);
+        clearTimeout(pauseTimer);
+      };
+    }
+    let cancelled = false;
+    checkEpochRef.current += 1;
+    activeSinceRef.current = Date.now();
+    const readHostIdleMs = () =>
+      Math.min(pageIdleMs(), Math.max(0, Date.now() - activeSinceRef.current));
+    const checkLocalIdle = () => {
+      if (readHostIdleMs() < IDLE_AFTER_MS) {
+        setState((prev) =>
+          prev.focused && !prev.idle && !prev.hold
+            ? prev
+            : { focused: true, hold: false, idle: false },
+        );
+        return;
+      }
+      const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
+      if (!readSystemIdle) {
+        setState((prev) =>
+          prev.focused && prev.idle && !prev.hold
+            ? prev
+            : { focused: true, hold: false, idle: true },
+        );
+        return;
+      }
+      const epoch = checkEpochRef.current;
+      void readSystemIdle().then(
+        (systemIdleMs) => {
+          if (cancelled || epoch !== checkEpochRef.current) return;
+          if (Number.isFinite(systemIdleMs) && systemIdleMs >= 0 && systemIdleMs < IDLE_AFTER_MS) {
+            activeSinceRef.current = Math.max(activeSinceRef.current, Date.now() - systemIdleMs);
+            setState((prev) =>
+              prev.focused && !prev.idle && !prev.hold
+                ? prev
+                : { focused: true, hold: false, idle: false },
+            );
+            return;
+          }
+          const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
+          setState((prev) =>
+            prev.focused && prev.idle === nextIdle && !prev.hold
+              ? prev
+              : { focused: true, hold: false, idle: nextIdle },
+          );
+        },
+        () => {
+          if (cancelled || epoch !== checkEpochRef.current) return;
+          const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
+          setState((prev) =>
+            prev.focused && prev.idle === nextIdle && !prev.hold
+              ? prev
+              : { focused: true, hold: false, idle: nextIdle },
+          );
+        },
+      );
     };
-    const options = { capture: true, passive: true } as const;
-    const events = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
-    for (const type of events) document.addEventListener(type, note, options);
-    const timer = setInterval(() => {
-      setIdle(Date.now() - lastInputRef.current >= IDLE_AFTER_MS);
-    }, IDLE_CHECK_MS);
+    const stopUse = onPageUseChange(checkLocalIdle);
+    const timer = setInterval(checkLocalIdle, IDLE_CHECK_MS);
     return () => {
-      for (const type of events) document.removeEventListener(type, note, options);
+      cancelled = true;
+      stopUse();
       clearInterval(timer);
     };
-  }, []);
-  return idle && working === 0;
+  }, [focused]);
+
+  // While paused on a focused window, attach one-shot wake listeners so the
+  // first mouse move or keypress resumes immediately without keeping hot
+  // `pointermove` listeners attached during normal active use.
+  useEffect(() => {
+    if (!focused || !effectiveIdle) return;
+    const wake = () => {
+      checkEpochRef.current += 1;
+      activeSinceRef.current = Date.now();
+      setState({ focused: true, hold: false, idle: false });
+    };
+    const options = { capture: true, passive: true, once: true } as const;
+    for (const type of WAKE_EVENTS) document.addEventListener(type, wake, options);
+    return () => {
+      for (const type of WAKE_EVENTS) document.removeEventListener(type, wake, options);
+    };
+  }, [focused, effectiveIdle]);
+
+  return { hold: effectiveHold, idle: effectiveIdle };
+}
+
+/** Whether the live backdrop has transitioned into full worker-shutdown idle. */
+export function useBackdropIdle(focused: boolean): boolean {
+  return useBackdropAttentionState(focused).idle;
 }
 
 const UNKNOWN_POWER: DesktopPowerState = {
@@ -457,12 +626,12 @@ function usePowerState(): DesktopPowerState {
   return state;
 }
 
-function useBackdropConditions(input: {
+export function useBackdropConditions(input: {
   readonly motionSetting: "live" | "still";
   readonly tooHeavy: boolean;
   readonly slowdown: number;
   readonly artShown: boolean;
-  readonly working: number;
+  readonly artCovered: boolean;
   /** Phones never animate the art (battery): one frame, drawn for the phone's screen. */
   readonly phone: boolean;
 }): BackdropConditions {
@@ -470,7 +639,7 @@ function useBackdropConditions(input: {
   const documentVisible = useDocumentVisible();
   const focused = useWindowFocused();
   const busy = useLayoutBusy();
-  const idle = useIdle(input.working);
+  const { hold: unfocusedHold, idle } = useBackdropAttentionState(focused);
   const power = usePowerState();
   const motion =
     input.motionSetting === "still" || reducedMotion || input.tooHeavy || input.phone
@@ -483,24 +652,72 @@ function useBackdropConditions(input: {
       ? "serious"
       : power.thermal;
   const visible = documentVisible && input.artShown;
+  // Keep running at full rate during the brief 1.5 s blur grace before holding
+  // so losing focus never flashes a stutter before resting cleanly.
+  const effectiveFocused = focused || (!unfocusedHold && !idle);
+  // Art nobody can see holds too: the worker stays warm and the frame keeps
+  // recompositing what the zones and the Glass slider change, so dragging
+  // Glass up from Solid shows the art at once, where it left off.
+  const hold = motion === "live" && (unfocusedHold || input.artCovered);
   const { slowdown } = input;
   return useMemo(
     () => ({
       motion,
       visible,
       busy,
+      ...(hold ? { hold: true } : {}),
       idle,
-      focused,
+      focused: effectiveFocused,
       power: power.power,
       thermal,
       slowdown,
     }),
-    [motion, visible, busy, idle, focused, power.power, thermal, slowdown],
+    [motion, visible, busy, hold, idle, effectiveFocused, power.power, thermal, slowdown],
   );
 }
 
 // ---------------------------------------------------------------------------
 // Activity
+
+interface BackdropActivitySummary {
+  readonly runningKeys: string;
+  readonly working: number;
+  readonly waiting: number;
+}
+
+const backdropActivitySummaryCache = new WeakMap<
+  ReturnType<typeof selectSidebarThreadsAcrossEnvironments>,
+  BackdropActivitySummary
+>();
+
+/**
+ * Memoized by the sidebar thread array identity (which `selectSidebarThreadsAcrossEnvironments`
+ * keeps stable across streaming text flushes) so high-frequency message deltas do not rescan,
+ * filter, sort, and join every thread on every store notification.
+ */
+export function selectBackdropActivitySummary(state: AppState): BackdropActivitySummary {
+  const threads = selectSidebarThreadsAcrossEnvironments(state);
+  const cached = backdropActivitySummaryCache.get(threads);
+  if (cached !== undefined) return cached;
+  const running: string[] = [];
+  let waiting = 0;
+  for (const thread of threads) {
+    if (isSidebarThreadRunning(thread)) {
+      running.push(`${thread.environmentId}:${thread.id}`);
+    }
+    if (thread.hasPendingApprovals || thread.hasPendingUserInput) {
+      waiting += 1;
+    }
+  }
+  running.sort();
+  const computed: BackdropActivitySummary = {
+    runningKeys: running.join("|"),
+    working: running.length,
+    waiting,
+  };
+  backdropActivitySummaryCache.set(threads, computed);
+  return computed;
+}
 
 /**
  * Agents working and waiting across every connected computer, and a pulse
@@ -508,18 +725,7 @@ function useBackdropConditions(input: {
  * desktop's Dock badge watches for finished work (routes/__root.tsx).
  */
 function useBackdropActivity(): { activity: BackdropActivity; pulse: number } {
-  const runningKeys = useStore((state) =>
-    selectRunningSidebarThreadsAcrossEnvironments(state)
-      .map((thread) => `${thread.environmentId}:${thread.id}`)
-      .toSorted()
-      .join("|"),
-  );
-  const waiting = useStore(
-    (state) =>
-      selectSidebarThreadsAcrossEnvironments(state).filter(
-        (thread) => thread.hasPendingApprovals || thread.hasPendingUserInput,
-      ).length,
-  );
+  const { runningKeys, working, waiting } = useStore(selectBackdropActivitySummary);
   const [pulse, setPulse] = useState(0);
   const previousRef = useRef(runningKeys);
   useEffect(() => {
@@ -529,7 +735,6 @@ function useBackdropActivity(): { activity: BackdropActivity; pulse: number } {
     const now = new Set(runningKeys === "" ? [] : runningKeys.split("|"));
     if (previous.split("|").some((key) => !now.has(key))) setPulse((count) => count + 1);
   }, [runningKeys]);
-  const working = runningKeys === "" ? 0 : runningKeys.split("|").length;
   const activity = useMemo(() => ({ working, waiting }), [working, waiting]);
   return { activity, pulse };
 }
