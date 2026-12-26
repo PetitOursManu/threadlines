@@ -565,56 +565,56 @@ const DEVICE_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
 
 const COMPUTER_TOOL_WORDING: Readonly<Record<string, NamedToolWording>> = {
   computer_apps: {
-    past: "Checked open Mac apps",
-    live: "Checking open Mac apps",
+    past: "Checked open apps",
+    live: "Checking open apps",
     routine: true,
     icon: "list",
   },
   computer_snapshot: {
-    past: "Read a Mac app window",
-    live: "Reading a Mac app window",
+    past: "Read an app window",
+    live: "Reading an app window",
     routine: true,
     icon: "read",
   },
   computer_screenshot: {
-    past: "Took a Mac window screenshot",
-    live: "Taking a Mac window screenshot",
+    past: "Took a window screenshot",
+    live: "Taking a window screenshot",
     routine: true,
     icon: "image",
   },
   computer_click: {
-    past: "Clicked in a Mac app",
-    live: "Clicking in a Mac app",
+    past: "Clicked in an app",
+    live: "Clicking in an app",
     routine: false,
     icon: "tool",
   },
   computer_type: {
-    past: "Typed in a Mac app",
-    live: "Typing in a Mac app",
+    past: "Typed in an app",
+    live: "Typing in an app",
     routine: false,
     icon: "tool",
   },
   computer_press: {
-    past: "Pressed a key in a Mac app",
-    live: "Pressing a key in a Mac app",
+    past: "Pressed a key in an app",
+    live: "Pressing a key in an app",
     routine: false,
     icon: "tool",
   },
   computer_drag: {
-    past: "Dragged in a Mac app",
-    live: "Dragging in a Mac app",
+    past: "Dragged in an app",
+    live: "Dragging in an app",
     routine: false,
     icon: "tool",
   },
   computer_scroll: {
-    past: "Scrolled a Mac app window",
-    live: "Scrolling a Mac app window",
+    past: "Scrolled an app window",
+    live: "Scrolling an app window",
     routine: true,
     icon: "tool",
   },
   computer_app: {
-    past: "Controlled a Mac app",
-    live: "Controlling a Mac app",
+    past: "Controlled an app",
+    live: "Controlling an app",
     routine: false,
     icon: "tool",
   },
@@ -1100,13 +1100,17 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
   }
   if (call.server === "threadlines_computer") {
     const computer = COMPUTER_TOOL_WORDING[tool];
+    const launching =
+      tool === "computer_app" &&
+      (isRecord(call.structuredArgs) ? call.structuredArgs : parseJsonObject(call.args ?? ""))
+        ?.action === "launch";
     if (computer) {
       return {
         routine: computer.routine,
         ...(computer.routine ? { tallies: [{ tally: computer.tally ?? "tool" }] } : {}),
         icon: computer.icon,
-        label: computer.past,
-        liveLabel: computer.live,
+        label: launching ? "Launched an app" : computer.past,
+        liveLabel: launching ? "Launching an app" : computer.live,
         detail: { call: callText },
       };
     }
@@ -1167,7 +1171,7 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
       };
     }
   }
-  // A command card for the user (docs/terminal-command-runs.md): the card
+  // A command card for the user: the card
   // itself shows in the chat, so the step only says it was asked.
   if (call.server === "threadlines_commands" && tool === "ask_user_to_run") {
     const wording = phrase("Asked you to run a command", "Asking you to run a command");
@@ -1938,6 +1942,19 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       },
       outcome,
     );
+  }
+
+  if (entry.activityKind === "context-compaction") {
+    const isFailed = failed || entry.tone === "error" || entry.tone === "warning";
+    return {
+      routine: false,
+      icon: isFailed ? "warning" : "info",
+      ...(isFailed ? { tone: "warning" as const } : {}),
+      label: truncate(label || (isFailed ? "Context compaction failed" : "Context compacted"), 120),
+      liveLabel: "Compacting context",
+      note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { call: entry.detail } : {},
+    };
   }
 
   if (entry.tone === "error" || failed) {

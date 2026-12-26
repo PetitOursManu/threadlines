@@ -1,6 +1,6 @@
 /**
  * Single Zustand store for terminal UI state keyed by scoped thread identity:
- * which tabs a thread's drawer shows and how (docs/terminal.md), and what
+ * which tabs a thread's drawer shows and how, and what
  * their shells are doing. The tab list follows the server's when it keeps
  * one; how the drawer is laid out (splits, the active tab, open, height)
  * stays per device. Output never comes through here (terminalStreams.ts).
@@ -1003,6 +1003,7 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const key = terminalKey(threadRef, terminalId);
             const threadKey = terminalThreadKey(threadRef);
+            madeOnServerKeys.delete(key);
             const pending = state.pendingTerminalIdsByThreadKey[threadKey];
             return {
               terminalStateByThreadKey: updateTerminalStateByThreadKey(
@@ -1145,6 +1146,9 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const threadKey = terminalThreadKey(threadRef);
             const prefix = `${threadKey}\u0000`;
+            for (const key of madeOnServerKeys) {
+              if (key.startsWith(prefix)) madeOnServerKeys.delete(key);
+            }
             const next = {
               terminalStateByThreadKey: updateTerminalStateByThreadKey(
                 state.terminalStateByThreadKey,
@@ -1169,6 +1173,9 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const threadKey = terminalThreadKey(threadRef);
             const prefix = `${threadKey}\u0000`;
+            for (const key of madeOnServerKeys) {
+              if (key.startsWith(prefix)) madeOnServerKeys.delete(key);
+            }
             return {
               terminalStateByThreadKey: withoutKey(state.terminalStateByThreadKey, threadKey),
               terminalTabsByThreadKey: withoutKey(state.terminalTabsByThreadKey, threadKey),

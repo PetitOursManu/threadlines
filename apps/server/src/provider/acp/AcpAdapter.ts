@@ -81,6 +81,10 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { mergeTurnAttachments } from "../contextAttachments.ts";
 import { ServerConfig } from "../../config.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
@@ -112,6 +116,7 @@ import {
   roomSideKindOf,
 } from "../../mcp/roomToolAccess.ts";
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
@@ -372,7 +377,7 @@ export function buildAcpSystemPromptAppend(input: {
         ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
         ...projectInstructionsSection,
       ];
-  return parts.join("\n\n");
+  return parts.filter((part) => part.length > 0).join("\n\n");
 }
 function isPlainJsonObject(value: unknown): value is Readonly<Record<string, Schema.Json>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -432,6 +437,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
   readonly nativeEventLogger?: EventNdjsonLogger;
   /** Selections are honored when `modelSelection.instanceId` matches this value. */
   readonly instanceId?: ProviderInstanceId;
+  /** Public registry id for community agents, for anonymous token telemetry only. */
+  readonly communityAgentId?: string | undefined;
   /**
    * Optional per-session settings resolver. Production binds settings to the
    * instance scope (the hydration layer rebuilds the adapter on config
@@ -535,8 +542,6 @@ interface AcpSessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   /** This session's turns in order, for the agent's own rewind and fork. */
   history: Array<AcpHistoryEntry>;
-  readonly cursors: Map<string, EffectAcpSchema.CursorUpdate>;
-  readonly entityTurns: Map<string, string>;
   lastPlanFingerprint: string | undefined;
   activeTurnId: TurnId | undefined;
   /** Head of the current turn's assistant text, kept for plan-gate detection. */
@@ -556,7 +561,7 @@ interface AcpSessionContext {
   /** Captured text emitted during a suppressed control prompt. */
   activeControlReplyText: string;
   /** Rolling recent user and assistant messages, for isolated prompt suggestions. */
-  readonly recentMessages: Array<PromptSuggestionMessage>;
+  readonly recentMessages: Array<PromptSuggestionMessage & { readonly turnId?: TurnId }>;
   /** Whether prompt suggestions are allowed for this session (not lockdown and not suppressed). */
   readonly promptSuggestionsAllowed: boolean;
   /** Whether the currently running turn qualifies for a follow-up prompt suggestion. */
@@ -599,6 +604,24 @@ interface AcpSessionContext {
   lastProviderStatus: string | undefined;
   /** Last context fill reported, so repeated identical `usage_update`s stay quiet. */
   lastContextUsageKey: string | undefined;
+  /** True once this ACP session has emitted a live compaction update. */
+  observedCompaction: boolean;
+  /** In-flight ACP compactions, keyed by ACP `compactionId`. */
+  readonly activeCompactions: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+    }
+  >;
+  /** All seen ACP compaction identities (bounded), so post-completion patches update in place. */
+  readonly compactionRecords: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+    }
+  >;
   /** The agent's session id, as its usage is recorded under. */
   readonly acpSessionId: string;
   /** Attached Threadlines MCP servers pre-approved without asking (room, pages, commands, device). */
@@ -752,6 +775,8 @@ interface AcpMachinePromptSent extends AcpMachinePrompt {
   readonly turnId: TurnId;
   /** Its place in the turn: 1 for the turn's first, then each steer's. */
   readonly index: number;
+  /** Live telemetry consent snapshot taken when this prompt was dispatched. */
+  readonly consentSnapshot: TokenUsageConsentSnapshot;
   /** Set by the prompt's fiber before it reports the prompt sent, or answered. */
   watch: AcpPromptOutcomeWatch | undefined;
   exit: Exit.Exit<EffectAcpSchema.PromptResponse, unknown> | undefined;
@@ -897,7 +922,6 @@ interface AcpHistoryEntry {
   readonly turnId: string;
   /** The user message the turn sent. */
   readonly messageId?: string;
-  acpMessageId?: string;
   /** A turn the agent started itself: it sent no prompt, so it has no position. */
   readonly agentTurn?: true;
   position?: number;
@@ -908,7 +932,6 @@ function parseHistoryEntry(raw: unknown): AcpHistoryEntry | undefined {
   return {
     turnId: raw.turnId,
     ...(typeof raw.messageId === "string" && raw.messageId ? { messageId: raw.messageId } : {}),
-    ...(typeof raw.acpMessageId === "string" ? { acpMessageId: raw.acpMessageId } : {}),
     ...(raw.agentTurn === true ? { agentTurn: true as const } : {}),
     ...(typeof raw.position === "number" && Number.isInteger(raw.position) && raw.position >= 0
       ? { position: raw.position }
@@ -1171,6 +1194,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const path = yield* Path.Path;
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const serverConfig = yield* Effect.service(ServerConfig);
+    const readSuggestionPages = yield* makeSuggestionPageReader(serverConfig.pagesDir);
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const nativeEventLogger =
       options?.nativeEventLogger ??
       (options?.nativeEventLogPath !== undefined
@@ -1276,6 +1301,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         readonly scheduleTools: boolean;
         readonly runsInManagedWorktree: boolean;
         readonly projectInstructions: string | undefined;
+        readonly projectInstructionsWithoutNoteTools: string | undefined;
         readonly legacyProjectBriefHash: string | undefined;
         readonly preloadedMcpServerNames: ReadonlySet<string>;
       }): NonNullable<AcpSessionRuntimeOptions["resolveSessionSetup"]> =>
@@ -1372,7 +1398,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ? (() => {
                           const sessionProjectInstructions = roomAttached
                             ? setup.projectInstructions
-                            : withoutProjectNoteWriteInstruction(setup.projectInstructions);
+                            : (setup.projectInstructionsWithoutNoteTools ??
+                              withoutProjectNoteWriteInstruction(setup.projectInstructions));
                           return sessionProjectInstructions !== undefined
                             ? { projectInstructions: sessionProjectInstructions }
                             : {};
@@ -1460,34 +1487,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
     };
 
-    function cursorIndex(ctx: AcpSessionContext, cursor: EffectAcpSchema.CursorUpdate) {
-      const anchor = cursor.anchor;
-      if (!anchor) return -1;
-      if (anchor.type === "user_message" && "messageId" in anchor)
-        return ctx.history.findIndex(
-          (entry) => (entry.acpMessageId ?? entry.messageId) === anchor.messageId,
-        );
-      const id =
-        "messageId" in anchor
-          ? anchor.messageId
-          : "toolCallId" in anchor
-            ? anchor.toolCallId
-            : "compactionId" in anchor
-              ? anchor.compactionId
-              : undefined;
-      if (typeof id !== "string") return -1;
-      const turnId = ctx.entityTurns.get(anchor.type + ":" + id);
-      return ctx.history.findIndex((entry) => entry.turnId === turnId);
-    }
-
     const trimHistory = (ctx: AcpSessionContext, index: number) => {
-      for (const [id, cursor] of ctx.cursors) {
-        const at = cursorIndex(ctx, cursor);
-        if (at < 0 || at >= index) ctx.cursors.delete(id);
-      }
       const removed = new Set(ctx.history.splice(index).map((entry) => entry.turnId));
-      for (const [key, turnId] of ctx.entityTurns)
-        if (removed.has(turnId)) ctx.entityTurns.delete(key);
       for (let i = ctx.turns.length - 1; i >= 0; i--) {
         if (removed.has(ctx.turns[i]!.id)) ctx.turns.splice(i, 1);
       }
@@ -1731,16 +1732,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ctx: AcpSessionContext,
       role: PromptSuggestionMessage["role"],
       rawText: string,
+      turnId?: TurnId,
     ) => {
       const trimmed = rawText.trim();
-      if (trimmed.length === 0) return;
+      if (trimmed.length === 0 && turnId === undefined) return;
       const text =
         trimmed.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
           ? trimmed
           : trimmed.slice(trimmed.length - PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE);
-      ctx.recentMessages.push({ role, text });
-      if (ctx.recentMessages.length > PROMPT_SUGGESTION_MAX_MESSAGES) {
-        ctx.recentMessages.splice(0, ctx.recentMessages.length - PROMPT_SUGGESTION_MAX_MESSAGES);
+      ctx.recentMessages.push({ role, text, ...(turnId !== undefined ? { turnId } : {}) });
+      // Keep possible page-only turns separately counted until we can check publication.
+      // An empty reply without a page must not evict one of the eight actual messages.
+      const sameKind = (message: PromptSuggestionMessage) =>
+        Boolean(message.text) === Boolean(text);
+      if (ctx.recentMessages.filter(sameKind).length > PROMPT_SUGGESTION_MAX_MESSAGES) {
+        ctx.recentMessages.splice(ctx.recentMessages.findIndex(sameKind), 1);
       }
     };
 
@@ -1813,11 +1819,35 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             return yield* record("provider-ineligible");
           if (!(yield* target.ready)) return yield* record("thread-ineligible");
           if (!current()) return yield* record("superseded");
+          const pages = yield* readSuggestionPages(
+            ctx.threadId,
+            messages.flatMap((message) => (message.turnId ? [message.turnId] : [])),
+          );
+          if (!current()) return yield* record("superseded");
+          // A turn may have several seeded assistant segments. Annotate only its last one.
+          const transcript = messages
+            .map(({ role, text, turnId }, index) => {
+              const shown =
+                turnId && !messages.slice(index + 1).some((next) => next.turnId === turnId)
+                  ? pages.get(turnId)
+                  : undefined;
+              return {
+                role,
+                text: shown
+                  ? [text, shown]
+                      .filter(Boolean)
+                      .join("\n")
+                      .slice(-PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE)
+                  : text,
+              };
+            })
+            .filter((message) => message.text.length > 0)
+            .slice(-PROMPT_SUGGESTION_MAX_MESSAGES);
           let retrying = false;
           const sampled = yield* promptSuggestions.sample({
             cwd: ctx.session.cwd ?? ctx.cwdRoots[0] ?? process.cwd(),
             model: target.model,
-            messages,
+            messages: transcript,
             retryIf: Effect.gen(function* () {
               retrying = true;
               return current() && empty() && (yield* target.ready) && current() && empty();
@@ -2084,13 +2114,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.agentTurn !== agentTurn) return;
         }
         yield* closeReasoning(ctx);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === agentTurn.turnId,
+          reason: "Turn ended before context compaction completed.",
+        });
         ctx.agentTurn = undefined;
         if (ctx.agentTurnAhead?.turnId === agentTurn.turnId) ctx.agentTurnAhead = undefined;
         if (ctx.activeTurnId === agentTurn.turnId) ctx.activeTurnId = undefined;
         ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
-        if (ctx.activeTurnReplyTail.trim().length > 0) {
-          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-        }
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, agentTurn.turnId);
         const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
           type: "turn.completed",
@@ -2339,6 +2371,46 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         return skills === undefined ? false : (yield* skills).has(name);
       });
 
+    const settleActiveCompactions = (
+      ctx: AcpSessionContext,
+      input: {
+        readonly match?: (
+          compactionId: string,
+          compaction: {
+            readonly itemId: RuntimeItemId;
+            readonly turnId: TurnId | undefined;
+          },
+        ) => boolean;
+        readonly reason: string;
+      },
+    ) =>
+      Effect.gen(function* () {
+        for (const [compactionId, compaction] of Array.from(ctx.activeCompactions.entries())) {
+          if (input.match !== undefined && !input.match(compactionId, compaction)) {
+            continue;
+          }
+          ctx.activeCompactions.delete(compactionId);
+          yield* offerRuntimeEvent({
+            type: "item.completed",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            ...(compaction.turnId !== undefined ? { turnId: compaction.turnId } : {}),
+            itemId: compaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: input.reason,
+              data: {
+                trigger: "auto",
+                error: input.reason,
+              },
+            },
+          });
+        }
+      });
+
     const stopSessionInternal = (
       ctx: AcpSessionContext,
       exitKind: "graceful" | "error" = "graceful",
@@ -2351,6 +2423,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* dropSuggestion(ctx);
           yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
           yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+          yield* settleActiveCompactions(ctx, {
+            reason: "Session stopped during context compaction.",
+          });
           // The agent's process takes its subagents with it.
           if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
           if (ctx.promptFiber) {
@@ -2852,7 +2927,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const advertisePromptSuggestions =
             promptSuggestionsAllowed && (yield* isNativePromptSuggestionsEnabled);
           const poolInfo =
-            lockdown === undefined && input.promptSuggestions !== false
+            lockdown === undefined
               ? resolveStandbyPoolInfo({
                   effectiveSettings,
                   runtimeMode: input.runtimeMode,
@@ -2863,13 +2938,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 })
               : undefined;
           const standbyFingerprint =
-            poolInfo === undefined &&
-            descriptor.standbyWarmUp === true &&
-            lockdown === undefined &&
-            input.promptSuggestions !== false &&
-            resumeSessionId === undefined &&
-            standardForkSession === undefined &&
-            forkSession === undefined
+            poolInfo === undefined && descriptor.standbyWarmUp === true && lockdown === undefined
               ? JSON.stringify({
                   cwd,
                   runtimeMode: input.runtimeMode,
@@ -3143,6 +3212,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             scheduleTools: input.scheduleTools === true,
             runsInManagedWorktree,
             projectInstructions: input.projectInstructions,
+            projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
             legacyProjectBriefHash:
               resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined,
             preloadedMcpServerNames,
@@ -3171,7 +3241,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mcpServers: sessionMcpServers,
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
                 ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
-                advertiseRewind: true,
+                ...(lockdown === undefined ? { advertiseCompaction: true } : {}),
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 resolveSessionSetup,
                 runtimeMode: input.runtimeMode,
@@ -4200,10 +4270,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
             });
             const startedSession =
-              adoptedStandby?.value.pooled === true
+              adoptedStandby !== undefined
                 ? yield* acp.start({
-                    cwd: sessionCwd,
-                    mcpServers: sessionMcpServers,
+                    ...(adoptedStandby.value.pooled
+                      ? {
+                          cwd: sessionCwd,
+                          mcpServers: sessionMcpServers,
+                          ...acpNativeLoggers,
+                          reportRevisedToolCalls: (toolCallId) =>
+                            openApprovals.has(toolCallId) ||
+                            pendingPermissionToolCalls.has(toolCallId),
+                        }
+                      : {}),
                     resolveSessionSetup,
                     ...(standardForkSession !== undefined
                       ? { standardForkSession }
@@ -4218,9 +4296,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                             }
                           : {}),
                     ...(onInitialized !== undefined ? { onInitialized } : {}),
-                    ...acpNativeLoggers,
-                    reportRevisedToolCalls: (toolCallId) =>
-                      openApprovals.has(toolCallId) || pendingPermissionToolCalls.has(toolCallId),
                   })
                 : yield* acp.start();
             // Up, but not trusted yet: the descriptor checks the agent really
@@ -4306,7 +4381,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const projectBriefHash = keepsHistory ? resumed.projectBriefHash : undefined;
           const effectiveProjectInstructions = roomEndpointAttached
             ? input.projectInstructions
-            : withoutProjectNoteWriteInstruction(input.projectInstructions);
+            : (input.projectInstructionsWithoutNoteTools ??
+              withoutProjectNoteWriteInstruction(input.projectInstructions));
           const projectBrief: ProjectBriefPreface =
             lockdown !== undefined || started.systemPromptApplied === true
               ? { text: undefined, hash: projectBriefHash }
@@ -4368,8 +4444,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pendingApprovals,
             pendingUserInputs,
             turns: [],
-            cursors: new Map(),
-            entityTurns: new Map(),
             history,
             lastPlanFingerprint: undefined,
             activeTurnId: undefined,
@@ -4382,7 +4456,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             suppressControlTurnOutput: false,
             activeControlReplyText: "",
             recentMessages: (input.contextSeed?.entries ?? [])
-              .flatMap((entry): ReadonlyArray<PromptSuggestionMessage> => {
+              .flatMap((entry): AcpSessionContext["recentMessages"] => {
                 if (
                   entry.kind !== "message" ||
                   (entry.role !== "user" && entry.role !== "assistant")
@@ -4394,6 +4468,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 return [
                   {
                     role: entry.role,
+                    ...(entry.role === "assistant" && entry.turnId ? { turnId: entry.turnId } : {}),
                     text:
                       text.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
                         ? text
@@ -4411,6 +4486,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             suggestionGeneration: 0,
             lastProviderStatus: undefined,
             lastContextUsageKey: undefined,
+            observedCompaction: false,
+            activeCompactions: new Map(),
+            compactionRecords: new Map(),
             acpSessionId: started.sessionId,
             preapprovedMcpServers,
             sessionApprovalGrants: new Set(),
@@ -4495,8 +4573,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ctx.suppressControlTurnOutput &&
                   event._tag !== "QuotaStatus" &&
                   event._tag !== "SessionTitle" &&
-                  event._tag !== "SessionRewound" &&
-                  event._tag !== "CursorUpdated" &&
                   event._tag !== "EventStreamBarrier" &&
                   event._tag !== "InOrder" &&
                   event._tag !== "PromptSent" &&
@@ -4545,54 +4621,202 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       payload: { metadata: { title: event.title } },
                     });
                     return;
-                  case "CursorEntity":
-                    if (ctx.activeTurnId && !ctx.entityTurns.has(event.key))
-                      ctx.entityTurns.set(event.key, ctx.activeTurnId);
-                    return;
-                  case "UserMessage": {
-                    const entry = ctx.history.at(-1);
-                    if (
-                      entry &&
-                      entry.turnId === ctx.activeTurnId &&
-                      entry.messageId &&
-                      entry.acpMessageId === undefined
-                    ) {
-                      entry.acpMessageId = event.messageId;
-                      recordHistory(ctx);
-                    }
-                    return;
-                  }
-                  case "CursorUpdated": {
-                    const { cursorId, anchor, capabilities } = event.cursor;
-                    const previous = ctx.cursors.get(cursorId);
-                    const fixed = previous?.anchor ?? anchor;
-                    if (fixed)
-                      ctx.cursors.set(cursorId, {
-                        cursorId,
-                        anchor: fixed,
-                        capabilities:
-                          capabilities === undefined
-                            ? (previous?.capabilities ?? null)
-                            : capabilities,
+                  case "CompactionUpdated": {
+                    ctx.observedCompaction = true;
+                    const { compaction } = event;
+                    const existingRecord = ctx.compactionRecords.get(compaction.compactionId);
+                    const wasActive = ctx.activeCompactions.has(compaction.compactionId);
+                    const isTerminal =
+                      compaction.status === "completed" ||
+                      compaction.status === "failed" ||
+                      compaction.status === "cancelled";
+                    const failed = compaction.status !== "completed";
+                    const error = failed
+                      ? compaction.error ||
+                        (compaction.status === "cancelled"
+                          ? "Context compaction cancelled."
+                          : undefined)
+                      : undefined;
+                    const data = {
+                      trigger: "auto",
+                      ...(compaction.summary !== undefined ? { summary: compaction.summary } : {}),
+                      ...(error !== undefined ? { error } : {}),
+                    };
+                    if (existingRecord === undefined) {
+                      const itemId = RuntimeItemId.make(`acp-compaction:${yield* randomUUIDv4}`);
+                      const turnId = ctx.activeTurnId;
+                      const record = {
+                        itemId,
+                        turnId,
+                      };
+                      ctx.compactionRecords.set(compaction.compactionId, record);
+                      if (ctx.compactionRecords.size > 200) {
+                        for (const candidateId of ctx.compactionRecords.keys()) {
+                          if (
+                            candidateId !== compaction.compactionId &&
+                            !ctx.activeCompactions.has(candidateId)
+                          ) {
+                            ctx.compactionRecords.delete(candidateId);
+                            if (ctx.compactionRecords.size <= 200) {
+                              break;
+                            }
+                          }
+                        }
+                      }
+                      if (isTerminal) {
+                        yield* offerRuntimeEvent({
+                          type: "item.completed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          ...(turnId !== undefined ? { turnId } : {}),
+                          itemId,
+                          payload: {
+                            itemType: "context_compaction",
+                            status: failed ? "failed" : "completed",
+                            ...(failed ? { title: "Context compaction failed" } : {}),
+                            ...(error !== undefined ? { detail: error } : {}),
+                            data,
+                          },
+                          raw: {
+                            source: "acp.jsonrpc",
+                            method: "session/update",
+                            payload: event.rawPayload,
+                          },
+                        });
+                        return;
+                      }
+                      ctx.activeCompactions.set(compaction.compactionId, record);
+                      if (turnId === undefined && !ctx.stopped && ctx.session.status !== "closed") {
+                        ctx.session = {
+                          ...ctx.session,
+                          updatedAt: yield* nowIso,
+                        };
+                        yield* offerRuntimeEvent({
+                          type: "session.state.changed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          payload: {
+                            state: "waiting",
+                            reason: "status:compacting",
+                            detail: { trigger: "auto", projectedByItem: true },
+                          },
+                        });
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.started",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(turnId !== undefined ? { turnId } : {}),
+                        itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
                       });
-                    return;
-                  }
-                  case "SessionRewound": {
-                    const cursor = ctx.cursors.get(event.cursorId);
-                    ctx.cursors.delete(event.cursorId);
-                    const index = cursor ? cursorIndex(ctx, cursor) : -1;
-                    const position = cursor?.anchor?.position;
-                    if (index >= 0 && (position === "before" || position === "after")) {
-                      const beforePrompt =
-                        cursor?.anchor?.type === "user_message" && position === "before";
-                      trimHistory(ctx, beforePrompt ? index : index + 1);
-                    } else {
-                      // A partial turn has no safe Threadlines rollback boundary.
-                      ctx.cursors.clear();
-                      ctx.recentMessages.length = 0;
+                      return;
                     }
-                    ctx.continuationSuggestion = undefined;
-                    yield* dropSuggestion(ctx);
+                    if (!isTerminal) {
+                      if (!wasActive) {
+                        ctx.activeCompactions.set(compaction.compactionId, existingRecord);
+                        if (
+                          existingRecord.turnId === undefined &&
+                          ctx.activeTurnId === undefined &&
+                          !ctx.stopped &&
+                          ctx.session.status !== "closed"
+                        ) {
+                          ctx.session = {
+                            ...ctx.session,
+                            updatedAt: yield* nowIso,
+                          };
+                          yield* offerRuntimeEvent({
+                            type: "session.state.changed",
+                            ...(yield* makeEventStamp()),
+                            provider: PROVIDER,
+                            threadId: ctx.threadId,
+                            payload: {
+                              state: "waiting",
+                              reason: "status:compacting",
+                              detail: { trigger: "auto", projectedByItem: true },
+                            },
+                          });
+                        }
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.updated",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(existingRecord.turnId !== undefined
+                          ? { turnId: existingRecord.turnId }
+                          : {}),
+                        itemId: existingRecord.itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
+                      });
+                      return;
+                    }
+                    ctx.activeCompactions.delete(compaction.compactionId);
+                    yield* offerRuntimeEvent({
+                      type: "item.completed",
+                      ...(yield* makeEventStamp()),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      ...(existingRecord.turnId !== undefined
+                        ? { turnId: existingRecord.turnId }
+                        : {}),
+                      itemId: existingRecord.itemId,
+                      payload: {
+                        itemType: "context_compaction",
+                        status: failed ? "failed" : "completed",
+                        ...(failed ? { title: "Context compaction failed" } : {}),
+                        ...(error !== undefined ? { detail: error } : {}),
+                        data,
+                      },
+                      raw: {
+                        source: "acp.jsonrpc",
+                        method: "session/update",
+                        payload: event.rawPayload,
+                      },
+                    });
+                    if (
+                      wasActive &&
+                      ctx.activeTurnId === undefined &&
+                      ctx.activeCompactions.size === 0 &&
+                      !ctx.stopped &&
+                      ctx.session.status !== "closed"
+                    ) {
+                      ctx.session = {
+                        ...ctx.session,
+                        updatedAt: yield* nowIso,
+                      };
+                      yield* offerRuntimeEvent({
+                        type: "session.state.changed",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        payload: {
+                          state: "ready",
+                          reason: failed ? "status:compact_failed" : "status:compacted",
+                        },
+                      });
+                    }
                     return;
                   }
                   case "SessionStatus":
@@ -4620,7 +4844,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     // Drives the composer's context meter, same event Codex
                     // and Claude send. Not gated on a prompt: the fill after a
                     // resumed session's replay is still the right reading.
-                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}`;
+                    const compactsAutomatically =
+                      descriptor.compactsAutomatically === true || ctx.observedCompaction;
+                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}/${compactsAutomatically ? "auto" : ""}`;
                     if (usageKey === ctx.lastContextUsageKey) {
                       return;
                     }
@@ -4635,6 +4861,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         usage: {
                           usedTokens: event.usedTokens,
                           ...(event.maxTokens !== undefined ? { maxTokens: event.maxTokens } : {}),
+                          ...(compactsAutomatically ? { compactsAutomatically: true } : {}),
                         },
                       },
                     });
@@ -5633,6 +5860,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               turnId: TurnId.make(command.turnId),
               // Its place in the turn: a steer's prompt has a usage line of its own.
               index: turnPrompts.indexOf(command.prompt) + 1,
+              consentSnapshot: Option.isSome(tokenTelemetry)
+                ? tokenTelemetry.value.captureConsent()
+                : null,
               model: caller.prompt.model ?? turn?.model,
               resolvedModel: caller.prompt.resolvedModel ?? turn?.resolvedModel,
               watch: undefined,
@@ -5917,6 +6147,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     ) =>
       Effect.gen(function* () {
         const costUsd = takeReportedCost(ctx);
+        if (Option.isSome(tokenTelemetry) && totals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: PROVIDER,
+              ...(options?.communityAgentId !== undefined
+                ? { communityAgentId: options.communityAgentId }
+                : {}),
+              model: sent.resolvedModel ?? ctx.session.model,
+              totals,
+            },
+            sent.consentSnapshot,
+          );
+        }
         const record = options?.recordTurnUsage;
         if (!record || (totals === null && costUsd === null)) return;
         yield* record({
@@ -6000,10 +6243,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       stopReason: null,
                       errorMessage: `${descriptor.presentation.displayName} stopped before its work finished.`,
                     };
-        if (ctx.activeTurnReplyTail.trim().length > 0) {
-          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-        }
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, id);
         yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === id,
+          reason: "Turn ended before context compaction completed.",
+        });
         if (completedPayload === undefined) {
           yield* offerRuntimeEvent({
             type: "turn.aborted",
@@ -6493,6 +6738,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
         const runPrompt = Effect.gen(function* () {
           ctx.awaitingFirstTurn = false;
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const promptMeta = descriptor.promptMeta?.(turnId);
           const exit = yield* Effect.exit(
             ctx.acp.prompt({
@@ -6538,9 +6786,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               updatedAt: yield* nowIso,
               ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
             };
-            if (ctx.activeTurnReplyTail.trim().length > 0) {
-              pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-            }
+            pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, turnId);
             const completedStamp = yield* makeEventStamp();
             const completedPayload = answeredTurnPayload(
               result.stopReason,
@@ -6550,6 +6796,24 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             if (ctx.activeTurnId === turnId) {
               ctx.activeTurnId = undefined;
               ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
+            }
+            yield* settleActiveCompactions(ctx, {
+              match: (_id, compaction) => compaction.turnId === turnId,
+              reason: "Turn ended before context compaction completed.",
+            });
+            const usageTotals = usageTotalsOf(result.usage);
+            if (Option.isSome(tokenTelemetry) && usageTotals !== null) {
+              tokenTelemetry.value.record(
+                {
+                  provider: PROVIDER,
+                  ...(options?.communityAgentId !== undefined
+                    ? { communityAgentId: options.communityAgentId }
+                    : {}),
+                  model: resolvedModel ?? ctx.session.model,
+                  totals: usageTotals,
+                },
+                consentSnapshot,
+              );
             }
             yield* offerRuntimeEvent({
               type: "turn.completed",
@@ -6571,7 +6835,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             } else {
               ctx.pendingNativeSuggestion = undefined;
             }
-            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotalsOf(result.usage));
+            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotals);
             yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
             return;
           }
@@ -6582,6 +6846,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.projectBriefCarrier?.turnId === turnId) requeueProjectBrief(ctx);
           const failure = Cause.squash(exit.cause);
           yield* notifyAuthRequired(failure);
+          yield* settleActiveCompactions(ctx, {
+            match: (_id, compaction) => compaction.turnId === turnId,
+            reason: "Turn failed before context compaction completed.",
+          });
           yield* offerRuntimeEvent({
             type: "turn.completed",
             ...(yield* makeEventStamp()),
@@ -6823,34 +7091,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
         const conversationHistory = descriptor.conversationHistory;
-        const target = options?.targetUserMessageId;
-        if (target !== undefined && ctx.activeTurnId === undefined) {
-          yield* ctx.acp.flushEvents();
-          const index = ctx.history.findIndex((entry) => entry.messageId === target);
-          const cursor =
-            index < 0
-              ? undefined
-              : Array.from(ctx.cursors.values()).find(
-                  (candidate) =>
-                    candidate.capabilities?.rewind != null &&
-                    candidate.anchor?.type === "user_message" &&
-                    candidate.anchor.position === "before" &&
-                    cursorIndex(ctx, candidate) === index,
-                );
-          if (cursor && ctx.activeTurnId === undefined) {
-            const rewound = yield* ctx.acp.rewind(cursor).pipe(
-              Effect.timeout(ACP_HISTORY_POSITION_TIMEOUT),
-              Effect.as(true),
-              Effect.orElseSucceed(() => false),
-            );
-            // The agent may have committed the rewind before losing the response.
-            yield* ctx.acp.flushEvents();
-            if (rewound || ctx.history[index]?.messageId !== target) {
-              if (ctx.history[index]?.messageId === target) trimHistory(ctx, index);
-              return { threadId, turns: ctx.turns, conversationRolledBack: true };
-            }
-          }
-        }
         ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         if (conversationHistory === undefined && descriptor.rollbackByNewSession === true) {
           yield* withThreadLock(
@@ -6867,6 +7107,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             Effect.timeoutOption(ACP_HISTORY_POSITION_TIMEOUT),
           );
         }
+        const target = options?.targetUserMessageId;
         const sessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
         const index =
           target === undefined ? -1 : ctx.history.findIndex((entry) => entry.messageId === target);
@@ -6958,7 +7199,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const pendingBackgroundTaskCount =
             (c.subagentRoster?.liveBackgroundCount() ?? 0) + (c.machine?.state.running.length ?? 0);
           const status =
-            c.activeTurnId !== undefined && c.session.status === "ready"
+            (c.activeTurnId !== undefined || c.activeCompactions.size > 0) &&
+            c.session.status === "ready"
               ? ("running" as const)
               : c.session.status;
           const extensionsStale =
@@ -7391,7 +7633,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (descriptor.standbyWarmUp !== true) return;
         if (options?.launchGate?.busy) return;
         if (input.lockdown !== undefined) return;
-        if (input.promptSuggestions === false) return;
         if (input.poolOnly !== true && sessions.has(input.threadId)) return;
         const rawCwd = input.cwd?.trim();
         const cwd = rawCwd ? path.resolve(rawCwd) : undefined;
@@ -7403,7 +7644,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const effectiveSettings = options?.resolveSettings
           ? yield* options.resolveSettings
           : settings;
-        const advertisePromptSuggestions = yield* isNativePromptSuggestionsEnabled;
+        const advertisePromptSuggestions =
+          input.promptSuggestions !== false && (yield* isNativePromptSuggestionsEnabled);
         const poolInfo = resolveStandbyPoolInfo({
           effectiveSettings,
           runtimeMode: input.runtimeMode,
@@ -7434,7 +7676,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 cwd: poolInfo.spawnCwd,
                 lazyAuthenticate: false,
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
-                advertiseRewind: true,
+                advertiseCompaction: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 runtimeMode: input.runtimeMode,
                 ...(descriptor.agentTurns || descriptor.turnMachine
@@ -7451,13 +7693,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           );
           return;
         }
-        if (
-          input.poolOnly === true ||
-          input.resumeCursor !== undefined ||
-          input.forkFrom !== undefined ||
-          cwd === undefined ||
-          realCwd === undefined
-        ) {
+        if (input.poolOnly === true || cwd === undefined || realCwd === undefined) {
           return;
         }
         const reachesHost = descriptor.reachesHostLoopback?.(process.platform) !== false;
@@ -7660,7 +7896,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
-              advertiseRewind: true,
+              advertiseCompaction: true,
               ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
               resolveSessionSetup: makeResolveSessionSetup({
                 threadId: input.threadId,
@@ -7682,6 +7918,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 scheduleTools: input.scheduleTools === true,
                 runsInManagedWorktree,
                 projectInstructions: input.projectInstructions,
+                projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
                 legacyProjectBriefHash: undefined,
                 preloadedMcpServerNames,
               }),

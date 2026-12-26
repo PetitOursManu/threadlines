@@ -5,7 +5,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import type { ContextWindowSnapshot } from "../../lib/contextWindow";
-import type { ProviderAccountUsagePresentation } from "../../lib/providerUsage";
+import {
+  type ProviderAccountUsagePresentation,
+  type ProviderAccountUsageWindowPresentation,
+  usageMeterColor,
+} from "../../lib/providerUsage";
 import { ContextWindowMeter } from "./ContextWindowMeter";
 
 const TEST_CONTEXT_WINDOW: ContextWindowSnapshot = {
@@ -395,6 +399,470 @@ describe("ContextWindowMeter", () => {
       await page.getByRole("button", { name: "Show thread usage breakdown" }).click();
       await expect.element(page.getByText("gpt-6.2-sol (high)")).toBeVisible();
       await expect.element(page.getByText("gpt-6.1-sol (medium)")).toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+});
+
+describe("ContextWindowMeter usage rings", () => {
+  const usageWindow = (
+    key: string,
+    label: string,
+    usedPercent: number,
+    extra: Partial<ProviderAccountUsageWindowPresentation> = {},
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label,
+    detail: usedPercent >= 100 ? "limit reached" : `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    ...extra,
+  });
+  const modelCap = (key: string, name: string, usedPercent: number) =>
+    usageWindow(key, `${name} (weekly)`, usedPercent, {
+      shortLabel: name,
+      windowDurationMins: 10_080,
+      scope: { name, period: "Weekly", resetDetail: "resets in 3d" },
+    });
+  const claudeMax = (fiveHour: number, weekly: number, opus: number, sonnet: number) => ({
+    label: "Claude usage",
+    reachedLimit: false,
+    windows: [
+      usageWindow("primary", "5h", fiveHour, { windowDurationMins: 300 }),
+      usageWindow("secondary", "Weekly", weekly, { windowDurationMins: 10_080 }),
+      modelCap("scoped-0", "Opus", opus),
+      modelCap("scoped-1", "Sonnet", sonnet),
+    ],
+  });
+  const OPUS = ["Claude Opus 5.5", "Opus 5.5", "claude-opus-5-5"];
+  const meterButton = () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label^="Context window"]');
+  const ringKeys = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring]")).map((ring) =>
+      ring.getAttribute("data-usage-ring"),
+    );
+  const ringFill = (key: string) =>
+    document.querySelector(`[data-usage-ring="${key}"] [data-usage-ring-fill]`);
+  const ringRadii = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring] > circle:first-child")).map((circle) =>
+      Number(circle.getAttribute("r")),
+    );
+
+  it("draws one ring per limit for the model, longest window outside, in place of the number", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 20)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["secondary", "primary", "scoped-0"]));
+      expect(ringRadii()).toEqual([10.8, 7.55, 4.3]);
+      expect(
+        document
+          .querySelector("[data-usage-ring] > circle:first-child")
+          ?.getAttribute("stroke-width"),
+      ).toBe("2.1");
+      // The rings replace the context number.
+      expect(meterButton()?.textContent).toBe("");
+      expect(meterButton()?.getAttribute("aria-label")).toBe(
+        "Context window 25% used, Weekly 34% used, 5h 62% used, Opus (weekly) 40% used",
+      );
+      expect(ringFill("secondary")?.getAttribute("stroke")).toBe("var(--color-primary)");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("uses the one- and two-ring sizes and leaves an empty limit as a bare track", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={{
+          label: "Codex usage",
+          reachedLimit: false,
+          windows: [usageWindow("primary", "5h", 0, { windowDurationMins: 300 })],
+        }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringRadii()).toEqual([9.75]));
+      // A round cap on a zero-length arc would draw a stray dot.
+      expect(ringFill("primary")).toBeNull();
+
+      await screen.rerender(
+        <ContextWindowMeter
+          usage={TEST_CONTEXT_WINDOW}
+          accountUsage={{
+            label: "Codex usage",
+            reachedLimit: false,
+            windows: [
+              usageWindow("primary", "5h", 30, { windowDurationMins: 300 }),
+              usageWindow("secondary", "Weekly", 17, { windowDurationMins: 10_080 }),
+            ],
+          }}
+        />,
+      );
+      await vi.waitFor(() => expect(ringRadii()).toEqual([10.25, 6.25]));
+      expect(ringKeys()).toEqual(["secondary", "primary"]);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("turns only the ring near its limit amber, then red", async () => {
+    const meter = (fiveHour: number) => (
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(fiveHour, 34, 40, 20)}
+        modelNames={OPUS}
+      />
+    );
+    const screen = await render(meter(75));
+    try {
+      await vi.waitFor(() =>
+        expect(ringFill("primary")?.getAttribute("data-usage-ring-fill")).toBe("warning"),
+      );
+      expect(ringFill("primary")?.getAttribute("stroke")).toBe(usageMeterColor(75, true));
+      expect(ringFill("primary")?.getAttribute("stroke")).toContain("var(--color-destructive) 0%");
+      expect(ringFill("secondary")?.getAttribute("data-usage-ring-fill")).toBe("normal");
+
+      await screen.rerender(meter(100));
+      await vi.waitFor(() =>
+        expect(ringFill("primary")?.getAttribute("stroke")).toContain(
+          "var(--color-destructive) 100%",
+        ),
+      );
+      expect(meterButton()?.getAttribute("aria-label")).toContain("5h limit reached");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("puts a dot in the middle once context rounds to 75%", async () => {
+    const meter = (usedPercentage: number) => (
+      <ContextWindowMeter
+        usage={{
+          ...TEST_CONTEXT_WINDOW,
+          usedPercentage,
+          remainingPercentage: 100 - usedPercentage,
+        }}
+        accountUsage={claudeMax(30, 17, 10, 5)}
+        modelNames={OPUS}
+      />
+    );
+    const screen = await render(meter(74.4));
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toHaveLength(3));
+      expect(document.querySelector("[data-context-dot]")).toBeNull();
+
+      await screen.rerender(meter(74.5));
+      await vi.waitFor(() => expect(document.querySelector("[data-context-dot]")).not.toBeNull());
+      expect(document.querySelector("[data-context-dot]")?.getAttribute("r")).toBe("1.45");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps today's context ring when no limit has a percentage", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={{
+          label: "Codex usage",
+          reachedLimit: false,
+          windows: [],
+          balances: [
+            { key: "credits", label: "Credits", shortLabel: "$4.99 left", detail: "$4.99 left" },
+          ],
+        }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(meterButton()?.textContent).toBe("25"));
+      expect(ringKeys()).toEqual([]);
+      expect(meterButton()?.getAttribute("aria-label")).toBe("Context window 25% used");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("draws one full red ring for an account that is out with no windows", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={{ ...TEST_CONTEXT_WINDOW, usedPercentage: 80, remainingPercentage: 20 }}
+        accountUsage={{ label: "Codex usage", reachedLimit: true, windows: [] }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["account-limit"]));
+      expect(ringFill("account-limit")?.getAttribute("stroke")).toBe(usageMeterColor(100, true));
+      expect(ringFill("account-limit")?.getAttribute("stroke-dashoffset")).toBe("0");
+      expect(document.querySelector("[data-context-dot]")?.getAttribute("r")).toBe("2.5");
+      expect(meterButton()?.getAttribute("aria-label")).toBe(
+        "Context window 80% used, limit reached",
+      );
+
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await expect.element(page.getByText("Limit reached")).toBeVisible();
+      expect(document.querySelector('[data-usage-ring-legend="0"]')).not.toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keys popover rows to their rings and dims another model's cap", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 90)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+      />,
+    );
+    try {
+      // Sonnet's cap is near its limit but doesn't count for Opus: no ring.
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["secondary", "primary", "scoped-0"]));
+
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await expect.element(page.getByText("Not counted for Opus 5.5")).toBeVisible();
+      const legends = Array.from(document.querySelectorAll("[data-usage-ring-legend]")).map(
+        (legend) => legend.getAttribute("data-usage-ring-legend"),
+      );
+      // Context header first, then 5h (middle ring), Weekly (outer), Opus (inner).
+      expect(legends).toEqual(["context", "1", "0", "2"]);
+
+      const others = document.querySelector("[data-usage-other-models]");
+      expect(others?.textContent).toContain("Sonnet (weekly)");
+      expect(others?.textContent).not.toContain("Opus (weekly)");
+      expect(others?.querySelector("[data-usage-ring-legend]")).toBeNull();
+      expect(others?.querySelector('[role="meter"]')?.classList.contains("opacity-50")).toBe(true);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("separates the not-counted subheading from active bars above it", async () => {
+    await vi.waitFor(() => {
+      expect(
+        getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+      ).not.toBe("");
+    });
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 90)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+        onOpenUsage={() => {}}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      const headingEl = page.getByText("Not counted for Opus 5.5");
+      await expect.element(headingEl).toBeVisible();
+
+      const popup = document.querySelector<HTMLElement>('[data-slot="popover-popup"]')!;
+      const others = popup.querySelector<HTMLElement>("[data-usage-other-models]")!;
+      const activeMeters = Array.from(popup.querySelectorAll<HTMLElement>('[role="meter"]')).filter(
+        (meter) => !others.contains(meter),
+      );
+      const lastActiveMeter = activeMeters.at(-1)!;
+      const heading = headingEl.element() as HTMLElement;
+      const firstDimmedLabel = others.querySelector<HTMLElement>("button > span")!;
+
+      const gapAbove =
+        heading.getBoundingClientRect().top - lastActiveMeter.getBoundingClientRect().bottom;
+      const gapBelow =
+        firstDimmedLabel.getBoundingClientRect().top - heading.getBoundingClientRect().bottom;
+      expect(gapAbove).toBeGreaterThan(gapBelow * 2);
+      expect(Number.parseFloat(getComputedStyle(others).borderTopWidth)).toBeGreaterThan(0);
+
+      // Without any active usage content above it, the sub-group draws no divider right under the header.
+      await screen.rerender(
+        <ContextWindowMeter
+          usage={TEST_CONTEXT_WINDOW}
+          accountUsage={{
+            label: "Claude usage",
+            reachedLimit: false,
+            windows: [
+              usageWindow("scoped-0", "Sonnet (weekly)", 90, {
+                shortLabel: "Sonnet",
+                windowDurationMins: 10_080,
+                scope: { name: "Sonnet", period: "Weekly", resetDetail: "resets in 3d 16h" },
+              }),
+            ],
+          }}
+          modelNames={OPUS}
+          modelLabel="Opus 5.5"
+          onOpenUsage={() => {}}
+        />,
+      );
+      await vi.waitFor(() => {
+        const onlyOthers = document.querySelector<HTMLElement>("[data-usage-other-models]");
+        expect(onlyOthers).not.toBeNull();
+        expect(Number.parseFloat(getComputedStyle(onlyOthers!).borderTopWidth)).toBe(0);
+      });
+    } finally {
+      await screen.unmount();
+    }
+  });
+});
+
+describe("ContextWindowMeter ring pace marks", () => {
+  const usageWindow = (
+    key: string,
+    label: string,
+    usedPercent: number,
+    elapsedPercent: number | undefined,
+    windowDurationMins: number,
+    extra: Partial<ProviderAccountUsageWindowPresentation> = {},
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label,
+    detail: usedPercent >= 100 ? "limit reached" : `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    windowDurationMins,
+    ...(elapsedPercent !== undefined
+      ? { elapsedPercent, paceDetail: `${elapsedPercent}% of the window has passed` }
+      : {}),
+    ...extra,
+  });
+  const account = (
+    fiveHour: [number, number | undefined],
+    weekly: [number, number | undefined],
+    opus: [number, number | undefined],
+  ): ProviderAccountUsagePresentation => ({
+    label: "Claude usage",
+    reachedLimit: [fiveHour, weekly, opus].some(([used]) => used >= 100),
+    windows: [
+      usageWindow("primary", "5h", fiveHour[0], fiveHour[1], 300),
+      usageWindow("secondary", "Weekly", weekly[0], weekly[1], 10_080),
+      usageWindow("scoped-0", "Opus (weekly)", opus[0], opus[1], 10_080, {
+        shortLabel: "Opus",
+        scope: { name: "Opus", period: "Weekly", resetDetail: "resets in 3d" },
+      }),
+    ],
+  });
+  const OPUS = ["Claude Opus 5.5", "Opus 5.5"];
+  const paceKinds = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring]")).map((ring) => [
+      ring.getAttribute("data-usage-ring"),
+      ring.getAttribute("data-usage-ring-pace"),
+    ]);
+  const ring = (key: string) => document.querySelector(`[data-usage-ring="${key}"]`)!;
+
+  it("notches every ring with a known pace without painting ticks", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={account([30, 58], [24, 47], [16, 33])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(paceKinds()).toEqual([
+          ["secondary", "notch"],
+          ["primary", "notch"],
+          ["scoped-0", "notch"],
+        ]),
+      );
+      expect(document.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(0);
+      for (const key of ["secondary", "primary", "scoped-0"]) {
+        const group = ring(key);
+        // Track and fill are both cut where the notch sits.
+        for (const circle of group.querySelectorAll("circle")) {
+          const mask = circle.getAttribute("mask");
+          expect(mask).toMatch(/^url\(#.+\)$/);
+          expect(document.getElementById(mask!.slice(5, -1))?.tagName.toLowerCase()).toBe("mask");
+        }
+      }
+      // The ring sizes stay as they were.
+      expect(
+        Array.from(document.querySelectorAll("[data-usage-ring] > circle:first-child")).map(
+          (circle) => circle.getAttribute("r"),
+        ),
+      ).toEqual(["10.8", "7.55", "4.3"]);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps the notch visible on pace and when reached, and omits it only without a pace", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        // 5h reached with known pace, Weekly right on pace, Opus with no known pace.
+        accountUsage={account([100, 40], [47, 47], [30, undefined])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(paceKinds()).toEqual([
+          ["secondary", "notch"],
+          ["primary", "notch"],
+          ["scoped-0", null],
+        ]),
+      );
+      expect(document.querySelectorAll("mask")).toHaveLength(2);
+      expect(ring("scoped-0").querySelectorAll("circle[mask]")).toHaveLength(0);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("gives each meter on the page its own masks", async () => {
+    const usage = account([30, 58], [24, 47], [16, 33]);
+    const screen = await render(
+      <div>
+        <ContextWindowMeter usage={TEST_CONTEXT_WINDOW} accountUsage={usage} modelNames={OPUS} />
+        <ContextWindowMeter usage={TEST_CONTEXT_WINDOW} accountUsage={usage} modelNames={OPUS} />
+      </div>,
+    );
+    try {
+      await vi.waitFor(() => expect(document.querySelectorAll("mask")).toHaveLength(6));
+      const ids = Array.from(document.querySelectorAll("mask")).map((mask) => mask.id);
+      expect(new Set(ids).size).toBe(6);
+      const meters = document.querySelectorAll("[data-usage-rings]");
+      expect(meters).toHaveLength(2);
+      // Each meter's rings point at masks inside that same meter.
+      for (const meter of meters) {
+        for (const circle of meter.querySelectorAll("circle[mask]")) {
+          const id = circle.getAttribute("mask")!.slice(5, -1);
+          expect(meter.querySelector(`mask[id="${id}"]`)).not.toBeNull();
+        }
+      }
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps the popover's ring keys free of pace marks", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={account([30, 58], [24, 47], [16, 33])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-usage-ring-legend]").length).toBeGreaterThan(0),
+      );
+      for (const legend of document.querySelectorAll("[data-usage-ring-legend]")) {
+        expect(legend.querySelector("mask, line, [mask]")).toBeNull();
+      }
     } finally {
       await screen.unmount();
     }

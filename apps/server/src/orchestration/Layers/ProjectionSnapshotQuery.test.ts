@@ -24,6 +24,7 @@ import { MAX_THREAD_ACTIVITIES, MAX_THREAD_MESSAGES } from "@threadlines/shared/
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -1173,6 +1174,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           leadChatCount: 0,
           projectsWithBriefCount: 0,
           projectNoteCount: 0,
+          singleAgentThreadCount: 2,
+          roomThreadCount: 0,
+          roomTwoAgentThreadCount: 0,
+          roomThreePlusAgentThreadCount: 0,
         });
 
         const project = yield* snapshotQuery.getActiveProjectByWorkspaceRoot("/tmp/workspace");
@@ -1191,6 +1196,214 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         if (firstThreadId._tag === "Some") {
           assert.equal(firstThreadId.value, ThreadId.make("thread-first"));
         }
+      }),
+  );
+
+  it.effect(
+    "counts single-agent threads and multi-agent rooms excluding deleted and moved-away rows",
+    () =>
+      Effect.gen(function* () {
+        const snapshotQuery = yield* ProjectionSnapshotQuery;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`DELETE FROM projection_projects`;
+        yield* sql`DELETE FROM projection_threads`;
+
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id,
+            title,
+            workspace_root,
+            default_model_selection_json,
+            scripts_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES (
+            'project-rooms',
+            'Rooms Project',
+            '/tmp/rooms-workspace',
+            NULL,
+            '[]',
+            '2026-03-01T00:00:00.000Z',
+            '2026-03-01T00:00:01.000Z',
+            NULL
+          )
+        `;
+
+        const twoAgentWithRemovedAndGuest = JSON.stringify([
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            handle: "Astra",
+            modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+          {
+            id: "22222222-2222-4222-8222-222222222222",
+            handle: "Removed Agent",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-opus-4-6" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: "2026-03-01T00:00:03.000Z",
+          },
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            handle: "Guest Reviewer",
+            modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: "2026-03-01T00:00:02.000Z",
+            guest: true,
+          },
+        ]);
+        const threeAgent = JSON.stringify([
+          {
+            id: "44444444-4444-4444-8444-444444444444",
+            handle: "Astra",
+            modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+          {
+            id: "55555555-5555-4555-8555-555555555555",
+            handle: "Opus",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-opus-4-6" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+        ]);
+        const movedAwayJson = JSON.stringify({
+          transferId: "move-1",
+          phase: "done",
+          target: { deviceId: "dev-2", name: "Studio", platform: "macos" },
+          movedAway: { threadId: "thread-moved-away-dest", movedAt: "2026-03-01T00:05:00.000Z" },
+        });
+        const inFlightMoveJson = JSON.stringify({
+          transferId: "move-2",
+          phase: "sending",
+          target: { deviceId: "dev-2", name: "Studio", platform: "macos" },
+        });
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id,
+            project_id,
+            title,
+            model_selection_json,
+            runtime_mode,
+            interaction_mode,
+            participants,
+            move_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES
+            (
+              'thread-single',
+              'project-rooms',
+              'Single Agent',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              '[]',
+              NULL,
+              '2026-03-01T00:00:01.000Z',
+              '2026-03-01T00:00:01.000Z',
+              NULL
+            ),
+            (
+              'thread-two-agent',
+              'project-rooms',
+              'Two Agent Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              NULL,
+              '2026-03-01T00:00:02.000Z',
+              '2026-03-01T00:00:02.000Z',
+              NULL
+            ),
+            (
+              'thread-three-agent',
+              'project-rooms',
+              'Three Agent Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${threeAgent},
+              NULL,
+              '2026-03-01T00:00:03.000Z',
+              '2026-03-01T00:00:03.000Z',
+              NULL
+            ),
+            (
+              'thread-in-flight-move',
+              'project-rooms',
+              'In Flight Move Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              ${inFlightMoveJson},
+              '2026-03-01T00:00:04.000Z',
+              '2026-03-01T00:00:04.000Z',
+              NULL
+            ),
+            (
+              'thread-moved-away-room',
+              'project-rooms',
+              'Moved Away Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${threeAgent},
+              ${movedAwayJson},
+              '2026-03-01T00:00:05.000Z',
+              '2026-03-01T00:00:05.000Z',
+              NULL
+            ),
+            (
+              'thread-deleted-room',
+              'project-rooms',
+              'Deleted Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              NULL,
+              '2026-03-01T00:00:06.000Z',
+              '2026-03-01T00:00:06.000Z',
+              '2026-03-01T00:00:07.000Z'
+            ),
+            (
+              'thread-malformed-participants',
+              'project-rooms',
+              'Malformed Participants',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              'not-json',
+              NULL,
+              '2026-03-01T00:00:08.000Z',
+              '2026-03-01T00:00:08.000Z',
+              NULL
+            )
+        `;
+
+        const counts = yield* snapshotQuery.getCounts();
+        assert.deepEqual(counts, {
+          projectCount: 1,
+          threadCount: 7,
+          leadChatCount: 0,
+          projectsWithBriefCount: 0,
+          projectNoteCount: 0,
+          singleAgentThreadCount: 2,
+          roomThreadCount: 3,
+          roomTwoAgentThreadCount: 2,
+          roomThreePlusAgentThreadCount: 1,
+        });
       }),
   );
 
@@ -2197,6 +2410,35 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             ._tag,
           "None",
         );
+
+        const guardSqlReads: Array<string> = [];
+        const guard = yield* snapshotQuery.getThreadTurnStartGuardById!(
+          ThreadId.make("thread-active-ctx"),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            guardSqlReads.push(statement.compile()[0]);
+            return Effect.succeed(statement);
+          }),
+        );
+        assert.equal(guardSqlReads.length, 1);
+        assert.equal(guard._tag, "Some");
+        if (guard._tag === "Some") {
+          assert.equal(guard.value.id, "thread-active-ctx");
+          assert.equal(guard.value.agentRequests.chainEpoch, 0);
+          assert.equal(guard.value.childRequests.deliveryEpoch, 0);
+          assert.equal(guard.value.move?.transferId, "move-1");
+          assert.deepEqual(guard.value.queuedFollowUps, []);
+        }
+        assert.equal(
+          (yield* snapshotQuery.getThreadTurnStartGuardById!(ThreadId.make("thread-archived-ctx")))
+            ._tag,
+          "None",
+        );
+        assert.equal(
+          (yield* snapshotQuery.getThreadTurnStartGuardById!(ThreadId.make("thread-deleted-ctx")))
+            ._tag,
+          "None",
+        );
         assert.equal(
           (yield* snapshotQuery.getThreadIngestionContext(ThreadId.make("thread-deleted-ctx")))
             ._tag,
@@ -2620,6 +2862,69 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         FROM projection_thread_messages WHERE thread_id = 'thread-message-cap'
         ORDER BY message_id DESC
       `;
+      const id = ThreadId.make("thread-message-cap");
+      // A retry outside the visible window still gets the original message.
+      const retry = Option.getOrThrow(
+        yield* snapshotQuery.getThreadForTurnStart!(id, asMessageId(messageIdAt(1))),
+      );
+      assert.equal(retry.first, false);
+      assert.deepEqual(
+        retry.thread.messages.map((message) => message.id),
+        [messageIdAt(1)],
+      );
+      assert.deepEqual(retry.thread.checkpoints, []);
+      assert.deepEqual(retry.thread.activities, []);
+      let statements = 0;
+      const last = Option.getOrThrow(
+        yield* snapshotQuery.getThreadForTurnStart!(
+          id,
+          asMessageId(messageIdAt(totalMessages)),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            statements++;
+            return Effect.succeed(statement);
+          }),
+        ),
+      );
+      assert.equal(last.thread.messages.length, 1);
+      assert.equal(statements, 6);
+      const legacyLast = asMessageId("legacy-" + messageIdAt(totalMessages));
+      yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"computer","place":"here"}'
+        WHERE message_id = ${legacyLast}`;
+      const legacyDevice = () =>
+        snapshotQuery.getThreadForTurnStart!(ThreadId.make("legacy"), legacyLast).pipe(
+          Effect.map(Option.getOrThrow),
+          Effect.map((result) => result.previous),
+        );
+      assert.isUndefined(yield* legacyDevice());
+      // The answered turn lies outside the first page. Legacy order uses ids.
+      yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"phone"}'
+        WHERE message_id = ${"legacy-" + messageIdAt(totalMessages - 12)}`;
+      assert.deepEqual(yield* legacyDevice(), { kind: "phone" });
+      // A restore that left packages out has to reach the agent's next turn,
+      // until the agent has answered once.
+      yield* sql`UPDATE projection_threads SET worktree_path = '/repo/topic' WHERE thread_id = 'legacy'`;
+      const restoredWith = (payload: string, createdAt: string) =>
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = 'legacy'`;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, tone, kind, summary, payload_json, sequence, created_at
+            ) VALUES (
+              'restored', 'legacy', 'info', 'setup-script.skipped', 'Restored',
+              ${payload}, 1, ${createdAt}
+            )`;
+          const read = yield* snapshotQuery.getThreadForTurnStart!(
+            ThreadId.make("legacy"),
+            legacyLast,
+          );
+          return Option.getOrThrow(read).thread.activities.length;
+        });
+      const afterMessages = "2026-04-03T00:00:00.000Z";
+      assert.equal(yield* restoredWith('{"clearedPackages":true}', afterMessages), 1);
+      assert.equal(yield* restoredWith("{}", afterMessages), 0);
+      assert.equal(yield* restoredWith('{"clearedPackages":true}', "2026-04-01T00:00:00.000Z"), 0);
+      yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = 'legacy'`;
       const commandReadModel = yield* snapshotQuery.getCommandReadModel();
       const legacy = commandReadModel.threads.find((entry) => entry.id === ThreadId.make("legacy"));
       assert.equal(legacy?.messages.length, MAX_THREAD_MESSAGES);

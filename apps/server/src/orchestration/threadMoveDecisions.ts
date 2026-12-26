@@ -1,5 +1,5 @@
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3): the
+ * Moving a thread to a linked computer: the
  * decider's side. On the computer a thread leaves, `thread.move.start`
  * freezes it, the move's steps record how far it got, and it either
  * unfreezes (the other computer confirmed the move was dropped) or stays
@@ -55,6 +55,7 @@ import {
 } from "@threadlines/shared/pendingRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
+import { isVerificationLive } from "@threadlines/shared/threadVerification";
 import { isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
 import { arrivalMessageText, resumedGoalMessageText } from "../moves/arrivalMessage.ts";
@@ -231,8 +232,8 @@ export function peerMessageMoveRefusal(
 }
 
 /**
- * Every reason `thread` can't move right now (docs/design/fleet.md, Parts 3
- * and 3b), each as a `wait` or a `blocked` with words for the user. Every
+ * Every reason `thread` can't move right now,
+ * each as a `wait` or a `blocked` with words for the user. Every
  * check runs, so a busy thread doesn't hide a goal behind its running turn.
  * The same check runs in `moves.preview` (so the dialog explains before
  * anyone clicks), in `thread.move.queue`, and in the freeze decision. A
@@ -250,7 +251,7 @@ export function threadMoveRefusals(
   target: ThreadMoveTarget | null = thread.pendingMove?.target ?? thread.move?.target ?? null,
 ): ReadonlyArray<ThreadMoveRefusalEntry> {
   const found: ThreadMoveRefusalEntry[] = [];
-  // What rides along (docs/design/fleet.md, Part 3e) is refused only when the
+  // What rides along is refused only when the
   // other computer doesn't take it. Absent `takes`: nothing beyond v1.
   const carry = threadMoveCarry(readModel, thread);
   const takesState = takes?.threadState === true;
@@ -512,8 +513,8 @@ export function reportWaitThreads(
 }
 
 /**
- * What `thread` is doing now that goes away on its own (docs/design/fleet.md,
- * Parts 3b and 3f), as its move's waits: a turn and what it asks of the user,
+ * What `thread` is doing now that goes away on its own,
+ * as its move's waits: a turn and what it asks of the user,
  * side answers, background work, a command in the terminal, a workflow, a
  * voice chat, and (`rooms`, `families`) its agents' requests of each other
  * and the threads it started, with the queued messages among `sendable` that
@@ -546,6 +547,9 @@ function workWaits(
     found.push(wait("question"));
   }
   if (liveSideTurns(thread).length > 0) found.push(wait("side_turn"));
+  if (isVerificationLive(thread.verification)) {
+    found.push(wait("turn", "Verification is running on this thread."));
+  }
   if (options.rooms) {
     const open = thread.agentRequests.open;
     // An invite waiting for the user's answer; the rest are agents at work.
@@ -631,7 +635,7 @@ function busyInFolder(readModel: ThreadMoveView, thread: OrchestrationThread): b
 
 /**
  * Why a thread another computer's agent started (`origin`) can't move to
- * `target`, or null (docs/design/fleet.md, Part 3f, (h), rule 2): it goes
+ * `target`, or null: it goes
  * only back to that computer, only when the link proved which computer that
  * is (`environmentPinned`), and only to one that takes it back as its
  * child. A null `target` asks whether it can go anywhere: the home check is
@@ -656,8 +660,8 @@ export function remoteOriginMoveRefusal(
 
 /**
  * Why a thread a move brought here, still behind the fence (`movedFrom.fenced`:
- * no person here has sent it a message yet), can't move to `target`, or null
- * (docs/design/fleet.md, Part 3f, (h)): it goes back to the computer it came
+ * no person here has sent it a message yet), can't move to `target`, or null:
+ * it goes back to the computer it came
  * from, and nowhere else. Over a link that never proved which computer that
  * is (`environmentPinned`), where it came from is only the sender's word, so
  * it goes nowhere. Once a person here takes it over, the usual rules hold. A
@@ -812,8 +816,8 @@ function frozenWords(thread: OrchestrationThread): string {
 }
 
 /**
- * Commands that start work on a thread (docs/design/fleet.md, Part 3b, "The
- * guard"). A thread with a pending move refuses them, so the wait stays
+ * Commands that start work on a thread.
+ * A thread with a pending move refuses them, so the wait stays
  * short; what a running turn needs (approvals, answers, activity, session
  * updates, interrupt) still goes through. Some only start work in one form:
  * see `startsWork`.
@@ -825,6 +829,7 @@ const WORK_START_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Set([
   // Both steer and queue: "Send when done", outside assistants' queued
   // messages and scheduled runs into an existing thread all come this way.
   "thread.follow-up.submit",
+  "thread.follow-up.send-now",
   "thread.side-turn.start",
   "thread.review.start",
   "thread.realtime.start",
@@ -838,8 +843,8 @@ const WORK_START_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Set([
   "thread.continue-at-reset.fire",
   "thread.pull-request-automation.set",
   "thread.continue-at-reset.set",
-  // The queue doesn't drain while a move waits, or the thread is never free
-  // (docs/design/fleet.md, Part 3e, (e)); what goes into a running turn still does.
+  // The queue doesn't drain while a move waits, or the thread is never free;
+  // what goes into a running turn still does.
   "thread.follow-up.send-queued",
   // An agent's new request of another (a hand-off, an ask, a review, an
   // invite) starts work; its open ones still settle (Part 3f, review change 4).
@@ -854,8 +859,8 @@ const WORK_START_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Set([
  * Whether `command`, on its own thread, starts work there. While a move
  * waits for its thread (`waiting`), a room agent's hand-off or reply, or the
  * family's request or answer, already queued is still sent: what the thread
- * has going drains, so it gets free (docs/design/fleet.md, Part 3f, review
- * change 4). Not from `quiescing` on.
+ * has going drains, so it gets free.
+ * Not from `quiescing` on.
  */
 function startsWork(command: OrchestrationCommand, thread: OrchestrationThread): boolean {
   if (!WORK_START_COMMANDS.has(command.type)) return false;
@@ -867,6 +872,10 @@ function startsWork(command: OrchestrationCommand, thread: OrchestrationThread):
       );
     case "thread.continue-at-reset.set":
       return command.enabled;
+    // Putting a missed steer back into the queue preserves an already-submitted
+    // user message so it travels with the move instead of being lost.
+    case "thread.follow-up.submit":
+      return command.requeued !== true;
     case "thread.follow-up.send-queued": {
       if (command.steeredTurnId !== undefined || command.steerIntoTurnId !== undefined) {
         return false;
@@ -887,8 +896,8 @@ function startsWork(command: OrchestrationCommand, thread: OrchestrationThread):
 
 /**
  * Whether `command` is the turn a room's queued hand-off or reply, or the
- * family's request or answer, starts as it is sent while the move waits
- * (docs/design/fleet.md, Part 3f, review change 4): the turn for exactly that
+ * family's request or answer, starts as it is sent while the move waits:
+ * the turn for exactly that
  * message, only at `waiting`.
  */
 function drainsRoomChain(
@@ -1112,8 +1121,8 @@ function restoreSet(
 }
 
 /**
- * What a move that ends without moving owes the thread (docs/design/fleet.md,
- * Part 3e, "Put back"): what its stop took, and a send of the queued messages
+ * What a move that ends without moving owes the thread:
+ * what its stop took, and a send of the queued messages
  * that waited for it. None when there is nothing to put back.
  */
 function restoreOwedEvents(
@@ -1181,8 +1190,8 @@ function sessionStopEvents(
 }
 
 /**
- * Queues a move that starts once the thread is free (docs/design/fleet.md,
- * Part 3b). Refused when something only the user can clear stands in the
+ * Queues a move that starts once the thread is free.
+ * Refused when something only the user can clear stands in the
  * way, or another move waits or runs; allowed with any number of waits, and
  * with none (the queue then starts it at once). "Stop and move now" ends the
  * thread's sessions in the same decision; the caller adds what Stop holds
@@ -1303,7 +1312,7 @@ export function decideMoveSetMode(
 
 /**
  * A child whose own move ended here after its parent moved to another
- * computer (docs/design/fleet.md, Part 3f, (g)): it stays as its own thread,
+ * computer: it stays as its own thread,
  * and says why. Nothing for any other thread.
  */
 function leftBehindAfterParent(
@@ -1595,7 +1604,7 @@ export function decideMoveAbort(
  * The other computer committed the move: the thread lives there now, and its
  * copy here is read-only. Its children here that didn't come with it (not
  * moving in its family, archived ones aside) become their own threads in the
- * same decision (docs/design/fleet.md, Part 3f, (g)), and the threads it
+ * same decision, and the threads it
  * started on that computer that are its children there now (`adopted`)
  * leave its records. A child that moved without its parent leaves the family
  * here, and stays the parent's child on that computer when that computer
@@ -1706,7 +1715,7 @@ const cameBackFrom = (
 
 /**
  * Whether `thread` is `parentThreadId`'s child here moving on its own
- * (docs/design/fleet.md, Part 3f, (h)) to `environmentId`, with that
+ * to `environmentId`, with that
  * computer's answer still to come: the move a thread coming back from there
  * can complete (`thread.import`'s `adopt.completesMoveOf`).
  */
@@ -1728,8 +1737,8 @@ export function awaitsLoneMoveAnswer(
 }
 
 /**
- * The read-only copy a moved thread leaves keeps nothing that acts for it
- * (docs/design/fleet.md, Part 3e): its queued messages went with it, and its
+ * The read-only copy a moved thread leaves keeps nothing that acts for it:
+ * its queued messages went with it, and its
  * pull request switches are off, so neither the queue nor the watcher here
  * ever works for a thread that lives on the other computer now.
  */
@@ -1781,7 +1790,7 @@ const remoteParentFenceWords = (origin: NonNullable<OrchestrationThread["remoteO
  * A moved thread arriving: created with its history and the boundary that
  * says where it came from, in one decision. Refused when the thread exists,
  * so a repeated import is no second copy. Every import comes from another
- * computer, so the thread arrives fenced (docs/design/fleet.md, Part 3e).
+ * computer, so the thread arrives fenced.
  */
 export function decideThreadImport(
   readModel: OrchestrationReadModel,
@@ -2046,7 +2055,7 @@ const titlesOf = (threads: ReadonlyArray<{ readonly title: string }>) =>
 
 /**
  * Which of the threads here that the arriving thread's agent started over
- * its link (`adoptsChildren`, docs/design/fleet.md, Part 3f, (g)) become its
+ * its link (`adoptsChildren`) become its
  * children, and the "Moved here" words for them and for the ones that stay
  * apart. Never refuses the import: a thread that doesn't qualify stays as it
  * is, with why. One gone meanwhile is left out of the words.
@@ -2149,8 +2158,8 @@ export interface AdoptionArrival {
 }
 
 /**
- * Why `child`, a thread here, can't become the arriving thread's child
- * (docs/design/fleet.md, Part 3f, (g)), in words that finish "It stays
+ * Why `child`, a thread here, can't become the arriving thread's child,
+ * in words that finish "It stays
  * separate because ...", or null. It must be one this very link started for
  * the very thread that arrives, from the computer that link proved it is; in
  * the arriving thread's project; not archived, moving or in a family here;
@@ -2258,7 +2267,7 @@ export const AdoptedByMovedParentActivityKind = "thread.adopted-by-moved-parent"
 
 /**
  * Why a thread moving across the link its work came over can't land as it
- * says, or null (docs/design/fleet.md, Part 3f, (h)). Both kinds move on
+ * says, or null. Both kinds move on
  * their own, never in a family. `remoteOrigin` keeps it the child of a
  * thread on the computer it came from, only for a link that proved which
  * computer that is. `adopt` puts it under one of this computer's threads
@@ -2423,8 +2432,8 @@ function importedFamilyRefusal(
 }
 
 /**
- * What a moved thread had going, written with it (docs/design/fleet.md, Part
- * 3e): its goal as it arrives, its pull requests, its plans, and its queue
+ * What a moved thread had going, written with it:
+ * its goal as it arrives, its pull requests, its plans, and its queue
  * (the arrival message first). The pull requests' switches stay off whatever
  * the command says: only the user here turns one on (the offer is
  * `movedFrom.pullRequestSwitches`). The queue's events are marked `imported`:
@@ -2497,8 +2506,8 @@ function importedState(
 }
 
 /**
- * Puts back what a move that didn't happen took (docs/design/fleet.md, Part
- * 3e, "Put back"), from what was recorded when it stopped the agent, not
+ * Puts back what a move that didn't happen took,
+ * from what was recorded when it stopped the agent, not
  * from how the goal reads now: a goal that was working is on again (one that
  * finished since stays finished, one the user paused stays paused), the
  * agent is told what it had going (queued ahead of the user's messages, and
@@ -2588,7 +2597,7 @@ export const isRestorePaid = (owed: ThreadMoveRestore) =>
 
 /**
  * Resume, on a moved thread whose agent hasn't been given the conversation
- * yet (docs/design/fleet.md, Part 3e, (a)): no provider call, which would
+ * yet: no provider call, which would
  * set the goal on an agent that doesn't know the thread. The goal reads
  * active, and a message for the agent is queued; once it is sent, the
  * reactor gives the provider the goal (what is left of its budget). Null:
@@ -2729,8 +2738,8 @@ export function decideHistorySeedDelivered(
 }
 
 /**
- * A moved thread's carried session can't be used here (docs/design/fleet.md,
- * Part 3d): recorded as fallen back, with the line that says so, and the
+ * A moved thread's carried session can't be used here:
+ * recorded as fallen back, with the line that says so, and the
  * conversation stays owed for the next send's summary. Only while it is
  * `carried`, so a thread falls back once and its message is sent again once.
  */

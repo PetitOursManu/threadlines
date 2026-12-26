@@ -101,6 +101,7 @@ import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuer
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
 import {
+  windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInteractionAvailable,
   windowsInspectionAvailable,
@@ -127,7 +128,10 @@ import {
   writesUserMessage,
 } from "./orchestration/messageSentFrom.ts";
 import { RealtimeVoiceDevices } from "./orchestration/Services/RealtimeVoiceDevices.ts";
-import { coalesceLatestAggregateEvents } from "./orchestration/shellStreamCoalescing.ts";
+import {
+  coalesceLatestAggregateEvents,
+  isShellStreamRelevantEvent,
+} from "./orchestration/shellStreamCoalescing.ts";
 import { threadsArchivedWith } from "./orchestration/archivedWithParent.ts";
 import {
   OrchestrationEngineService,
@@ -383,6 +387,12 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.secret-request-settled"
       | "thread.secret-request-removed"
       | "thread.secret-request-notes-delivered"
+      | "thread.verification-started"
+      | "thread.verification-finished"
+      | "thread.verification-skipped"
+      | "thread.verification-cancelled"
+      | "thread.verification-retry-failed"
+      | "thread.verification-pause-set"
       | "thread.handed-back"
       | "thread.parent-attachment-set"
       | "thread.pull-request-dismissed";
@@ -437,6 +447,12 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     event.type === "thread.secret-request-settled" ||
     event.type === "thread.secret-request-removed" ||
     event.type === "thread.secret-request-notes-delivered" ||
+    event.type === "thread.verification-started" ||
+    event.type === "thread.verification-finished" ||
+    event.type === "thread.verification-skipped" ||
+    event.type === "thread.verification-cancelled" ||
+    event.type === "thread.verification-retry-failed" ||
+    event.type === "thread.verification-pause-set" ||
     // Which pull request rows are closed lives on the shell, but a detail
     // snapshot writes the shell too: one read before a close and delivered
     // after it would undo the close, so the change follows the snapshot here.
@@ -606,8 +622,7 @@ const ownerOnly = (role: "owner" | "client") => (method: string) =>
   role === "owner" ? Effect.void : Effect.fail(new WsOwnerRequiredError({ method }));
 
 /**
- * Managing outside agents and assistants, owner only
- * (docs/design/outside-agents.md, docs/design/assistants.md): its own RPC
+ * Managing outside agents and assistants, owner only: its own RPC
  * group and layer (WsOutsideAgentsRpcGroup), merged with the rest in
  * makeWsRpcLayer, which keeps the main group's handler types inside
  * TypeScript's per-statement cap.
@@ -624,7 +639,7 @@ const makeOutsideAgentsRpcLayer = (role: "owner" | "client") =>
         detail: "This computer has no linked computers.",
       });
       return WsOutsideAgentsRpcGroup.of({
-        // Outside agents (docs/design/outside-agents.md): managing who may
+        // Outside agents: managing who may
         // use this computer is owner only, like the device list.
         [WS_METHODS.outsideAgentsSubscribe]: (_input) =>
           observeRpcStreamEffect(
@@ -817,7 +832,7 @@ const makeOutsideAgentsRpcLayer = (role: "owner" | "client") =>
   );
 
 /**
- * The theme library (docs/design/custom-themes.md): its own RPC group and
+ * The theme library: its own RPC group and
  * layer (WsThemesRpcGroup), like the outside agents', merged in
  * makeWsRpcLayer. Open to every paired device, as scheduled tasks are: each
  * device picks its own theme from this computer's library.
@@ -852,7 +867,7 @@ const ThemesRpcLayer = WsThemesRpcGroup.toLayer(
 );
 
 /**
- * The Showcase (docs/design/custom-themes.md, "Showcase"): browsing it, and
+ * The Showcase: browsing it, and
  * sharing to it from the GitHub account `gh` uses on this computer. Open to
  * every paired device, like the library.
  */
@@ -880,8 +895,8 @@ const ThemeShowcaseRpcLayer = WsThemeShowcaseRpcGroup.toLayer(
 );
 
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Parts 3 and
- * 3b): its own RPC group and layer (WsMovesRpcGroup), merged in
+ * Moving a thread to a linked computer:
+ * its own RPC group and layer (WsMovesRpcGroup), merged in
  * makeWsRpcLayer. Open to every paired device, as the thread's other
  * commands are.
  */
@@ -991,7 +1006,7 @@ const SwarmRpcLayer = WsSwarmRpcGroup.toLayer(
   }),
 );
 
-/** VS Code themes from the Open VSX store (docs/design/custom-themes.md). */
+/** VS Code themes from the Open VSX store. */
 const ThemeVsCodeRpcLayer = WsThemeVsCodeRpcGroup.toLayer(
   Effect.gen(function* () {
     const vscode = yield* ThemeVsCode;
@@ -1006,7 +1021,7 @@ const ThemeVsCodeRpcLayer = WsThemeVsCodeRpcGroup.toLayer(
 );
 
 /**
- * Devices (docs/design/devices.md): its own RPC group and layer
+ * Devices: its own RPC group and layer
  * (WsDeviceRpcGroup), merged in makeWsRpcLayer. Open to every paired device,
  * as terminals are. Channels belong to this connection (`viewerId`) and close
  * with it.
@@ -2357,7 +2372,10 @@ const makeCoreRpcLayer = (
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)
             : dispatched;
-          if (writesUserMessage(normalizedCommand)) {
+          if (
+            writesUserMessage(normalizedCommand) ||
+            normalizedCommand.type === "thread.follow-up.send-now"
+          ) {
             yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
           }
           const archiving =
@@ -2926,8 +2944,8 @@ const makeCoreRpcLayer = (
           observeRpcEffect(
             WS_METHODS.serverReadSubagentTranscript,
             providerService.readSubagentTranscript(input).pipe(
-              // Read straight from the provider's files: hide saved keys
-              // (docs/design/secret-scrubbing.md), as for the next three.
+              // Read straight from the provider's files: hide saved keys,
+              // as for the next three.
               Effect.map((result) => scrubTranscript(secretScrubber, result)),
               Effect.mapError(
                 (error) =>
@@ -3081,9 +3099,18 @@ const makeCoreRpcLayer = (
                   });
                 }
                 if (
+                  (patch.computerAppApprovalMode === "always" &&
+                    process.platform !== "darwin" &&
+                    !windowsInspectionAvailable(config)) ||
                   (process.platform !== "darwin" && patch.enableComputerUse === true) ||
                   (patch.enableWindowsAppInspection === true &&
                     !windowsInspectionAvailable(config)) ||
+                  (patch.enableWindowsAppLaunch === true &&
+                    (!windowsLaunchAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      ))) ||
                   (patch.enableWindowsForegroundControl === true &&
                     (!windowsForegroundAvailable(config) ||
                       !(
@@ -3116,6 +3143,34 @@ const makeCoreRpcLayer = (
                       detail: `Application '${forbidden}' cannot be added to always-allowed apps.`,
                     });
                   }
+                }
+                // Settings may remove a saved approval. Only the native window picker
+                // can attest to a publisher or expand the approved capabilities.
+                if (patch.windowsAllowedApps !== undefined) {
+                  const requested = patch.windowsAllowedApps;
+                  return yield* serverSettings
+                    .updateSettingsWith((current) => {
+                      if (
+                        requested.some(
+                          (row) =>
+                            !current.windowsAllowedApps.some(
+                              (saved) =>
+                                saved.bundleId === row.bundleId &&
+                                saved.appName === row.appName &&
+                                saved.publisher === row.publisher &&
+                                saved.access === row.access,
+                            ),
+                        )
+                      )
+                        return Effect.fail(
+                          new ServerSettingsError({
+                            settingsPath: "<policy>",
+                            detail: "Approve signed Windows apps from the window picker.",
+                          }),
+                        );
+                      return Effect.succeed(patch);
+                    })
+                    .pipe(Effect.map(redactServerSettingsForClient));
                 }
               }
               return yield* serverSettings
@@ -4468,7 +4523,7 @@ const makeCoreRpcLayer = (
             WS_METHODS.subscribeTerminalEvents,
             Stream.callback<TerminalStreamEvent>((queue) => {
               // One thread's output, bounded for a connection that falls
-              // behind (docs/terminal.md).
+              // behind.
               if (input.mode === "thread" && input.threadId !== undefined) {
                 const threadId = input.threadId;
                 return Effect.gen(function* () {
@@ -4717,7 +4772,7 @@ const makeCoreRpcLayer = (
             relayHost.directRoutes(currentSessionId).pipe(Effect.map((routes) => ({ routes }))),
             { "rpc.aggregate": "auth" },
           ),
-        // Computer links (docs/design/fleet.md): open to owner and client
+        // Computer links: open to owner and client
         // sessions alike. A remote client links the computer it is on to
         // another one in one click, and it can already run commands here; a
         // linked computer's own session is narrower still and never reaches /ws.
@@ -4759,12 +4814,12 @@ const makeCoreRpcLayer = (
                 : "elsewhere";
           return computerLinks.noteFleetViewed({ clientKind, clientPlace });
         },
-        // Scheduled tasks (docs/design/fleet.md, Part 6): open to paired
+        // Scheduled tasks: open to paired
         // devices, which can already start threads here.
         // A client that can't show event tasks (no "webhook" in `supports`)
         // never gets them.
         // The app's own: no agent tool server offers these, so no agent can
-        // set a brief (docs/design/project-brief-notes.md).
+        // set a brief.
         [WS_METHODS.projectContextSubscribe]: () =>
           observeRpcStream(WS_METHODS.projectContextSubscribe, projectContext.changes, {
             "rpc.aggregate": "projectContext",
@@ -4836,7 +4891,7 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "scheduledTasks" },
           ),
         // Agents' settings changes, answered from their card by any app that
-        // can use this computer (docs/design/agent-settings-changes.md).
+        // can use this computer.
         [WS_METHODS.settingsChangeRespond]: (input) =>
           observeRpcEffect(WS_METHODS.settingsChangeRespond, agentSettingsChanges.respond(input), {
             "rpc.aggregate": "settingsChange",
@@ -4856,7 +4911,7 @@ const makeCoreRpcLayer = (
             agentSettingsChanges.reportDevice(input),
             { "rpc.aggregate": "settingsChange" },
           ),
-        // Event tasks (docs/design/event-tasks.md): the same callers as the
+        // Event tasks: the same callers as the
         // scheduled-task calls above, paired phones included.
         [WS_METHODS.scheduledTasksWebhookAddress]: (input) =>
           observeRpcEffect(
@@ -4931,8 +4986,8 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "scheduledTasks" },
           ),
 
-        // Setting up a project on another computer (docs/design/fleet.md,
-        // Part 8): the app reads from the computer that has it and starts
+        // Setting up a project on another computer:
+        // the app reads from the computer that has it and starts
         // the job on the one that gets the copy.
         [WS_METHODS.projectSetupsSource]: (input) =>
           observeRpcEffect(
@@ -5018,7 +5073,9 @@ export const websocketRpcRouteLayer = Layer.unwrap(
       }),
     );
     const runShellFanoutOnce = Stream.runForEach(
-      coalesceLatestAggregateEvents(orchestrationEngine.streamDomainEvents),
+      coalesceLatestAggregateEvents(
+        orchestrationEngine.streamDomainEvents.pipe(Stream.filter(isShellStreamRelevantEvent)),
+      ),
       (event) =>
         Effect.gen(function* () {
           if (shellSubscribers.size === 0) {

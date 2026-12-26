@@ -31,6 +31,7 @@ import {
   PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   ProjectId,
   DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
   ProviderDriverKind,
   ProviderInstanceId,
   ResolvedKeybindingRule,
@@ -2019,6 +2020,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.deepEqual(body, testEnvironmentDescriptor);
       assert.isNull(response.headers.get(DESKTOP_LAUNCH_ID_HEADER));
+      assert.isNull(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER));
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -2031,6 +2033,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.equal(response.headers.get(DESKTOP_LAUNCH_ID_HEADER), "launch-under-test");
+      // And where its start went, which the desktop app reports.
+      const steps = JSON.parse(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER) ?? "{}");
+      assert.containsAllKeys(steps, ["loadMs", "databaseMs", "chatsMs", "servicesMs"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -2892,6 +2897,257 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 yield* advance(12);
                 assert.equal(actions.filter((action) => action === "restart").length, 1);
                 assert.equal((yield* read())?.idleUpdate?.phase, "failed");
+              }),
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "covers force restarts under Allow app updates while enforcing hard blockers and continueAfterRestart checks",
+    () =>
+      Effect.gen(function* () {
+        let terminals = 0;
+        let continueAfterRestart = true;
+        let updating = false;
+        let installs = 0;
+        const { actions, state, config } = yield* serveFleetDesktop;
+        const provider = {
+          driver: ProviderDriverKind.make("codex"),
+          instanceId: ProviderInstanceId.make("codex"),
+          enabled: true,
+          installed: true,
+          status: "ready" as const,
+          auth: { status: "authenticated" as const },
+          version: "1.0.0",
+          checkedAt: "2026-01-01T00:00:00.000Z",
+          models: [],
+          skills: [],
+          slashCommands: [],
+          versionAdvisory: {
+            status: "behind_latest" as const,
+            currentVersion: "1.0.0",
+            latestVersion: "1.1.0",
+            checkedAt: "2026-01-01T00:00:00.000Z",
+            message: null,
+            canUpdate: true,
+            updateCommand: "npm i -g @openai/codex@latest",
+            canInstall: false,
+            installCommand: null,
+          },
+        } as const;
+        const currentProviders = () =>
+          updating
+            ? [
+                {
+                  ...provider,
+                  updateState: {
+                    status: "running" as const,
+                    startedAt: null,
+                    finishedAt: null,
+                    message: null,
+                    output: null,
+                  },
+                },
+              ]
+            : [provider];
+        yield* buildAppUnderTest({
+          config: { host: "0.0.0.0", ...config },
+          layers: {
+            terminalManager: { restartBlockerCount: Effect.sync(() => terminals) },
+            providerRegistry: { getProviders: Effect.sync(currentProviders) },
+            providerService: {
+              listSessions: () =>
+                Effect.succeed([
+                  {
+                    provider: ProviderDriverKind.make("codex"),
+                    status: "running" as const,
+                    runtimeMode: "full-access" as const,
+                    threadId: ThreadId.make("active-thread"),
+                    createdAt: "2026-01-01T00:00:00.000Z",
+                    updatedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]),
+            },
+            acpRegistryAgents: {
+              updateProvider: () => {
+                installs += 1;
+                return Effect.succeed({
+                  providers: [
+                    {
+                      ...provider,
+                      version: "1.1.0",
+                      updateState: {
+                        status: "succeeded" as const,
+                        startedAt: null,
+                        finishedAt: null,
+                        message: null,
+                        output: null,
+                      },
+                    },
+                  ],
+                });
+              },
+            },
+            serverSettings: {
+              readStored: Effect.sync(() => ({
+                ...DEFAULT_SERVER_SETTINGS,
+                continueAfterRestart,
+              })),
+            },
+          },
+        });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+        });
+        const { credential } = (yield* pairing.json) as { credential: string };
+        const deviceCookie = yield* getAuthenticatedSessionCookieHeader(credential);
+        const clients = yield* HttpClient.get("/api/auth/clients", {
+          headers: { cookie: ownerCookie },
+        });
+        const rows = (yield* clients.json) as Array<{ current: boolean; sessionId: string }>;
+        const sessionId = AuthSessionId.make(rows.find((row) => !row.current)!.sessionId);
+        const url = yield* getWsServerUrl("/ws", { authenticated: false });
+        const environmentId = testEnvironmentDescriptor.environmentId;
+        yield* Effect.scoped(
+          withWsRpcClient(appendSessionCookieToWsUrl(url, ownerCookie), (owner) =>
+            withWsRpcClient(appendSessionCookieToWsUrl(url, deviceCookie), (device) =>
+              Effect.gen(function* () {
+                const call = device[WS_METHODS.serverFleetUpdate];
+                const ownerCall = owner[WS_METHODS.serverFleetUpdate];
+                state.stage = "downloaded";
+                const ungranted = yield* call({ environmentId, command: { action: "status" } });
+                assert.isFalse(ungranted?.allowed);
+                assert.isFalse(ungranted?.forceAllowed);
+
+                // Paired device without app update permission is refused even with force: true.
+                const noPerm = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r1" },
+                  }),
+                );
+                assert.include(noPerm, { refused: true });
+                assert.include(noPerm.message, "permission to update");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Granting Allow app updates immediately covers force restarts too.
+                const granted = yield* ownerCall({
+                  environmentId,
+                  command: { action: "access", sessionId, allowed: true },
+                });
+                assert.deepEqual(granted?.grants, [sessionId]);
+                assert.deepEqual(granted?.forceGrants, [sessionId]);
+
+                const status = yield* call({ environmentId, command: { action: "status" } });
+                assert.isTrue(status?.allowed);
+                assert.isTrue(status?.forceAllowed);
+                assert.include(status?.blockers.join(" ") ?? "", "active thread");
+                assert.deepEqual(status?.hardBlockers, []);
+                assert.isTrue(status?.continueAfterRestart);
+
+                // Non-forced restart is still blocked by the active thread.
+                const blocked = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r2" },
+                  }),
+                );
+                assert.include(blocked, { refused: true });
+                assert.include(blocked.message, "active thread");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Turning off continueAfterRestart refuses expectContinueAfterRestart: true.
+                continueAfterRestart = false;
+                const staleSetting = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    expectContinueAfterRestart: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r3" },
+                  }),
+                );
+                assert.include(staleSetting, { refused: true });
+                assert.include(staleSetting.message, "Continue after a restart");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+
+                // Hard blocker (an agent update) still refuses force: true.
+                updating = true;
+                const hardBlocked = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r4" },
+                  }),
+                );
+                assert.include(hardBlocked, { refused: true });
+                assert.include(hardBlocked.message, "an agent update");
+                assert.equal(actions.filter((a) => a === "restart").length, 0);
+                updating = false;
+
+                // Forced restart with matching settings reaches desktop bridge over active thread + busy terminal.
+                continueAfterRestart = true;
+                terminals = 1;
+                yield* Effect.flip(
+                  call({
+                    environmentId,
+                    force: true,
+                    expectContinueAfterRestart: true,
+                    command: { action: "restart", offerId: "offer", version: "2", requestId: "r5" },
+                  }),
+                );
+                assert.equal(actions.filter((a) => a === "restart").length, 1);
+
+                // Forced batch download + agent update proceed over active thread + busy terminal.
+                state.stage = "available";
+                const inspected = yield* call({ environmentId, command: { action: "inspect" } });
+                assert.isTrue(inspected?.forceAllowed);
+                assert.deepEqual(inspected?.hardBlockers, []);
+                const reviewId = inspected!.reviewId!;
+                const dlRefused = yield* Effect.flip(
+                  call({
+                    environmentId,
+                    reviewId,
+                    command: { action: "download", offerId: "offer", version: "2" },
+                  }),
+                );
+                assert.include(dlRefused, { refused: true });
+                yield* call({
+                  environmentId,
+                  reviewId,
+                  force: true,
+                  command: { action: "download", offerId: "offer", version: "2" },
+                });
+                assert.equal(actions.filter((a) => a === "download").length, 1);
+                const updated = yield* call({
+                  environmentId,
+                  reviewId,
+                  force: true,
+                  command: {
+                    action: "agent",
+                    provider: provider.driver,
+                    instanceId: provider.instanceId,
+                    currentVersion: "1.0.0",
+                    version: "1.1.0",
+                  },
+                });
+                assert.equal(updated?.agentVersion, "1.1.0");
+                assert.equal(installs, 1);
+
+                // Revoking app updates clears force permission too.
+                yield* ownerCall({
+                  environmentId,
+                  command: { action: "access", sessionId, allowed: false },
+                });
+                const revoked = yield* ownerCall({
+                  environmentId,
+                  command: { action: "status" },
+                });
+                assert.deepEqual(revoked?.grants, []);
+                assert.deepEqual(revoked?.forceGrants, []);
               }),
             ),
           ),

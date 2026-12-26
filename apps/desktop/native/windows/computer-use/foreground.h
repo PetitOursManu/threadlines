@@ -1,5 +1,6 @@
 #pragma once
 #include "foregroundTarget.h"
+#include "embeddedWebView.h"
 
 namespace tl {
 inline void checkDesktop() {
@@ -89,7 +90,13 @@ struct ForegroundRun {
     Text cls;
     Bounds bounds{};
     bool dragging = false;
+    std::function<void(std::optional<POINT>)> indicate;
+    std::optional<POINT> keyTarget;
+    std::optional<EmbeddedWebView> embedded;
 
+    HWND popup{};
+    Bounds popupBounds{};
+    bool menuKey{};
     void check() const { state.check(ticket, activity); }
     void pin(DWORD target, Object const& info) {
         pid = target;
@@ -100,8 +107,16 @@ struct ForegroundRun {
             ((uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime) !=
                 std::stoull(Text(info.GetNamedString(L"started")))) stale();
         auto parents = processParents();
-        if (!parents.contains(pid) || belongsToOwner(pid, owner, parents)) blocked();
+        if (isOwnerSubprocess(pid, owner, parents)) blocked();
+        embedded.emplace(owner, pid, (uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime);
         cls = windowClass(hwnd);
+        if (info.HasKey(L"popup")) {
+            popup = reinterpret_cast<HWND>(UINT_PTR(std::stoull(Text(info.GetNamedString(L"popup")))));
+            if (!isOwnedPopup(hwnd, pid, popup)) expired();
+            popupBounds = boundsOf(popup);
+            menuKey = option(info, L"menuKey");
+            embedded.reset();
+        }
         if (info.HasKey(L"dpi")) {
             bounds = {int(info.GetNamedNumber(L"left")), int(info.GetNamedNumber(L"top")),
                       int(integer(info, L"width")), int(integer(info, L"height")), integer(info, L"dpi")};
@@ -116,6 +131,7 @@ struct ForegroundRun {
         if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT || windowClass(hwnd) != cls) stale();
         checkWindow(hwnd, pid);
         checkIntegrity(process.get());
+        if (!IsWindowEnabled(hwnd)) throw disabledWindow;
         if (bounds.dpi && boundsOf(hwnd) != bounds) expired();
     }
     void activate(bool restore) {
@@ -133,29 +149,58 @@ struct ForegroundRun {
             check();
             SetForegroundWindow(hwnd);
             for (int i = 0; i < 25 && GetForegroundWindow() != hwnd; ++i) { check(); Sleep(10); }
+            if (GetForegroundWindow() != hwnd)
+                throw Failure{L"FOREGROUND_DENIED", L"Windows kept another window in front. Bring Threadlines or the target app to the front on the Windows PC and try again."};
         }
         guard(nullptr, false);
     }
-    HWND guard(POINT const* at, bool keyboard) const {
+    bool inside(HWND w, bool allowWebView) {
+        if (!w || protectedWindowClass(windowClass(w))) return false;
+        auto root = GetAncestor(w, GA_ROOT);
+        if (root != hwnd) return root == popup && windowPid(w) == pid && isOwnedPopup(hwnd, pid, root);
+        auto candidate = windowPid(w);
+        if (candidate == pid) return true;
+        return allowWebView && embedded && embedded->allow(candidate) &&
+               GetAncestor(w, GA_ROOT) == hwnd && windowPid(w) == candidate;
+    }
+    HWND guard(POINT const* at, bool keyboard) {
         identity();
+        return recipient(at, keyboard);
+    }
+    HWND recipient(POINT const* at, bool keyboard) {
+        if (popup && (!isOwnedPopup(hwnd, pid, popup) || boundsOf(popup) != popupBounds)) expired();
         GUITHREADINFO gui{sizeof(GUITHREADINFO)};
         if (IsIconic(hwnd) || !IsWindowEnabled(hwnd) || GetForegroundWindow() != hwnd ||
-            !GetGUIThreadInfo(0, &gui) || gui.hwndActive != hwnd || gui.hwndMenuOwner ||
+            !GetGUIThreadInfo(0, &gui) || gui.hwndActive != hwnd || (gui.hwndMenuOwner && gui.hwndMenuOwner != hwnd) ||
             gui.hwndMoveSize || windowPid(hwnd) != pid) throw lostFocus;
-        auto inside = [&](HWND w) {
-            return w && GetAncestor(w, GA_ROOT) == hwnd && windowPid(w) == pid &&
-                   !protectedWindowClass(windowClass(w));
-        };
-        if (gui.hwndCapture && (!dragging || !inside(gui.hwndCapture))) throw covered;
-        if (at) {
-            if (!inWindow(bounds, *at) || !MonitorFromPoint(*at, MONITOR_DEFAULTTONULL) ||
-                !inside(WindowFromPoint(*at))) throw covered;
+        if (keyboard && menuKey != (gui.hwndMenuOwner == hwnd)) throw lostFocus;
+        if (gui.hwndCapture) {
+            auto capture = gui.hwndCapture;
+            auto root = GetAncestor(capture, GA_ROOT);
+            bool owned = isOwnedPopup(hwnd, pid, root);
+            bool menu = gui.hwndMenuOwner == hwnd || (owned && lower(windowClass(root)) == L"combolbox") ||
+                (popup && lower(windowClass(popup)) == L"combolbox");
+            if (menu) {
+                if ((!owned && root != hwnd) || windowPid(capture) != pid ||
+                    protectedWindowClass(windowClass(capture))) throw covered;
+            } else if (!dragging || !inside(capture, true)) throw covered;
         }
-        if (keyboard && (!inside(gui.hwndFocus) ||
-            (lower(windowClass(gui.hwndFocus)) == L"edit" &&
-             (GetWindowLongPtrW(gui.hwndFocus, GWL_STYLE) & ES_PASSWORD)))) blocked();
+        HWND hit{};
+        if (at) {
+            if (!inWindow(popup ? popupBounds : bounds, *at) || !MonitorFromPoint(*at, MONITOR_DEFAULTTONULL)) throw covered;
+            hit = WindowFromPoint(*at);
+            // Verifying a new process can take time. Recheck the actual recipient afterwards.
+            if (GetAncestor(hit, GA_ROOT) != (popup ? popup : hwnd) || !inside(hit, true) || WindowFromPoint(*at) != hit) throw covered;
+            if (GetForegroundWindow() != hwnd || windowPid(hwnd) != pid) throw lostFocus;
+        }
+        if (keyboard && !(menuKey && !gui.hwndFocus)) {
+            if (!inside(gui.hwndFocus, false)) blocked();
+            auto name = lower(windowClass(gui.hwndFocus));
+            if ((name == L"edit" || name.starts_with(L"richedit")) &&
+                (GetWindowLongPtrW(gui.hwndFocus, GWL_STYLE) & ES_PASSWORD)) blocked();
+        }
         check();
-        return gui.hwndFocus;
+        return at ? hit : gui.hwndFocus;
     }
     void keys(Batch batch, bool initial = false, bool selected = false) {
         auto focus = guard(nullptr, true);
@@ -174,21 +219,27 @@ struct ForegroundRun {
         }
         if (guard(nullptr, true) != focus) throw lostFocus;
         state.send(ticket, std::move(batch));
+        if (indicate) indicate(keyTarget);
     }
-    POINT pointer(POINT at, Batch batch, bool move = false) {
-        guard(&at, false);
+    POINT pointer(POINT at, Batch batch, bool move = false, bool startDrag = false) {
+        auto source = guard(&at, false);
         Object p;
         coordinates(p, at);
         verify(p);
-        guard(&at, false);
+        if (guard(&at, false) != source) throw covered;
+        if (startDrag) state.setDragSource(hwnd, windowPid(source), source);
         if (!move) {
             POINT cursor{};
             if (!GetCursorPos(&cursor) || cursor.x != at.x || cursor.y != at.y) throw covered;
         }
         state.send(ticket, std::move(batch));
-        if (!move) return at;
-        auto landed = waitForCursor(at, bounds, [&]{ check(); }, GetCursorPos);
+        if (!move) {
+            if (indicate) indicate(at);
+            return at;
+        }
+        auto landed = waitForCursor(at, popup ? popupBounds : bounds, [&]{ check(); }, GetCursorPos);
         guard(&landed, false);
+        if (dragging && indicate) indicate(landed);
         return landed;
     }
     void type(Object const& p, bool clear) {
@@ -214,9 +265,15 @@ struct ForegroundRun {
     void run(Request const& r, Object const& info) {
         auto& p = r.params;
         activate(r.method == L"foreground_app" && p.GetNamedString(L"action") == L"restore");
-        if (r.method == L"foreground_app") return;
+        if (r.method == L"foreground_app") {
+            if (indicate) indicate(std::nullopt);
+            return;
+        }
+        if (info.HasKey(L"x")) keyTarget = readCoordinates(info);
         if (r.method == L"foreground_press") return keys(shortcut(Text(p.GetNamedString(L"key"))));
         if (r.method == L"foreground_type") return type(p, info.GetNamedBoolean(L"selectAll"));
+        // A UIA control ref belongs to the host process, even for a pointer action.
+        if (p.HasKey(L"ref") && !Text(p.GetNamedString(L"ref")).starts_with(L"t")) embedded.reset();
         auto start = readCoordinates(info);
         start = pointer(start, {moveInput(start)}, true);
         if (r.method == L"foreground_scroll") {
@@ -231,8 +288,7 @@ struct ForegroundRun {
         } else {
             auto end = readCoordinates(info.GetNamedObject(L"end"));
             guard(&end, false);
-            state.setDragSource(hwnd, pid, WindowFromPoint(start));
-            pointer(start, {mouseInput(MOUSEEVENTF_LEFTDOWN)});
+            pointer(start, {mouseInput(MOUSEEVENTF_LEFTDOWN)}, false, true);
             dragging = true;
             POINT landed = start;
             for (int i = 1; i <= 12; ++i) {

@@ -1,6 +1,5 @@
 /**
- * The Threadlines extension that runs inside every chat Pi process
- * (docs/providers/pi-plan.md, "The Threadlines extension").
+ * The Threadlines extension that runs inside every chat Pi process.
  *
  * It has three jobs:
  *
@@ -71,6 +70,7 @@ export const PI_MODE_COMMAND = "threadlines-mode";
  */
 export const PI_TURN_COMMAND = "threadlines-turn";
 export const PI_SUGGESTION_PREFIX = "threadlines-suggestion:";
+export const PI_SUGGESTION_USAGE_PREFIX = "threadlines-suggestion-usage:";
 
 export const PI_PLAN_MODE_REASON =
   "Plan mode: Threadlines lets Pi read and search only. Describe the change instead of making it.";
@@ -95,6 +95,7 @@ const OPTIONS = ${JSON.stringify(PI_APPROVAL_OPTIONS)};
 const MODE_COMMAND = ${JSON.stringify(PI_MODE_COMMAND)};
 const TURN_COMMAND = ${JSON.stringify(PI_TURN_COMMAND)};
 const SUGGESTION_PREFIX = ${JSON.stringify(PI_SUGGESTION_PREFIX)};
+const SUGGESTION_USAGE_PREFIX = ${JSON.stringify(PI_SUGGESTION_USAGE_PREFIX)};
 const SUGGESTION_INSTRUCTIONS = ${JSON.stringify(PROMPT_SUGGESTION_INSTRUCTIONS)};
 const MAX_MESSAGES = ${PROMPT_SUGGESTION_MAX_MESSAGES};
 const MAX_CHARS = ${PROMPT_SUGGESTION_MAX_TOTAL_CHARS};
@@ -309,18 +310,39 @@ export default async function threadlines(pi: ExtensionAPI) {
   };
   pi.on("agent_start", stopPrediction);
   pi.on("session_shutdown", stopPrediction);
-  async function predict(ctx: import("@earendil-works/pi-coding-agent").ExtensionContext, turnId: string) {
+  async function predict(ctx: import("@earendil-works/pi-coding-agent").ExtensionContext, turnId: string, encodedPages?: string) {
     if (!ctx.model || plan || !ctx.isIdle()) return;
     const messages: string[] = [];
     let remaining = MAX_CHARS;
+    // Walk backwards from each end marker to the last assistant reply in its turn.
+    // The summaries only travel with this command. Never persist them on the branch.
+    const pages = new Map<string, string>(encodedPages ? JSON.parse(Buffer.from(encodedPages, "base64url").toString()) : []);
+    let shown: string | undefined;
     const entries = ctx.sessionManager.getBranch();
     for (let i = entries.length - 1; i >= 0 && messages.length < MAX_MESSAGES && remaining > 0; i--) {
       const entry = entries[i];
+      if (entry?.type === "custom" && entry.customType === TURN_MARKER) {
+        const marker = entry.data as { turnId?: string; end?: boolean } | undefined;
+        shown = marker?.end && marker.turnId ? pages.get(marker.turnId) : undefined;
+        continue;
+      }
       if (entry?.type !== "message") continue;
       const msg = entry.message;
       if (msg.role !== "user" && msg.role !== "assistant") continue;
-      const text = typeof msg.content === "string" ? msg.content :
+      let text = typeof msg.content === "string" ? msg.content :
         msg.content.map(part => part.type === "text" ? part.text : "").join("").trim();
+      // Pi receives a handoff as part of its first user message. Its tool lines
+      // may include page previews or failed attempts, so omit those from predictions.
+      if (msg.role === "user" && text.startsWith("<conversation-handoff ")) {
+        const end = text.indexOf("</conversation-handoff>");
+        if (end >= 0) {
+          text = text.slice(0, end).split("\\n").filter(line => !line.startsWith("- (tool) ")).join("\\n") + text.slice(end);
+        }
+      }
+      if (shown && msg.role === "assistant") {
+        text = [text, shown].filter(Boolean).join("\\n");
+        shown = undefined;
+      }
       if (!text) continue;
       const tail = text.slice(-Math.min(${PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE}, remaining));
       messages.unshift(msg.role + ": " + tail);
@@ -334,6 +356,16 @@ export default async function threadlines(pi: ExtensionAPI) {
         systemPrompt: SUGGESTION_INSTRUCTIONS,
         messages: [{role: "user", content: "<conversation>\\n" + messages.join("\\n") + "\\n</conversation>", timestamp: Date.now()}],
       }, { signal: controller.signal, maxTokens: 128 }).result();
+      if (result.usage) {
+        ctx.ui.notify(
+          SUGGESTION_USAGE_PREFIX + turnId + ":" + JSON.stringify({
+            provider: result.provider ?? ctx.model.provider,
+            model: result.model ?? ctx.model.id,
+            usage: result.usage,
+          }),
+          "info",
+        );
+      }
       if (controller.signal.aborted || result.stopReason !== "stop") return;
       const text = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
       if (text) ctx.ui.notify(SUGGESTION_PREFIX + turnId + ":" + text, "info");
@@ -347,7 +379,7 @@ export default async function threadlines(pi: ExtensionAPI) {
   pi.registerCommand(TURN_COMMAND, {
     description: "Set by Threadlines",
     handler: async (args, ctx) => {
-      const [given, turnId, mark, suggest] = args.trim().split(/\\s+/);
+      const [given, turnId, mark, suggest, pages] = args.trim().split(/\\s+/);
       if (!nonce || given !== nonce || !turnId) return;
       stopPrediction();
       pi.appendEntry(
@@ -356,7 +388,7 @@ export default async function threadlines(pi: ExtensionAPI) {
           ? { turnId, [mark]: true }
           : { turnId },
       );
-      if (mark === "end" && suggest === "suggest") void predict(ctx, turnId).catch(() => {});
+      if (mark === "end" && suggest === "suggest") void predict(ctx, turnId, pages).catch(() => {});
     },
   });
 
@@ -742,8 +774,14 @@ export const piTurnCommandText = (input: {
   /** Where the turn ended, a turn Pi started itself, or a turn a revert dropped. */
   readonly mark?: PiTurnMark | undefined;
   readonly suggest?: boolean;
-}) =>
-  `/${PI_TURN_COMMAND} ${input.nonce} ${input.turnId}${input.mark ? ` ${input.mark}` : ""}${input.suggest ? " suggest" : ""}`;
+  readonly pages?: ReadonlyMap<string, string> | undefined;
+}) => {
+  const pages =
+    input.suggest && input.pages?.size
+      ? " " + Buffer.from(JSON.stringify([...input.pages])).toString("base64url")
+      : "";
+  return `/${PI_TURN_COMMAND} ${input.nonce} ${input.turnId}${input.mark ? ` ${input.mark}` : ""}${input.suggest ? " suggest" : ""}${pages}`;
+};
 
 /** The mode command's prompt text, as the adapter sends it. */
 export function piModeCommandText(input: {

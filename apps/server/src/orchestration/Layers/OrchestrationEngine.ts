@@ -32,10 +32,11 @@ import {
   orchestrationCommandsTotal,
   orchestrationCommandDuration,
 } from "../../observability/Metrics.ts";
+import { timeStartupStep } from "../../observability/startupStepTimers.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
-import { UsageRouting } from "../usageRouting.ts";
+import { isRoomAccountSwitch, UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -44,7 +45,7 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
-import { decideOrchestrationCommand } from "../decider.ts";
+import { decideOrchestrationCommand, findRetryTargetMessage } from "../decider.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
 import { checkoutOf } from "../threadMoveDecisions.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
@@ -129,7 +130,47 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.outside-work.clear",
   "thread.diffstat.rebase",
   "thread.turn.diff.summary.update",
+  "thread.sent-model.record",
 ]);
+
+function isShellOnlyCommand(
+  command: OrchestrationCommand,
+  readModel: OrchestrationReadModel,
+): boolean {
+  if (SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+    return true;
+  }
+  if (command.type === "thread.session.set") {
+    if (
+      command.peerDelivery !== undefined ||
+      command.turnStartedBy !== undefined ||
+      command.sourceProposedPlan !== undefined ||
+      command.usageLimit !== undefined ||
+      (command.session.lastErrorUsageLimit ?? null) !== null
+    ) {
+      return false;
+    }
+    const thread = readModel.threads.find((entry) => entry.id === command.threadId);
+    if (thread === undefined) {
+      return false;
+    }
+    if (
+      (thread.session?.continueAtReset ?? null) !== null ||
+      (thread.session?.lastErrorUsageLimit?.pendingSwitch ?? null) !== null
+    ) {
+      return false;
+    }
+    if (
+      command.session.status === "running" &&
+      command.session.activeTurnId !== null &&
+      thread.parentThreadId !== null
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 function collectKnownThreadIdsInValue(
   value: unknown,
@@ -307,12 +348,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const engineScope = yield* Effect.scope;
   let lastStaleRefreshAtMs = Number.NEGATIVE_INFINITY;
   const STALE_USAGE_REFRESH_COOLDOWN_MS = 30_000;
-  const readUsageRouting = Effect.gen(function* () {
+  const readUsageRouting = Effect.fnUntraced(function* (command: OrchestrationCommand) {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
     const { accounts } = config;
-    if (accounts.length === 0) return null;
+    // A room backup still needs its shared history checked before we save the choice.
+    if (accounts.length === 0 && !isRoomAccountSwitch(command)) return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;
@@ -416,7 +458,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
       }
 
-      if (unhydratedThreadIds.size === 0 || SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+      if (unhydratedThreadIds.size === 0 || isShellOnlyCommand(command, commandReadModel)) {
         return;
       }
 
@@ -694,12 +736,57 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // before running decider invariants.
         yield* hydrateThreadsForCommand(envelope.command);
 
+        const retrySourceProposedPlan = yield* Effect.gen(function* () {
+          const command = envelope.command;
+          if (command.type !== "thread.turn.retry" && command.type !== "thread.turn.resend") {
+            return undefined;
+          }
+          const thread = commandReadModel.threads.find((entry) => entry.id === command.threadId);
+          if (thread === undefined) {
+            return undefined;
+          }
+          const targetMessage = findRetryTargetMessage(thread, command);
+          if (
+            targetMessage?.eventSequence === undefined ||
+            targetMessage.eventSequence > commandReadModel.snapshotSequence
+          ) {
+            return undefined;
+          }
+          const events = yield* eventStore.readThreadEvents({
+            threadId: thread.id,
+            fromSequenceExclusive: targetMessage.eventSequence - 1,
+            toSequenceInclusive: commandReadModel.snapshotSequence,
+            limit: 32,
+          });
+          const messageEvent = events.find(
+            (event) =>
+              event.sequence === targetMessage.eventSequence &&
+              event.type === "thread.message-sent" &&
+              event.payload.messageId === targetMessage.id,
+          );
+          if (messageEvent === undefined) {
+            return undefined;
+          }
+          const startEvent = events.find(
+            (event) =>
+              event.type === "thread.turn-start-requested" &&
+              event.payload.threadId === thread.id &&
+              event.payload.messageId === targetMessage.id &&
+              event.causationEventId === messageEvent.eventId &&
+              event.commandId === messageEvent.commandId,
+          );
+          return startEvent?.type === "thread.turn-start-requested"
+            ? startEvent.payload.sourceProposedPlan
+            : undefined;
+        });
+
         // A limit continuation chooses and stamps the account in the same decision.
         // Use one lazy snapshot for both. Dispatch reads it again after startup.
-        const routing = yield* Effect.cached(readUsageRouting);
+        const routing = yield* Effect.cached(readUsageRouting(envelope.command));
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
+          ...(retrySourceProposedPlan !== undefined ? { retrySourceProposedPlan } : {}),
         }).pipe(Effect.provideService(UsageRouting, routing));
         if (
           envelope.command.type === "thread.action.respond" &&
@@ -844,18 +931,21 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     );
   };
 
-  yield* projectionPipeline.bootstrap;
-  if (
-    projectionSnapshotQuery.getCommandReadModelShell &&
-    projectionSnapshotQuery.getCommandThreadDetails
-  ) {
-    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModelShell();
-    for (const thread of commandReadModel.threads) {
-      unhydratedThreadIds.add(thread.id);
+  // The window waits for this. `startupReads.test.ts` keeps it off chat history.
+  yield* Effect.gen(function* () {
+    yield* projectionPipeline.bootstrap;
+    if (
+      projectionSnapshotQuery.getCommandReadModelShell &&
+      projectionSnapshotQuery.getCommandThreadDetails
+    ) {
+      commandReadModel = yield* projectionSnapshotQuery.getCommandReadModelShell();
+      for (const thread of commandReadModel.threads) {
+        unhydratedThreadIds.add(thread.id);
+      }
+    } else {
+      commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
     }
-  } else {
-    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
-  }
+  }).pipe(timeStartupStep("chatsMs"));
 
   const worker = Effect.forever(
     Queue.take(commandQueue).pipe(Effect.flatMap(restartAdmission.guard(processEnvelope))),

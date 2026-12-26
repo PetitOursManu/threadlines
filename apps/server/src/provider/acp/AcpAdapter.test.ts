@@ -36,6 +36,8 @@ import { createModelSelection } from "@threadlines/shared/model";
 
 import {
   ApprovalRequestId,
+  TurnId,
+  ThreadParticipantId,
   MessageId,
   CursorSettings,
   ProviderDriverKind,
@@ -44,6 +46,7 @@ import {
   ProviderInstanceId,
 } from "@threadlines/contracts";
 
+import { suggestionPageFixture } from "../promptSuggestionPages.test-helper.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
@@ -54,11 +57,14 @@ import { PROJECT_NOTE_WRITE_INSTRUCTION } from "../../projectContext/projectNote
 import { ensurePageAssetsDir, PAGE_ASSETS_DIR_NAME } from "../../pages/PageStore.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   type AcpAdapterShape,
   acpDiffFileChanges,
   buildAcpSystemPromptAppend,
   makeAcpAdapter,
-  parseAcpResumeCursor,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
 import {
@@ -611,15 +617,18 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     }),
   );
 
-  it.effect("keeps only the earlier turn after an agent rewinds to its reply", () =>
+  it.effect("reports title and quota changes, and a revert the agent keeps", () =>
     Effect.gen(function* () {
-      const threadId = ThreadId.make("agent-rewind");
-      const binaryPath = yield* Effect.promise(() =>
-        makeMockAgentWrapper({ T3_ACP_MODERN: "after" }),
-      );
+      const threadId = ThreadId.make("modern-updates");
+      const binaryPath = yield* Effect.promise(() => makeMockAgentWrapper({ T3_ACP_MODERN: "1" }));
+      const updates = yield* Queue.unbounded<number>();
       const adapter = yield* makeAcpAdapter(
         CURSOR_ACP_DESCRIPTOR,
         decodeCursorSettings({ enabled: true, binaryPath }),
+        {
+          onQuotaStatus: (snapshot) =>
+            Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
+        },
       );
       yield* adapter.startSession({
         threadId,
@@ -627,82 +636,29 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         cwd: process.cwd(),
         runtimeMode: "full-access",
       });
-      for (const input of ["one", "two"]) {
-        const done = yield* adapter.streamEvents.pipe(
-          Stream.filter((e) => e.type === "turn.completed"),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-        yield* adapter.sendTurn({
-          threadId,
-          input,
-          attachments: [],
-          messageId: MessageId.make(input),
-        });
-        yield* Fiber.join(done);
-      }
-      assert.lengthOf((yield* adapter.readThread(threadId)).turns, 1);
-      const [current] = yield* adapter.listSessions();
-      assert.deepEqual(
-        parseAcpResumeCursor(current?.resumeCursor)?.history.map((entry) => entry.messageId),
-        ["one"],
+      assert.equal(yield* Queue.take(updates), 1);
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
       );
+      const messageId = MessageId.make("local");
+      yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
+      const [title, done] = Array.from(yield* Fiber.join(events));
+      assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
+      assert.equal(done?.type, "turn.completed");
+      assert.equal(yield* Queue.take(updates), 0);
+      const result = yield* adapter.rollbackThread(threadId, 1, {
+        targetUserMessageId: messageId,
+      });
+      // ACP v1 has no rewind, so the agent still remembers the reverted turn.
+      assert.isFalse(result.conversationRolledBack);
+      assert.equal(result.turns.length, 0);
       yield* adapter.stopSession(threadId);
     }),
   );
-  for (const mode of ["rewind", "revoke", "autonomous"]) {
-    it.effect("handles ACP cursor updates and title changes: " + mode, () =>
-      Effect.gen(function* () {
-        const threadId = ThreadId.make("modern-" + mode);
-        const binaryPath = yield* Effect.promise(() =>
-          makeMockAgentWrapper({ T3_ACP_MODERN: mode }),
-        );
-        const updates = yield* Queue.unbounded<number>();
-        const adapter = yield* makeAcpAdapter(
-          CURSOR_ACP_DESCRIPTOR,
-          decodeCursorSettings({ enabled: true, binaryPath }),
-          {
-            onQuotaStatus: (snapshot) =>
-              Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
-          },
-        );
-        yield* adapter.startSession({
-          threadId,
-          provider: ProviderDriverKind.make("cursor"),
-          cwd: process.cwd(),
-          runtimeMode: "full-access",
-        });
-        assert.equal(yield* Queue.take(updates), 1);
-        const events = yield* adapter.streamEvents.pipe(
-          Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
-          Stream.take(2),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        const messageId = MessageId.make("local");
-        yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
-        const [title, done] = Array.from(yield* Fiber.join(events));
-        assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
-        assert.equal(done?.type, "turn.completed");
-        assert.equal(yield* Queue.take(updates), 0);
-        if (mode === "autonomous") {
-          assert.deepEqual((yield* adapter.readThread(threadId)).turns, []);
-          const [current] = yield* adapter.listSessions();
-          assert.isFalse(Object.hasOwn(current?.resumeCursor ?? {}, "history"));
-          yield* adapter.stopSession(threadId);
-          return;
-        }
-        const result = yield* adapter.rollbackThread(threadId, 1, {
-          targetUserMessageId: messageId,
-        });
-        assert.equal(result.conversationRolledBack, mode === "rewind");
-        assert.equal(result.turns.length, 0);
-        const session = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
-        assert.equal(Object.hasOwn(session?.resumeCursor ?? {}, "history"), mode === "revoke");
-        yield* adapter.stopSession(threadId);
-      }),
-    );
-  }
+
   it.effect("starts a session and maps mock ACP prompt flow to runtime events", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;
@@ -1041,7 +997,8 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           runtimeMode: "full-access",
           modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
           roomTools: true,
-          projectInstructions: `Project brief for "Demo".\n\n${PROJECT_NOTE_WRITE_INSTRUCTION}`,
+          projectInstructions: `Project brief for "Demo".\n\n- Flaky test\n${PROJECT_NOTE_WRITE_INSTRUCTION}`,
+          projectInstructionsWithoutNoteTools: `Project brief for "Demo".\n\n- Flaky test: Wait for the picker.`,
         });
         assert.equal(session.roomTools, false);
         const completed = yield* adapter.streamEvents.pipe(
@@ -1064,6 +1021,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           .map((part) => part.text ?? "")
           .join("");
         assert.include(text, 'Project brief for "Demo".');
+        assert.include(text, "- Flaky test: Wait for the picker.");
         assert.notInclude(text, "project_note_write");
       }).pipe(Effect.provide(isolatedLayer));
     },
@@ -2647,6 +2605,77 @@ it("reads an edit's Windows URL pathnames as the files they name", () => {
 });
 
 it.live(
+  "counts page-only replies but skips empty turns in the eight-message suggestion history",
+  () =>
+    Effect.gen(function* () {
+      const binaryPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({ T3_ACP_SILENT_PROMPT_STOP_REASON: "end_turn" }),
+      );
+      const fixture = yield* suggestionPageFixture;
+      const samples = yield* Queue.unbounded<readonly string[]>();
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath }),
+        {
+          promptSuggestions: {
+            shouldSuggest: () => Effect.succeed(true),
+            sample: ({ messages }) =>
+              Queue.offer(
+                samples,
+                messages.map((m) => m.text),
+              ).pipe(Effect.as(undefined)),
+          },
+        },
+      ).pipe(Effect.provide(fixture.layer));
+      const threadId = ThreadId.make("page-only");
+      const prior = Array.from({ length: 7 }, (_, i) => String(i));
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        contextSeed: {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("codex"),
+          entries: prior.map((text) => ({
+            kind: "message" as const,
+            role: "assistant" as const,
+            text,
+          })),
+        },
+      });
+      yield* adapter.sendTurn({ threadId, input: "check", suggestNextMessage: true });
+      assert.deepEqual(yield* Queue.take(samples).pipe(Effect.timeout("5 seconds")), [
+        ...prior,
+        "check",
+      ]);
+      const ready = yield* Deferred.make<boolean>();
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "show it",
+        suggestNextMessage: true,
+        suggestionReady: Deferred.await(ready),
+      });
+      yield* fixture.publish(threadId, turn.turnId, "<h1>After</h1>");
+      yield* Deferred.succeed(ready, true);
+      assert.deepEqual(yield* Queue.take(samples).pipe(Effect.timeout("5 seconds")), [
+        ...prior.slice(2),
+        "check",
+        "show it",
+        'Inline page shown to the user: "Usage popover hierarchy | After"',
+      ]);
+      yield* adapter.stopAll();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "acp-page-only-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
   "emits prompt suggestions after completed user turns, skips non-user turns, and drops stale suggestions when a new turn starts",
   () =>
     Effect.gen(function* () {
@@ -2655,6 +2684,8 @@ it.live(
           T3_ACP_PROMPT_RESPONSE_TEXT: "Done! Want me to run the browser suite next?",
         }),
       );
+      const fixture = yield* suggestionPageFixture;
+      const pagesReady = yield* Deferred.make<boolean>();
       const sampleStarted = yield* Deferred.make<void>();
       const releaseBlockedSample = yield* Deferred.make<void>();
       let blockNextSample = false;
@@ -2693,7 +2724,7 @@ it.live(
             }),
           },
         },
-      );
+      ).pipe(Effect.provide(fixture.layer));
 
       const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
       const allEvents: Array<ProviderRuntimeEvent> = [];
@@ -2704,7 +2735,22 @@ it.live(
       ).pipe(Effect.forkScoped);
 
       const threadId = ThreadId.make("acp-prompt-suggestions-thread");
+      const seededTurn = TurnId.make("seeded");
+      yield* fixture.publish(threadId, seededTurn, "## Before\n\n## After", {
+        kind: "markdown",
+        title: "Earlier layout",
+      });
       yield* adapter.startSession({
+        contextSeed: {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("codex"),
+          entries: [
+            { kind: "tool", text: "preview_page: preview only" },
+            { kind: "tool", text: "show_page: failed publish" },
+            { kind: "tool", text: "show_page: refused publish" },
+            { kind: "message", role: "assistant", turnId: seededTurn, text: "Previous reply" },
+          ],
+        },
         provider: ProviderDriverKind.make("cursor"),
         threadId,
         cwd: process.cwd(),
@@ -2716,7 +2762,17 @@ it.live(
         threadId,
         input: "Fix the sidebar spacing",
         suggestNextMessage: true,
+        suggestionReady: Deferred.await(pagesReady),
       });
+      yield* fixture.publish(
+        threadId,
+        firstTurn.turnId,
+        "<button>Dark</button><button>Light</button><h2>Before</h2><h2>After</h2>",
+      );
+      yield* fixture.publish(threadId, firstTurn.turnId, "other agent", {
+        participantId: ThreadParticipantId.make(crypto.randomUUID()),
+      });
+      yield* Deferred.succeed(pagesReady, true);
 
       const waitForEvent = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
         Effect.gen(function* () {
@@ -2735,8 +2791,15 @@ it.live(
         assert.equal(suggestionEvent.payload.suggestion, "Run the browser suite.");
       }
       assert.deepEqual(seenBatches[0], [
+        {
+          role: "assistant",
+          text: 'Previous reply\nInline page shown to the user: "Earlier layout | Before | After"',
+        },
         { role: "user", text: "Fix the sidebar spacing" },
-        { role: "assistant", text: "Done! Want me to run the browser suite next?" },
+        {
+          role: "assistant",
+          text: 'Done! Want me to run the browser suite next?\nInline page shown to the user: "Usage popover hierarchy | Dark | Light | Before | After"',
+        },
       ]);
 
       // 2. Non-user turn (suggestNextMessage omitted) -> no suggestion sampled.
@@ -4222,6 +4285,122 @@ it.live(
     ),
 );
 
+it.live(
+  "thread-scoped warmUpStandby is adopted on resume and fork without spawning a second process",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-thread-standby-resume-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, { T3_ACP_ADVERTISE_FORK: "1" }),
+      );
+      const threadScopedDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        standbyWarmUp: true,
+        standbyPoolScope: "thread" as const,
+      };
+      const adapter = yield* makeAcpAdapter(
+        threadScopedDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+
+      // First establish a persisted session to resume and fork from.
+      const resumeThreadId = ThreadId.make("acp-thread-standby-resume");
+      const initial = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      assert.isDefined(initial.resumeCursor);
+      yield* adapter.stopSession(resumeThreadId);
+
+      // Warm a thread-scoped standby with a resumeCursor (for example, Antigravity focus/typing).
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: initial.resumeCursor,
+      });
+      let beforeResume: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeResume = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeResume.filter((entry) => entry.method === "initialize").length >= 2) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      assert.equal(beforeResume.filter((entry) => entry.method === "initialize").length, 2);
+      const loadsBeforeResume = beforeResume.filter(
+        (entry) => entry.method === "session/load" || entry.method === "session/resume",
+      ).length;
+
+      // Resuming the thread adopts the pre-initialized thread standby (no 3rd initialize).
+      const resumed = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: initial.resumeCursor,
+      });
+      assert.isUndefined(resumed.resumeFailed);
+      assert.equal(resumed.providerThreadId, initial.providerThreadId);
+      const afterResume = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterResume.filter((entry) => entry.method === "initialize").length, 2);
+      assert.equal(
+        afterResume.filter(
+          (entry) => entry.method === "session/load" || entry.method === "session/resume",
+        ).length,
+        loadsBeforeResume + 1,
+      );
+      yield* adapter.stopSession(resumeThreadId);
+
+      // Warm a thread-scoped standby for a native fork and verify adoption runs session/fork.
+      const forkThreadId = ThreadId.make("acp-thread-standby-fork");
+      const forkFrom = {
+        providerThreadId: initial.providerThreadId!,
+        sourceResumeCursor: initial.resumeCursor,
+      };
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        forkFrom,
+      });
+      let beforeFork: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeFork = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeFork.filter((entry) => entry.method === "initialize").length >= 3) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      assert.equal(beforeFork.filter((entry) => entry.method === "initialize").length, 3);
+      assert.equal(beforeFork.filter((entry) => entry.method === "session/fork").length, 0);
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        forkFrom,
+      });
+      const afterFork = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterFork.filter((entry) => entry.method === "initialize").length, 3);
+      assert.equal(afterFork.filter((entry) => entry.method === "session/fork").length, 1);
+      yield* adapter.stopSession(forkThreadId);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-thread-standby-resume-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
 it.effect(
   "forks natively via standard ACP session/fork at the latest turn, rejects mid-thread cuts before spawning, and supports persisted source cursors",
   () =>
@@ -5406,6 +5585,358 @@ rl.on("line", (line) => {
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-cwd-resume-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "advertises session.compaction on interactive ACP sessions, handles mid-turn/idle compactions, and suppresses load replay",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-compaction-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const mockBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_EMIT_COMPACTION: "1",
+          T3_ACP_PROMPT_RESPONSE_TEXT: "ok",
+        }),
+      );
+
+      const adapter = yield* makeAcpAdapter(
+        {
+          ...CURSOR_ACP_DESCRIPTOR,
+          supportsReview: () => true,
+          sideRuntime: ({ settings, cwd }) =>
+            Effect.gen(function* () {
+              const built = CURSOR_ACP_DESCRIPTOR.spawn(settings, cwd);
+              const spawn = Effect.isEffect(built) ? yield* built : built;
+              return {
+                spawn,
+                approvals: "decline" as const,
+                verifyStarted: Effect.void,
+              };
+            }),
+        },
+        decodeCursorSettings({ enabled: true, binaryPath: mockBinary }),
+      );
+
+      const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const allEvents: Array<ProviderRuntimeEvent> = [];
+      const eventFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          allEvents.push(event);
+        }).pipe(Effect.andThen(Queue.offer(events, event)), Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const waitForEvent = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
+        Effect.gen(function* () {
+          while (true) {
+            const next = yield* Queue.take(events);
+            if (predicate(next)) return next;
+          }
+        }).pipe(Effect.timeout("5 seconds"));
+
+      // 1. Resuming via session/load suppresses replayed compaction updates.
+      const threadId = ThreadId.make("acp-compaction-main");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "mock-session-1" },
+      });
+      yield* Effect.sleep(Duration.millis(30));
+      assert.equal(
+        allEvents.some(
+          (event) =>
+            (event.type === "item.started" || event.type === "item.completed") &&
+            event.payload.itemType === "context_compaction",
+        ),
+        false,
+      );
+
+      // 2. Mid-turn chunk-before-update compaction merges summary, patches post-completion
+      //    updates in place on the same itemId, and sets compactsAutomatically.
+      const midTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_mid_turn__",
+      });
+      const midCompleted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      if (midCompleted.type === "item.completed") {
+        assert.equal(midCompleted.payload.status, "completed");
+        assert.deepStrictEqual(midCompleted.payload.data, {
+          trigger: "auto",
+          summary: "Summary part 1. Summary part 2.",
+        });
+      }
+      const usageEvent = yield* waitForEvent(
+        (event) => event.type === "thread.token-usage.updated" && event.threadId === threadId,
+      );
+      if (usageEvent.type === "thread.token-usage.updated") {
+        assert.equal(usageEvent.payload.usage.compactsAutomatically, true);
+      }
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === midTurn.turnId,
+      );
+      const midTurnCompactionStarts = allEvents.filter(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      const midTurnCompactionCompletes = allEvents.filter(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      assert.equal(midTurnCompactionStarts.length, 1);
+      assert.equal(new Set(midTurnCompactionCompletes.map((event) => event.itemId)).size, 1);
+      assert.equal(midTurnCompactionCompletes[0]?.itemId, midTurnCompactionStarts[0]?.itemId);
+      const lastMidComplete = midTurnCompactionCompletes.at(-1);
+      if (lastMidComplete?.type === "item.completed") {
+        assert.deepStrictEqual(lastMidComplete.payload.data, {
+          trigger: "auto",
+          summary: "Summary part 1. Summary part 2. Extra.",
+        });
+      }
+
+      // 2b. Idle compaction overlapping a follow-up turn returns to ready once both end.
+      const overlapStartTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_overlap_start__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === overlapStartTurn.turnId,
+      );
+      const overlapCompactionStart = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "running",
+      );
+      const overlapFinishTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_overlap_finish__",
+      });
+      yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === overlapCompactionStart.itemId,
+      );
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === overlapFinishTurn.turnId,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "ready",
+      );
+
+      // 3. Idle compaction between turns flips live session to running then back to ready.
+      const idleTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === idleTurn.turnId,
+      );
+      const idleStarted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "running",
+      );
+      const idleCompleted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === idleStarted.itemId,
+      );
+      assert.equal(idleCompleted.type, "item.completed");
+      yield* waitForEvent(
+        (event) =>
+          event.type === "session.state.changed" &&
+          event.threadId === threadId &&
+          event.payload.state === "ready" &&
+          event.payload.reason === "status:compacted",
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "ready",
+      );
+
+      // 4. A compaction the agent never finishes fails when its turn ends.
+      const unfinishedTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_unfinished__",
+      });
+      const unfinished = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === unfinishedTurn.turnId,
+      );
+      if (unfinished.type === "item.completed") {
+        assert.equal(unfinished.payload.status, "failed");
+        assert.equal(unfinished.payload.detail, "Turn ended before context compaction completed.");
+      }
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === unfinishedTurn.turnId,
+      );
+
+      // 5. One still running between turns fails when the session stops.
+      const beforeStopTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_left_open__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === beforeStopTurn.turnId,
+      );
+      const leftOpen = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
+      );
+      yield* adapter.stopSession(threadId);
+      const stopped = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === leftOpen.itemId,
+      );
+      if (stopped.type === "item.completed") {
+        assert.equal(stopped.payload.status, "failed");
+        assert.equal(stopped.payload.detail, "Session stopped during context compaction.");
+      }
+
+      // 6. Lockdown side-review session must NOT advertise session.compaction.
+      const sideThread = ThreadId.make("acp-compaction-side");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: sideThread,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+        lockdown: "side-review",
+      });
+      yield* adapter.stopSession(sideThread);
+      yield* Fiber.interrupt(eventFiber);
+
+      const logLines = (yield* Effect.promise(() => readFile(requestLogPath, "utf8")))
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+      const initCalls = logLines.filter((entry) => entry.method === "initialize");
+      assert.equal(initCalls.length, 2);
+      const interactiveCaps = initCalls[0]?.params?.clientCapabilities as
+        | { session?: { compaction?: unknown; cursors?: unknown; rewind?: unknown } }
+        | undefined;
+      const lockdownCaps = initCalls[1]?.params?.clientCapabilities as
+        | { session?: { compaction?: unknown } }
+        | undefined;
+      assert.deepStrictEqual(interactiveCaps?.session?.compaction, {});
+      // ACP v1 dropped rewind in schema-v1.39.0, so an agent must not think we handle it.
+      assert.equal(interactiveCaps?.session?.rewind, undefined);
+      assert.equal(interactiveCaps?.session?.cursors, undefined);
+      assert.equal(lockdownCaps?.session?.compaction, undefined);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-compaction-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "records ACP token usage telemetry with communityAgentId even when recordTurnUsage is omitted",
+  () =>
+    Effect.gen(function* () {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+
+      const wrapperPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_EMIT_THOUGHTS: "1",
+          T3_ACP_REPORT_USAGE: "1",
+        }),
+      );
+
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const adapter = yield* makeAcpAdapter(
+            {
+              ...CURSOR_ACP_DESCRIPTOR,
+              driverKind: ProviderDriverKind.make("acpRegistry"),
+            },
+            decodeCursorSettings({ binaryPath: wrapperPath }),
+            {
+              communityAgentId: "goose",
+            },
+          );
+          const threadId = ThreadId.make("acp-community-tokens");
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("acpRegistry"),
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+          });
+          const completedFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "turn.completed")),
+          ).pipe(Effect.forkChild);
+          yield* adapter.sendTurn({
+            threadId,
+            input: "say hi",
+          });
+          const completed = yield* Fiber.join(completedFiber);
+          assert.equal(completed._tag, "Some");
+          yield* adapter.stopSession(threadId);
+
+          assert.equal(recorded.length, 1);
+          assert.equal(recorded[0]?.provider, "acpRegistry");
+          assert.equal(recorded[0]?.communityAgentId, "goose");
+          assert.deepStrictEqual(recorded[0]?.totals, {
+            uncachedInputTokens: 1_111,
+            cachedInputTokens: 4_000,
+            cacheCreationTokens: 0,
+            outputTokens: 53,
+            reasoningTokens: 5,
+          });
+        }).pipe(Effect.provide(telemetryLayer)),
+        Effect.promise(() => rm(path.dirname(wrapperPath), { recursive: true, force: true })),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-tokens-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),

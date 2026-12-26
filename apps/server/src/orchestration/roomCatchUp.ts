@@ -30,10 +30,11 @@ import type {
 } from "@threadlines/contracts";
 
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
-import { isRoomThread, roomAgentKey } from "@threadlines/shared/threadParticipants";
+import { isRoomThread } from "@threadlines/shared/threadParticipants";
 
 import { messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
 import { REQUESTER_GUIDANCE, withRequesterQuestions } from "./requesterQuestions.ts";
+import { roomAgentName } from "./messageAgentModels.ts";
 import { handOffReplyText } from "./agentRequestDecisions.ts";
 
 /** Messages an agent joining late gets verbatim. */
@@ -87,7 +88,7 @@ export interface RoomCatchUpInput {
   readonly fresh?: boolean;
   /**
    * The agent was just given the whole conversation another way (a moved
-   * room's summary, docs/design/fleet.md, Part 3f, (i)): the note still says
+   * room's summary): the note still says
    * where it is and who is here, even with nothing new since.
    */
   readonly introduce?: boolean;
@@ -122,37 +123,9 @@ export interface RoomCatchUp {
 type RoomCatchUpThread = RoomCatchUpInput["thread"];
 
 /**
- * An agent as the room introduces it to another agent. The user may call an
- * agent by the name they gave it ("Reviewer"), so every agent is introduced
- * with it.
- */
-function roomAgentName(
-  thread: RoomCatchUpThread,
-  id: ThreadParticipantId | null,
-  message?: OrchestrationMessage,
-): string {
-  const stamp = message?.agentModels?.[roomAgentKey(id)];
-  if (id === null) {
-    const model = stamp?.modelSelection.model ?? thread.modelSelection.model;
-    return thread.agentRole !== undefined
-      ? `the thread's own agent, "${thread.agentRole}" (${model})`
-      : `the thread's own agent (${model})`;
-  }
-  const participant = thread.participants.find((entry) => entry.id === id);
-  if (participant === undefined) {
-    return "an agent that has left";
-  }
-  const handle = stamp?.handle ?? participant.handle;
-  const model = stamp?.modelSelection.model ?? participant.modelSelection.model;
-  return participant.role !== undefined
-    ? `${handle}, "${participant.role}" (${model})`
-    : `${handle} (${model})`;
-}
-
-/**
  * What a reply (requestKind "reply") came back for: the kind of the request
- * that asked for it. An invite's reply is the review the agent asked for (see
- * docs/design/rooms-agent-invites.md); an ask's or review's is an answer that
+ * that asked for it. An invite's reply is the review the agent asked for;
+ * an ask's or review's is an answer that
  * outran its call.
  */
 function repliedRequestKind(

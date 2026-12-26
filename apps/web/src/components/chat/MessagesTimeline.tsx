@@ -9,6 +9,8 @@ import {
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationCheckBack,
   type OrchestrationLatestTurnState,
+  type OrchestrationThreadVerificationState,
+  type OrchestrationVerificationRun,
   type ProjectNoteSuggestion,
   type ProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
@@ -22,6 +24,11 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
+import {
+  VerificationCheckCard,
+  VerificationPausedNotice,
+  type VerificationActions,
+} from "./VerificationCheckCard";
 import { SideRow, WorkingTimer, RoomAgentIcon, formatWorkingDuration } from "./SideBox";
 import {
   createContext,
@@ -32,6 +39,7 @@ import {
   use,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -117,7 +125,6 @@ import {
 import { ScheduledRunIcon } from "../scheduled/ScheduledRunIcon";
 import {
   ArrowDownIcon,
-  ArrowUpIcon,
   CheckIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -128,6 +135,7 @@ import {
   KeyRoundIcon,
   LoaderIcon,
   LogInIcon,
+  MessageCircleQuestionMarkIcon,
   MonitorDownIcon,
   NotebookPenIcon,
   RefreshCwIcon,
@@ -196,6 +204,7 @@ import {
   deriveMessagesTimelineRows,
   deriveRememberedMessagesTimelineRows,
   estimateTimelineRowHeight,
+  hasAnswerFooter,
   resolveAssistantMessageCopyState,
   foldsAgentMessage,
   movedInBroughtLine,
@@ -209,11 +218,7 @@ import {
   type TurnSummary,
   type MessagesTimelineRow,
 } from "./MessagesTimeline.logic";
-import {
-  isSettledThreadStartEntry,
-  type SideAnswerContext,
-  threadStartTurnKey,
-} from "./timelineRowsShared";
+import { isSettledThreadStartEntry, threadStartTurnKey } from "./timelineRowsShared";
 import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
 import {
   PickedElementContextChip,
@@ -230,6 +235,7 @@ import {
   liveCheckBacks,
   nextCheckBack,
 } from "./checkBacks";
+import { useLocalDayStartMs } from "../../hooks/useLocalDayStartMs";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import {
   deriveDisplayedUserMessageState,
@@ -241,13 +247,14 @@ import {
   type PickedElementContextDraft,
 } from "~/lib/pickedElementContext";
 import {
+  formatDrawingSource,
   formatParsedDrawingDescriptor,
   type ParsedDrawingContextEntry,
 } from "~/lib/drawingContext";
 import { cn, pluralize } from "~/lib/utils";
 import { useUiStateStore } from "~/uiStateStore";
 import { type TimestampFormat } from "@threadlines/contracts/settings";
-import { formatDateAndTime, formatTimestamp } from "../../timestampFormat";
+import { formatDateAndTime, formatTimestamp, uses12HourClock } from "../../timestampFormat";
 import { useSettings } from "../../hooks/useSettings";
 import { useStreamingHeightFloor } from "../../hooks/useStreamingHeightFloor";
 import {
@@ -301,7 +308,20 @@ import {
 import { useKept, useStableHandlers } from "../../hooks/useStableIdentity";
 import { shallow } from "zustand/vanilla/shallow";
 import { RoomReviewTag } from "./RoomReviewTag";
-import { foldedReviews, sideResult, type SideAnswerView } from "./sideAnswers";
+import {
+  CaptionAgentName,
+  CaptionName,
+  CaptionSeparator,
+  CHAT_CAPTION_TEXT_CLASS,
+  ChatCaption,
+} from "./ChatCaption";
+import {
+  foldedSideExchanges,
+  sideLive,
+  sideResult,
+  sideStatus,
+  type SideAnswerView,
+} from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
@@ -330,6 +350,7 @@ export type OpenThread = (
 ) => void;
 
 interface TimelineRowSharedState {
+  formatTimestamp: (iso: string) => string;
   timestampFormat: TimestampFormat;
   /** Room agents by `roomAgentKey`; null outside rooms. */
   roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
@@ -339,8 +360,6 @@ interface TimelineRowSharedState {
   agentModelLabeler: AgentModelLabeler | null;
   /** Agent messages that start a new speaker's stretch and carry an author line. */
   authorLineMessageIds: ReadonlySet<MessageId>;
-  /** A side answer's review or question, for the name its steps carry. */
-  sideAnswerContext: ReadonlyMap<SideTurnId, SideAnswerContext>;
   /** Room requests still open, by their request message. */
   openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest>;
   queuedFollowUpIds: ReadonlySet<string>;
@@ -376,9 +395,9 @@ interface TimelineRowSharedState {
   onAddTranscriptHighlightContext?:
     | ((selection: TranscriptHighlightContextSelection) => void)
     | undefined;
-  /** Opens or closes a landed review. */
-  onToggleSideAnswer: (sideTurnId: SideTurnId) => void;
-  /** Scrolls to a message: a side answer posted below, or its question. */
+  /** Opens or folds a side exchange's row in the chat. */
+  onSetSideAnswerOpen: (sideTurnId: SideTurnId, open: boolean) => void;
+  /** Scrolls to a message, or to a side exchange's row by its id. */
   onRevealMessage: (messageId: MessageId) => void;
   /** Shows a sent message's picked element again in the preview; absent
    *  outside the desktop app. */
@@ -407,6 +426,15 @@ interface TimelineRowSharedState {
    *  status rows render there and only there; a receipt keeps its compact
    *  tracker chip but must not repeat those rows above the exchange. */
   anchorOwnsLiveAgents: boolean;
+  /** Visible verification runs grouped onto the terminal assistant message of each turn. */
+  verificationRunsByAssistantMessageId: ReadonlyMap<
+    MessageId,
+    ReadonlyArray<OrchestrationVerificationRun>
+  >;
+  /** Id of the newest visible verification run on the thread. */
+  latestVisibleVerificationRunId: string | null;
+  /** Handlers and state for verification check cards. */
+  verificationActions: VerificationActions | null;
 }
 
 /** The turn's spawned agents, summarized on the turn's activity row. */
@@ -574,15 +602,15 @@ function readTimelineListMetrics(list: LegendListRef | null) {
   };
 }
 
-function isTimelineListAtEnd(list: LegendListRef | null): boolean {
+function isTimelineListAtEnd(
+  list: LegendListRef | null,
+  tolerancePx = DEFAULT_SCROLL_END_TOLERANCE_PX,
+): boolean {
   const metrics = readTimelineListMetrics(list);
   if (metrics === null) {
     return Boolean(list?.getState?.().isAtEnd);
   }
-  return isScrollMetricsAtEnd({
-    ...metrics,
-    tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
-  });
+  return isScrollMetricsAtEnd({ ...metrics, tolerancePx });
 }
 
 function readTimelineScrollAdjust(list: LegendListRef | null): number {
@@ -612,32 +640,6 @@ function findFirstVisibleTimelineRow(
   return best === null ? null : { rowKey: best.rowKey, viewTopBelowRowTop: viewTop - best.top };
 }
 
-/**
- * Run `stick` on each of the next `frameCount` frames and return a cancel
- * function. LegendList settles item measurements across a couple of frames
- * after content or layout changes, so a single scroll-to-end lands short.
- */
-function scheduleStickToBottomFrames(frameCount: number, stick: () => void): () => void {
-  const frameIds: number[] = [];
-  const scheduleFrame = (remainingFrames: number) => {
-    const frameId = window.requestAnimationFrame(() => {
-      stick();
-      if (remainingFrames > 1) {
-        scheduleFrame(remainingFrames - 1);
-      }
-    });
-    frameIds.push(frameId);
-  };
-
-  scheduleFrame(frameCount);
-
-  return () => {
-    for (const frameId of frameIds) {
-      window.cancelAnimationFrame(frameId);
-    }
-  };
-}
-
 interface SearchHighlightRegistry {
   readonly set: (name: string, highlight: object) => void;
   readonly get: (name: string) => object | undefined;
@@ -660,7 +662,10 @@ function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
   return rows.findIndex(
     (row) =>
       row.kind === "review-arrival" &&
-      (row.view.question.id === id || row.delivery?.id === id || row.view.answer?.id === id),
+      (row.id === id ||
+        row.view.question.id === id ||
+        row.delivery?.id === id ||
+        row.view.answer?.id === id),
   );
 }
 
@@ -891,7 +896,7 @@ export type NoteSuggestionResolver = (
   suggestion: ProjectNoteSuggestion,
   decision: "keep" | "discard",
 ) => Promise<void>;
-const NO_EXPANDED_SIDE_ANSWERS: ReadonlySet<SideTurnId> = new Set();
+const NO_OPENED_SIDE_TURNS: ReadonlyMap<SideTurnId, boolean> = new Map();
 const NO_FIND_OPEN_REQUESTS: ReadonlyMap<string, number> = new Map();
 /** Keys that scroll the list when it has focus. */
 const SCROLL_KEYS: ReadonlySet<string> = new Set([
@@ -947,6 +952,7 @@ interface MessagesTimelineProps {
   activeTurnStartedAt: string | null;
   listRef: React.RefObject<LegendListRef | null>;
   stickToBottomRequestKey?: number;
+  layoutStickRef?: React.Ref<() => void>;
   timelineEntries: ReturnType<typeof deriveTimelineEntries>;
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
@@ -1046,6 +1052,10 @@ interface MessagesTimelineProps {
   scheduledRunLabel?: string | null | undefined;
   /** The run was an event task's (a webhook glyph on the line, not a clock). */
   scheduledRunEvent?: boolean | undefined;
+  /** Project verification check runs and pause state for this thread. */
+  verification?: OrchestrationThreadVerificationState | null | undefined;
+  /** Actions for stopping, re-running, pausing, or asking the agent to fix verification checks. */
+  verificationActions?: VerificationActions | null | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,6 +1086,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   activeTurnStartedAt,
   listRef,
   stickToBottomRequestKey = 0,
+  layoutStickRef,
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
   pendingSideTurnIds,
@@ -1123,6 +1134,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onOpenThread: onOpenThreadProp = null,
   scheduledRunLabel = null,
   scheduledRunEvent = false,
+  verification = null,
+  verificationActions = null,
 }: MessagesTimelineProps) {
   // What every row reads changes only when something rows show changes: the
   // chat rebuilds its callbacks and some of its lookups on every update to
@@ -1179,16 +1192,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     () => liveAgentTrackerSignature(turnAgents?.subagents ?? []),
     [turnAgents?.subagents],
   );
-  const [expandedSideTurnIds, setExpandedSideTurnIds] =
-    useState<ReadonlySet<SideTurnId>>(NO_EXPANDED_SIDE_ANSWERS);
-  const onToggleSideAnswer = useCallback((sideTurnId: SideTurnId) => {
-    setExpandedSideTurnIds((current) => {
-      const next = new Set(current);
-      if (!next.delete(sideTurnId)) {
-        next.add(sideTurnId);
-      }
-      return next;
-    });
+  // Side exchange rows the reader opened or folded. Each keeps its default
+  // until then (sideOpensByDefault). Kept here, so a row the list remounts
+  // keeps its fold.
+  const [openedSideTurns, setOpenedSideTurns] =
+    useState<ReadonlyMap<SideTurnId, boolean>>(NO_OPENED_SIDE_TURNS);
+  const onSetSideAnswerOpen = useCallback((sideTurnId: SideTurnId, open: boolean) => {
+    setOpenedSideTurns((current) =>
+      current.get(sideTurnId) === open ? current : new Map(current).set(sideTurnId, open),
+    );
   }, []);
   const roomAgentNames = useRoomAgentNames(roomAgents);
   // In a room with teammates each agent goes by its name there. Anywhere else
@@ -1232,7 +1244,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       revertTurnCountByUserMessageId,
       sideAnswers,
       pendingSideTurnIds,
-      expandedSideTurnIds,
+      openedSideTurns,
       openAgentRequestByMessageId,
       workingParticipantId,
       roomAgentNames,
@@ -1245,7 +1257,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       sideAnswers,
       pendingSideTurnIds,
       openAgentRequestByMessageId,
-      expandedSideTurnIds,
+      openedSideTurns,
       timelineEntries,
       isWorking,
       liveAgentCount,
@@ -1271,22 +1283,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const {
     anchorOwnsLiveAgents,
     authorLineMessageIds,
-    sideAnswerContext,
     sideAnswerRequests,
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Index the full text of folded reviews once they land.
+  // Index the full text of folded side exchanges.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
-    const folded = findOpen ? foldedReviews(sideAnswers, expandedSideTurnIds) : [];
-    return folded.length === 0
-      ? rows
-      : deriveMessagesTimelineRows({
-          ...rowsInput,
-          expandedSideTurnIds: new Set([...expandedSideTurnIds, ...folded]),
-        });
-  }, [expandedSideTurnIds, findOpen, rows, rowsInput, sideAnswers]);
+    const folded = findOpen ? foldedSideExchanges(sideAnswers, openedSideTurns) : [];
+    if (folded.length === 0) return rows;
+    const opened = new Map(openedSideTurns);
+    for (const sideTurnId of folded) opened.set(sideTurnId, true);
+    return deriveMessagesTimelineRows({ ...rowsInput, openedSideTurns: opened });
+  }, [findOpen, openedSideTurns, rows, rowsInput, sideAnswers]);
   // How many times find asked each folded row to open: each ask opens it,
   // even after the reader folded it again.
   const [findOpenRequests, setFindOpenRequests] =
@@ -1299,11 +1308,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     },
     [routeThreadKey],
   );
-  const onFindOpenSideExchange = useCallback((sideTurnId: SideTurnId) => {
-    setExpandedSideTurnIds((current) =>
-      current.has(sideTurnId) ? current : new Set([...current, sideTurnId]),
-    );
-  }, []);
+  const onFindOpenSideExchange = useCallback(
+    (sideTurnId: SideTurnId) => onSetSideAnswerOpen(sideTurnId, true),
+    [onSetSideAnswerOpen],
+  );
   // Read by the list's viewability callback, which the list keeps across renders.
   const visibleTurnReportRef = useRef({ rows, onVisibleTurnIdsChange });
   useEffect(() => {
@@ -1398,14 +1406,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [activeSearchTargetMessageId, setActiveSearchTargetMessageId] = useState<MessageId | null>(
     null,
   );
-  // Bumps only to re-run the pinned stick-to-bottom frames after an in-place
-  // settled cache reset; never passed as the LegendList React key so rows,
-  // expanded plans, dialogs, and embedded pages stay mounted across turn end.
-  const [settledLayoutReset, setSettledLayoutReset] = useState<{
-    readonly threadKey: string;
-    readonly epoch: number;
-  }>({ threadKey: routeThreadKey, epoch: 0 });
-  const lastHandledSettledLayoutResetEpochRef = useRef(0);
   // Where the list opens on this mount: a remembered row, or (null) the end
   // or a find target.
   const openingAnchor = initialAnchor;
@@ -1413,13 +1413,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const lastHandledStickToBottomRequestKeyRef = useRef(stickToBottomRequestKey);
   const previousActiveTurnInProgressRef = useRef(activeTurnInProgress);
   const pendingSettledLayoutResetRef = useRef(false);
-  const readerInputEpochRef = useRef(0);
+  const pendingStickRef = useRef<{ frame: number; remaining: number; force: boolean } | null>(null);
   const userScrollLockTimerRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const touchMinYRef = useRef<number | null>(null);
   // Set while the reader holds the list: from touchstart until the list stops
   // moving after the finger lifts, or while a mouse button is down on it.
-  // Following never scrolls then: a programmatic scroll mid-glide fights the
+  // Passive following pauses then: a programmatic scroll mid-glide fights the
   // browser's own momentum and edge bounce, which iOS shows as the chat
   // jumping near the bottom, and one mid-drag fights the scroll a selection
   // makes past the list's edge and moves the text under the pointer.
@@ -1803,14 +1803,20 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     cancelMessageRevealRef.current = null;
   }, []);
 
+  const cancelStickFrames = useCallback(() => {
+    const pending = pendingStickRef.current;
+    if (pending) window.cancelAnimationFrame(pending.frame);
+    pendingStickRef.current = null;
+  }, []);
+
   // The reader scrolling themselves also ends a jump's hold on their position
   // and invalidates any queued stick-to-bottom settling frames.
   const onReaderScrollInput = useCallback(() => {
-    readerInputEpochRef.current += 1;
+    cancelStickFrames();
     findHoldsPositionRef.current = false;
     cancelMessageReveal();
     notifyReaderScrollInput?.();
-  }, [cancelMessageReveal, notifyReaderScrollInput]);
+  }, [cancelMessageReveal, cancelStickFrames, notifyReaderScrollInput]);
 
   const followEndAgain = useCallback(() => {
     findHoldsPositionRef.current = false;
@@ -1823,6 +1829,53 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     followEndAgain();
     void listRef.current?.scrollToEnd?.({ animated: false });
   }, [followEndAgain, listRef]);
+
+  // LegendList measures rows over several frames. Opening, sending, resetting
+  // sizes and resizing can overlap. Extend one run so each frame scrolls once.
+  const scheduleStickFrames = useCallback(
+    (count: number, force = false) => {
+      // Send and Scroll to bottom override an existing hold. New reader input
+      // cancels the whole run, including any explicit request it picked up.
+      const canFollow = (explicit: boolean) =>
+        autoStickToBottomRef.current &&
+        (explicit || (touchStartYRef.current === null && !listHeldRef.current));
+      if (!canFollow(force)) return;
+      const pending = pendingStickRef.current;
+      if (pending) {
+        pending.remaining = Math.max(pending.remaining, count);
+        pending.force ||= force;
+        return;
+      }
+      const run = { frame: 0, remaining: count, force };
+      pendingStickRef.current = run;
+      const step = () => {
+        if (!canFollow(run.force)) {
+          pendingStickRef.current = null;
+          return;
+        }
+        run.remaining -= 1;
+        stickToBottomNow();
+        if (run.remaining > 0) {
+          run.frame = window.requestAnimationFrame(step);
+        } else {
+          pendingStickRef.current = null;
+        }
+      };
+      run.frame = window.requestAnimationFrame(step);
+    },
+    [stickToBottomNow],
+  );
+
+  useImperativeHandle(
+    layoutStickRef,
+    () => () => scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT),
+    [scheduleStickFrames],
+  );
+
+  useLayoutEffect(
+    () => cancelStickFrames,
+    [cancelStickFrames, routeThreadKey, legendListReady, searchTargetRowIndex],
+  );
 
   const clearTouchSettleTimer = useCallback(() => {
     if (touchSettleTimerRef.current === null) {
@@ -1878,14 +1931,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         followEndAgain();
         if (shouldResetSettledLayout && searchTargetRowIndex < 0) {
           listRef.current?.clearCaches?.({ mode: "sizes" });
-          setSettledLayoutReset((current) => ({
-            threadKey: routeThreadKey,
-            epoch: current.epoch + 1,
-          }));
+          scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT);
         }
       }
     },
-    [clearTouchSettleTimer, followEndAgain, listRef, routeThreadKey, searchTargetRowIndex],
+    [clearTouchSettleTimer, followEndAgain, listRef, scheduleStickFrames, searchTargetRowIndex],
   );
 
   // Following comes back on (a hold that ended at the bottom, a scroll back
@@ -2048,7 +2098,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (event.pointerType === "touch" || event.button !== 0) {
         return;
       }
-      readerInputEpochRef.current += 1;
+      cancelStickFrames();
       notifyReaderScrollInput?.();
       cancelMessageReveal();
       beginListHold("pointer");
@@ -2077,6 +2127,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [
       beginListHold,
       cancelMessageReveal,
+      cancelStickFrames,
       markUserScrollIntent,
       notifyReaderScrollInput,
       onReaderScrollInput,
@@ -2209,84 +2260,41 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     setAutoStickToBottomState(true);
     onIsAtEndChange(true);
     listRef.current?.clearCaches?.({ mode: "sizes" });
-    setSettledLayoutReset((current) => ({
-      threadKey: routeThreadKey,
-      epoch: current.epoch + 1,
-    }));
+    scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT);
   }, [
     activeTurnInProgress,
     clearUserScrollLockTimer,
     hasRows,
     listRef,
     onIsAtEndChange,
-    routeThreadKey,
+    scheduleStickFrames,
     searchTargetRowIndex,
     setAutoStickToBottomState,
   ]);
 
+  const lastRowId = rows.at(-1)?.id;
   useEffect(() => {
-    if (!legendListReady || !hasRows || searchTargetRowIndex >= 0 || opensAtAnchor) {
-      return;
+    if (!legendListReady || !hasRows) return;
+    const explicit = stickToBottomRequestKey !== lastHandledStickToBottomRequestKeyRef.current;
+    if (explicit) {
+      lastHandledStickToBottomRequestKeyRef.current = stickToBottomRequestKey;
+      followEndAgain();
     }
-
-    const startEpoch = readerInputEpochRef.current;
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== startEpoch) {
-        return;
-      }
-      stickToBottomUnlessHeld();
-    });
+    // Saved positions and search targets start with following off. Only a
+    // reader returning to the end or an explicit request turns it back on.
+    // LegendList follows size changes within a row, including streamed text.
+    scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, explicit);
   }, [
+    activeTurnInProgress,
+    followEndAgain,
     hasRows,
-    legendListReady,
-    opensAtAnchor,
-    routeThreadKey,
-    searchTargetRowIndex,
-    stickToBottomUnlessHeld,
-  ]);
-
-  useEffect(() => {
-    if (
-      settledLayoutReset.epoch === lastHandledSettledLayoutResetEpochRef.current ||
-      settledLayoutReset.threadKey !== routeThreadKey ||
-      !legendListReady ||
-      !hasRows ||
-      searchTargetRowIndex >= 0
-    ) {
-      return;
-    }
-    lastHandledSettledLayoutResetEpochRef.current = settledLayoutReset.epoch;
-    const startEpoch = readerInputEpochRef.current;
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== startEpoch) {
-        return;
-      }
-      stickToBottomUnlessHeld();
-    });
-  }, [
-    hasRows,
+    lastRowId,
     legendListReady,
     routeThreadKey,
-    searchTargetRowIndex,
-    settledLayoutReset,
-    stickToBottomUnlessHeld,
+    rows.length,
+    scheduleStickFrames,
+    stickToBottomRequestKey,
   ]);
-
-  useEffect(() => {
-    if (!hasRows || stickToBottomRequestKey === lastHandledStickToBottomRequestKeyRef.current) {
-      return;
-    }
-
-    lastHandledStickToBottomRequestKeyRef.current = stickToBottomRequestKey;
-    const requestEpoch = readerInputEpochRef.current;
-
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== requestEpoch) {
-        return;
-      }
-      stickToBottomNow();
-    });
-  }, [hasRows, stickToBottomNow, stickToBottomRequestKey]);
 
   // A mobile send blurs the composer, and the on-screen keyboard closing
   // resizes the timeline long after the send-time stick frames have run.
@@ -2300,43 +2308,42 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    let cancelStickFrames: (() => void) | null = null;
-    const restickIfArmed = () => {
-      // Mobile browsers collapse and expand the URL bar as the user scrolls,
-      // which resizes the visual viewport mid-gesture. Never re-stick while
-      // the reader holds the list; `settleListHold` catches up once it ends.
-      if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
-        return;
-      }
-      const inputEpoch = readerInputEpochRef.current;
-      cancelStickFrames?.();
-      cancelStickFrames = scheduleStickToBottomFrames(
-        VIEWPORT_RESIZE_STICK_TO_BOTTOM_FRAME_COUNT,
-        () => {
-          if (readerInputEpochRef.current !== inputEpoch || !autoStickToBottomRef.current) {
-            cancelStickFrames?.();
-            cancelStickFrames = null;
-            return;
-          }
-          stickToBottomUnlessHeld();
-        },
-      );
-    };
+    // Terminal and composer notice changes resize this same container.
+    const restickIfArmed = () => scheduleStickFrames(VIEWPORT_RESIZE_STICK_TO_BOTTOM_FRAME_COUNT);
 
     // Browsers that resize the layout for the keyboard (Android Chrome, via
     // `interactive-widget=resizes-content`) change the container's box…
-    let lastHeight = container.getBoundingClientRect().height;
+    let lastHeight: number | null = null;
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? null
-        : new ResizeObserver(() => {
-            const rect = container.getBoundingClientRect();
-            timelineWidthRef.current = rect.width;
-            const nextHeight = rect.height;
-            if (Math.abs(nextHeight - lastHeight) < 1) {
+        : new ResizeObserver(([entry]) => {
+            if (!entry) return;
+            timelineWidthRef.current = entry.contentRect.width;
+            const nextHeight = entry.contentRect.height;
+            if (lastHeight === null) {
+              lastHeight = nextHeight;
+              return;
+            }
+            const lostHeight = lastHeight - nextHeight;
+            if (Math.abs(lostHeight) < 1) {
               return;
             }
             lastHeight = nextHeight;
+            // A reader who just scrolled back down follows again once the
+            // scroll lock runs out. Typing before then grows the composer and
+            // moves the end away first, so count them as still there.
+            if (
+              lostHeight > 0 &&
+              !autoStickToBottomRef.current &&
+              userScrollLockTimerRef.current !== null &&
+              touchStartYRef.current === null &&
+              !listHeldRef.current &&
+              !findHoldsPositionRef.current &&
+              isTimelineListAtEnd(listRef.current, DEFAULT_SCROLL_END_TOLERANCE_PX + lostHeight)
+            ) {
+              followEndAgain();
+            }
             restickIfArmed();
           });
     resizeObserver?.observe(container);
@@ -2356,9 +2363,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       resizeObserver?.disconnect();
       viewport?.removeEventListener("resize", handleVisualViewportResize);
-      cancelStickFrames?.();
     };
-  }, [legendListReady, stickToBottomUnlessHeld]);
+  }, [followEndAgain, legendListReady, listRef, scheduleStickFrames]);
 
   // A sideways swipe with a little vertical drift can interrupt LegendList
   // while the reader is still within our bottom tolerance. Resume on the
@@ -2380,34 +2386,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (
       rows.length > 0 &&
       interruptedFollowThreadKeyRef.current === routeThreadKey &&
+      pendingStickRef.current === null &&
       autoStickToBottomRef.current
     ) {
       stickToBottomUnlessHeld();
     }
   }, [routeThreadKey, rows, stickToBottomUnlessHeld]);
-
-  const lastRowId = rows.at(-1)?.id;
-  useEffect(() => {
-    // Following never moves the list while the reader holds it (a finger and
-    // its glide, or a mouse button): the scroll would fight the gesture.
-    // `settleListHold` catches up once the hold ends.
-    const shouldFollow = () =>
-      stickToBottomRequestPending ||
-      (autoStickToBottomRef.current && touchStartYRef.current === null && !listHeldRef.current);
-    if (!hasRows || !shouldFollow()) {
-      return;
-    }
-
-    // Give new rows and turn transitions a few frames to settle. LegendList
-    // already follows size changes within a row. Restarting these frames for
-    // each chunk forces a scroll and a layout even when no line wrapped.
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (!shouldFollow()) {
-        return;
-      }
-      void listRef.current?.scrollToEnd?.({ animated: false });
-    });
-  }, [activeTurnInProgress, hasRows, lastRowId, listRef, rows.length, stickToBottomRequestPending]);
 
   // While following, pin the bottom in the same frame the list moves its rows.
   // A row that grows measures after layout; the list then moves the rows below
@@ -2474,14 +2458,96 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         : { messageId: runMessageId, label: scheduledRunLabel, event: scheduledRunEvent },
     [runMessageId, scheduledRunEvent, scheduledRunLabel],
   );
+  const {
+    verificationRunsByAssistantMessageId,
+    standaloneVerificationRuns,
+    latestVisibleVerificationRunId,
+  } = useMemo(() => {
+    const visibleRuns = (verification?.runs ?? []).filter((run) => run.status !== "skipped");
+    if (visibleRuns.length === 0) {
+      return {
+        verificationRunsByAssistantMessageId: new Map<
+          MessageId,
+          ReadonlyArray<OrchestrationVerificationRun>
+        >(),
+        standaloneVerificationRuns: [] as ReadonlyArray<OrchestrationVerificationRun>,
+        latestVisibleVerificationRunId: null as string | null,
+      };
+    }
+    const lastAssistantByTurnId = new Map<TurnId, MessageId>();
+    for (const row of rows) {
+      if (
+        row.kind === "message" &&
+        row.message.role === "assistant" &&
+        row.message.sideTurnId === undefined &&
+        row.message.turnId
+      ) {
+        lastAssistantByTurnId.set(row.message.turnId, row.message.id);
+      }
+    }
+    const byMessageId = new Map<MessageId, Array<OrchestrationVerificationRun>>();
+    const standalone: Array<OrchestrationVerificationRun> = [];
+    for (const run of visibleRuns) {
+      const targetMessageId =
+        run.turnId !== null ? lastAssistantByTurnId.get(run.turnId) : undefined;
+      if (targetMessageId !== undefined) {
+        const list = byMessageId.get(targetMessageId);
+        if (list) {
+          list.push(run);
+        } else {
+          byMessageId.set(targetMessageId, [run]);
+        }
+      } else {
+        standalone.push(run);
+      }
+    }
+    return {
+      verificationRunsByAssistantMessageId: byMessageId,
+      standaloneVerificationRuns: standalone,
+      latestVisibleVerificationRunId: visibleRuns.at(-1)?.runId ?? null,
+    };
+  }, [rows, verification?.runs]);
+
+  const showPausedVerificationNotice = Boolean(
+    verificationActions?.hasVerifyScript && verificationActions.paused,
+  );
+  const listFooter = useMemo(() => {
+    if (standaloneVerificationRuns.length === 0 && !showPausedVerificationNotice) {
+      return TIMELINE_LIST_FOOTER;
+    }
+    return (
+      <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
+        <div className="px-1">
+          {standaloneVerificationRuns.map((run) => (
+            <VerificationCheckCard
+              key={run.runId}
+              run={run}
+              isLatestRun={run.runId === latestVisibleVerificationRunId}
+              actions={verificationActions}
+            />
+          ))}
+          {showPausedVerificationNotice && verificationActions ? (
+            <VerificationPausedNotice onResume={() => verificationActions.onTogglePaused(false)} />
+          ) : null}
+        </div>
+      </div>
+    );
+  }, [
+    latestVisibleVerificationRunId,
+    showPausedVerificationNotice,
+    standaloneVerificationRuns,
+    verificationActions,
+  ]);
+
+  const todayStartMs = useLocalDayStartMs();
   const sharedState = useMemo<TimelineRowSharedState>(
     () => ({
+      formatTimestamp: (iso) => formatTimestamp(iso, timestampFormat, todayStartMs),
       timestampFormat,
       roomAgents,
       roomAgentNames,
       agentModelLabeler,
       authorLineMessageIds,
-      sideAnswerContext,
       openAgentRequestByMessageId,
       queuedFollowUpIds,
       sideAnswerRequests,
@@ -2500,7 +2566,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(onContinueInNewThread ? { onContinueInNewThread } : {}),
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
       ...(onInterrupt ? { onInterrupt } : {}),
-      onToggleSideAnswer,
+      onSetSideAnswerOpen,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
       onImageExpand,
@@ -2523,14 +2589,17 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       threadStartCallsByTurn,
       runMessage,
       anchorOwnsLiveAgents,
+      verificationRunsByAssistantMessageId,
+      latestVisibleVerificationRunId,
+      verificationActions,
     }),
     [
+      todayStartMs,
       timestampFormat,
       roomAgents,
       roomAgentNames,
       agentModelLabeler,
       authorLineMessageIds,
-      sideAnswerContext,
       openAgentRequestByMessageId,
       queuedFollowUpIds,
       sideAnswerRequests,
@@ -2549,7 +2618,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onContinueInNewThread,
       onStopSideAnswer,
       onInterrupt,
-      onToggleSideAnswer,
+      onSetSideAnswerOpen,
       onRevealMessage,
       onRevealPickedElement,
       onImageExpand,
@@ -2572,6 +2641,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       threadStartCallsByTurn,
       runMessage,
       anchorOwnsLiveAgents,
+      verificationRunsByAssistantMessageId,
+      latestVisibleVerificationRunId,
+      verificationActions,
     ],
   );
   const activityState = useMemo<TimelineRowActivityState>(
@@ -2590,13 +2662,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         className="mx-auto w-full min-w-0 max-w-4xl overflow-x-clip px-2"
         data-timeline-root="true"
       >
-        <TimelineRowContent row={item} />
+        {/* Reuse the container, but keep folds, previews and other local state with the row. */}
+        <TimelineRowContent key={item.id} row={item} />
       </div>
     ),
     [],
   );
 
-  if (rows.length === 0 && !isWorking) {
+  if (rows.length === 0 && !isWorking && standaloneVerificationRuns.length === 0) {
     if (detailPending) {
       return <PendingThreadDetailState savedEnvironmentConnected={savedEnvironmentConnected} />;
     }
@@ -2636,6 +2709,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     data={rows}
                     keyExtractor={keyExtractor}
                     renderItem={renderItem}
+                    recycleItems
+                    getItemType={getTimelineItemType}
                     estimatedItemSize={90}
                     getEstimatedItemSize={getEstimatedItemSize}
                     drawDistance={TIMELINE_DRAW_DISTANCE_PX}
@@ -2678,7 +2753,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     data-chat-messages-list="true"
                     className="page-gutters h-full overflow-x-hidden overscroll-y-contain [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)] [scrollbar-gutter:stable_both-edges]"
                     ListHeaderComponent={TIMELINE_LIST_HEADER}
-                    ListFooterComponent={TIMELINE_LIST_FOOTER}
+                    ListFooterComponent={listFooter}
                   />
                   {/* Dissolve rows into the background at the viewport's bottom edge so
               scrolled-under content fades out instead of hard-clipping right
@@ -2775,6 +2850,10 @@ function PendingThreadDetailState(props: { savedEnvironmentConnected: boolean | 
   );
 }
 
+function getTimelineItemType(row: MessagesTimelineRow) {
+  return row.kind === "message" ? row.message.role : row.kind;
+}
+
 function keyExtractor(item: MessagesTimelineRow) {
   return item.id;
 }
@@ -2804,13 +2883,18 @@ function rowBottomPadding(row: TimelineRow): string {
   switch (row.kind) {
     case "message":
       if (row.message.role !== "assistant") {
+        // Your side question's link or note sits 6px under the bubble.
+        if (row.noteBelow) return "pb-1.5";
+        // An agent's side question has its reply's row right under it.
+        if (row.message.fromAgent !== undefined && row.message.sideTurnId !== undefined) return "";
         // A question one agent asks another inside its own stretch keeps its
         // answer close under it.
         return row.message.fromAgent !== undefined && row.agentLine?.placement === "through"
           ? "pb-1"
           : "pb-4";
       }
-      return row.turnSummary === null ? "pb-1" : "pb-2";
+      return hasAnswerFooter(row) ? "pb-2" : "pb-1";
+    case "side-status":
     case "work":
     case "subagent-result":
     case "workflow-run":
@@ -2875,7 +2959,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         rowBottomPadding(row),
         row.padTop && "pt-2",
         agentLine?.nested
-          ? (row.kind === "work" || row.kind === "message") && row.sideReview
+          ? (row.kind === "work" || row.kind === "message") && row.sideDetail
             ? "pl-14"
             : "pl-10"
           : "pl-5",
@@ -2883,7 +2967,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         isActiveSearchTarget && "thread-search-target-pulse",
       )}
       data-review-detail={
-        (row.kind === "work" || row.kind === "message") && row.sideReview ? "" : undefined
+        (row.kind === "work" || row.kind === "message") && row.sideDetail ? "" : undefined
       }
       data-agent-line={agentLine?.placement}
       data-agent-nested-line={agentLine?.nested ?? undefined}
@@ -2969,7 +3053,7 @@ function ForkContextTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "fo
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <p className="font-medium text-foreground/90">Fork context</p>
               <p className="text-xs text-muted-foreground/60">
-                {formatTimestamp(payload.createdAt, ctx.timestampFormat)}
+                {ctx.formatTimestamp(payload.createdAt)}
               </p>
             </div>
             <p className="mt-1 text-xs text-muted-foreground/75">
@@ -3227,7 +3311,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
               />
             )}
             footer={
-              <div className="flex items-center justify-end gap-1.5">
+              <div className="flex flex-wrap items-center justify-end gap-x-1.5">
                 <div className={USER_MESSAGE_ACTIONS_CLASS}>
                   <MessageCopyButton
                     text={row.message.text}
@@ -3237,7 +3321,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
                 </div>
                 {canRetryFailedTurn && <RetryUserMessageButton />}
                 <p className={USER_MESSAGE_TIME_CLASS}>
-                  {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+                  <MessageTimestamp createdAt={row.message.createdAt} />
                 </p>
               </div>
             }
@@ -3310,7 +3394,34 @@ const ANSWER_COPY_CLASS = `flex items-center ${ANSWER_ACTION_REVEAL_CLASS}`;
  * than the button), and a tap on the time or the device glyph stays there.
  */
 const USER_MESSAGE_TIME_CLASS =
-  "relative flex items-center gap-1 text-right text-xs tracking-tight tabular-nums text-muted-foreground";
+  "relative flex flex-wrap items-center justify-end gap-x-1 text-right text-xs tracking-tight tabular-nums text-muted-foreground";
+
+function MessageTimestamp({ createdAt }: { createdAt: string }) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <Popover>
+      <PopoverTrigger
+        openOnHover
+        delay={CHAT_TOOLTIP_DELAY_MS}
+        className="cursor-pointer text-balance [text-align:inherit] hover:text-foreground focus-ring"
+      >
+        <time dateTime={createdAt}>{ctx.formatTimestamp(createdAt)}</time>
+      </PopoverTrigger>
+      <PopoverPopup side="top" tooltipStyle>
+        <FullMessageTimestamp createdAt={createdAt} />
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+function FullMessageTimestamp({ createdAt }: { createdAt: string }) {
+  const { timestampFormat } = use(TimelineRowCtx);
+  return new Date(createdAt).toLocaleString(undefined, {
+    dateStyle: "full",
+    timeStyle: "medium",
+    hour12: uses12HourClock(timestampFormat),
+  });
+}
 
 /**
  * Beside the time on a message the user sent from a phone or a tablet, the
@@ -3335,6 +3446,7 @@ const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
   usageLimitReset: "Sent at reset",
   accountSwitch: "Sent on switching accounts",
   serverRestart: "Sent after a restart",
+  verificationRetry: "Automatic verification retry",
 };
 
 function MessageTriggerLabel({ message }: { message: ChatMessage }) {
@@ -3430,8 +3542,12 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
   return (
     <div className="flex flex-col items-end">
       {addressee ? (
-        <div className="mb-1 pr-1 font-mono text-[10.5px] text-muted-foreground">
-          to {addressee.name}
+        <div
+          className={cn("mb-1 pr-1 select-none", CHAT_CAPTION_TEXT_CLASS)}
+          data-message-addressee=""
+          data-chat-caption=""
+        >
+          to <CaptionAgentName agent={addressee} />
           {onTheSide ? " · on the side" : null}
         </div>
       ) : null}
@@ -3485,7 +3601,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   <MessageTriggerLabel message={row.message} />
                   <MessageSentFromGlyph sentFrom={row.message.sentFrom} />
-                  {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+                  <MessageTimestamp createdAt={row.message.createdAt} />
                 </p>
               </>
             }
@@ -3634,8 +3750,21 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
     return null;
   }
   const agentLine = row.agentLine;
+  // Asked from inside the asking agent's own stretch: its line says who asked.
+  const fromOwnStretch =
+    agentLine !== undefined && agentLine.agent === message.fromAgent?.participantId;
+  if (message.sideTurnId !== undefined) {
+    return (
+      <SideQuestionStep
+        row={row}
+        asked={
+          fromOwnStretch ? `Asked ${description.to}` : `${description.from} asked ${description.to}`
+        }
+      />
+    );
+  }
   // How the request ended, under its text: indented with the text when it
-  // is quoted. A side request's ending shows at the end of its block instead.
+  // is quoted. A side request's ending shows on its reply's row instead.
   const outcome = (quoted: boolean) =>
     description.outcomeNote !== null && message.sideTurnId === undefined ? (
       <p
@@ -3652,7 +3781,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       <div
         className="min-w-0 px-1"
         data-room-agent-message="reply-echo"
-        title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+        title={ctx.formatTimestamp(message.createdAt)}
       >
         <p className="flex min-w-0 items-center gap-1 text-xs leading-5 text-muted-foreground">
           <ReplyIcon aria-hidden className="size-3 shrink-0" />
@@ -3684,14 +3813,20 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       <div
         className="group min-w-0 px-1 py-0.5"
         data-room-agent-message={message.requestKind ?? "message"}
-        title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+        title={ctx.formatTimestamp(message.createdAt)}
       >
         <AgentAuthorLine
           agent={agentLine.agent}
           turnId={agentLine.turnId}
           asWritten={agentLine.asWritten}
         >
-          <span className="min-w-0 truncate text-muted-foreground">→ {description.to}</span>
+          <span
+            className="min-w-0 truncate text-muted-foreground"
+            data-room-agent-message-to=""
+            data-chat-caption=""
+          >
+            to <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
+          </span>
           {description.kind ? (
             <>
               <span className="shrink-0 text-muted-foreground/50">·</span>
@@ -3704,33 +3839,37 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       </div>
     );
   }
-  // Asked from inside the asking agent's own stretch: its line says who asked.
-  const fromOwnStretch =
-    agentLine !== undefined && agentLine.agent === message.fromAgent?.participantId;
   return (
     <div
       className="group min-w-0 px-1 py-0.5"
       data-room-agent-message={message.requestKind ?? "message"}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
+      <ChatCaption>
         <span className="min-w-0 truncate">
-          {fromOwnStretch ? `to ${description.to}` : `${description.from} → ${description.to}`}
+          {fromOwnStretch ? null : (
+            <>
+              <CaptionAgentName
+                agent={{ name: description.from, entry: description.fromEntry }}
+              />{" "}
+            </>
+          )}
+          to <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
         </span>
         {description.kind ? (
           <>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <span className="shrink-0">{description.kind}</span>
           </>
         ) : null}
         {description.review ? (
           <>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <RoomReviewTag request={message} timestampFormat={ctx.timestampFormat} />
           </>
         ) : null}
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3740,10 +3879,97 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       {/* Inside the asker's stretch its line already sets the question off. */}
       {fromOwnStretch ? body : <div className="border-l border-border pl-3">{body}</div>}
       {outcome(!fromOwnStretch)}
+    </div>
+  );
+}
+
+/**
+ * An agent's question on the side, as a step in its line: "Asked Opus 5.5",
+ * then the question, at most three lines until it is opened. The row for the
+ * reply follows right under it. Opened, it stays open across remounts and
+ * find opens it for a match (agentMessageFolds.ts).
+ */
+function SideQuestionStep({
+  row,
+  asked,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  /** "Asked Opus 5.5", or "Neon asked Opus 5.5" outside the asker's line. */
+  asked: string;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const { message } = row;
+  const text = message.text.trim();
+  const opened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
+  // Kept in state: the text remounts when the step becomes a button.
+  const [textElement, setTextElement] = useState<HTMLSpanElement | null>(null);
+  // Whether three lines hide part of it, so there is more to open.
+  const [clamped, setClamped] = useState(false);
+  useLayoutEffect(() => {
+    const element = textElement;
+    // Measured again for new text, which can fill the same three lines.
+    if (!element || opened || text.length === 0) return;
+    const measure = () => {
+      if (element.isConnected) setClamped(element.scrollHeight > element.clientHeight + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [opened, text, textElement]);
+  const opens = opened || clamped;
+  const content = (
+    <>
+      <MessageCircleQuestionMarkIcon aria-hidden className="mt-[3px] size-3.5 shrink-0" />
+      <span
+        ref={setTextElement}
+        className={cn("min-w-0 whitespace-pre-line wrap-anywhere", !opened && "line-clamp-3")}
+      >
+        <span className="font-medium text-foreground/80">{asked}</span>
+        {" · "}
+        {/* All of it is counted (chatFindRows): a match it hides opens it. */}
+        <span data-chat-find-body="" data-chat-find-folded={!opened && clamped ? "" : undefined}>
+          {text}
+        </span>
+      </span>
+    </>
+  );
+  const stepClass = "flex min-w-0 flex-1 items-start gap-[7px] text-left text-xs leading-5";
+  return (
+    <div
+      className="group flex min-w-0 items-start gap-1 px-1 py-0.5 text-muted-foreground"
+      data-room-agent-message="ask"
+      data-side-question=""
+      title={ctx.formatTimestamp(message.createdAt)}
+    >
+      {opens ? (
+        <button
+          type="button"
+          aria-expanded={opened}
+          data-scroll-anchor-ignore
+          className={cn(stepClass, "cursor-pointer transition-colors hover:text-foreground")}
+          onClick={() => setAgentMessageOpened(ctx.routeThreadKey, row.id, !opened)}
+        >
+          {content}
+        </button>
+      ) : (
+        <div className={stepClass}>{content}</div>
+      )}
+      {text.length > 0 ? (
+        <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <MessageCopyButton
+            text={message.text}
+            ariaLabel="Copy question"
+            size="icon-xs"
+            variant="ghost"
+            className="-my-0.5 text-muted-foreground hover:text-foreground"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -3780,13 +4006,13 @@ function ThreadMessageTimelineRow({
     <div
       className="group min-w-0 px-1 py-0.5"
       data-thread-message={origin.kind}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
+      <ChatCaption>
         {ctx.onOpenThread && (source.openable || source.linked) ? (
           <button
             type="button"
-            className="min-w-0 cursor-pointer truncate text-foreground/85 underline-offset-2 transition-colors hover:text-foreground hover:underline"
+            className="min-w-0 cursor-pointer truncate font-medium text-foreground underline-offset-2 hover:underline"
             data-thread-message-author={origin.threadId}
             onClick={() =>
               ctx.onOpenThread?.(
@@ -3799,19 +4025,16 @@ function ThreadMessageTimelineRow({
             {author}
           </button>
         ) : (
-          <span
-            className="min-w-0 truncate text-foreground/85"
-            data-thread-message-author={origin.threadId}
-          >
+          <CaptionName className="min-w-0 truncate" data-thread-message-author={origin.threadId}>
             {author}
-          </span>
+          </CaptionName>
         )}
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+        <CaptionSeparator />
         <span className="min-w-0 truncate" data-thread-message-kind>
           {computer.length > 0 ? `${kindWord} from ${computer}` : kindWord}
         </span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3821,7 +4044,7 @@ function ThreadMessageTimelineRow({
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -3854,7 +4077,7 @@ function ThreadMessageTimelineRow({
 
 /**
  * A message an agent outside Threadlines sent this thread (its first prompt
- * or a follow-up, docs/design/outside-agents.md). Folded like the messages
+ * or a follow-up). Folded like the messages
  * agents send each other, under the agent's name, never read as the user's.
  * The name is the one the agent gave when it signed in.
  */
@@ -3873,16 +4096,16 @@ function OutsideAgentMessageTimelineRow({
     <div
       className="group min-w-0 px-1 py-0.5"
       data-outside-agent-message={origin.connectionId}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate text-foreground/85" data-outside-agent-message-author>
+      <ChatCaption>
+        <CaptionName className="min-w-0 truncate" data-outside-agent-message-author="">
           {origin.name}
-        </span>
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+        </CaptionName>
+        <CaptionSeparator />
         <span className="min-w-0 truncate">outside Threadlines</span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3892,7 +4115,7 @@ function OutsideAgentMessageTimelineRow({
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -3927,8 +4150,8 @@ function MessageNotSentNote() {
 
 /**
  * What Threadlines wrote for the agent when the thread moved here, or when
- * its move didn't happen (ChatMessage.afterMove, docs/design/fleet.md, Part
- * 3e): a goal to carry on with, check-backs to set again. Folded like the
+ * its move didn't happen (ChatMessage.afterMove):
+ * a goal to carry on with, check-backs to set again. Folded like the
  * messages agents send each other, under Threadlines' name, never read as
  * the user's.
  */
@@ -3941,14 +4164,14 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     <div
       className="group min-w-0 px-1 py-0.5"
       data-after-move-message={message.id}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate text-foreground">Threadlines</span>
-        <span className="shrink-0">·</span>
+      <ChatCaption>
+        <CaptionName className="min-w-0 truncate">Threadlines</CaptionName>
+        <CaptionSeparator />
         <span className="min-w-0 truncate">to the agent, about the move</span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3958,7 +4181,7 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -3994,29 +4217,35 @@ function InviteMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
     <div
       className="min-w-0 px-1 py-0.5"
       data-room-agent-message="invite"
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate">{`${description.from} → ${description.to}`}</span>
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+      <ChatCaption>
+        <span className="min-w-0 truncate">
+          <CaptionAgentName agent={{ name: description.from, entry: description.fromEntry }} /> to{" "}
+          <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
+        </span>
+        <CaptionSeparator />
         <span className="shrink-0" data-room-invite-status>
           {description.status}
         </span>
-      </div>
+      </ChatCaption>
       {message.invite !== undefined ? (
         <div className="border-l border-border pl-3">
           <p className="text-sm text-muted-foreground" data-chat-find-body="">
             {message.invite.reason}
           </p>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
+          <div
+            className={cn("mt-0.5 flex min-w-0 items-center", CHAT_CAPTION_TEXT_CLASS)}
+            data-chat-caption=""
+          >
             <span className="min-w-0 truncate">
               {message.invite.billing.label}
               {message.invite.billing.perUse ? " · billed per use" : ""}
             </span>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <button
               type="button"
-              className="shrink-0 hover:text-foreground"
+              className="shrink-0 cursor-pointer transition-colors hover:text-foreground"
               aria-expanded={showRequest}
               onClick={() => setShowRequest((shown) => !shown)}
             >
@@ -4051,26 +4280,37 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
   const ctx = use(TimelineRowCtx);
   const { message } = row;
   const labels = messageAgentLabels(ctx.roomAgents, message, ctx.agentModelLabeler);
-  const nameOf = (participantId: ThreadParticipantId | null | undefined) =>
-    labels?.get(roomAgentKey(participantId))?.name ?? "an agent";
-  const from = nameOf(message.fromAgent?.participantId);
-  const to = nameOf(message.participantId);
+  const agentOf = (participantId: ThreadParticipantId | null | undefined) => {
+    const label = labels?.get(roomAgentKey(participantId));
+    return label ? <CaptionAgentName agent={label} /> : "an agent";
+  };
+  const from = agentOf(message.fromAgent?.participantId);
+  const to = agentOf(message.participantId);
   const request =
     message.requestId !== undefined ? ctx.sideAnswerRequests.get(message.requestId) : undefined;
   const what = request?.requestKind === "ask" ? "answer" : "review";
   return (
     <p
-      className="min-w-0 truncate px-1 font-mono text-[10.5px] text-muted-foreground"
+      className={cn("min-w-0 truncate px-1", CHAT_CAPTION_TEXT_CLASS)}
       data-room-agent-message="side-answer-reply"
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      data-chat-caption=""
+      title={ctx.formatTimestamp(message.createdAt)}
     >
-      {message.requestOutcome === "cancelled" || message.notSent
-        ? `${from}'s ${what} was not sent to ${to}: stopped first`
-        : ctx.queuedFollowUpIds.has(message.id)
-          ? `Reply queued for ${to}`
-          : request?.requestOutcome === "failed"
-            ? `Told ${to} that no ${what} came`
-            : `Sent ${from}'s ${what} to ${to}`}
+      {message.requestOutcome === "cancelled" || message.notSent ? (
+        <>
+          {from}'s {what} was not sent to {to}: stopped first
+        </>
+      ) : ctx.queuedFollowUpIds.has(message.id) ? (
+        <>Reply queued for {to}</>
+      ) : request?.requestOutcome === "failed" ? (
+        <>
+          Told {to} that no {what} came
+        </>
+      ) : (
+        <>
+          Sent {from}'s {what} to {to}
+        </>
+      )}
     </p>
   );
 }
@@ -4326,6 +4566,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   // full strength and carries the turn's footer, while the notes before it
   // fade to the steps' grey. A note's time stays one hover away.
   const summary = row.turnSummary;
+  const showFooter = hasAnswerFooter(row);
   // A settled reply of a main turn: its shell code blocks get a Run button.
   const runScope = useMemo<CodeBlockRunScope | null>(
     () =>
@@ -4363,7 +4604,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           )}
           data-assistant-message-section="true"
           data-settled-note={row.settledNote ? "true" : undefined}
-          title={summary ? undefined : formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+          title={showFooter ? undefined : ctx.formatTimestamp(row.message.createdAt)}
         >
           {ctx.authorLineMessageIds.has(row.message.id) ? (
             <AgentAuthorLine
@@ -4374,9 +4615,6 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
                 null
               }
-              onTheSide={row.message.sideTurnId !== undefined}
-
-              replyTo={row.sideReplyTo}
             />
           ) : null}
           {row.sideReview && (
@@ -4414,7 +4652,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           </FallbackAssistantResponseContainer>
           {/* The footer comes first so the turn's changes, which land a beat
               later, open below it instead of pushing it down. */}
-          {summary ? <AssistantTurnFooter row={row} summary={summary} /> : null}
+          {showFooter ? <AssistantTurnFooter row={row} /> : null}
           <AssistantChangedFilesSection
             turnSummary={row.assistantTurnDiffSummary}
             isTurnInProgress={row.assistantTurnInProgress}
@@ -4422,6 +4660,14 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             resolvedTheme={ctx.resolvedTheme}
             onOpenTurnDiff={ctx.onOpenTurnDiff}
           />
+          {ctx.verificationRunsByAssistantMessageId.get(row.message.id)?.map((run) => (
+            <VerificationCheckCard
+              key={run.runId}
+              run={run}
+              isLatestRun={run.runId === ctx.latestVisibleVerificationRunId}
+              actions={ctx.verificationActions}
+            />
+          ))}
         </div>
       </div>
     </>
@@ -4434,14 +4680,28 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
  * It takes the working row's place at the tail, so a turn ending moves
  * nothing above it.
  */
-function AssistantTurnFooter({
-  row,
-  summary,
-}: {
-  row: Extract<TimelineRow, { kind: "message" }>;
-  summary: TurnSummary;
-}) {
-  const { onOpenAgentsPanel, timestampFormat } = use(TimelineRowCtx);
+function AssistantTurnFooter({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  return (
+    <div
+      className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
+      data-turn-footer="true"
+    >
+      {row.turnSummary && <TurnSummaryDetails summary={row.turnSummary} />}
+      <div className="flex items-center gap-1.5">
+        <MessageTimestamp createdAt={row.message.createdAt} />
+        <span className="ml-1 flex shrink-0 items-center gap-2">
+          {row.message.text.trim().length > 0 ? (
+            <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
+          ) : null}
+          <AssistantCopyButton row={row} />
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function TurnSummaryDetails({ summary }: { summary: TurnSummary }) {
+  const { onOpenAgentsPanel } = use(TimelineRowCtx);
   const tracker = useTurnAgentTracker(summary.trackerTurnIds, summary.trackerAgentSpawnIds);
   const parts: Array<{ key: string; node: ReactNode }> = [];
   if (summary.workedMs !== null && summary.workedMs >= 1_000) {
@@ -4485,36 +4745,14 @@ function AssistantTurnFooter({
       ),
     });
   }
-  parts.push({
-    key: "time",
-    node: (
-      <span className="shrink-0">{formatTimestamp(row.message.createdAt, timestampFormat)}</span>
-    ),
-  });
-
-  return (
-    <div
-      className="mt-1.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
-      data-turn-footer="true"
-    >
-      {parts.map((part, index) => (
-        <Fragment key={part.key}>
-          {index > 0 ? (
-            <span aria-hidden="true" className="shrink-0 text-muted-foreground/35">
-              ·
-            </span>
-          ) : null}
-          {part.node}
-        </Fragment>
-      ))}
-      <span className="ml-1 flex shrink-0 items-center gap-2">
-        {row.message.text.trim().length > 0 ? (
-          <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
-        ) : null}
-        <AssistantCopyButton row={row} />
+  return parts.map((part) => (
+    <span key={part.key} className="inline-flex items-center gap-1.5">
+      {part.node}
+      <span aria-hidden="true" className="shrink-0 text-muted-foreground/35">
+        ·
       </span>
-    </div>
-  );
+    </span>
+  ));
 }
 
 function AssistantCopyButton({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
@@ -4634,19 +4872,19 @@ function SubagentReceiptTimelineRow({
         threadDriverKind={spawner?.driverKind}
       />
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="flex min-w-0 items-baseline gap-3">
-          <span className="min-w-0 flex-1 truncate text-[13px] leading-[18px] font-medium text-foreground">
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+          <span className="min-w-0 grow basis-28 truncate text-[13px] leading-[18px] font-medium text-foreground">
             {displayName}
           </span>
           {/* Shorter than the name's line, so sitting on its baseline never
               makes the line taller. */}
-          <span className="flex shrink-0 items-baseline gap-1.5 font-mono text-[10.5px] leading-[14px] text-muted-foreground tabular-nums">
+          <span className="flex max-w-full items-baseline gap-1.5 font-mono text-[10.5px] leading-[14px] text-muted-foreground tabular-nums">
             {/* The face already says whose agent it was; a narrow row keeps
                 the time and gives the model's room to the name. */}
             {row.result.model ? (
               <span className="@max-md/subagent-receipt:hidden">{row.result.model} ·</span>
             ) : null}
-            <span>{formatTimestamp(row.createdAt, ctx.timestampFormat)}</span>
+            <span>{ctx.formatTimestamp(row.createdAt)}</span>
           </span>
         </span>
         <span className="truncate text-[12px] leading-4 text-muted-foreground">
@@ -4665,9 +4903,7 @@ function SubagentReceiptTimelineRow({
     </>
   );
 
-  // A quiet filled block, the way the conversation sets a page or a turn's
-  // changed files apart from prose. 46px tall: the two lines (18px and 16px)
-  // in 6px of padding, the face centered beside them.
+  // On narrow screens a long date wraps below the name.
   const rowClassName =
     "flex w-full min-w-0 items-center gap-2.5 surface-group px-2.5 py-1.5 text-left";
 
@@ -5155,30 +5391,37 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
   const { timestampFormat, roomAgents, agentModelLabeler, routeThreadKey } = use(TimelineRowCtx);
   const open = useAgentMessageOpened(routeThreadKey, row.id);
   const question = row.members[0]!.view.question;
-  const names = row.members.map(
+  const agents = row.members.map(
     ({ view }) =>
       messageAgentLabels(roomAgents, view.question, agentModelLabeler)?.get(
         roomAgentKey(view.participantId),
-      )?.name ?? "Former agent",
+      ) ?? { name: "Former agent", entry: undefined },
   );
+  // "A, B and C", each name with its mark: the list's own words between them.
+  const joins = new Intl.ListFormat("en-GB")
+    .formatToParts(agents.map((agent) => agent.name))
+    .filter((part) => part.type === "literal")
+    .map((part) => part.value);
+  const names = agents.map((agent, index) => (
+    <Fragment key={row.members[index]!.view.sideTurnId}>
+      {index > 0 ? joins[index - 1] : null}
+      <CaptionAgentName agent={agent} />
+    </Fragment>
+  ));
   return (
     <div
       data-review-group=""
       className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
     >
-      <div
-        className={cn(
-          "flex items-center gap-2 font-mono text-[11px] leading-5",
-          !question.fromAgent && "justify-end",
-        )}
-      >
-        <span className="truncate">to {new Intl.ListFormat("en-GB").format(names)}</span>
+      <ChatCaption className={cn("mb-0 flex-nowrap", !question.fromAgent && "justify-end")}>
+        <span className="min-w-0 truncate">to {names}</span>
+        <CaptionSeparator />
         <RoomReviewTag
           request={question}
           timestampFormat={timestampFormat}
           label="independent review"
         />
-      </div>
+      </ChatCaption>
       <button
         type="button"
         aria-expanded={open}
@@ -5202,6 +5445,37 @@ function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arri
   const ctx = use(TimelineRowCtx);
   const view = row.view;
   const agents = messageAgentLabels(ctx.roomAgents, view.question, ctx.agentModelLabeler);
+  const live = sideLive(view);
+  const askerName = view.askedBy
+    ? (agents?.get(roomAgentKey(view.askedBy.participantId))?.name ?? null)
+    : null;
+  // Open, a question's row says who it answered: the answer is right below.
+  // One that ended any other way says how.
+  const tail =
+    view.kind === "review" || !row.expanded || live
+      ? undefined
+      : view.state === "answered"
+        ? `Answered ${view.askedBy ? (askerName ?? "the agent") : "you"}`
+        : (sideStatus(view) ?? sideResult(view));
+  const note =
+    row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)
+      ? `queued for ${askerName ?? "the caller"}`
+      : // Not while stopping: a cancelled answer is not delivered.
+        view.state === "answering" &&
+          askerName &&
+          ctx.openAgentRequestByMessageId.get(view.question.id)?.replyAsMessage
+        ? `goes to ${askerName} when done`
+        : null;
+  // An agent's request says why it ended (a timeout, the agent leaving). A
+  // failure keeps the answer's own error.
+  const outcomeNote =
+    view.kind === "ask" && view.askedBy && view.question.requestOutcome !== "failed"
+      ? (describeRoomAgentMessage({
+          message: view.question,
+          labels: agents ?? null,
+          openStatus: null,
+        })?.outcomeNote ?? null)
+      : null;
   return (
     <div className={row.agentLine ? "pl-4" : "-ml-5"}>
       {row.expanded && (view.answer || view.steps.length > 0) && (
@@ -5213,116 +5487,53 @@ function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arri
         agents={agents ?? null}
         names={ctx.roomAgentNames}
         open={row.expanded}
-        queued={!!row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)}
-        toggle={() => ctx.onToggleSideAnswer(view.sideTurnId)}
+        note={note}
+        {...(tail !== undefined ? { tail } : {})}
+        {...(live && ctx.onStopSideAnswer ? { stop: ctx.onStopSideAnswer } : {})}
+        toggle={() => ctx.onSetSideAnswerOpen(view.sideTurnId, !row.expanded)}
       />
-      {row.expanded && !view.answer && (
-        <p className="pb-2 pl-6 text-xs wrap-anywhere">{sideResult(view)}</p>
+      {/* Why it ended, above any steps and partial answer. */}
+      {row.expanded && !live && (outcomeNote !== null || !view.answer) && (
+        <p className="pb-2 pl-6 text-xs wrap-anywhere text-muted-foreground" data-side-outcome="">
+          {outcomeNote ?? sideResult(view)}
+        </p>
       )}
     </div>
   );
 }
 
 function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "side-status" }> }) {
-  const {
-    roomAgents,
-    agentModelLabeler,
-    openAgentRequestByMessageId,
-    onStopSideAnswer,
-    onRevealMessage,
-  } = use(TimelineRowCtx);
+  const { roomAgents, agentModelLabeler, onRevealMessage } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
-  const agent = labels?.get(roomAgentKey(row.participantId));
-  const name = agent?.name ?? "The agent";
-  const underYourQuestion = row.question.fromAgent === undefined;
+  const name = labels?.get(roomAgentKey(row.participantId))?.name ?? "The agent";
   if (row.state === "answered-below") {
-    // The working agent went on while this was answered: the answer was
-    // posted where the chat had got to, and this line leads to it.
-    const answerMessageId = row.answerMessageId;
+    // The main agent went on while this was answered: the answer landed where
+    // the chat had got to, and this link leads down to its row.
     return (
-      <div
-        className={cn("py-1", underYourQuestion && "flex justify-end")}
-        data-side-answer-status={row.state}
-      >
+      <div className="flex justify-end" data-side-answer-status={row.state}>
         <button
           type="button"
-          disabled={answerMessageId === null}
-          className="inline-flex max-w-full cursor-pointer items-center gap-1 pl-1 text-xs leading-4 text-muted-foreground/70 transition-colors hover:text-foreground disabled:cursor-default"
-          onClick={() => {
-            if (answerMessageId !== null) onRevealMessage(answerMessageId);
-          }}
+          className="inline-flex max-w-full cursor-pointer items-center gap-1 pr-1 text-xs leading-4 text-muted-foreground transition-colors select-none hover:text-foreground"
+          onClick={() => onRevealMessage(row.rowId as MessageId)}
         >
           <ArrowDownIcon aria-hidden className="size-3 shrink-0" />
-
-          <span className="min-w-0 truncate">{name}&rsquo;s answer is below</span>
+          Answered below
         </button>
       </div>
     );
   }
-  if (row.state === "answering" || row.state === "stopping") {
-    const stopping = row.state === "stopping";
-    if (row.compact)
-      return (
-        <p
-          data-side-answer-status={row.state}
-          className="py-1 text-right text-xs leading-4 text-muted-foreground"
-        >
-          {name} is {stopping ? "stopping" : "answering"}
-        </p>
-      );
-    return (
-      <div
-        className="flex flex-wrap items-center gap-1.5 py-1 pl-1 text-xs leading-4 text-muted-foreground/70"
-        data-side-answer-status={row.state}
-      >
-        <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
-        <span className="min-w-0 truncate">
-          {name} · {stopping ? "stopping" : (row.liveStep ?? "answering")}
-          {!stopping &&
-            openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage &&
-            labels?.get(roomAgentKey(row.question.fromAgent?.participantId)) &&
-            ` · goes to ${labels.get(roomAgentKey(row.question.fromAgent?.participantId))!.name} when done`}
-        </span>
-        {!stopping && onStopSideAnswer && (
-          <>
-            <span className="text-muted-foreground/35">·</span>
-            <button
-              type="button"
-              className="hover:text-foreground"
-              onClick={() => onStopSideAnswer(row.sideTurnId)}
-            >
-              Stop
-            </button>
-          </>
-        )}
-      </div>
-    );
-  }
-  // An agent's request says why it ended (a timeout, the agent leaving); a
-  // failure keeps the side answer's own error.
-  const outcomeNote =
-    row.question.requestOutcome === "failed"
-      ? null
-      : (describeRoomAgentMessage({
-          message: row.question,
-          labels,
-          openStatus: null,
-        })?.outcomeNote ?? null);
   return (
     <p
       className={cn(
-        "pl-1 text-xs leading-4",
-        row.state === "failed" && outcomeNote === null
-          ? "text-destructive-foreground"
-          : "text-muted-foreground/70",
+        "pr-1 text-right text-xs leading-4",
+        row.state === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
       )}
       data-side-answer-status={row.state}
     >
-      {outcomeNote ??
-        (row.state === "failed"
-          ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
-          : `Stopped before ${name} finished.`)}
+      {row.state === "failed"
+        ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
+        : `Stopped before ${name} finished.`}
     </p>
   );
 }
@@ -5348,7 +5559,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
     turnDiffSummaryByTurnId,
     onOpenAgentsPanel,
     anchorOwnsLiveAgents,
-    sideAnswerContext,
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = use(TimelineRowCtx);
@@ -5462,12 +5672,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
           agent={row.agentLine.agent}
           turnId={row.agentLine.turnId}
           asWritten={row.agentLine.asWritten}
-          onTheSide={row.sideTurnId !== undefined}
-          replyTo={
-            row.sideTurnId !== undefined
-              ? sideAnswerContext.get(row.sideTurnId)?.replyTo
-              : undefined
-          }
         />
       ) : null}
       {showTracker && onOpenAgentsPanel ? (
@@ -6370,7 +6574,7 @@ const UserMessageDrawingInlineLabel = memo(function UserMessageDrawingInlineLabe
         <p className="truncate text-xs font-medium text-foreground">{descriptor}</p>
         {props.entry.url.length === 0 ? null : (
           <p className="mb-1.5 truncate font-mono text-[10px] text-muted-foreground/70">
-            {props.entry.url}
+            {formatDrawingSource(props.entry.url)}
           </p>
         )}
         {props.entry.circled.length === 0 ? null : (
@@ -6488,7 +6692,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
       {canCollapse || onFold || props.footer ? (
         <div
           className={cn(
-            "mt-1.5 flex items-center gap-2",
+            "mt-1.5 flex flex-wrap items-center gap-x-2",
             (canCollapse || onFold) && props.footer ? "justify-between" : "justify-end",
           )}
           data-user-message-footer="true"
@@ -6528,10 +6732,18 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
 }
 
 function UserMessageText(props: React.ComponentProps<typeof SkillInlineText>) {
-  if (!props.text.includes("@thread_peer_send(")) return <SkillInlineText {...props} />;
-  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  const { activeThreadEnvironmentId, activeThreadId } = use(TimelineRowCtx);
+  const threadRef =
+    props.threadRef !== undefined
+      ? props.threadRef
+      : activeThreadId !== null
+        ? { environmentId: activeThreadEnvironmentId, threadId: activeThreadId }
+        : null;
+  if (!props.text.includes("@thread_peer_send(")) {
+    return <SkillInlineText {...props} threadRef={threadRef} />;
+  }
   return renderPeerDestinations(props.text, activeThreadEnvironmentId, (text, key) => (
-    <SkillInlineText key={key} {...props} text={text} />
+    <SkillInlineText key={key} {...props} text={text} threadRef={threadRef} />
   ));
 }
 
@@ -6897,9 +7109,6 @@ function AgentAuthorLine({
   agent,
   turnId,
   asWritten,
-  onTheSide = false,
-
-  replyTo,
   children,
 }: {
   /** A room agent, or null for the thread's own. */
@@ -6910,19 +7119,15 @@ function AgentAuthorLine({
   asWritten: MessageAgentModel | null;
   /** More about the message after the name: who it went to, and why. */
   children?: ReactNode;
-  /** A read-only answer given while another agent worked. */
-  onTheSide?: boolean;
-  /** A side answer posted below the work that went on after its question:
-   *  the question, to go back to. */
-  replyTo?: ChatMessage | undefined;
 }) {
-  const { onRevealMessage } = use(TimelineRowCtx);
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
     // ownAgentLabels absent) goes unnamed.
     return agent === null ? null : (
-      <div className="mb-1 font-mono text-[10.5px] text-muted-foreground">an agent that left</div>
+      <div className={cn("mb-1", CHAT_CAPTION_TEXT_CLASS)} data-chat-caption="">
+        an agent that left
+      </div>
     );
   }
   return (
@@ -6940,24 +7145,6 @@ function AgentAuthorLine({
         </>
       ) : null}
       {children}
-      {onTheSide && label.reasoning ? <span className="text-muted-foreground/50">·</span> : null}
-      {onTheSide ? <span className="text-muted-foreground">on the side</span> : null}
-      {replyTo ? (
-        <button
-          type="button"
-          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
-          onClick={() => onRevealMessage(replyTo.id)}
-        >
-          <ArrowUpIcon aria-hidden className="size-3 shrink-0" />
-          <span className="min-w-0 truncate">{`answering “${questionSnippet(replyTo.text)}”`}</span>
-        </button>
-      ) : null}
     </div>
   );
-}
-
-/** A question's first words, for a link back to it. */
-function questionSnippet(text: string): string {
-  const line = text.trim().replace(/\s+/g, " ");
-  return line.length > 48 ? `${line.slice(0, 47).trimEnd()}…` : line;
 }

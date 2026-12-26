@@ -1,6 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert } from "@effect/vitest";
-import type { ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -46,6 +45,7 @@ import {
   type CodexSecurityNoticeMemory,
   type CodexWorkspaceMemory,
 } from "./CodexProvider.ts";
+import type { ClaudeReportedModel } from "./ClaudeModelDefaults.ts";
 import {
   carryClaudeUsageAcrossChecks,
   checkClaudeProviderStatus,
@@ -145,7 +145,7 @@ type TestClaudeCapabilities = {
   readonly email: string | undefined;
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
-  readonly models: ReadonlyArray<ClaudeModelInfo>;
+  readonly models: ReadonlyArray<ClaudeReportedModel>;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
 };
 
@@ -2622,6 +2622,603 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect(
+        "keeps hydrated cached status, auth, skills, usage, and disk cache across boot pending snapshots until the first live probe finishes",
+        () =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const baseDir = yield* fs.makeTempDirectoryScoped({
+              prefix: "t3-provider-registry-boot-cache-preserve-",
+            });
+            const cacheDir = path.join(baseDir, "caches");
+            yield* fs.makeDirectory(cacheDir, { recursive: true });
+
+            const codexDriver = ProviderDriverKind.make("codex");
+            const codexInstanceId = ProviderInstanceId.make("codex");
+            const claudeDriver = ProviderDriverKind.make("claudeAgent");
+            const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+
+            const cachedCodex = {
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              status: "ready",
+              enabled: true,
+              installed: true,
+              auth: { status: "authenticated", type: "chatgpt", email: "user@example.com" },
+              checkedAt: "2026-12-18T10:00:00.000Z",
+              version: "0.177.1",
+              models: [
+                {
+                  slug: "acme-coder-1",
+                  name: "acme-coder-1",
+                  isCustom: false,
+                  isDefault: true,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+                {
+                  slug: "gpt-5.5",
+                  name: "GPT-5.5",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              slashCommands: [{ name: "review", description: "Review changes" }],
+              skills: [
+                {
+                  name: "ci:fix",
+                  path: "/tmp/skills/ci-fix/SKILL.md",
+                  enabled: true,
+                  displayName: "Fix CI",
+                },
+              ],
+              accountUsage: {
+                source: "codex-rate-limits",
+                checkedAt: "2026-12-18T10:00:00.000Z",
+                limits: [
+                  {
+                    limitId: "codex",
+                    primary: {
+                      usedPercent: 42,
+                      remainingPercent: 58,
+                      checkedAt: "2026-12-18T10:00:00.000Z",
+                    },
+                  },
+                ],
+              },
+            } as const satisfies ServerProvider;
+
+            const pendingCodex = {
+              instanceId: codexInstanceId,
+              driver: codexDriver,
+              status: "warning",
+              statusReason: "provider_probe_pending",
+              enabled: true,
+              installed: false,
+              auth: { status: "unknown" },
+              checkedAt: "2026-12-19T04:00:00.000Z",
+              version: null,
+              message: "Checking Codex provider status.",
+              models: [
+                {
+                  slug: "acme-coder-1",
+                  name: "acme-coder-1",
+                  isCustom: true,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            } as const satisfies ServerProvider;
+
+            const finishedCodex = {
+              ...cachedCodex,
+              checkedAt: "2026-12-19T04:00:02.000Z",
+              version: "0.177.2",
+            } as const satisfies ServerProvider;
+
+            // Uncached Claude instance starts pending and should not create a cache file.
+            const pendingClaude = {
+              ...(yield* makePendingClaudeProvider(defaultClaudeSettings)),
+              instanceId: claudeInstanceId,
+              driver: claudeDriver,
+              checkedAt: "2026-12-19T04:00:00.000Z",
+            } satisfies ServerProvider;
+
+            const codexCachePath = yield* resolveProviderStatusCachePath({
+              cacheDir,
+              instanceId: codexInstanceId,
+            });
+            const claudeCachePath = yield* resolveProviderStatusCachePath({
+              cacheDir,
+              instanceId: claudeInstanceId,
+            });
+            yield* writeProviderStatusCache({ filePath: codexCachePath, provider: cachedCodex });
+
+            const releaseCodexCheck = yield* Deferred.make<void>();
+            const codexInstance = {
+              instanceId: codexInstanceId,
+              driverKind: codexDriver,
+              continuationIdentity: {
+                driverKind: codexDriver,
+                continuationKey: "codex:instance:codex",
+              },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                maintenanceCapabilities: makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: codexDriver,
+                  packageName: null,
+                }),
+                getSnapshot: Effect.succeed(pendingCodex),
+                refresh: Effect.succeed(finishedCodex),
+                streamChanges: Stream.never,
+                streamSnapshots: Stream.concat(
+                  Stream.make(pendingCodex),
+                  Stream.fromEffect(
+                    Deferred.await(releaseCodexCheck).pipe(Effect.as(finishedCodex)),
+                  ),
+                ),
+                patchSnapshot: () => Effect.void,
+              },
+              adapter: {} as ProviderInstance["adapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+
+            const claudeInstance = {
+              instanceId: claudeInstanceId,
+              driverKind: claudeDriver,
+              continuationIdentity: {
+                driverKind: claudeDriver,
+                continuationKey: "claudeAgent:instance:claudeAgent",
+              },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                maintenanceCapabilities: makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: claudeDriver,
+                  packageName: null,
+                }),
+                getSnapshot: Effect.succeed(pendingClaude),
+                refresh: Effect.never,
+                streamChanges: Stream.never,
+                streamSnapshots: Stream.concat(Stream.make(pendingClaude), Stream.never),
+                patchSnapshot: () => Effect.void,
+              },
+              adapter: {} as ProviderInstance["adapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+
+            const instanceRegistryLayer = Layer.succeed(ProviderInstanceRegistry, {
+              getInstance: (instanceId) =>
+                Effect.succeed(
+                  instanceId === codexInstanceId
+                    ? codexInstance
+                    : instanceId === claudeInstanceId
+                      ? claudeInstance
+                      : undefined,
+                ),
+              listInstances: Effect.succeed([codexInstance, claudeInstance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            });
+            const scope = yield* Scope.make();
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+            const runtimeServices = yield* Layer.build(
+              ProviderRegistryLive.pipe(
+                Layer.provideMerge(instanceRegistryLayer),
+                Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ).pipe(Scope.provide(scope));
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry;
+              const atBoot = yield* registry.getProviders;
+              const bootCodex = atBoot.find((entry) => entry.instanceId === codexInstanceId);
+              const bootClaude = atBoot.find((entry) => entry.instanceId === claudeInstanceId);
+
+              // Cached Codex wins over the newer pending placeholder while keeping
+              // provider_probe_pending so guards wait for the live check.
+              assert.strictEqual(bootCodex?.status, "ready");
+              assert.strictEqual(bootCodex?.statusReason, "provider_probe_pending");
+              assert.strictEqual(bootCodex?.installed, true);
+              assert.strictEqual(bootCodex?.version, "0.177.1");
+              assert.deepStrictEqual(bootCodex?.auth, cachedCodex.auth);
+              assert.strictEqual(bootCodex?.checkedAt, cachedCodex.checkedAt);
+              assert.deepStrictEqual(bootCodex?.skills, cachedCodex.skills);
+              assert.deepStrictEqual(bootCodex?.slashCommands, cachedCodex.slashCommands);
+              assert.deepStrictEqual(bootCodex?.accountUsage, cachedCodex.accountUsage);
+              assert.strictEqual(bootCodex?.message, undefined);
+              assert.deepStrictEqual(
+                bootCodex?.models.map((model) => [
+                  model.slug,
+                  model.isDefault === true,
+                  model.isCustom,
+                ]),
+                [
+                  ["acme-coder-1", true, false],
+                  ["gpt-5.5", false, false],
+                ],
+              );
+
+              // Uncached Claude fills the gap with its pending placeholder.
+              assert.strictEqual(bootClaude?.statusReason, "provider_probe_pending");
+              assert.strictEqual(bootClaude?.auth.status, "unknown");
+
+              // Neither boot upsert nor streamSnapshots overwrites or creates cache files for pending snapshots.
+              assert.deepStrictEqual(yield* readProviderStatusCache(codexCachePath), cachedCodex);
+              assert.strictEqual(yield* readProviderStatusCache(claudeCachePath), undefined);
+
+              // Once the live probe finishes, it clears provider_probe_pending and persists to disk.
+              const finishedPublished = yield* registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some(
+                    (entry) =>
+                      entry.instanceId === codexInstanceId &&
+                      entry.version === finishedCodex.version &&
+                      entry.statusReason === undefined,
+                  ),
+                ),
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* Deferred.succeed(releaseCodexCheck, undefined);
+              yield* Fiber.join(finishedPublished);
+
+              const afterCheck = (yield* registry.getProviders).find(
+                (entry) => entry.instanceId === codexInstanceId,
+              );
+              assert.strictEqual(afterCheck?.statusReason, undefined);
+              assert.strictEqual(afterCheck?.version, "0.177.2");
+              assert.deepStrictEqual(
+                (yield* readProviderStatusCache(codexCachePath))?.version,
+                "0.177.2",
+              );
+            }).pipe(Effect.provide(runtimeServices));
+          }),
+      );
+
+      it.effect(
+        "recovers from a cached Claude live-chat auth failure once the first boot probe succeeds",
+        () =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const baseDir = yield* fs.makeTempDirectoryScoped({
+              prefix: "t3-provider-registry-boot-cached-auth-recovery-",
+            });
+            const cacheDir = path.join(baseDir, "caches");
+            yield* fs.makeDirectory(cacheDir, { recursive: true });
+
+            const claudeDriver = ProviderDriverKind.make("claudeAgent");
+            const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+            const cachedFailedClaude = {
+              instanceId: claudeInstanceId,
+              driver: claudeDriver,
+              status: "warning",
+              enabled: true,
+              installed: true,
+              version: "2.1.289",
+              checkedAt: "2026-12-18T10:00:00.000Z",
+              auth: {
+                status: "unauthenticated",
+                type: "max",
+                email: "user@example.com",
+                capabilities: {
+                  chat: {
+                    status: "unavailable",
+                    detail: "Chat sign-in expired. Sign in again.",
+                  },
+                },
+              },
+              message: "Claude sign-in expired. Sign in again, then retry.",
+              models: [],
+              slashCommands: [],
+              skills: [],
+            } as const satisfies ServerProvider;
+            const pendingClaude = {
+              ...(yield* makePendingClaudeProvider(defaultClaudeSettings)),
+              instanceId: claudeInstanceId,
+              driver: claudeDriver,
+              checkedAt: "2026-12-19T04:00:00.000Z",
+            } satisfies ServerProvider;
+            const recoveredClaude = {
+              ...cachedFailedClaude,
+              status: "ready",
+              checkedAt: "2026-12-19T04:00:02.000Z",
+              auth: {
+                status: "authenticated",
+                type: "max",
+                email: "user@example.com",
+                capabilities: {
+                  chat: {
+                    status: "configured",
+                    detail: "Sign-in found; verified on the next chat.",
+                  },
+                },
+              },
+              message: undefined,
+            } as const satisfies ServerProvider;
+
+            const cachePath = yield* resolveProviderStatusCachePath({
+              cacheDir,
+              instanceId: claudeInstanceId,
+            });
+            yield* writeProviderStatusCache({ filePath: cachePath, provider: cachedFailedClaude });
+
+            const releaseCheck = yield* Deferred.make<void>();
+            const claudeInstance = {
+              instanceId: claudeInstanceId,
+              driverKind: claudeDriver,
+              continuationIdentity: {
+                driverKind: claudeDriver,
+                continuationKey: "claudeAgent:instance:claudeAgent",
+              },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                maintenanceCapabilities: makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: claudeDriver,
+                  packageName: null,
+                }),
+                getSnapshot: Effect.succeed(pendingClaude),
+                refresh: Effect.succeed(recoveredClaude),
+                streamChanges: Stream.never,
+                streamSnapshots: Stream.concat(
+                  Stream.make(pendingClaude),
+                  Stream.fromEffect(Deferred.await(releaseCheck).pipe(Effect.as(recoveredClaude))),
+                ),
+                patchSnapshot: () => Effect.void,
+              },
+              adapter: {} as ProviderInstance["adapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            } satisfies ProviderInstance;
+
+            const instanceRegistryLayer = Layer.succeed(ProviderInstanceRegistry, {
+              getInstance: (instanceId) =>
+                Effect.succeed(instanceId === claudeInstanceId ? claudeInstance : undefined),
+              listInstances: Effect.succeed([claudeInstance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            });
+            const scope = yield* Scope.make();
+            yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+            const runtimeServices = yield* Layer.build(
+              ProviderRegistryLive.pipe(
+                Layer.provideMerge(instanceRegistryLayer),
+                Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ).pipe(Scope.provide(scope));
+
+            yield* Effect.gen(function* () {
+              const registry = yield* ProviderRegistry;
+              const atBoot = (yield* registry.getProviders)[0];
+              assert.strictEqual(atBoot?.statusReason, "provider_probe_pending");
+              assert.strictEqual(atBoot?.auth.capabilities?.chat, undefined);
+
+              const recoveredPublished = yield* registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some(
+                    (entry) =>
+                      entry.instanceId === claudeInstanceId &&
+                      entry.statusReason === undefined &&
+                      entry.status === "ready",
+                  ),
+                ),
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* Deferred.succeed(releaseCheck, undefined);
+              yield* Fiber.join(recoveredPublished);
+
+              const afterCheck = (yield* registry.getProviders)[0];
+              assert.strictEqual(afterCheck?.status, "ready");
+              assert.strictEqual(afterCheck?.auth.status, "authenticated");
+              assert.strictEqual(afterCheck?.auth.capabilities?.chat?.status, "configured");
+              assert.strictEqual((yield* readProviderStatusCache(cachePath))?.status, "ready");
+            }).pipe(Effect.provide(runtimeServices));
+          }),
+      );
+
+      it("handles pending transitions for live auth failures, rebuilds, driver swaps, and backward clock steps", () => {
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+        const codexDriver = ProviderDriverKind.make("codex");
+        const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+        const hydratedCached = {
+          instanceId: claudeInstanceId,
+          driver: claudeDriver,
+          status: "ready",
+          statusReason: "provider_probe_pending",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated", type: "max", email: "user@example.com" },
+          checkedAt: "2026-12-19T12:00:00.000Z",
+          version: "2.1.289",
+          models: [],
+          slashCommands: [{ name: "review", description: "Review changes" }],
+          skills: [
+            {
+              name: "ci:fix",
+              path: "/tmp/skills/ci-fix/SKILL.md",
+              enabled: true,
+              displayName: "Fix CI",
+            },
+          ],
+        } as const satisfies ServerProvider;
+
+        // A live-chat auth failure patched onto the driver's unhydrated pending
+        // snapshot updates status/auth/message without dropping hydrated
+        // install state, version, commands, or skills.
+        const unhydratedPendingLiveAuthFailure = {
+          instanceId: claudeInstanceId,
+          driver: claudeDriver,
+          status: "warning",
+          statusReason: "provider_probe_pending",
+          enabled: true,
+          installed: false,
+          version: null,
+          checkedAt: "2026-12-19T12:05:00.000Z",
+          auth: {
+            status: "unauthenticated",
+            capabilities: {
+              chat: { status: "unavailable", detail: "Chat sign-in expired. Sign in again." },
+            },
+          },
+          message: "Claude sign-in expired. Sign in again, then retry.",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        } as const satisfies ServerProvider;
+        const afterFailure = mergeProviderSnapshot(
+          hydratedCached,
+          unhydratedPendingLiveAuthFailure,
+        );
+        assert.strictEqual(afterFailure.auth.status, "unauthenticated");
+        assert.strictEqual(afterFailure.auth.capabilities?.chat?.status, "unavailable");
+        assert.strictEqual(afterFailure.installed, true);
+        assert.strictEqual(afterFailure.version, "2.1.289");
+        assert.deepStrictEqual(afterFailure.slashCommands, hydratedCached.slashCommands);
+        assert.deepStrictEqual(afterFailure.skills, hydratedCached.skills);
+
+        // A later live reply clearing that failure on the same pending snapshot
+        // clears auth back to unknown while keeping hydrated install facts.
+        const clearedLiveFailure = {
+          ...unhydratedPendingLiveAuthFailure,
+          auth: { status: "unknown" },
+          message: undefined,
+        } as const satisfies ServerProvider;
+        const afterCleared = mergeProviderSnapshot(afterFailure, clearedLiveFailure);
+        assert.strictEqual(afterCleared.auth.status, "unknown");
+        assert.strictEqual(afterCleared.auth.capabilities?.chat, undefined);
+        assert.strictEqual(afterCleared.installed, true);
+        assert.strictEqual(afterCleared.version, "2.1.289");
+        assert.deepStrictEqual(afterCleared.slashCommands, hydratedCached.slashCommands);
+        assert.deepStrictEqual(afterCleared.skills, hydratedCached.skills);
+
+        // A cached or pre-rebuild live auth failure must not block a fresh
+        // configured probe on the same account after restart or rebuild.
+        const liveSessionAuthFailure = {
+          ...hydratedCached,
+          status: "warning",
+          statusReason: undefined,
+          auth: {
+            status: "unauthenticated",
+            type: "max",
+            email: "user@example.com",
+            capabilities: {
+              chat: { status: "unavailable", detail: "Chat sign-in expired. Sign in again." },
+            },
+          },
+          message: "Claude sign-in expired. Sign in again, then retry.",
+        } as const satisfies ServerProvider;
+        const rebuiltPending = {
+          ...unhydratedPendingLiveAuthFailure,
+          auth: { status: "unknown" },
+          message: "Claude provider status has not been checked in this session yet.",
+          checkedAt: "2026-12-19T12:06:00.000Z",
+        } as const satisfies ServerProvider;
+        const afterRebuild = mergeProviderSnapshot(liveSessionAuthFailure, rebuiltPending);
+        assert.strictEqual(afterRebuild.auth.capabilities?.chat, undefined);
+        const freshConfiguredProbe = {
+          ...hydratedCached,
+          status: "ready",
+          statusReason: undefined,
+          checkedAt: "2026-12-19T12:06:02.000Z",
+          auth: {
+            status: "authenticated",
+            type: "max",
+            email: "user@example.com",
+            capabilities: {
+              chat: { status: "configured", detail: "Sign-in found; verified on the next chat." },
+            },
+          },
+        } as const satisfies ServerProvider;
+        const recoveredAfterRebuild = mergeProviderSnapshot(afterRebuild, freshConfiguredProbe);
+        assert.strictEqual(recoveredAfterRebuild.status, "ready");
+        assert.strictEqual(recoveredAfterRebuild.auth.status, "authenticated");
+        assert.strictEqual(recoveredAfterRebuild.auth.capabilities?.chat?.status, "configured");
+
+        // A Claude rebuild that intentionally omitted accountUsage (such as a
+        // shared-history folder dropping its token calendar) must not resurrect it.
+        const liveWithCalendar = {
+          ...hydratedCached,
+          statusReason: undefined,
+          accountUsage: {
+            source: "claude-oauth-usage",
+            checkedAt: "2026-12-19T12:00:00.000Z",
+            limits: [],
+            tokenUsage: {
+              checkedAt: "2026-12-19T12:00:00.000Z",
+              scope: "local",
+              dailyBuckets: [{ startDate: "2026-12-18", tokens: 500 }],
+              summary: { lifetimeTokens: 500, peakDailyTokens: 500 },
+            },
+          },
+        } as const satisfies ServerProvider;
+        const rebuiltSharedHistory = mergeProviderSnapshot(liveWithCalendar, rebuiltPending);
+        assert.strictEqual(rebuiltSharedHistory.accountUsage, undefined);
+
+        // Reassigning an instance id to a different driver never carries over
+        // the previous driver's auth, skills, or models.
+        const codexUnderSameId = {
+          instanceId: claudeInstanceId,
+          driver: codexDriver,
+          status: "warning",
+          statusReason: "provider_probe_pending",
+          enabled: true,
+          installed: false,
+          version: null,
+          auth: { status: "unknown" },
+          checkedAt: "2026-12-19T12:07:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        } as const satisfies ServerProvider;
+        const afterDriverSwap = mergeProviderSnapshot(liveWithCalendar, codexUnderSameId);
+        assert.deepStrictEqual(afterDriverSwap, codexUnderSameId);
+
+        // Enabling a disabled provider transitions immediately to the pending check.
+        const disabled = {
+          ...hydratedCached,
+          enabled: false,
+          installed: false,
+          status: "disabled",
+          statusReason: undefined,
+          auth: { status: "unknown" },
+          version: null,
+        } as const satisfies ServerProvider;
+        const enabledPending = {
+          ...hydratedCached,
+          installed: false,
+          status: "warning",
+          auth: { status: "unknown" },
+          checkedAt: "2026-12-19T12:05:00.000Z",
+          version: null,
+        } as const satisfies ServerProvider;
+        const afterEnable = mergeProviderSnapshot(disabled, enabledPending);
+        assert.strictEqual(afterEnable.enabled, true);
+        assert.strictEqual(afterEnable.statusReason, "provider_probe_pending");
+
+        // A finished probe supersedes a pending hydrated snapshot even if its checkedAt is earlier.
+        const finishedAfterClockStep = {
+          ...hydratedCached,
+          statusReason: undefined,
+          checkedAt: "2026-12-19T11:00:00.000Z",
+          version: "2.1.290",
+        } as const satisfies ServerProvider;
+        const afterClockStep = mergeProviderSnapshot(hydratedCached, finishedAfterClockStep);
+        assert.strictEqual(afterClockStep.statusReason, undefined);
+        assert.strictEqual(afterClockStep.version, "2.1.290");
+      });
+
       it("persists merged provider snapshots for the providers that were refreshed", () => {
         const previousProviders = [
           {
@@ -4704,6 +5301,205 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         ),
       );
 
+      // This build has no entry for either 5.6 model: all of it comes from
+      // Claude Code 2.1.354. It reports Fast Mode for Opus 5.6 on Google Cloud,
+      // but not on a Claude subscription or the Claude API.
+      it.effect("lists new models with the options and default Claude Code gives them", () =>
+        Effect.gen(function* () {
+          const reported: Omit<ClaudeReportedModel, "value" | "displayName" | "description"> = {
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            defaultEffort: "medium",
+            supportsAdaptiveThinking: true,
+            supportsAutoMode: true,
+          };
+          const check = (opusFastMode: { readonly supportsFastMode?: true }) =>
+            checkClaudeProviderStatus(
+              defaultClaudeSettings,
+              claudeCapabilities({
+                models: [
+                  {
+                    ...reported,
+                    ...opusFastMode,
+                    value: "default",
+                    resolvedModel: "claude-opus-5-6",
+                    displayName: "Default (recommended)",
+                    description: "Use the default model (currently Opus 5.6)",
+                  },
+                  {
+                    ...reported,
+                    ...opusFastMode,
+                    value: "opus",
+                    resolvedModel: "claude-opus-5-6",
+                    displayName: "Opus",
+                    description: "Opus 5.6 · For complex work and everyday tasks",
+                  },
+                  {
+                    ...reported,
+                    value: "sonnet",
+                    resolvedModel: "claude-sonnet-5-6",
+                    displayName: "Sonnet",
+                    description: "Sonnet 5.6 · Most efficient for simpler tasks",
+                  },
+                  // Opus 4.8 lost Fast Mode; a CLI that still reports it is not believed.
+                  {
+                    ...reported,
+                    supportsFastMode: true,
+                    value: "claude-opus-4-8",
+                    displayName: "Opus 4.8",
+                    description: "Opus 4.8 · Legacy",
+                  },
+                ],
+              }),
+            );
+          const optionIds = (status: ServerProviderDraft, slug: string) =>
+            status.models
+              .find((model) => model.slug === slug)
+              ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
+
+          const status = yield* check({});
+          assert.deepStrictEqual(
+            status.models
+              .filter((model) => /-5-6/.test(model.slug))
+              .map((model) => [model.slug, model.name, model.isDefault === true]),
+            [
+              ["claude-opus-5-6", "Claude Opus 5.6", true],
+              ["claude-sonnet-5-6", "Claude Sonnet 5.6", false],
+            ],
+          );
+          for (const slug of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+            const effortDescriptor = status.models
+              .find((model) => model.slug === slug)
+              ?.capabilities?.optionDescriptors?.find((descriptor) => descriptor.id === "effort");
+            assert.deepStrictEqual(effortDescriptor, {
+              id: "effort",
+              label: "Reasoning",
+              type: "select",
+              currentValue: "medium",
+              options: [
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium", isDefault: true },
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra High" },
+                { id: "max", label: "Max" },
+              ],
+            });
+            assert.deepStrictEqual(optionIds(status, slug), ["effort", "ultracode"]);
+          }
+          assert.strictEqual(status.message, undefined);
+
+          const onGoogleCloud = yield* check({ supportsFastMode: true });
+          assert.deepStrictEqual(optionIds(onGoogleCloud, "claude-opus-5-6"), [
+            "effort",
+            "ultracode",
+            "fastMode",
+          ]);
+          assert.strictEqual(
+            optionIds(onGoogleCloud, "claude-opus-4-8")?.includes("fastMode"),
+            false,
+          );
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.354\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      // An older list had `claude-opus-7[1m]`; Claude Code has since said the
+      // model has no other window.
+      it.effect("resolves a pick saved with the id a model was listed under before", () =>
+        Effect.gen(function* () {
+          const status = yield* checkClaudeProviderStatus(
+            defaultClaudeSettings,
+            claudeCapabilities({
+              models: [
+                {
+                  value: "opus[1m]",
+                  resolvedModel: "claude-opus-7",
+                  listedModel: "claude-opus-7[1m]",
+                  displayName: "Opus (1M context)",
+                  description: "Opus 7",
+                },
+              ],
+            }),
+          );
+          const opus7 = status.models.find((model) => model.slug === "claude-opus-7");
+          assert.strictEqual(opus7?.name, "Claude Opus 7");
+          assert.deepStrictEqual(opus7?.aliases, ["opus[1m]", "claude-opus-7[1m]"]);
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.321\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      it.effect("marks the default Claude Code gives over the one in this build's entry", () =>
+        Effect.gen(function* () {
+          const levelsWith = (reported: Pick<ClaudeReportedModel, "defaultEffort">) =>
+            checkClaudeProviderStatus(
+              defaultClaudeSettings,
+              claudeCapabilities({
+                models: [
+                  {
+                    value: "opus",
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Opus",
+                    description: "Opus 5.5",
+                    ...reported,
+                  },
+                ],
+              }),
+            ).pipe(
+              Effect.map((status) => {
+                const effort = status.models
+                  .find((model) => model.slug === "claude-opus-5-5")
+                  ?.capabilities?.optionDescriptors?.find((option) => option.id === "effort");
+                return effort?.type === "select"
+                  ? {
+                      current: effort.currentValue,
+                      marked: effort.options
+                        .filter((option) => option.isDefault)
+                        .map((option) => option.id),
+                    }
+                  : undefined;
+              }),
+            );
+          assert.deepStrictEqual(yield* levelsWith({ defaultEffort: "low" }), {
+            current: "low",
+            marked: ["low"],
+          });
+          // No answer, or a level the model does not offer, leaves the entry's own.
+          for (const reported of [{}, { defaultEffort: "extreme" }]) {
+            assert.deepStrictEqual(yield* levelsWith(reported), {
+              current: "medium",
+              marked: ["medium"],
+            });
+          }
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.321\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
       it.effect("includes Claude Fable 5.1 with launch capabilities on supported versions", () =>
         Effect.gen(function* () {
           const status = yield* checkClaudeProviderStatus(
@@ -4770,8 +5566,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             effortDescriptor?.type === "select" ? effortDescriptor.options : undefined,
             [
               { id: "low", label: "Low" },
-              { id: "medium", label: "Medium" },
-              { id: "high", label: "High", isDefault: true },
+              { id: "medium", label: "Medium", isDefault: true },
+              { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
               { id: "max", label: "Max" },
               { id: "ultracode", label: "Ultracode" },
@@ -4869,7 +5665,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
       // its `default` row carries the alias label rather than the model name.
       it.effect("names the live default model from its slug, not the CLI's default label", () =>
         Effect.gen(function* () {
-          const liveModel: Omit<ClaudeModelInfo, "value" | "displayName"> = {
+          const liveModel: Omit<ClaudeReportedModel, "value" | "displayName"> = {
             resolvedModel: "claude-opus-7[1m]",
             description: "Opus 7 with 1M context",
             supportsEffort: true,
@@ -5036,8 +5832,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               id: "effort",
               label: "Reasoning",
               type: "select",
-              // Claude Code names the levels, not which one the model
-              // defaults to, so the list starts on Default.
+              // Claude Code did not say which level it runs the model at, so
+              // the list starts on Default.
               currentValue: "default",
               options: [
                 { id: "default", label: "Default", isDefault: true },

@@ -43,6 +43,7 @@ import { useAgentsPanelStore } from "../agentsPanelStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
 import { composerAcceptsImages } from "./chat/composerImageSupport";
+import { PeerMessageReceiptLine } from "./chat/ComposerPeerMessages";
 import {
   makeBrowserTab,
   registerPreviewWebview,
@@ -1037,6 +1038,88 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     } finally {
       // The choice outlives the view; later tests start from the thread's own agent.
       useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows no account usage for a room agent whose provider isn't listed", async () => {
+    const missingId = "8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-room-usage" as MessageId,
+      targetText: "room usage target",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (nextFixture) => {
+        withCodexModels(nextFixture);
+        const [codex, ...rest] = nextFixture.serverConfig.providers;
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            {
+              ...codex!,
+              accountUsage: {
+                source: "codex-rate-limits",
+                checkedAt: NOW_ISO,
+                primaryLimitId: "codex",
+                limits: [
+                  {
+                    limitId: "codex",
+                    primary: { usedPercent: 62, remainingPercent: 38, windowDurationMins: 300 },
+                  },
+                ],
+              },
+            },
+            ...rest,
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: missingId,
+                    handle: "agent-2",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("not-installed"),
+                      model: "some-model",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    const chosenBefore = useRoomRecipientStore.getState().chosen;
+
+    try {
+      const meterLabel = () =>
+        document
+          .querySelector<HTMLElement>('button[aria-label^="Context window"]')
+          ?.getAttribute("aria-label") ?? "";
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      // The thread's own agent: its account's 5h limit is a ring.
+      await vi.waitFor(() => expect(meterLabel()).toContain("5h 62% used"), {
+        timeout: 8_000,
+        interval: 16,
+      });
+
+      // Addressing an agent whose provider isn't here: never the thread agent's usage.
+      useRoomRecipientStore.getState().choose(THREAD_REF, missingId);
+      await vi.waitFor(() => expect(meterLabel()).not.toContain("5h"), {
+        timeout: 8_000,
+        interval: 16,
+      });
+      expect(document.querySelector("[data-usage-ring]")).toBeNull();
+    } finally {
+      useRoomRecipientStore.setState({ chosen: chosenBefore });
       await mounted.cleanup();
     }
   });
@@ -2225,7 +2308,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               : thread,
           ),
           // Its parent is wrapped: no family row stands in for the chip, so the
-          // header names it (docs/design/lead-chat.md, "Family tabs").
+          // header names it.
           {
             ...thisThread,
             id: parentThreadId,
@@ -3022,7 +3105,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           await vi.waitFor(() => expect(card.isConnected).toBe(false));
           const destination = cross ? "Releases / Release review" : "Release review";
           const receiptText = {
-            allowSession: `Message queued for a turn in ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
+            allowSession: `Message sent to ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
             allowOnce: `Message added to the quiet inbox for ${destination}.`,
             deny: `Quiet message to ${destination} denied.`,
           }[decision];
@@ -3111,10 +3194,9 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       try {
         await expect
           .element(
-            page.getByText(
-              "Message queued for a turn in Release review. Sent using this session’s approval.",
-              { exact: true },
-            ),
+            page.getByText("Message sent to Release review. Used this session’s approval.", {
+              exact: true,
+            }),
           )
           .toBeVisible();
         expect(
@@ -3123,6 +3205,27 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       } finally {
         await mounted.cleanup();
       }
+    });
+
+    it("keeps a dismissed receipt hidden on reopen and shows the next one", async () => {
+      const receipt = { proposal: proposed, decision: "allowSession" as const, createdAt: NOW_ISO };
+      const line = <PeerMessageReceiptLine threadKey={THREAD_KEY} receipt={receipt} />;
+      const first = await render(line);
+      const dismiss = page.getByRole("button", { name: "Dismiss message receipt" });
+      await dismiss.click();
+      await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+      await first.unmount();
+
+      const reopened = await render(line);
+      await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+      await reopened.rerender(
+        <PeerMessageReceiptLine
+          threadKey={THREAD_KEY}
+          receipt={{ ...receipt, proposal: { ...proposed, requestId: "peer-next" } }}
+        />,
+      );
+      await expect.element(page.getByRole("status")).toBeVisible();
+      await reopened.unmount();
     });
 
     it("tells the user when another decision reached the host before their tap", async () => {

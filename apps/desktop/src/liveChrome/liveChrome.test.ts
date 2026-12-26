@@ -308,8 +308,11 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
 
   it("reassembles fragmented frames with interleaved ping/pong and fails fast on half-open FIN", async () => {
     let sawPongPayload = "";
+    const upgradedSockets = new Set<Duplex>();
     const server = http.createServer();
     server.on("upgrade", (req, socket) => {
+      upgradedSockets.add(socket);
+      socket.on("close", () => upgradedSockets.delete(socket));
       const key = req.headers["sec-websocket-key"];
       const accept = crypto
         .createHash("sha1")
@@ -359,8 +362,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     try {
       const res = await client.send<{ readonly blob: string }>("Test.fragmented");
       expect(res.blob.length).toBe(70_000);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(sawPongPayload).toBe("keepalive");
+      await vi.waitFor(() => expect(sawPongPayload).toBe("keepalive"));
 
       let caught: unknown = null;
       try {
@@ -373,6 +375,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       expect(client.isOpen()).toBe(false);
     } finally {
       client.close();
+      for (const s of upgradedSockets) s.destroy();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -766,6 +769,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
   it("deduplicates concurrent connects, keeps browser socket warm after confirmed detach, and closes immediately on unconfirmed detach or explicit disconnect", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-cdp-warm-"));
     let upgradeCount = 0;
+    let multipleTabs = false;
     let failAttach = false;
     let failDetach = false;
     let detachCount = 0;
@@ -814,6 +818,8 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
           const msg = JSON.parse(frame.payload.toString("utf8")) as {
             id: number;
             method: string;
+            sessionId?: string;
+            params?: { targetId?: string };
           };
           const reply = (payload: Record<string, unknown>) => {
             socket.write(encodeServerFrame(0x1, Buffer.from(JSON.stringify(payload))));
@@ -824,6 +830,16 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               id: msg.id,
               result: {
                 targetInfos: [
+                  ...(multipleTabs
+                    ? [
+                        {
+                          targetId: "selected",
+                          type: "page",
+                          url: "https://warm.example.com/selected",
+                        },
+                        { targetId: "excluded", type: "page", url: "chrome://settings/" },
+                      ]
+                    : []),
                   {
                     targetId: "t_warm",
                     type: "page",
@@ -834,7 +850,9 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               },
             });
           } else if (msg.method === "Target.attachToTarget") {
-            if (failAttach) {
+            if (multipleTabs) {
+              reply({ id: msg.id, result: { sessionId: msg.params?.targetId } });
+            } else if (failAttach) {
               reply({
                 id: msg.id,
                 error: { code: -32000, message: "Attach timed out or failed" },
@@ -868,7 +886,14 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
           } else if (msg.method === "Page.createIsolatedWorld") {
             reply({ id: msg.id, result: { executionContextId: 11 } });
           } else if (msg.method === "Runtime.evaluate") {
-            reply({ id: msg.id, result: { result: { value: { ok: true } } } });
+            reply({
+              id: msg.id,
+              result: {
+                result: {
+                  value: multipleTabs ? (msg.sessionId === "selected" ? 2 : 0) : { ok: true },
+                },
+              },
+            });
           } else {
             reply({ id: msg.id, result: {} });
           }
@@ -1082,6 +1107,22 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         expect(warmOnly.result.tabs).toHaveLength(1);
       }
       expect(upgradeCount).toBe(upgradesBeforeConnectedOnly + 1);
+      const automatic = () => liveChrome.listEligibleTabs({ browserId: "chrome", automatic: true });
+      expect((await automatic()).ok).toBe(false);
+      registry.setFeatureFlags({ ...registry.getFeatureFlags(), chromeApprovalMode: "always" });
+      expect(await automatic()).toMatchObject({
+        ok: true,
+        result: { tabs: [{ targetId: "t_warm" }] },
+      });
+      multipleTabs = true;
+      const before = detachCount;
+      expect(await automatic()).toMatchObject({
+        ok: true,
+        result: { tabs: [{ targetId: "selected" }] },
+      });
+      expect(detachCount - before).toBe(2);
+      registry.setFeatureFlags({ ...registry.getFeatureFlags(), blockedBrowserIds: ["chrome"] });
+      expect((await automatic()).ok).toBe(false);
     } finally {
       await liveChrome.closeAll();
       await overlay.dispose();

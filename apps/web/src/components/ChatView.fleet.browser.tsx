@@ -10,6 +10,7 @@ import {
   type ServerProviderUpdatedPayload,
   type InboundComputerLink,
   MessageId,
+  ProjectId,
   type ServerProvider,
   type ThreadId,
   TurnId,
@@ -255,9 +256,17 @@ describe("ChatView (full app): Fleet and computer links", () => {
       await expect.element(page.getByText("Kitchen phone", { exact: true })).toBeVisible();
       const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
       let allowed = false;
+      let forceAllowed = false;
       const fleetUpdate = vi.fn(async ({ command }: FleetUpdateRequest) => {
-        if (command.action === "access") allowed = command.allowed;
-        return { ...desktopStatus(), grants: allowed ? [session.sessionId] : [] };
+        if (command.action === "access" && command.allowed !== undefined) {
+          allowed = command.allowed;
+          forceAllowed = allowed ? command.forceAllowed === true : false;
+        }
+        return {
+          ...desktopStatus(),
+          grants: allowed ? [session.sessionId] : [],
+          forceGrants: forceAllowed ? [session.sessionId] : [],
+        };
       });
       __setEnvironmentApiOverrideForTests(LOCAL_ENVIRONMENT_ID, { ...api, fleetUpdate });
       setServerConfigSnapshot({ ...fixture.serverConfig, fleetUpdateProtocol: 1 });
@@ -266,12 +275,27 @@ describe("ChatView (full app): Fleet and computer links", () => {
       });
       await expect.element(grant).not.toBeChecked();
       await grant.click();
+      await expect
+        .element(page.getByText(/including while threads or terminals are active/i))
+        .toBeVisible();
       await page.getByRole("button", { name: "Allow updates", exact: true }).click();
       await expect.element(grant).toBeChecked();
       expect(fleetUpdate).toHaveBeenCalledWith({
         environmentId: LOCAL_ENVIRONMENT_ID,
-        command: { action: "access", sessionId: session.sessionId, allowed: true },
+        command: {
+          action: "access",
+          sessionId: session.sessionId,
+          allowed: true,
+          forceAllowed: true,
+        },
       });
+      await expect
+        .element(
+          page.getByRole("switch", {
+            name: "Allow Kitchen phone to force restart Threadlines on Local environment",
+          }),
+        )
+        .not.toBeInTheDocument();
       await grant.click();
       await expect.element(grant).not.toBeChecked();
       await page.getByRole("button", { name: "Remove access", exact: true }).click();
@@ -312,6 +336,18 @@ describe("ChatView (full app): Fleet and computer links", () => {
       });
       injectRemoteEnvironmentProjects(environmentId, [
         { id: PROJECT_ID, name: "Storefront", cwd: "C:/code/storefront", repositoryIdentity: null },
+        {
+          id: ProjectId.make("docs-10"),
+          name: "Docs 10",
+          cwd: "C:/code/docs10",
+          repositoryIdentity: null,
+        },
+        {
+          id: ProjectId.make("docs-2"),
+          name: "docs 2",
+          cwd: "C:/code/docs2",
+          repositoryIdentity: null,
+        },
       ]);
       const work = page.getByTestId("fleet-working-now");
       await work.getByRole("button", { name: "Open terminals" }).click();
@@ -322,6 +358,10 @@ describe("ChatView (full app): Fleet and computer links", () => {
         .toBeVisible();
       await mounted.router.navigate({ to: "/fleet/$environmentId", params: { environmentId } });
       await work.getByRole("button", { name: "New thread" }).click();
+      const choices = page.getByRole("menuitem");
+      for (const [index, name] of ["docs 2", "Docs 10", "Storefront", "Add project..."].entries()) {
+        await expect.element(choices.nth(index)).toMatchTextContent(name);
+      }
       await page.getByRole("menuitem", { name: "Storefront" }).click();
       await waitForURL(
         mounted.router,
@@ -845,6 +885,276 @@ describe("ChatView (full app): Fleet and computer links", () => {
       await mounted.cleanup();
     }
   });
+
+  it.each([WIDE_FOOTER_VIEWPORT, PHONE_VIEWPORT])(
+    "offers Restart anyway on a busy computer on $name",
+    async (viewport) => {
+      const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+      const label = "Mac mini";
+      const mounted = await mountChatView({
+        viewport,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "fleet-force-single" as MessageId,
+          targetText: "fleet",
+        }),
+        initialPath: `/fleet/${environmentId}`,
+      });
+      try {
+        await waitForServerConfigToApply();
+        await saveFleetComputers([{ environmentId, label, os: "darwin", state: "connected" }]);
+        const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+        const sent: FleetUpdateRequest[] = [];
+        let status: FleetUpdateStatus = {
+          ...desktopStatus(),
+          desktop: { ...desktopStatus().desktop!, stage: "downloaded", offerId: "staged" },
+          forceAllowed: true,
+          continueAfterRestart: true,
+          blockers: ["1 active thread (Fix login)"],
+          hardBlockers: [],
+        };
+        __setEnvironmentApiOverrideForTests(environmentId, {
+          ...api,
+          fleetUpdate: async (request) => {
+            if (request.command.action === "restart") {
+              sent.push(request);
+              status = {
+                ...status,
+                desktop: { ...status.desktop!, stage: "restarting" },
+                lastRestart: {
+                  requestId: request.command.requestId,
+                  version: request.command.version,
+                  outcome: "restarting",
+                },
+              };
+            }
+            return status;
+          },
+        });
+        useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+          serverConfigStale: false,
+          serverConfig: {
+            ...fixture.serverConfig,
+            fleetUpdateProtocol: 1,
+            fleetIdleUpdates: true,
+            environment: {
+              ...fixture.serverConfig.environment,
+              environmentId,
+              label,
+              serverVersion: "0.8.1",
+            },
+          },
+        });
+        const app = page.getByTestId("fleet-desktop");
+        await expect.element(app).toMatchTextContent("1 active thread (Fix login)");
+        await expect.element(app).toMatchTextContent("Continue after a restart is on.");
+        const forceButton = app.getByRole("button", { name: "Restart anyway", exact: true });
+        await expect.element(forceButton).toBeVisible();
+        await forceButton.click();
+        await expect
+          .element(page.getByText("Restart Threadlines on Mac mini anyway?"))
+          .toBeVisible();
+        await expect.element(page.getByText(/turns you started will pick back up/i)).toBeVisible();
+        await page.getByRole("button", { name: "Restart anyway", exact: true }).click();
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({
+          environmentId,
+          force: true,
+          expectContinueAfterRestart: true,
+          command: { action: "restart", offerId: "staged", version: "0.8.2" },
+        });
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it("hides Restart anyway when hard blockers are present or force permission is missing", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const label = "Mac mini";
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "fleet-force-blocked" as MessageId,
+        targetText: "fleet",
+      }),
+      initialPath: `/fleet/${environmentId}`,
+    });
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([{ environmentId, label, os: "darwin", state: "connected" }]);
+      const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+      let status: FleetUpdateStatus = {
+        ...desktopStatus(),
+        desktop: { ...desktopStatus().desktop!, stage: "downloaded", offerId: "staged" },
+        forceAllowed: true,
+        continueAfterRestart: true,
+        blockers: ["1 active thread (Fix login)", "unfinished transfers (Build)"],
+        hardBlockers: ["unfinished transfers (Build)"],
+      };
+      __setEnvironmentApiOverrideForTests(environmentId, {
+        ...api,
+        fleetUpdate: async () => status,
+      });
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+        serverConfigStale: false,
+        serverConfig: {
+          ...fixture.serverConfig,
+          fleetUpdateProtocol: 1,
+          environment: {
+            ...fixture.serverConfig.environment,
+            environmentId,
+            label,
+            serverVersion: "0.8.1",
+          },
+        },
+      });
+      const app = page.getByTestId("fleet-desktop");
+      await expect.element(app).toMatchTextContent("unfinished transfers (Build)");
+      await expect
+        .element(app.getByRole("button", { name: "Restart anyway", exact: true }))
+        .not.toBeInTheDocument();
+      // Switching to soft blockers without force permission still hides Restart anyway.
+      status = {
+        ...status,
+        forceAllowed: false,
+        blockers: ["1 active thread (Fix login)"],
+        hardBlockers: [],
+      };
+      await expect.element(app).toMatchTextContent("allow restarting with active work");
+      await expect
+        .element(app.getByRole("button", { name: "Restart anyway", exact: true }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([WIDE_FOOTER_VIEWPORT, PHONE_VIEWPORT])(
+    "lets batch review opt into force-updating busy computers separately from idle ones on $name",
+    async (viewport) => {
+      const mounted = await mountChatView({
+        viewport,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "fleet-force-batch" as MessageId,
+          targetText: "fleet",
+        }),
+        initialPath: "/fleet",
+      });
+      try {
+        await waitForServerConfigToApply();
+        const computers = [
+          {
+            environmentId: FLEET_REMOTE_ENVIRONMENT_ID,
+            label: "Windows PC",
+            os: "windows",
+            state: "connected",
+          },
+          {
+            environmentId: FLEET_OFFLINE_ENVIRONMENT_ID,
+            label: "Mac mini",
+            os: "darwin",
+            state: "connected",
+          },
+        ] as const;
+        await saveFleetComputers(computers);
+        const sent: FleetUpdateRequest[] = [];
+        for (const { environmentId, label } of computers) {
+          const isBusy = environmentId === FLEET_OFFLINE_ENVIRONMENT_ID;
+          const api = createMockEnvironmentApi({ browse: vi.fn(), dispatchCommand: vi.fn() });
+          let status: FleetUpdateStatus = {
+            ...desktopStatus(),
+            reviewId: label,
+            forceAllowed: true,
+            continueAfterRestart: true,
+            blockers: isBusy ? ["1 active thread (Fix login)"] : [],
+            hardBlockers: [],
+          };
+          __setEnvironmentApiOverrideForTests(environmentId, {
+            ...api,
+            fleetUpdate: async (request) => {
+              const { command } = request;
+              if (command.action === "download") {
+                sent.push(request);
+                status = { ...status, desktop: { ...status.desktop!, stage: "downloaded" } };
+              }
+              if (command.action === "restart") {
+                sent.push(request);
+                status = {
+                  ...status,
+                  desktop: {
+                    ...status.desktop!,
+                    stage: "current",
+                    currentVersion: command.version,
+                    version: null,
+                    offerId: null,
+                  },
+                  lastRestart: {
+                    requestId: command.requestId,
+                    version: command.version,
+                    outcome: "verified",
+                  },
+                };
+              }
+              return status;
+            },
+          });
+          useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
+            serverConfigStale: false,
+            serverConfig: {
+              ...fixture.serverConfig,
+              providers: [],
+              fleetUpdateProtocol: 1,
+              fleetBatchUpdates: true,
+              environment: {
+                ...fixture.serverConfig.environment,
+                environmentId,
+                label,
+                serverVersion: "0.8.1",
+              },
+            },
+          });
+        }
+        await page
+          .getByTestId("fleet-updates")
+          .getByRole("button", { name: "Review batch" })
+          .click();
+        const dialog = page.getByTestId("fleet-batch-review");
+        const busySection = dialog.getByTestId("fleet-batch-busy");
+        await expect.element(busySection).toMatchTextContent("Mac mini");
+        await expect.element(busySection).toMatchTextContent("1 active thread (Fix login)");
+        await expect.element(dialog.getByRole("checkbox", { name: "Windows PC" })).toBeChecked();
+        const busyCheckbox = dialog.getByRole("checkbox", { name: "Mac mini" });
+        await expect.element(busyCheckbox).not.toBeChecked();
+        await expect
+          .element(dialog.getByRole("button", { name: "Update and restart" }))
+          .toBeVisible();
+        await busyCheckbox.click();
+        await expect.element(busyCheckbox).toBeChecked();
+        await dialog.getByRole("button", { name: "Force update and restart" }).click();
+        const results = page.getByTestId("fleet-batch-progress");
+        await expect.element(results).toMatchTextContent("Windows PC");
+        await expect.element(results).toMatchTextContent("Mac mini");
+        await vi.waitFor(() => expect(sent).toHaveLength(4));
+        const idleCalls = sent.filter((req) => req.environmentId === FLEET_REMOTE_ENVIRONMENT_ID);
+        const busyCalls = sent.filter((req) => req.environmentId === FLEET_OFFLINE_ENVIRONMENT_ID);
+        expect(idleCalls.every((req) => req.force === undefined)).toBe(true);
+        expect(busyCalls).toEqual([
+          expect.objectContaining({
+            force: true,
+            command: expect.objectContaining({ action: "download" }),
+          }),
+          expect.objectContaining({
+            force: true,
+            expectContinueAfterRestart: true,
+            command: expect.objectContaining({ action: "restart" }),
+          }),
+        ]);
+        await results.getByRole("button", { name: "Dismiss" }).click();
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("updates the selected computer's agent from Fleet", async () => {
     const mounted = await mountChatView({

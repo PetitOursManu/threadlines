@@ -39,6 +39,7 @@ import {
   type KeybindingCommand,
   type OrchestrationQueuedFollowUp,
   type OrchestrationThreadGoal,
+  type OrchestrationVerificationRun,
   OrchestrationThreadActivity,
   ProviderInteractionMode,
   ProviderDriverKind,
@@ -53,7 +54,11 @@ import {
   readProviderUsageBlock,
   usageContinuation,
 } from "@threadlines/shared/usageLimits";
-import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
+import {
+  compatibleUsageModel,
+  selectUsageAccount,
+  sharesUsageHistory,
+} from "@threadlines/shared/usageAccountSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -64,7 +69,11 @@ import {
 import { isAcpRegistryInstanceId } from "@threadlines/shared/acpRegistry";
 import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
-import { projectScriptRuntimeEnv } from "@threadlines/shared/projectScripts";
+import { projectScriptRuntimeEnv, verifyProjectScript } from "@threadlines/shared/projectScripts";
+import {
+  buildManualVerificationFixPrompt,
+  isVerificationRunning,
+} from "@threadlines/shared/threadVerification";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
@@ -157,7 +166,6 @@ import {
   describeLaunchingAgent,
   deriveActiveWorkStartedAt,
   deriveActivePlanState,
-  findSidebarProposedPlan,
   findLatestProposedPlan,
   deriveTurnDispatchedModelSelections,
   hasActionableProposedPlan,
@@ -194,7 +202,6 @@ import {
 } from "../store";
 import { readLeadProjectName } from "../leadChat";
 import { threadHasNewsForUser } from "./Sidebar.logic";
-import { readThreadScroll } from "../threadScrollMemory";
 import { FamilyTabs, useFamilyTabsShown } from "./chat/FamilyTabs";
 import {
   createProjectSelectorByRef,
@@ -372,6 +379,7 @@ import {
   type TimelineProposedPlanState,
   type TimelineTurnAgentsState,
 } from "./chat/MessagesTimeline";
+import type { VerificationActions } from "./chat/VerificationCheckCard";
 import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
 import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
@@ -473,7 +481,6 @@ import {
   filterUnresolvedProviderBackgroundRuns,
   type ProviderBackgroundRunState,
   isRetryableThreadError,
-  isScrollMetricsAtEnd,
   shouldShowThreadErrorNotice,
   scrollMetricsDistanceFromEnd,
   deriveTimelineScrolledFarFromEnd,
@@ -489,6 +496,8 @@ import {
   appendRestoredFollowUpText,
   readComposerAttachment,
   reconcileSteeringHandoffStatuses,
+  resolveQueuedFollowUpSendNowMode,
+  type QueuedFollowUpSendNowMode,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
   revokeUserMessagePreviewUrls,
@@ -520,6 +529,7 @@ import {
   buildThreadStartBootstrap,
   existingWorktreeCreateFields,
   firstWorkNeedsWorktree,
+  goalSavesModelPick,
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
@@ -574,7 +584,7 @@ import {
   isVersionMismatchDismissed,
   resolveServerConfigVersionMismatch,
 } from "../versionSkew";
-import { derivePlanTaskBadge, useThreadPlanCatalog } from "../planPanelState";
+import { derivePlanTaskBadge } from "../planPanelState";
 import {
   deriveDisplayProviderInstanceEntries,
   getProviderInstanceEntry,
@@ -715,7 +725,6 @@ function toThreadBackgroundRunItem<Run extends ProviderBackgroundRunState>(
 }
 const CODEX_PROVIDER_DRIVER = ProviderDriverKind.make("codex");
 const CLAUDE_PROVIDER_DRIVER = ProviderDriverKind.make("claudeAgent");
-const LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT = 4;
 const PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS = 600;
 const INTERRUPT_RETRY_DELAY_MS = 12_000;
 type McpAuthReconnectStatus = "running" | "completed";
@@ -751,21 +760,13 @@ function scrollableNodeMetrics(node: unknown): {
   };
 }
 
-function isScrollableNodeAtEnd(node: unknown): boolean | null {
-  const metrics = scrollableNodeMetrics(node);
-  if (metrics === null) {
-    return null;
-  }
-
-  return isScrollMetricsAtEnd({
-    ...metrics,
-    tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
-  });
-}
-
-function legendListDistanceFromEnd(list: LegendListRef | null): number | null {
+function readLegendListEnd(list: LegendListRef | null) {
   const metrics = scrollableNodeMetrics(list?.getScrollableNode());
-  return metrics === null ? null : scrollMetricsDistanceFromEnd(metrics);
+  if (metrics === null) {
+    return { isAtEnd: list?.getState().isAtEnd ?? false, distanceFromEnd: null };
+  }
+  const distanceFromEnd = scrollMetricsDistanceFromEnd(metrics);
+  return { isAtEnd: distanceFromEnd <= DEFAULT_SCROLL_END_TOLERANCE_PX, distanceFromEnd };
 }
 
 // Collapsing the questions panel frees (expanded height − collapsed bar height) of
@@ -787,18 +788,6 @@ function questionsPanelCollapseThresholdPx(): number | null {
       DEFAULT_SCROLL_END_TOLERANCE_PX +
       QUESTIONS_COLLAPSE_GUARD_PX,
   );
-}
-
-function isLegendListVisiblyAtEnd(list: LegendListRef | null): boolean {
-  if (!list) {
-    return false;
-  }
-  const scrollableNode = list.getScrollableNode();
-  const physicallyAtEnd = isScrollableNodeAtEnd(scrollableNode);
-  if (physicallyAtEnd !== null) {
-    return physicallyAtEnd;
-  }
-  return list.getState().isAtEnd;
 }
 
 function providerSupportsManualContextCompaction(
@@ -845,8 +834,12 @@ type SteeringMessageHandoff = {
   readonly threadKey: string;
   readonly text: string;
   readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+  readonly includesDrawingImages?: boolean | undefined;
   readonly createdAt: string;
   readonly status: "queued" | "read";
+  readonly fromQueue?: boolean | undefined;
+  readonly sendCommandId?: string | undefined;
+  readonly queuedEntryBeforeSend?: OrchestrationQueuedFollowUp | undefined;
 };
 
 function formatOutgoingPrompt(text: string): string {
@@ -1176,7 +1169,7 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
   const worktreePath = serverThread?.worktreePath ?? draftThread?.worktreePath ?? null;
   const threadEffectiveCwd = serverThread?.effectiveCwd ?? null;
   // Where a new tab starts: the thread's folder now. A tab that exists stays
-  // in the folder its shell started in (docs/terminal.md).
+  // in the folder its shell started in.
   const cwd = useMemo(
     () =>
       project
@@ -1391,6 +1384,10 @@ export default function ChatView(props: ChatViewProps) {
   const [steeringMessagesById, setSteeringMessagesById] = useState<
     Record<string, SteeringMessageHandoff>
   >({});
+  const [sendingQueuedFollowUpIds, setSendingQueuedFollowUpIds] = useState<ReadonlySet<MessageId>>(
+    () => new Set(),
+  );
+  const sendingQueuedFollowUpIdsRef = useRef(new Set<MessageId>());
   const [localDraftErrorsByDraftId, setLocalDraftErrorsByDraftId] = useState<
     Record<string, string | null>
   >({});
@@ -1447,9 +1444,6 @@ export default function ChatView(props: ChatViewProps) {
     sendInFlightKeysRef.current.delete(key);
   }, []);
   const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
-  const timelineStickFrameIdsRef = useRef<number[]>([]);
-  const timelineReaderScrollEpochRef = useRef(0);
-  const layoutStickThreadIdRef = useRef<ThreadId | null>(null);
   const programmaticStickToBottomSuppressUntilRef = useRef(0);
 
   const terminalState = useTerminalStateStore((state) =>
@@ -1629,19 +1623,6 @@ export default function ChatView(props: ChatViewProps) {
     return openTerminalThreadKeys.filter((nextThreadKey) => existingThreadKeys.has(nextThreadKey));
   }, [draftThreadKeys, openTerminalServerThreadKeys, openTerminalThreadKeys]);
   const activeLatestTurn = activeThread?.latestTurn ?? null;
-  const threadPlanCatalog = useThreadPlanCatalog(
-    useMemo(() => {
-      const threadIds: ThreadId[] = [];
-      if (activeThread?.id) {
-        threadIds.push(activeThread.id);
-      }
-      const sourceThreadId = activeLatestTurn?.sourceProposedPlan?.threadId;
-      if (sourceThreadId && sourceThreadId !== activeThread?.id) {
-        threadIds.push(sourceThreadId);
-      }
-      return threadIds;
-    }, [activeLatestTurn?.sourceProposedPlan?.threadId, activeThread?.id]),
-  );
   useEffect(() => {
     setMountedTerminalThreadKeys((currentThreadIds) => {
       const nextThreadIds = reconcileMountedTerminalThreadIds({
@@ -1731,7 +1712,7 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   // The project's worktrees made outside Threadlines, offered under the
-  // composer (docs/design/worktree-pickup.md): a row points this draft at
+  // composer: a row points this draft at
   // one, and the list makes threads with the composer's model and access.
   const draftProjectId = draftThread?.projectId ?? null;
   const draftWorktreePath = draftThread?.worktreePath ?? null;
@@ -2543,28 +2524,35 @@ export default function ChatView(props: ChatViewProps) {
       activeLatestTurn?.turnId ?? null,
     );
   }, [activeLatestTurn?.turnId, activeThread?.proposedPlans, latestTurnSettled]);
-  const sidebarProposedPlan = useMemo(
-    () =>
-      findSidebarProposedPlan({
-        threads: threadPlanCatalog,
-        latestTurn: activeLatestTurn,
-        latestTurnSettled,
-        threadId: activeThread?.id ?? null,
-      }),
-    [activeLatestTurn, activeThread?.id, latestTurnSettled, threadPlanCatalog],
-  );
   const activePlan = useMemo(
     () => deriveActivePlanState(threadActivities, activeLatestTurn?.turnId ?? undefined),
     [activeLatestTurn?.turnId, threadActivities],
   );
-  const taskProgressProposedPlan = hasActionableProposedPlan(sidebarProposedPlan)
-    ? sidebarProposedPlan
+  // Keep the activity popover anchored to this thread's settled, actionable
+  // plan so View, Implement, and Dismiss always target the same plan.
+  const taskProgressProposedPlan = hasActionableProposedPlan(activeProposedPlan)
+    ? activeProposedPlan
     : null;
-  const taskProgressLabel =
-    taskProgressProposedPlan || interactionMode === "plan" ? "Plan" : "Tasks";
+  // A task list is live while the turn that wrote it is still running: only
+  // then do its clocks tick and its current step say what the agent is on.
+  const taskPlanLive =
+    phase === "running" &&
+    activePlan !== null &&
+    activeTurnId !== null &&
+    activePlan.turnId === activeTurnId;
+  // A settled actionable plan takes priority over carried-over task progress
+  // so an older task list cannot hide the Plan badge or its Dismiss/Implement
+  // actions. While a turn is running, live tasks win (`activeProposedPlan` is
+  // null until the turn settles).
+  const displayedTaskPlan = taskProgressProposedPlan !== null && !taskPlanLive ? null : activePlan;
   const taskProgressBadge = useMemo(
-    () => derivePlanTaskBadge({ activePlan, activeProposedPlan: taskProgressProposedPlan }),
-    [activePlan, taskProgressProposedPlan],
+    () =>
+      derivePlanTaskBadge({
+        activePlan: displayedTaskPlan,
+        activeProposedPlan: taskProgressProposedPlan,
+        live: taskPlanLive,
+      }),
+    [displayedTaskPlan, taskPlanLive, taskProgressProposedPlan],
   );
   const sessionStopped = activeThread?.session?.orchestrationStatus === "stopped";
   const subagentActivityState = useMemo(
@@ -2762,6 +2750,26 @@ export default function ChatView(props: ChatViewProps) {
     () => new Set<string>(queuedFollowUps.map((followUp) => followUp.messageId)),
     [queuedFollowUps],
   );
+  const queuedFollowUpsById = useMemo(
+    () =>
+      new Map<string, OrchestrationQueuedFollowUp>(
+        queuedFollowUps.map((followUp) => [followUp.messageId, followUp]),
+      ),
+    [queuedFollowUps],
+  );
+  const visibleQueuedFollowUps = useMemo(
+    () =>
+      queuedFollowUps.filter((followUp) => {
+        const handoff = steeringMessagesById[followUp.messageId];
+        return !(
+          handoff &&
+          handoff.threadKey === activeThreadKey &&
+          handoff.status === "queued" &&
+          handoff.queuedEntryBeforeSend === followUp
+        );
+      }),
+    [activeThreadKey, queuedFollowUps, steeringMessagesById],
+  );
   // Runs as each steer is queued too: one the server already has (a Retry of
   // a steer that did arrive) is read at once, with no later change to wait for.
   useEffect(() => {
@@ -2778,6 +2786,7 @@ export default function ChatView(props: ChatViewProps) {
         serverMessageIds,
         failedMessageIds: failedSteeringMessageIds,
         queuedMessageIds: queuedFollowUpIds,
+        queuedEntriesById: queuedFollowUpsById,
       });
     });
   }, [
@@ -2785,6 +2794,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     failedSteeringMessageIds,
     queuedFollowUpIds,
+    queuedFollowUpsById,
     queuedSteeringMessageIds,
     serverMessages,
   ]);
@@ -2795,6 +2805,7 @@ export default function ChatView(props: ChatViewProps) {
     for (const message of activeThreadSteeringMessages) {
       if (
         message.status !== "queued" ||
+        message.fromQueue === true ||
         !failedSteeringMessageIds.has(message.id) ||
         restoredFailedSteerIdsRef.current.has(message.id)
       ) {
@@ -3429,9 +3440,25 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
     activeProviderDriver,
   );
+  const activeSessionParticipantId = activeThread?.session?.participantId ?? null;
+  const activeSessionStatus = activeThread?.session?.status ?? null;
+  const activeSessionTurnId = activeThread?.session?.activeTurnId ?? null;
   const contextCompactActivityInProgress = useMemo(
-    () => deriveThreadContextCompactionInProgress(derivationThreadKey, threadActivities),
-    [derivationThreadKey, threadActivities],
+    () =>
+      deriveThreadContextCompactionInProgress(
+        derivationThreadKey,
+        threadActivities,
+        activeSessionParticipantId,
+        activeSessionStatus,
+        activeSessionTurnId,
+      ),
+    [
+      derivationThreadKey,
+      threadActivities,
+      activeSessionParticipantId,
+      activeSessionStatus,
+      activeSessionTurnId,
+    ],
   );
   const contextCompactInFlight =
     contextCompactActivityInProgress || contextCompactDispatchingThreadId === activeThread?.id;
@@ -3566,47 +3593,41 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadWorktreePath ??
     activeProjectCwd ??
     undefined;
-  // A plan is live while the turn that wrote it is still running: only then do
-  // its clocks tick and its current step say what the agent is on.
-  const taskPlanLive =
-    phase === "running" &&
-    activePlan !== null &&
-    activeTurnId !== null &&
-    activePlan.turnId === activeTurnId;
-  const taskCurrentStepStartedAt = taskPlanLive
-    ? (activePlan?.steps.find((step) => step.status === "inProgress")?.startedAt ?? null)
-    : null;
+  const taskCurrentStepStartedAt =
+    taskPlanLive && displayedTaskPlan
+      ? (displayedTaskPlan.steps.find((step) => step.status === "inProgress")?.startedAt ?? null)
+      : null;
   const taskCurrentWork = useMemo(
     () =>
-      taskPlanLive
+      taskPlanLive && displayedTaskPlan
         ? currentWorkLine(workLogEntries, {
             workspaceRoot: activeWorkspaceRoot,
             roomAgentNames,
             sinceMs: taskCurrentStepStartedAt ? Date.parse(taskCurrentStepStartedAt) : null,
           })
         : null,
-    [activeWorkspaceRoot, roomAgentNames, taskCurrentStepStartedAt, taskPlanLive, workLogEntries],
+    [
+      activeWorkspaceRoot,
+      displayedTaskPlan,
+      roomAgentNames,
+      taskCurrentStepStartedAt,
+      taskPlanLive,
+      workLogEntries,
+    ],
   );
   const taskProgress = useMemo(
     () =>
-      activePlan || taskProgressProposedPlan || taskProgressBadge
+      displayedTaskPlan || taskProgressProposedPlan || taskProgressBadge
         ? {
-            activePlan,
+            activePlan: displayedTaskPlan,
             activeProposedPlan: taskProgressProposedPlan,
             badge: taskProgressBadge,
-            label: taskProgressLabel,
+            label: "Tasks",
             live: taskPlanLive,
             currentWork: taskCurrentWork,
           }
         : null,
-    [
-      activePlan,
-      taskCurrentWork,
-      taskPlanLive,
-      taskProgressBadge,
-      taskProgressLabel,
-      taskProgressProposedPlan,
-    ],
+    [displayedTaskPlan, taskCurrentWork, taskPlanLive, taskProgressBadge, taskProgressProposedPlan],
   );
   const activeMcpAuthProviderInstanceId =
     activeProviderInstanceId ??
@@ -4009,17 +4030,34 @@ export default function ChatView(props: ChatViewProps) {
     storeNewTerminal(activeThreadRef, terminalId);
     setTerminalFocusRequestId((value) => value + 1);
   }, [activeThreadRef, storeNewTerminal]);
-  // A tab the server picked for a suggested command or a script
-  // (docs/terminal-command-runs.md), brought forward with the keyboard in it.
+  // A tab the server picked for a suggested command or a script,
+  // brought forward with the keyboard in it.
   // A tab it just opened may not have reached the tab list yet: it is added
   // here, and kept until the server's list has it.
   const showTerminalTab = useCallback(
     (terminalId: string) => {
       if (!activeThreadRef) return;
-      if (terminalState.terminalIds.includes(terminalId)) {
+      // In sheet mode the right panel covers the chat column the drawer lives
+      // in, so a terminal opened behind it would be invisible — close the
+      // panel and let the drawer take the stage.
+      if (shouldUseRightPanelSheet && rightPanelEngaged) {
+        hideRightPanel(rightPanelStateKey);
+        navigateToRightPanelTab(null);
+      }
+      const store = useTerminalStateStore.getState();
+      const currentTerminalState = selectThreadTerminalState(
+        store.terminalStateByThreadKey,
+        activeThreadRef,
+      );
+      const listed = selectTerminalTabs(store.terminalTabsByThreadKey, activeThreadRef).some(
+        (tab) => tab.terminalId === terminalId,
+      );
+      if (!listed) {
+        noteTerminalMadeOnServer(activeThreadRef, terminalId);
+      }
+      if (currentTerminalState.terminalIds.includes(terminalId)) {
         storeSetActiveTerminal(activeThreadRef, terminalId);
       } else {
-        noteTerminalMadeOnServer(activeThreadRef, terminalId);
         storeNewTerminal(activeThreadRef, terminalId);
       }
       setTerminalOpen(true);
@@ -4027,10 +4065,13 @@ export default function ChatView(props: ChatViewProps) {
     },
     [
       activeThreadRef,
+      navigateToRightPanelTab,
+      rightPanelEngaged,
+      rightPanelStateKey,
       setTerminalOpen,
+      shouldUseRightPanelSheet,
       storeNewTerminal,
       storeSetActiveTerminal,
-      terminalState.terminalIds,
     ],
   );
   // A new worktree's setup script, asked for on this device, comes forward
@@ -4518,7 +4559,7 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
   /** A message an MCP app card asked to send: it goes into the composer,
-   *  after anything already typed, for the user to send (docs/mcp-apps.md). */
+   *  after anything already typed, for the user to send. */
   const putMcpAppMessage = useCallback(
     (text: string) => {
       const nextPrompt = appendRestoredFollowUpText(promptRef.current, [text]);
@@ -4557,7 +4598,7 @@ export default function ChatView(props: ChatViewProps) {
 
   // Notes this thread's agents suggested, from its computer's project
   // context. Shown as rows only: nothing that decides the thread needs the
-  // user reads them (docs/design/project-brief-notes.md).
+  // user reads them.
   const keepsProjectNotes = useProjectBriefSupport()(environmentId);
   const noteSuggestions = useThreadNoteSuggestions(
     environmentId,
@@ -5094,21 +5135,39 @@ export default function ChatView(props: ChatViewProps) {
         input.name,
         activeProject.scripts.map((script) => script.id),
       );
+      const enableVerify = input.verifyOnTurnEnd === true;
       const nextScript: ProjectScript = {
         id: nextId,
         name: input.name,
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        ...(enableVerify
+          ? {
+              verifyOnTurnEnd: true,
+              ...(input.verifyMaxRetries !== undefined
+                ? { verifyMaxRetries: input.verifyMaxRetries }
+                : {}),
+              ...(input.verifyTimeoutSeconds !== undefined
+                ? { verifyTimeoutSeconds: input.verifyTimeoutSeconds }
+                : {}),
+            }
+          : {}),
       };
-      const nextScripts = input.runOnWorktreeCreate
-        ? [
-            ...activeProject.scripts.map((script) =>
-              script.runOnWorktreeCreate ? { ...script, runOnWorktreeCreate: false } : script,
-            ),
-            nextScript,
-          ]
-        : [...activeProject.scripts, nextScript];
+      const nextScripts = [
+        ...activeProject.scripts.map((script) => {
+          let next = script;
+          if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
+            next = { ...next, runOnWorktreeCreate: false };
+          }
+          if (enableVerify && next.verifyOnTurnEnd) {
+            const { verifyOnTurnEnd: _cleared, ...rest } = next;
+            next = rest;
+          }
+          return next;
+        }),
+        nextScript,
+      ];
 
       await persistProjectScripts({
         projectId: activeProject.id,
@@ -5129,20 +5188,45 @@ export default function ChatView(props: ChatViewProps) {
         throw new Error("Script not found.");
       }
 
+      const enableVerify = input.verifyOnTurnEnd === true;
+      const {
+        verifyOnTurnEnd: _oldVerify,
+        verifyMaxRetries: _oldRetries,
+        verifyTimeoutSeconds: _oldTimeout,
+        ...existingBase
+      } = existingScript;
       const updatedScript: ProjectScript = {
-        ...existingScript,
+        ...existingBase,
         name: input.name,
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        ...(enableVerify
+          ? {
+              verifyOnTurnEnd: true,
+              ...(input.verifyMaxRetries !== undefined
+                ? { verifyMaxRetries: input.verifyMaxRetries }
+                : {}),
+              ...(input.verifyTimeoutSeconds !== undefined
+                ? { verifyTimeoutSeconds: input.verifyTimeoutSeconds }
+                : {}),
+            }
+          : {}),
       };
-      const nextScripts = activeProject.scripts.map((script) =>
-        script.id === scriptId
-          ? updatedScript
-          : input.runOnWorktreeCreate
-            ? { ...script, runOnWorktreeCreate: false }
-            : script,
-      );
+      const nextScripts = activeProject.scripts.map((script) => {
+        if (script.id === scriptId) {
+          return updatedScript;
+        }
+        let next = script;
+        if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
+          next = { ...next, runOnWorktreeCreate: false };
+        }
+        if (enableVerify && next.verifyOnTurnEnd) {
+          const { verifyOnTurnEnd: _cleared, ...rest } = next;
+          next = rest;
+        }
+        return next;
+      });
 
       await persistProjectScripts({
         projectId: activeProject.id,
@@ -5306,7 +5390,7 @@ export default function ChatView(props: ChatViewProps) {
   const showScrollDebouncer = useRef(
     new Debouncer(
       () => {
-        if (isLegendListVisiblyAtEnd(legendListRef.current)) {
+        if (readLegendListEnd(legendListRef.current).isAtEnd) {
           isAtEndRef.current = true;
           setShowScrollToBottom(false);
           return;
@@ -5317,72 +5401,44 @@ export default function ChatView(props: ChatViewProps) {
     ),
   );
 
-  const clearTimelineStickFrames = useCallback(() => {
-    for (const frameId of timelineStickFrameIdsRef.current) {
-      window.cancelAnimationFrame(frameId);
-    }
-    timelineStickFrameIdsRef.current = [];
+  const handleTimelineReaderScrollInput = useCallback(() => {
+    programmaticStickToBottomSuppressUntilRef.current = 0;
   }, []);
 
-  const handleTimelineReaderScrollInput = useCallback(() => {
-    timelineReaderScrollEpochRef.current += 1;
-    programmaticStickToBottomSuppressUntilRef.current = 0;
-    clearTimelineStickFrames();
-  }, [clearTimelineStickFrames]);
-
-  const requestTimelineStickToBottom = useCallback(
-    async (animated = false) => {
-      clearTimelineStickFrames();
-      const requestEpoch = timelineReaderScrollEpochRef.current;
-      programmaticStickToBottomSuppressUntilRef.current =
-        window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
-      const stickToBottom = (nextAnimated: boolean) => {
-        isAtEndRef.current = true;
-        showScrollDebouncer.current.cancel();
-        setShowScrollToBottom(false);
-        setIsTimelineScrolledFarFromEnd(false);
-        return legendListRef.current?.scrollToEnd?.({ animated: nextAnimated });
-      };
-      const scheduleSettlingFrame = (remainingFrames: number): void => {
-        const frameId = window.requestAnimationFrame(() => {
-          if (timelineReaderScrollEpochRef.current !== requestEpoch) {
-            timelineStickFrameIdsRef.current = [];
-            return;
-          }
-          void stickToBottom(false);
-          if (remainingFrames > 1) {
-            scheduleSettlingFrame(remainingFrames - 1);
-            return;
-          }
-          timelineStickFrameIdsRef.current = [];
-        });
-        timelineStickFrameIdsRef.current.push(frameId);
-      };
-
-      setStickToBottomRequestKey((current) => current + 1);
-      await stickToBottom(animated);
-      if (!animated && timelineReaderScrollEpochRef.current === requestEpoch) {
-        scheduleSettlingFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
-      }
-    },
-    [clearTimelineStickFrames],
-  );
+  const requestTimelineStickToBottom = useCallback(async (animated = false) => {
+    programmaticStickToBottomSuppressUntilRef.current =
+      window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
+    // Scroll immediately for the send. The timeline settles the request with
+    // its new rows and any change in the space above the composer.
+    setStickToBottomRequestKey((current) => current + 1);
+    isAtEndRef.current = true;
+    showScrollDebouncer.current.cancel();
+    setShowScrollToBottom(false);
+    setIsTimelineScrolledFarFromEnd(false);
+    await legendListRef.current?.scrollToEnd?.({ animated });
+  }, []);
+  // Composer resizes share the timeline's pending frames and respect a held list.
+  const layoutStickRef = useRef<(() => void) | null>(null);
   const scheduleTimelineStickToBottom = useCallback(() => {
-    void requestTimelineStickToBottom(false);
-  }, [requestTimelineStickToBottom]);
+    layoutStickRef.current?.();
+  }, []);
 
   const onIsAtEndChange = useCallback((isAtEnd: boolean) => {
-    const nextIsAtEnd = isAtEnd || isLegendListVisiblyAtEnd(legendListRef.current);
-    const distanceFromEnd = legendListDistanceFromEnd(legendListRef.current);
-    const farThresholdPx = questionsPanelCollapseThresholdPx();
-    setIsTimelineScrolledFarFromEnd((current) =>
-      deriveTimelineScrolledFarFromEnd({
-        current,
-        isAtEnd: nextIsAtEnd,
-        distanceFromEnd,
-        ...(farThresholdPx !== null ? { farThresholdPx } : {}),
-      }),
-    );
+    const end = isAtEnd ? null : readLegendListEnd(legendListRef.current);
+    const nextIsAtEnd = end?.isAtEnd ?? true;
+    if (nextIsAtEnd) {
+      setIsTimelineScrolledFarFromEnd(false);
+    } else if (end && end.distanceFromEnd !== null) {
+      const farThresholdPx = questionsPanelCollapseThresholdPx();
+      setIsTimelineScrolledFarFromEnd((current) =>
+        deriveTimelineScrolledFarFromEnd({
+          current,
+          isAtEnd: false,
+          distanceFromEnd: end.distanceFromEnd,
+          ...(farThresholdPx !== null ? { farThresholdPx } : {}),
+        }),
+      );
+    }
     if (isAtEndRef.current === nextIsAtEnd) return;
     if (
       !nextIsAtEnd &&
@@ -5403,78 +5459,12 @@ export default function ChatView(props: ChatViewProps) {
 
   useEffect(() => {
     setPullRequestDialogState(null);
-    clearTimelineStickFrames();
     programmaticStickToBottomSuppressUntilRef.current = 0;
     isAtEndRef.current = true;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(false);
     setIsTimelineScrolledFarFromEnd(false);
-  }, [activeThread?.id, clearTimelineStickFrames]);
-
-  useEffect(() => {
-    return () => {
-      clearTimelineStickFrames();
-    };
-  }, [clearTimelineStickFrames]);
-
-  useEffect(() => {
-    const activeThreadId = activeThread?.id ?? null;
-    const isThreadEntry = layoutStickThreadIdRef.current !== activeThreadId;
-    layoutStickThreadIdRef.current = activeThreadId;
-    if (!activeThreadId) return;
-    // Opening at a find target, or where the chat was left (the timeline read
-    // and kept or dropped that place as it rendered): not at the end.
-    if (
-      isThreadEntry &&
-      (timelineSearchTargetRef.current || readThreadScroll(routeThreadKey) !== null)
-    ) {
-      return;
-    }
-    if (!isAtEndRef.current && !isLegendListVisiblyAtEnd(legendListRef.current)) {
-      return;
-    }
-
-    const effectEpoch = timelineReaderScrollEpochRef.current;
-    const frameIds: number[] = [];
-    const stickToBottom = () => {
-      if (timelineReaderScrollEpochRef.current !== effectEpoch) {
-        return;
-      }
-      isAtEndRef.current = true;
-      showScrollDebouncer.current.cancel();
-      setShowScrollToBottom(false);
-      void legendListRef.current?.scrollToEnd?.({ animated: false });
-    };
-    const scheduleFrame = (remainingFrames: number) => {
-      const frameId = window.requestAnimationFrame(() => {
-        if (timelineReaderScrollEpochRef.current !== effectEpoch) {
-          return;
-        }
-        stickToBottom();
-        if (remainingFrames > 1) {
-          scheduleFrame(remainingFrames - 1);
-        }
-      });
-      frameIds.push(frameId);
-    };
-
-    scheduleFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
-
-    return () => {
-      for (const frameId of frameIds) {
-        window.cancelAnimationFrame(frameId);
-      }
-    };
-  }, [
-    activeThread?.id,
-    infrastructureComposerNotices.length,
-    providerSendPreflight,
-    providerStatusNoticeVisible,
-    routeThreadKey,
-    terminalState.terminalHeight,
-    terminalState.terminalOpen,
-    threadErrorNoticeVisible,
-  ]);
+  }, [activeThread?.id]);
 
   // Pristine drafts (the home surface) open without stealing focus; the
   // composer takes focus once a conversation exists or via an explicit action.
@@ -7413,6 +7403,127 @@ export default function ChatView(props: ChatViewProps) {
       .catch(() => undefined);
   };
 
+  const canSendQueuedFollowUpNow = useConnectedComputerCapability(
+    environmentId,
+    "sendQueuedFollowUpNow",
+  );
+  const hasBlockingPendingUserInput = pendingUserInputs.some(isBlockingUserInput);
+  const queuedSendNowBlocked =
+    !activeThread ||
+    !isServerThread ||
+    activeEnvironmentUnavailable ||
+    isConnecting ||
+    isRetiredGrokThreadLocked ||
+    isRevertingCheckpoint ||
+    activeThread.move != null ||
+    activeThread.pendingMove != null ||
+    pendingApprovals.length > 0 ||
+    hasBlockingPendingUserInput;
+
+  const getQueuedFollowUpSendNowMode = useCallback(
+    (followUp: OrchestrationQueuedFollowUp): QueuedFollowUpSendNowMode | null =>
+      resolveQueuedFollowUpSendNowMode({
+        followUp,
+        supported: canSendQueuedFollowUpNow,
+        blocked: queuedSendNowBlocked,
+        sessionStatus: activeThread?.session?.orchestrationStatus,
+        activeTurnId: activeThread?.session?.activeTurnId,
+        sessionParticipantId: activeThread?.session?.participantId,
+        isWorking,
+        waitingOnBackgroundTasks,
+        voiceActive: activeThread?.voiceActive === true,
+        sideAnswerBlocksFollowUpAgent:
+          activeThread !== undefined &&
+          sideAnswerBlocksTurn(activeThread, followUp.participantId ?? null),
+      }),
+    [
+      activeThread,
+      canSendQueuedFollowUpNow,
+      isWorking,
+      queuedSendNowBlocked,
+      waitingOnBackgroundTasks,
+    ],
+  );
+
+  const sendQueuedFollowUpNow = async (
+    followUp: OrchestrationQueuedFollowUp,
+    mode: QueuedFollowUpSendNowMode,
+  ) => {
+    const api = readEnvironmentApi(environmentId);
+    if (
+      !api ||
+      !activeThread ||
+      !activeThreadKey ||
+      !canSendQueuedFollowUpNow ||
+      queuedSendNowBlocked ||
+      sendingQueuedFollowUpIdsRef.current.has(followUp.messageId) ||
+      (mode === "send" && sendingQueuedFollowUpIdsRef.current.size > 0)
+    ) {
+      return;
+    }
+    const threadId = activeThread.id;
+    const threadKeyAtStart = activeThreadKey;
+    const commandId = newCommandId();
+    const createdAt = new Date().toISOString();
+    sendingQueuedFollowUpIdsRef.current.add(followUp.messageId);
+    setSendingQueuedFollowUpIds(new Set(sendingQueuedFollowUpIdsRef.current));
+    if (activeThreadKeyRef.current === threadKeyAtStart) {
+      void requestTimelineStickToBottom(false);
+    }
+    if (mode === "steer") {
+      setSteeringMessagesById((existing) => ({
+        ...existing,
+        [followUp.messageId]: {
+          id: followUp.messageId,
+          threadKey: threadKeyAtStart,
+          text: followUp.text,
+          attachments: followUp.attachments,
+          includesDrawingImages: true,
+          createdAt,
+          status: "queued",
+          fromQueue: true,
+          sendCommandId: commandId,
+          queuedEntryBeforeSend: followUp,
+        },
+      }));
+    }
+    try {
+      await api.orchestration.dispatchCommand({
+        type: "thread.follow-up.send-now",
+        commandId,
+        threadId,
+        messageId: followUp.messageId,
+        createdAt,
+      });
+    } catch (error) {
+      if (mode === "steer") {
+        setSteeringMessagesById((existing) => {
+          const current = existing[followUp.messageId];
+          if (!current || current.sendCommandId !== commandId) {
+            return existing;
+          }
+          const next = { ...existing };
+          delete next[followUp.messageId];
+          return next;
+        });
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      // Losing a race with the server sending it first is fine: it is already sent.
+      if (!detail.includes("is not queued on thread")) {
+        toastManager.add(
+          failureNotice({
+            title:
+              mode === "steer" ? "Couldn't steer queued message" : "Couldn't send queued message",
+            error,
+          }),
+        );
+      }
+    } finally {
+      sendingQueuedFollowUpIdsRef.current.delete(followUp.messageId);
+      setSendingQueuedFollowUpIds(new Set(sendingQueuedFollowUpIdsRef.current));
+    }
+  };
+
   /** Stop a side answer; one that already ended is left alone, quietly. */
   const stopSideAnswer = useCallback(
     (sideTurnId: SideTurnId) => {
@@ -7753,10 +7864,21 @@ export default function ChatView(props: ChatViewProps) {
                   : null,
             })
           : undefined;
-        // Only save the composer picker's model onto the thread when creating
-        // a new goal for the thread's own agent; mutating an existing goal must
-        // stay on the provider that owns it rather than handing over mid-goal.
-        if (isServerThread && currentGoal === null && targetParticipantId === null) {
+        // The thread's own agent takes the composer's pick when it is saved; an
+        // added agent's was saved as it was picked.
+        if (
+          isServerThread &&
+          targetParticipantId === null &&
+          goalSavesModelPick({
+            hasGoal: currentGoal !== null,
+            status: input.status,
+            pickedInstanceId: goalModelSelection.instanceId,
+            goalInstanceId:
+              ownSessionInstanceId ??
+              currentGoal?.providerInstanceId ??
+              activeThread.modelSelection.instanceId,
+          })
+        ) {
           await persistThreadSettingsForNextTurn({
             threadId,
             createdAt: new Date().toISOString(),
@@ -7800,6 +7922,7 @@ export default function ChatView(props: ChatViewProps) {
       environmentId,
       isSendBusy,
       isServerThread,
+      ownSessionInstanceId,
       persistThreadSettingsForNextTurn,
       queryClient,
       roomsEnabled,
@@ -8258,9 +8381,16 @@ export default function ChatView(props: ChatViewProps) {
       onContinueAtResetChange,
     ],
   );
-  // Only accounts that keep this conversation's history: they continue it as
-  // it is. One with its own history is a recap handoff, picked from the model
-  // picker with its confirmation. A room agent stays on its own account.
+  // Use the stopped agent's current settings, even if the composer now
+  // addresses someone else. A departed agent must never fall back to the original.
+  const usageLimitModel =
+    activeSessionUsageLimit === null
+      ? undefined
+      : activeSessionParticipantId === null
+        ? activeThread?.modelSelection
+        : activeThread?.participants?.find(
+            (agent) => agent.id === activeSessionParticipantId && agent.leftAt === null,
+          )?.modelSelection;
   const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
   const [usageClock, setUsageClock] = useState(() => Date.now());
   useEffect(() => {
@@ -8279,25 +8409,38 @@ export default function ChatView(props: ChatViewProps) {
     return () => window.clearInterval(timer);
   }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
-    if (!activeThread || activeSessionUsageLimit === null || switchingOnLimit) return [];
-    if (activeThread.session?.participantId) return [];
-    const boundInstanceId =
-      ownAgentSession(activeThread)?.providerInstanceId ?? activeThread.modelSelection.instanceId;
+    if (!activeThread || !usageLimitModel || switchingOnLimit) return [];
+    const boundInstanceId = activeThread.session?.providerInstanceId ?? usageLimitModel.instanceId;
+    // The agent may have moved accounts or started other work since the failure.
+    if (
+      activeSessionParticipantId !== null &&
+      (!roomsEnabled ||
+        sanitizeThreadErrorMessage(activeThread.session?.lastError) !== activeThread.error ||
+        usageLimitModel.instanceId !== boundInstanceId ||
+        activeTurnInProgress ||
+        // Replacing the runtime would stop even a service the agent left running.
+        (activeThread.session?.pendingBackgroundTaskCount ?? 0) > 0 ||
+        (activeThread.session?.awaitedBackgroundTaskCount ?? 0) > 0 ||
+        sideAnswerBlocksTurn(activeThread, activeSessionParticipantId))
+    ) {
+      return [];
+    }
+    // A separate history needs a handoff through the model picker.
     const bound = providerStatuses.find((snapshot) => snapshot.instanceId === boundInstanceId);
-    const groupKey = bound?.continuation?.groupKey ?? null;
-    if (bound === undefined || groupKey === null) return [];
     return providerStatuses.flatMap((candidate) => {
       if (
         candidate.instanceId === boundInstanceId ||
-        candidate.driver !== bound.driver ||
-        candidate.continuation?.groupKey !== groupKey ||
+        !sharesUsageHistory(bound, candidate) ||
         providerNotReady(candidate) !== null ||
+        // Backups outside the automatic pool also need to support this agent's settings.
+        (activeSessionParticipantId !== null &&
+          !compatibleUsageModel(candidate, usageLimitModel, activeThread.runtimeMode)) ||
         // Hide enrolled options that the server would refuse at their cap.
         (usageSwitchAccounts?.length &&
           selectUsageAccount({
             accounts: usageSwitchAccounts,
             providers: providerStatuses,
-            selection: { ...activeThread.modelSelection, instanceId: candidate.instanceId },
+            selection: { ...usageLimitModel, instanceId: candidate.instanceId },
             runtimeMode: activeThread.runtimeMode,
             nowMs: usageClock,
             onlyCurrent: true,
@@ -8316,10 +8459,13 @@ export default function ChatView(props: ChatViewProps) {
       return [{ instanceId: String(candidate.instanceId), label }];
     });
   }, [
-    activeSessionUsageLimit,
+    activeSessionParticipantId,
     activeThread,
+    activeTurnInProgress,
     providerInstanceEntries,
     providerStatuses,
+    roomsEnabled,
+    usageLimitModel,
     usageSwitchAccounts,
     switchingOnLimit,
     usageClock,
@@ -8329,7 +8475,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const onUsageLimitAccountSwitch = useCallback(
     async (instanceId: string) => {
-      if (!activeThread) return;
+      if (!activeThread || !usageLimitModel) return;
       const api = readEnvironmentApi(environmentId);
       if (!api) {
         addComputerNotConnectedNotice({ environmentId, failure: "Couldn't switch accounts" });
@@ -8337,7 +8483,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       const threadId = activeThread.id;
       const modelSelection: ModelSelection = {
-        ...activeThread.modelSelection,
+        ...usageLimitModel,
         instanceId: ProviderInstanceId.make(instanceId),
       };
       setUsageLimitSwitchingThreadId(threadId);
@@ -8353,23 +8499,35 @@ export default function ChatView(props: ChatViewProps) {
             attachments: [],
           },
           modelSelection,
+          ...(activeSessionParticipantId !== null
+            ? { participantId: activeSessionParticipantId }
+            : {}),
           runtimeMode: activeThread.runtimeMode,
           interactionMode: activeThread.interactionMode,
           trigger: "accountSwitch",
           createdAt: new Date().toISOString(),
         });
-        // The composer stays on the new account, so the next message doesn't move back.
-        setComposerDraftModelSelection(
-          scopeThreadRef(activeThread.environmentId, threadId),
-          modelSelection,
-        );
+        // A room turn saves the participant's selection itself. The draft
+        // belongs to the thread's original agent.
+        if (activeSessionParticipantId === null) {
+          setComposerDraftModelSelection(
+            scopeThreadRef(activeThread.environmentId, threadId),
+            modelSelection,
+          );
+        }
       } catch (err) {
         toastManager.add(failureNotice({ title: "Couldn't switch accounts", error: err }));
       } finally {
         setUsageLimitSwitchingThreadId((current) => (current === threadId ? null : current));
       }
     },
-    [activeThread, environmentId, setComposerDraftModelSelection],
+    [
+      activeSessionParticipantId,
+      activeThread,
+      environmentId,
+      setComposerDraftModelSelection,
+      usageLimitModel,
+    ],
   );
   useEffect(() => {
     if (!activeThread || activeThread.session?.participantId) return;
@@ -8428,22 +8586,29 @@ export default function ChatView(props: ChatViewProps) {
         usageResetLink: threadErrorUsageResetLink,
         retry: threadErrorRetryAction,
         providerLabel: activeProviderLabel,
-        agentLabel: formatProviderDriverKindLabel(activeProviderDriver),
+        agentLabel:
+          (activeSessionParticipantId !== null
+            ? roomAgentLabels?.get(roomAgentKey(activeSessionParticipantId))?.name
+            : undefined) ?? formatProviderDriverKindLabel(activeProviderDriver),
         usageLimit: threadUsageLimitNotice,
         accountSwitch: usageLimitAccountSwitch,
         planUpgradeUrl: activeProviderStatus?.planUpgradeUrl ?? null,
         signIn: composerSignInView,
+        threadRef: routeThreadRef,
         onDismiss: () => void onDismissThreadError(),
       }),
     [
       activeProviderDriver,
       activeProviderLabel,
       activeProviderStatus?.planUpgradeUrl,
+      activeSessionParticipantId,
       activeThread?.error,
       checkoutRecovery,
       composerSignInView,
       onDismissThreadError,
       providerAuthReconnectPrompt,
+      roomAgentLabels,
+      routeThreadRef,
       threadErrorNoticeVisible,
       threadErrorRetryAction,
       threadErrorUsageResetAction,
@@ -9228,7 +9393,7 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
-  // Moving to a linked computer (docs/design/fleet.md, Part 3). From the
+  // Moving to a linked computer. From the
   // move's start the thread is frozen here: its notice is the dock's only
   // one, and a move that can't go on offers a fork to keep working here.
   const resolveComputerLabel = useComputerLabel();
@@ -9546,7 +9711,7 @@ export default function ChatView(props: ChatViewProps) {
     };
 
     // The thread is made with its first turn in one step on the server, so a
-    // failure leaves nothing behind (docs/design/thread-setup-state.md).
+    // failure leaves nothing behind.
     await api.orchestration
       .dispatchCommand({
         type: "thread.turn.start",
@@ -9641,15 +9806,15 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeThread?.id]);
 
   const onViewProposedPlan = useCallback(() => {
-    if (!sidebarProposedPlan) {
+    if (!taskProgressProposedPlan) {
       return;
     }
-    const planId = sidebarProposedPlan.id;
+    const planId = taskProgressProposedPlan.id;
     setPlanScrollTarget((current) => ({
       planId,
       requestKey: (current?.requestKey ?? 0) + 1,
     }));
-  }, [sidebarProposedPlan]);
+  }, [taskProgressProposedPlan]);
 
   const onImplementProposedPlanInThread = useCallback(() => {
     if (!activeProposedPlan) {
@@ -10021,6 +10186,158 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  const activeVerifyScript = useMemo(
+    () =>
+      activeProject && !isGeneralChatThread ? verifyProjectScript(activeProject.scripts) : null,
+    [activeProject, isGeneralChatThread],
+  );
+  const verificationRunning =
+    isVerificationRunning(activeThread?.verification) ||
+    activeThread?.verificationStatus === "running";
+  const verificationPaused =
+    activeThread?.verification?.paused ?? activeThread?.verificationPaused ?? false;
+
+  const runThreadVerification = useCallback(() => {
+    if (
+      !activeThread ||
+      !isServerThread ||
+      activeThread.archivedAt !== null ||
+      !activeVerifyScript
+    ) {
+      return;
+    }
+    const api = readEnvironmentApi(environmentId);
+    if (!api) return;
+    void api.orchestration
+      .dispatchCommand({
+        type: "thread.verification.run",
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error) => {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't run verification",
+            error,
+          }),
+        );
+      });
+  }, [activeThread, activeVerifyScript, environmentId, isServerThread]);
+
+  const cancelThreadVerification = useCallback(() => {
+    if (!activeThread || !isServerThread) return;
+    const api = readEnvironmentApi(environmentId);
+    if (!api) return;
+    void api.orchestration
+      .dispatchCommand({
+        type: "thread.verification.cancel",
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        reason: "cancelled",
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error) => {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't stop verification",
+            error,
+          }),
+        );
+      });
+  }, [activeThread, environmentId, isServerThread]);
+
+  const toggleThreadVerificationPaused = useCallback(
+    (paused: boolean) => {
+      if (!activeThread || !isServerThread || activeThread.archivedAt !== null) return;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.verification.pause.set",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          paused,
+          createdAt: new Date().toISOString(),
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: paused ? "Couldn't pause verification" : "Couldn't resume verification",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, environmentId, isServerThread],
+  );
+
+  const askAgentToFixVerification = useCallback(
+    (run: OrchestrationVerificationRun) => {
+      if (!activeThread || !isServerThread || activeThread.archivedAt !== null) return;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      const modelSelection =
+        composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
+      const createdAt = new Date().toISOString();
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.turn.start",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          message: {
+            messageId: newMessageId(),
+            role: "user",
+            text: buildManualVerificationFixPrompt(run),
+            attachments: [],
+          },
+          modelSelection,
+          titleSeed: activeThread.title,
+          runtimeMode,
+          interactionMode: "default",
+          createdAt,
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't ask the agent to fix",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, environmentId, isServerThread, runtimeMode],
+  );
+
+  const canControlVerification =
+    isServerThread && activeThread !== undefined && activeThread.archivedAt === null;
+  const verificationActions = useMemo<VerificationActions | null>(
+    () =>
+      canControlVerification
+        ? {
+            hasVerifyScript: activeVerifyScript !== null,
+            paused: verificationPaused,
+            isRunning: verificationRunning,
+            isWorking,
+            onRun: runThreadVerification,
+            onCancel: cancelThreadVerification,
+            onTogglePaused: toggleThreadVerificationPaused,
+            onAskAgentToFix: askAgentToFixVerification,
+          }
+        : null,
+    [
+      activeVerifyScript,
+      askAgentToFixVerification,
+      canControlVerification,
+      cancelThreadVerification,
+      isWorking,
+      runThreadVerification,
+      toggleThreadVerificationPaused,
+      verificationPaused,
+      verificationRunning,
+    ],
+  );
+
   const chatHeaderBottomVarRef = useChatHeaderBottomVarRef();
 
   // The header is memoized, but this view redraws on every streamed word and
@@ -10034,6 +10351,12 @@ export default function ChatView(props: ChatViewProps) {
     onAddProjectScript: saveProjectScript,
     onUpdateProjectScript: updateProjectScript,
     onDeleteProjectScript: deleteProjectScript,
+    onRunVerification:
+      canControlVerification && activeVerifyScript !== null ? runThreadVerification : undefined,
+    onToggleVerificationPaused:
+      canControlVerification && activeVerifyScript !== null
+        ? toggleThreadVerificationPaused
+        : undefined,
     onToggleBackgroundRunTerminal: toggleBackgroundRunTerminal,
     onStopBackgroundRun: stopBackgroundRun,
     onOpenWorkflowRun: openWorkflowRun,
@@ -10123,6 +10446,10 @@ export default function ChatView(props: ChatViewProps) {
       onAddProjectScript={headerHandlers.onAddProjectScript}
       onUpdateProjectScript={headerHandlers.onUpdateProjectScript}
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
+      verificationPaused={verificationPaused}
+      verificationRunning={verificationRunning || isWorking}
+      onRunVerification={headerHandlers.onRunVerification}
+      onToggleVerificationPaused={headerHandlers.onToggleVerificationPaused}
       onToggleBackgroundRunTerminal={headerHandlers.onToggleBackgroundRunTerminal}
       onStopBackgroundRun={headerHandlers.onStopBackgroundRun}
       workflowRuns={runningWorkflowRuns}
@@ -10163,6 +10490,10 @@ export default function ChatView(props: ChatViewProps) {
     onChangeActivePendingUserInputCustomAnswer,
     onProviderModelSelect,
     onCompactContext: contextCompactControlVisible ? onCompactContext : undefined,
+    onSendQueuedFollowUpNow: (
+      followUp: OrchestrationQueuedFollowUp,
+      mode: QueuedFollowUpSendNowMode,
+    ) => void sendQueuedFollowUpNow(followUp, mode),
     onEditQueuedFollowUp: (followUp: OrchestrationQueuedFollowUp) =>
       void returnQueuedFollowUpsToComposer([followUp]),
     onRemoveQueuedFollowUp: removeQueuedFollowUp,
@@ -10171,11 +10502,14 @@ export default function ChatView(props: ChatViewProps) {
     () => (
       <ComposerFollowUpQueue
         steering={queuedSteeringMessages}
-        queued={queuedFollowUps}
+        queued={visibleQueuedFollowUps}
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
         environmentId={environmentId}
+        sendNowMode={getQueuedFollowUpSendNowMode}
+        sendingMessageIds={sendingQueuedFollowUpIds}
+        onSendNow={composerHandlers.onSendQueuedFollowUpNow}
         onEdit={composerHandlers.onEditQueuedFollowUp}
         onRemove={composerHandlers.onRemoveQueuedFollowUp}
       />
@@ -10183,9 +10517,11 @@ export default function ChatView(props: ChatViewProps) {
     [
       composerHandlers,
       environmentId,
+      getQueuedFollowUpSendNowMode,
       isWorking,
-      queuedFollowUps,
+      visibleQueuedFollowUps,
       queuedSteeringMessages,
+      sendingQueuedFollowUpIds,
       agentModelLabeler,
       roomAgentLabels,
       waitingOnBackgroundTasks,
@@ -10376,6 +10712,7 @@ export default function ChatView(props: ChatViewProps) {
                   activeTurnStartedAt={activeWorkStartedAt}
                   listRef={legendListRef}
                   stickToBottomRequestKey={stickToBottomRequestKey}
+                  layoutStickRef={layoutStickRef}
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
                   pendingSideTurnIds={rise.pending}
@@ -10431,6 +10768,8 @@ export default function ChatView(props: ChatViewProps) {
                   onOpenThread={onOpenForkSourceThread}
                   scheduledRunLabel={scheduledRunLabel}
                   scheduledRunEvent={activeThread.scheduledRun?.event === true}
+                  verification={activeThread.verification}
+                  verificationActions={verificationActions}
                 />
               </CommandRunActionsContext>
               {/* An MCP app open beside the chat: outside the timeline, so it keeps

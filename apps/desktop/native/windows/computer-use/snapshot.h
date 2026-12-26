@@ -1,5 +1,6 @@
 #pragma once
-#include "identity.h"
+#include "embeddedWebView.h"
+#include "popup.h"
 #include <uiautomation.h>
 
 namespace tl {
@@ -132,22 +133,40 @@ struct Ref {
     FieldValue original;
     bool writable = false;
     Text scrollTarget;
+    HWND popup{};
 };
 struct Frame {
     Text id;
     Bounds bounds;
     Crop crop;
     uint32_t width, height;
+    std::vector<PopupFrame> popups;
 };
 struct Snapshot {
     Bounds bounds{};
     Text id = uuid();
     std::map<Text, Ref> refs;
+    std::map<Text, RECT> ocrRefs;
+    std::vector<PopupFrame> popups;
+    bool pointsValid = true;
 };
 struct History {
     std::deque<Snapshot> snapshots;
     std::optional<Frame> frame;
     void invalidate() { snapshots.clear(); frame.reset(); }
+    void invalidateEdit(Ref const& edited) {
+        frame.reset();
+        for (auto& snapshot : snapshots) {
+            snapshot.pointsValid = false;
+            snapshot.ocrRefs.clear();
+            // Ref numbers are local to each snapshot. Match the edited control
+            // across reads even when the tree assigned it a different number.
+            std::erase_if(snapshot.refs, [&](auto const& entry) {
+                auto const& saved = entry.second;
+                return saved.popup == edited.popup && saved.key.runtime == edited.key.runtime;
+            });
+        }
+    }
     void retain(Snapshot s) {
         snapshots.push_back(std::move(s));
         if (snapshots.size() > 3) snapshots.pop_front();
@@ -175,24 +194,30 @@ class WindowTree {
     com_ptr<IUIAutomation> uia = automation();
     com_ptr<IUIAutomationCacheRequest> cache;
     com_ptr<IUIAutomationTreeWalker> walker;
-    HWND hwnd;
+    HWND hwnd, host;
     DWORD pid;
     Limits limits;
     uint32_t visited = 0;
 
-    Node describe(Element const& e, Text const& parent) const {
+    Node describe(Element const& e, Text const& parent, EmbeddedWebView* embedded = nullptr) const {
+        checkRoot();
+        auto permitted = [&](DWORD candidate) {
+            return candidate == pid || (embedded && embedded->allow(candidate));
+        };
         Node n{e};
         auto& k = n.key;
         k.runtime = runtimeId(e.get());
         int process{};
         UIA_HWND native{};
-        if (FAILED(e->get_CachedProcessId(&process)) || static_cast<DWORD>(process) != pid ||
+        if (FAILED(e->get_CachedProcessId(&process)) || !permitted(static_cast<DWORD>(process)) ||
             FAILED(e->get_CachedNativeWindowHandle(&native))) return n;
         if (native) {
             auto window = reinterpret_cast<HWND>(native);
-            if (GetAncestor(window, GA_ROOT) != hwnd || windowPid(window) != pid) return n;
+            if (GetAncestor(window, GA_ROOT) != hwnd || !permitted(windowPid(window))) return n;
+            auto cls = lower(windowClass(window));
+            if (protectedWindowClass(cls)) return n;
             // Some Edit proxies omit IsPassword. Exclude the field before reading its name or value.
-            if ((GetWindowLongPtrW(window, GWL_STYLE) & ES_PASSWORD) && lower(windowClass(window)) == L"edit") {
+            if ((GetWindowLongPtrW(window, GWL_STYLE) & ES_PASSWORD) && (cls == L"edit" || cls.starts_with(L"richedit"))) {
                 n.hidden = true;
                 return n;
             }
@@ -204,7 +229,7 @@ class WindowTree {
         k.automationId = id.text(256);
         n.hidden = sensitive(known, password != FALSE, k.automationId);
         if (n.hidden || FAILED(e->get_CachedControlType(&k.type))) return n;
-        n.enabled = SUCCEEDED(e->get_CachedIsEnabled(&enabled)) && enabled;
+        n.enabled = SUCCEEDED(e->get_CachedIsEnabled(&enabled)) && enabled && IsWindowEnabled(host ? host : hwnd);
         if (FAILED(e->get_CachedName(&name.data))) return n;
         k.name = name.text(160);
         for (unsigned i = 0; i < availability.size(); ++i) {
@@ -256,7 +281,13 @@ class WindowTree {
     }
 public:
     bool truncated = false;
-    WindowTree(HWND window, DWORD process, Limits bounds) : hwnd(window), pid(process), limits(bounds) {
+    uint32_t count() const { return visited; }
+    void checkRoot() const {
+        if (host && host != hwnd && !isOwnedPopup(host, pid, hwnd)) throw Failure{L"STALE_SNAPSHOT", L"The menu closed. Inspect the window again."};
+    }
+    WindowTree(HWND window, DWORD process, Limits bounds, HWND approved = nullptr)
+        : hwnd(window), host(approved), pid(process), limits(bounds) {
+        checkRoot();
         check_hresult(uia->CreateCacheRequest(cache.put()));
         check_hresult(cache->put_TreeScope(TreeScope_Element));
         for (auto key : {UIA_ProcessIdPropertyId, UIA_IsPasswordPropertyId, UIA_AutomationIdPropertyId,
@@ -309,11 +340,18 @@ public:
         }
         return path;
     }
-    Node refresh(Element const& e, Text const& parent) const {
+    // Only the foreground hit path traverses raw parents. Preserve the
+    // control-view filter for all snapshot and ref lookups.
+    void useRawHitCache() {
+        com_ptr<IUIAutomationCondition> raw;
+        check_hresult(uia->get_RawViewCondition(raw.put()));
+        check_hresult(cache->put_TreeFilter(raw.get()));
+    }
+    Node refresh(Element const& e, Text const& parent, EmbeddedWebView* embedded = nullptr) const {
         Element live;
         check_hresult(e->BuildUpdatedCache(cache.get(), live.put()));
         if (!live) stale();
-        return describe(live, parent);
+        return describe(live, parent, embedded);
     }
     Element parent(Element const& e) const {
         Element result;
@@ -374,74 +412,90 @@ class TreeReader {
 public:
     TreeReader(Object const& p, Bounds b, DWORD target) : limits(p), bounds(b), pid(target) {}
     Object read(HWND hwnd, uint32_t windowId, History& history) {
-        WindowTree view(hwnd, pid, limits);
+        auto remaining = limits;
+        bool truncated = false;
         Array nodes;
         Snapshot snapshot;
         snapshot.bounds = bounds;
+        snapshot.popups = popupFrames(hwnd, pid);
         Text tree;
-        std::vector<Text> scrollTargets;
-        view.scan([&](Path const& path) {
-            auto const& n = path.back();
-            if (!n.valid) return;
-            auto e = n.element.get();
-            Object node;
-            Text ref = L"e" + std::to_wstring(nodes.Size() + 1);
-            put(node, L"ref", ref);
-            BString role;
-            e->get_CachedLocalizedControlType(&role.data);
-            auto roleText = role.text(80);
-            put(node, L"role", roleText);
-            put(node, L"title", n.key.name);
-            tree.append((path.size() - 1) * 2, L' ');
-            tree += roleText + L" " + Text(JsonValue::CreateStringValue(n.key.name).Stringify()) +
-                    L" [ref=" + ref + L"]\n";
-            flag(node, L"enabled", n.enabled);
-            BOOL focus{};
-            if (SUCCEEDED(e->get_CachedHasKeyboardFocus(&focus))) flag(node, L"focused", focus != FALSE);
-            RECT r{};
-            if (SUCCEEDED(e->get_CachedBoundingRectangle(&r)) && r.right > r.left && r.bottom > r.top) {
-                auto s = bounds.scale();
-                node.SetNamedValue(L"bounds", rect((double(r.left) - bounds.x) / s,
-                    (double(r.top) - bounds.y) / s, (double(r.right) - r.left) / s,
-                    (double(r.bottom) - r.top) / s));
-            }
-            Array actions;
-            Ref saved{n.key};
-            for (size_t i = 1; i < path.size(); ++i) saved.ancestors.push_back(path[i-1].lineage);
-            scrollTargets.resize(path.size());
-            scrollTargets.back() = path.size() == 1 ? Text{} : scrollTargets[path.size()-2];
-            bool actionable = !n.lineage.empty() && std::all_of(path.begin(), path.end(),
-                [](Node const& part){ return part.enabled; });
-            if (n.key.patterns & Value) {
-                auto value = pattern<IUIAutomationValuePattern>(e, UIA_ValuePatternId);
-                BOOL locked = TRUE;
-                BString text;
-                auto status = value ? readValue(e, value.get(), text) : E_FAIL;
-                if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) {
-                    saved.original.tooLarge = true;
-                    flag(node, L"valueTooLarge", true);
-                } else if (SUCCEEDED(status)) {
-                    put(node, L"value", text.text(200));
-                    if (actionable && n.key.type == UIA_EditControlTypeId &&
-                        SUCCEEDED(value->get_CurrentIsReadOnly(&locked)) && !locked) {
-                        saved.original = fieldValue(text);
-                        saved.writable = !saved.original.tooLarge;
-                        if (saved.original.tooLarge) flag(node, L"valueTooLarge", true);
+        auto scan = [&](HWND root) {
+            if (!remaining.nodes) { truncated = true; return; }
+            auto budget = remaining;
+            // Leave room for the open menus even in a large document tree.
+            if (root == hwnd && !snapshot.popups.empty())
+                budget.nodes -= std::min(budget.nodes / 2, uint32_t(snapshot.popups.size()) * 48);
+            WindowTree view(root, pid, budget, hwnd);
+            std::vector<Text> scrollTargets;
+            view.scan([&](Path const& path) {
+                auto const& n = path.back();
+                if (!n.valid) return;
+                auto e = n.element.get();
+                Object node;
+                Text ref = L"e" + std::to_wstring(nodes.Size() + 1);
+                put(node, L"ref", ref);
+                BString role;
+                e->get_CachedLocalizedControlType(&role.data);
+                auto roleText = role.text(80);
+                put(node, L"role", roleText);
+                put(node, L"title", n.key.name);
+                tree.append((path.size() - 1) * 2, L' ');
+                tree += roleText + L" " + Text(JsonValue::CreateStringValue(n.key.name).Stringify()) +
+                        L" [ref=" + ref + (n.enabled ? L"]\n" : L" disabled]\n");
+                flag(node, L"enabled", n.enabled);
+                BOOL focus{};
+                if (SUCCEEDED(e->get_CachedHasKeyboardFocus(&focus))) flag(node, L"focused", focus != FALSE);
+                RECT r{};
+                if (SUCCEEDED(e->get_CachedBoundingRectangle(&r)) && r.right > r.left && r.bottom > r.top) {
+                    auto s = bounds.scale();
+                    node.SetNamedValue(L"bounds", rect((double(r.left) - bounds.x) / s,
+                        (double(r.top) - bounds.y) / s, (double(r.right) - r.left) / s,
+                        (double(r.bottom) - r.top) / s));
+                }
+                Array actions;
+                Ref saved{n.key};
+                if (root != hwnd) saved.popup = root;
+                for (size_t i = 1; i < path.size(); ++i) saved.ancestors.push_back(path[i-1].lineage);
+                scrollTargets.resize(path.size());
+                scrollTargets.back() = path.size() == 1 ? Text{} : scrollTargets[path.size()-2];
+                bool actionable = !n.lineage.empty() && std::all_of(path.begin(), path.end(),
+                    [](Node const& part){ return part.enabled; });
+                if (n.key.patterns & Value) {
+                    auto value = pattern<IUIAutomationValuePattern>(e, UIA_ValuePatternId);
+                    BOOL locked = TRUE;
+                    BString text;
+                    auto status = value ? readValue(e, value.get(), text) : E_FAIL;
+                    if (status == HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE)) {
+                        saved.original.tooLarge = true;
+                        flag(node, L"valueTooLarge", true);
+                    } else if (SUCCEEDED(status)) {
+                        put(node, L"value", text.text(200));
+                        if (actionable && n.key.type == UIA_EditControlTypeId &&
+                            SUCCEEDED(value->get_CurrentIsReadOnly(&locked)) && !locked) {
+                            saved.original = fieldValue(text);
+                            saved.writable = !saved.original.tooLarge;
+                            if (saved.original.tooLarge) flag(node, L"valueTooLarge", true);
+                        }
                     }
                 }
-            }
-            if (actionable) addActions(n, saved, scrollTargets.back(), actions);
-            if (!n.lineage.empty()) snapshot.refs.emplace(ref, std::move(saved));
-            node.SetNamedValue(L"actions", actions);
-            nodes.Append(node);
-        });
+                if (actionable) addActions(n, saved, scrollTargets.back(), actions);
+                if (!n.lineage.empty()) snapshot.refs.emplace(ref, std::move(saved));
+                node.SetNamedValue(L"actions", actions);
+                nodes.Append(node);
+            });
+            view.checkRoot();
+            truncated |= view.truncated;
+            remaining.nodes -= view.count();
+        };
+        scan(hwnd);
+        for (auto& popup : snapshot.popups) scan(popup.window);
         Object result;
         number(result, L"windowId", windowId);
         put(result, L"snapshotId", snapshot.id);
         result.SetNamedValue(L"windowBounds", bounds.logical());
         result.SetNamedValue(L"nodes", nodes);
         put(result, L"tree", tree);
-        flag(result, L"truncated", view.truncated);
+        flag(result, L"truncated", truncated);
         history.retain(std::move(snapshot));
         return result;
     }

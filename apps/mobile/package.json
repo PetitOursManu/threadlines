@@ -1,6 +1,6 @@
 {
   "name": "@threadlines/mobile",
-  "version": "0.15.0",
+  "version": "0.15.2",
   "private": true,
   "description": "Android app for Threadlines: the Threadlines UI bundled in a native shell, connecting to your computer or server over Tailscale, an address or the relay.",
   "type": "module",

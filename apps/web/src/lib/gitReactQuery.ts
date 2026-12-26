@@ -27,6 +27,7 @@ import {
 } from "@tanstack/react-query";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { ensureEnvironmentApi } from "../environmentApi";
+import { invalidateBranchLookup, markPullRequestListSettled } from "./pullRequestsReactQuery";
 import { requireEnvironmentConnection } from "../environments/runtime";
 
 const GIT_BRANCHES_STALE_TIME_MS = 15_000;
@@ -783,6 +784,20 @@ export function gitRunStackedActionMutationOptions(input: {
         ...(onProgress ? [{ onProgress }] : []),
       );
     },
+    onSuccess: ({ pr, push }) => {
+      if (!input.environmentId) return;
+      const branch = pr.headBranch ?? (push.status === "pushed" ? push.branch : undefined);
+      if (branch)
+        invalidateBranchLookup(input.queryClient, input.environmentId, {
+          projectId: input.projectId,
+          branch,
+        });
+      if (pr.status === "skipped_not_requested") return;
+      markPullRequestListSettled(input.queryClient, {
+        environmentId: input.environmentId,
+        state: "open",
+      });
+    },
     onSettled: async () => {
       await invalidateGitBranchQueries(input.queryClient, input.environmentId, input.cwd);
     },
@@ -1157,8 +1172,8 @@ export function vcsListWorktreesQueryOptions(input: {
 }
 
 /**
- * The repository's worktrees that Threadlines did not make, for picking up
- * (docs/design/worktree-pickup.md). Without `statuses` they are only named,
+ * The repository's worktrees that Threadlines did not make, for picking up.
+ * Without `statuses` they are only named,
  * which is one git call: the new-thread screen asks that for every project
  * it shows, and keeps the answer for minutes. With `statuses` each is read
  * (what changed, how far ahead), which takes seconds on a repository with

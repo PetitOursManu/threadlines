@@ -83,6 +83,8 @@ import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/Projectio
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
@@ -106,6 +108,7 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
+import { ScheduledTasks, type ScheduledWarmUpHint } from "../../scheduled/ScheduledTasks.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
@@ -254,10 +257,22 @@ describe("ProviderCommandReactor", () => {
     readonly providerChanges?: Stream.Stream<readonly ServerProvider[]>;
     /** The watched keys; none by default. */
     readonly secretScrubber?: SecretScrubberShape;
+    readonly recordAnalytics?: boolean;
+    readonly instanceInfo?: Readonly<
+      Record<
+        string,
+        {
+          readonly driverKind: ProviderDriverKind;
+          readonly communityAgentId?: string | undefined;
+        }
+      >
+    >;
     /** Instances that are no longer configured (an account was removed). */
     readonly removedInstanceIds?: ReadonlyArray<string>;
     /** Computer links' check on a linked computer's queued messages. */
     readonly remoteRequestGate?: RemoteRequestGateShape;
+    /** Optional scheduled-task warm-up hints stream consumed on reactor start. */
+    readonly scheduledWarmUpHints?: Stream.Stream<ScheduledWarmUpHint>;
     /** Outside agents' live grants (their queued messages, their answers). */
     readonly outsideConnections?: OutsideAgentConnectionsShape;
     /** Scheduled tasks' answers for agents. */
@@ -703,6 +718,10 @@ describe("ProviderCommandReactor", () => {
       Layer.provide(RepositoryIdentityResolverLive),
       Layer.provide(SqlitePersistenceMemory),
     );
+    const recordedAnalytics: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
     const layer = ProviderCommandReactorLive.pipe(
       Layer.provideMerge(
         input?.remoteRequestGate !== undefined
@@ -748,6 +767,25 @@ describe("ProviderCommandReactor", () => {
                         ),
                       ),
                     ),
+                  ...(real.getThreadTurnStartGuardById !== undefined
+                    ? {
+                        getThreadTurnStartGuardById: (threadId: ThreadId) =>
+                          beforeThreadRead(threadId).pipe(
+                            Effect.andThen(
+                              Effect.suspend(() =>
+                                failThreadRead(threadId)
+                                  ? Effect.fail(
+                                      new PersistenceSqlError({
+                                        operation: "getThreadTurnStartGuardById",
+                                        detail: "busy",
+                                      }),
+                                    )
+                                  : real.getThreadTurnStartGuardById!(threadId),
+                              ),
+                            ),
+                          ),
+                      }
+                    : {}),
                 } satisfies typeof real;
               }),
             ).pipe(Layer.provide(projectionSnapshotLayer)),
@@ -809,12 +847,48 @@ describe("ProviderCommandReactor", () => {
         }),
       ),
       Layer.provideMerge(
-        input?.getProviders
-          ? Layer.mock(ProviderRegistry)({
-              getProviders: Effect.sync(input.getProviders),
-              streamChanges: input.providerChanges ?? Stream.empty,
-            })
-          : Layer.empty,
+        Layer.mergeAll(
+          input?.scheduledWarmUpHints
+            ? Layer.mock(ScheduledTasks)({
+                changes: Stream.empty,
+                waitingThreadIds: Effect.succeed(new Set<ThreadId>()),
+                upcomingWarmUps: input.scheduledWarmUpHints,
+              })
+            : Layer.empty,
+          input?.getProviders
+            ? Layer.mock(ProviderRegistry)({
+                getProviders: Effect.sync(input.getProviders),
+                streamChanges: input.providerChanges ?? Stream.empty,
+              })
+            : Layer.empty,
+          input?.recordAnalytics
+            ? Layer.succeed(AnalyticsService, {
+                record: (event, properties) =>
+                  Effect.sync(() => {
+                    recordedAnalytics.push({ event, properties });
+                  }),
+                flush: Effect.void,
+              })
+            : Layer.empty,
+          input?.instanceInfo
+            ? Layer.mock(ProviderInstanceRegistry)({
+                getInstance: (instanceId) => {
+                  const entry = input.instanceInfo?.[instanceId];
+                  return Effect.succeed(
+                    entry
+                      ? ({
+                          instanceId,
+                          driverKind: entry.driverKind,
+                          ...(entry.communityAgentId !== undefined
+                            ? { communityAgentId: entry.communityAgentId }
+                            : {}),
+                        } as never)
+                      : undefined,
+                  );
+                },
+              })
+            : Layer.empty,
+        ),
       ),
       Layer.provideMerge(ServerSettingsService.layerTest(input?.serverSettings)),
       Layer.provideMerge(
@@ -948,134 +1022,160 @@ describe("ProviderCommandReactor", () => {
       runtimeSessions,
       stateDir,
       missingCheckouts,
+      recordedAnalytics,
       drain,
     };
   }
 
-  it.each(["turn", "goal", "turn with tracked setup"])(
-    "restores the checkout before starting a %s and reports setup once",
-    async (request) => {
-      const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
-      const target = path.join(baseDir, "checkout");
-      const restored = vi.fn(() =>
-        Effect.sync(() => {
-          fs.mkdirSync(target);
-          return { setupHash: setupHash("install") };
-        }),
-      );
-      const started = {
-        status: "started" as const,
-        scriptName: "Setup",
-        scriptId: "setup",
-        cwd: target,
-        terminalId: "setup-tab",
-      };
-      const setup = vi.fn(() => Effect.succeed(started));
-      const h = await createHarness({
-        baseDir,
-        storedCheckout: target,
-        restoreCheckout: restored,
-        setup,
-      });
-      const threadId = ThreadId.make("thread-1");
-      if (request === "turn with tracked setup") {
-        // A short command can finish before the setup runner returns.
-        const createdAt = "2026-01-02T00:00:01.000Z";
-        setup.mockImplementationOnce(() =>
-          h.engine
-            .dispatch({
-              type: "thread.activity.append",
-              commandId: CommandId.make("setup-finished"),
-              threadId,
-              activity: {
-                id: EventId.make("setup-finished"),
-                kind: "setup-script.finished",
-                summary: "Setup script finished",
-                tone: "info",
-                turnId: null,
-                createdAt,
-                payload: { worktreePath: target },
-              },
+  it.each([
+    "turn",
+    "goal",
+    "turn with tracked setup",
+    "turn without a setup script",
+    "goal without a setup script",
+    "managed goal without a setup script",
+  ])("restores the checkout before starting a %s and reports setup once", async (request) => {
+    const isGoal = request.includes("goal");
+    const isManaged = request.startsWith("managed");
+    const noScript = request.endsWith("without a setup script");
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+    const target = path.join(baseDir, "checkout");
+    const restored = vi.fn(() =>
+      Effect.sync(() => {
+        fs.mkdirSync(target);
+        return noScript
+          ? { setupHash: null, clearedPackages: true }
+          : { setupHash: setupHash("install"), clearedPackages: false };
+      }),
+    );
+    const started = {
+      status: "started" as const,
+      scriptName: "Setup",
+      scriptId: "setup",
+      cwd: target,
+      terminalId: "setup-tab",
+    };
+    const setup = vi.fn(() => Effect.succeed(started));
+    const h = await createHarness({
+      baseDir,
+      storedCheckout: target,
+      restoreCheckout: restored,
+      setup,
+      ...(isManaged
+        ? {
+            threadModelSelection: {
+              instanceId: ProviderInstanceId.make("cursor"),
+              model: "sonnet-4",
+            },
+          }
+        : {}),
+    });
+    const threadId = ThreadId.make("thread-1");
+    if (request === "turn with tracked setup") {
+      // A short command can finish before the setup runner returns.
+      const createdAt = "2026-01-02T00:00:01.000Z";
+      setup.mockImplementationOnce(() =>
+        h.engine
+          .dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("setup-finished"),
+            threadId,
+            activity: {
+              id: EventId.make("setup-finished"),
+              kind: "setup-script.finished",
+              summary: "Setup script finished",
+              tone: "info",
+              turnId: null,
               createdAt,
-            })
-            .pipe(Effect.orDie, Effect.as({ ...started, recorded: true })),
-        );
-      }
-      await Effect.runPromise(
-        h.engine.dispatch({
-          type: "project.meta.update",
-          commandId: CommandId.make("configure-setup"),
-          projectId: asProjectId("project-1"),
-          scripts: [
-            {
-              id: "setup",
-              name: "Setup",
-              icon: "configure",
-              command: request === "goal" ? "changed" : "install",
-              runOnWorktreeCreate: true,
+              payload: { worktreePath: target },
             },
-          ],
-        }),
+            createdAt,
+          })
+          .pipe(Effect.orDie, Effect.as({ ...started, recorded: true })),
       );
+    }
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("configure-setup"),
+        projectId: asProjectId("project-1"),
+        scripts: noScript
+          ? []
+          : [
+              {
+                id: "setup",
+                name: "Setup",
+                icon: "configure",
+                command: isGoal ? "changed" : "install",
+                runOnWorktreeCreate: true,
+              },
+            ],
+      }),
+    );
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("store-branch"),
+        threadId,
+        branch: "topic",
+        worktreePath: target,
+      }),
+    );
+    await Effect.runPromise(Queue.offer(h.missingCheckouts, { cwd: target }));
+    if (isGoal) {
       await Effect.runPromise(
         h.engine.dispatch({
-          type: "thread.meta.update",
-          commandId: CommandId.make("store-branch"),
+          type: "thread.goal.set",
+          commandId: CommandId.make("restore-goal"),
           threadId,
-          branch: "topic",
-          worktreePath: target,
+          objective: "Resume",
+          createdAt: "2026-01-02T00:00:00.000Z",
         }),
       );
-      await Effect.runPromise(Queue.offer(h.missingCheckouts, { cwd: target }));
-      if (request === "goal") {
-        await Effect.runPromise(
-          h.engine.dispatch({
-            type: "thread.goal.set",
-            commandId: CommandId.make("restore-goal"),
-            threadId,
-            objective: "Resume",
-            createdAt: "2026-01-02T00:00:00.000Z",
-          }),
-        );
-        await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
-      } else
-        await Effect.runPromise(
-          h.engine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make("resume-stored"),
-            threadId,
-            message: {
-              messageId: asMessageId("resume-stored"),
-              role: "user",
-              text: "Resume",
-              attachments: [],
-            },
-            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-            runtimeMode: "approval-required",
-            createdAt: "2026-01-02T00:00:00.000Z",
-          }),
-        );
-      await waitFor(() => h.startSession.mock.calls.length > 0);
-      expect(restored).toHaveBeenCalledOnce();
-      expect(setup).toHaveBeenCalledTimes(request === "goal" ? 0 : 1);
-      const setupEvents = (await h.readModel()).threads[0]?.activities
-        .filter((a) => a.kind.startsWith("setup-script."))
-        .map((a) => a.kind);
-      expect(setupEvents).toEqual([
-        request === "goal"
-          ? "setup-script.skipped"
-          : request === "turn"
-            ? "setup-script.started"
-            : "setup-script.finished",
-      ]);
-      expect(h.startSession.mock.calls[0]?.[1]).toMatchObject({ cwd: target });
-      expect(
-        (await h.readModel()).threads[0]?.activities.some(
-          (a) => a.kind === "thread.checkout.missing",
-        ),
-      ).toBe(false);
-    },
-  );
+      await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
+    } else
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("resume-stored"),
+          threadId,
+          message: {
+            messageId: asMessageId("resume-stored"),
+            role: "user",
+            text: "Resume",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: "2026-01-02T00:00:00.000Z",
+        }),
+      );
+    await waitFor(() => h.startSession.mock.calls.length > 0);
+    expect(restored).toHaveBeenCalledOnce();
+    const skipped = isGoal || noScript;
+    expect(setup).toHaveBeenCalledTimes(skipped ? 0 : 1);
+    const setupEvents = (await h.readModel()).threads[0]?.activities
+      .filter((a) => a.kind.startsWith("setup-script."))
+      .map((a) => a.kind);
+    expect(setupEvents).toEqual([
+      skipped
+        ? "setup-script.skipped"
+        : request === "turn"
+          ? "setup-script.started"
+          : "setup-script.finished",
+    ]);
+    if (noScript) {
+      const carrier = isManaged ? h.dispatchManagedGoalTurn : isGoal ? h.setThreadGoal : h.sendTurn;
+      await waitFor(() => carrier.mock.calls.length > 0);
+      expect(JSON.stringify(carrier.mock.calls[0])).toContain("Install packages again");
+    }
+    expect(h.startSession.mock.calls[0]?.[1]).toMatchObject({ cwd: target });
+    expect(
+      (await h.readModel()).threads[0]?.activities.some(
+        (a) => a.kind === "thread.checkout.missing",
+      ),
+    ).toBe(false);
+  });
 
   // The incident this guards: an agent merged its PR and deleted the worktree
   // it was running in. The next turn spawned into a directory that was gone and
@@ -2647,6 +2747,83 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startEarlySession).not.toHaveBeenCalled();
   });
 
+  it("pre-warms recurring scheduled threads and new worktree task pools from upcomingWarmUps", async () => {
+    const hintsQueue = await Effect.runPromise(Queue.unbounded<ScheduledWarmUpHint>());
+    const harness = await createHarness({
+      serverSettings: { startAgentsWhileTyping: false },
+      scheduledWarmUpHints: Stream.fromQueue(hintsQueue),
+    });
+    const now = new Date().toISOString();
+    const recurringThreadId = ThreadId.make("thread-scheduled-warmup-1");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-create-scheduled-warmup-thread"),
+        threadId: recurringThreadId,
+        projectId: asProjectId("project-1"),
+        title: "Recurring thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: now,
+      }),
+    );
+
+    // Recurring thread hint starts an early session even when startAgentsWhileTyping is false,
+    // clamps runtimeMode to the thread's safer mode, and sets initialSuggestNextMessage: false.
+    await Effect.runPromise(
+      Queue.offer(hintsQueue, {
+        kind: "thread",
+        taskId: ScheduledTaskId.make("task-warmup-thread"),
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: recurringThreadId,
+        participantId: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "full-access",
+      }),
+    );
+    await waitFor(() => harness.startEarlySession.mock.calls.length === 1);
+    expect(harness.startEarlySession.mock.calls[0]?.[0]).toBe(recurringThreadId);
+    expect(harness.startEarlySession.mock.calls[0]?.[1]).toMatchObject({
+      runtimeMode: "auto",
+      initialSuggestNextMessage: false,
+    });
+
+    // New-thread worktree hint warms the pool only (never a per-cwd standby on project root).
+    const newThreadId = ThreadId.make("thread-scheduled-warmup-new-wt");
+    await Effect.runPromise(
+      Queue.offer(hintsQueue, {
+        kind: "new_thread",
+        taskId: ScheduledTaskId.make("task-warmup-new-wt"),
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: newThreadId,
+        projectId: asProjectId("project-1"),
+        checkout: "worktree",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+      }),
+    );
+    await waitFor(() => harness.warmUpStandbySpy.mock.calls.length === 1);
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[0]).toBe(newThreadId);
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[1]).toMatchObject({
+      poolOnly: true,
+      scheduledRunTools: true,
+    });
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[1]?.cwd).toBeUndefined();
+  });
+
   it("tells the agent the user's answer to its scheduled task with its next turn, once", async () => {
     let pending = [
       {
@@ -2756,6 +2933,574 @@ describe("ProviderCommandReactor", () => {
         getProviders: () => providers,
         ...(beforeThreadRead ? { beforeThreadRead } : {}),
       });
+
+    /** The registry can still show shared history after the runtime configuration changes. */
+    async function limitedRoom(target = alternate.instanceId, pool: typeof accounts = []) {
+      const source = createModelSelection(primary, alternate.model);
+      const backup = { ...source, instanceId: target };
+      const providers = [reading(primary), reading(target)];
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: pool },
+        getProviders: () => providers,
+      });
+      const threadId = ThreadId.make("thread-1");
+      const participantId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("add"),
+        threadId,
+        participant: { id: participantId, handle: "Codex 2", modelSelection: source },
+        createdAt,
+      });
+      const turn = {
+        type: "thread.turn.start",
+        threadId,
+        participantId,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      } as const;
+      await dispatch({
+        ...turn,
+        commandId: CommandId.make("first"),
+        message: { messageId: asMessageId("first"), role: "user", text: "Go", attachments: [] },
+      });
+      await waitFor(async () => (await projectedSession(harness))?.status === "running");
+      const current = (await projectedSession(harness))!;
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("limit"),
+        threadId,
+        session: { ...current, status: "error", activeTurnId: null, lastError: "Weekly limit" },
+        usageLimit: { window: "weekly", resetsAt: null },
+        createdAt,
+      });
+      const choose = () =>
+        dispatch({
+          ...turn,
+          commandId: CommandId.make("switch"),
+          trigger: "accountSwitch",
+          modelSelection: backup,
+          message: {
+            messageId: asMessageId("switch"),
+            role: "user",
+            text: "Continue where you left off.",
+            attachments: [],
+          },
+        }).then(() => harness.drain());
+      const agent = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId)?.participants[0];
+      const setGoal = (goal: { objective?: string; status?: "active" | "paused" }) =>
+        dispatch({
+          type: "thread.goal.set",
+          commandId: CommandId.make(crypto.randomUUID()),
+          threadId,
+          participantId,
+          ...goal,
+          createdAt,
+        }).then(() => harness.drain());
+      const existingGoal = () =>
+        dispatch({
+          type: "thread.goal.state.set",
+          commandId: CommandId.make("existing-goal"),
+          threadId,
+          goal: {
+            threadId,
+            objective: "Finish the review",
+            status: "paused",
+            tokenBudget: null,
+            tokensUsed: 10,
+            timeUsedSeconds: 5,
+            createdAt,
+            updatedAt: createdAt,
+            participantId,
+          },
+          createdAt,
+        });
+      const pickAccount = (modelSelection: ModelSelection) =>
+        dispatch({
+          type: "thread.participant.update",
+          commandId: CommandId.make("pick-account"),
+          threadId,
+          participantId,
+          modelSelection,
+          createdAt,
+        });
+      return {
+        harness,
+        dispatch,
+        choose,
+        agent,
+        providers,
+        source,
+        backup,
+        turn,
+        setGoal,
+        existingGoal,
+        pickAccount,
+      };
+    }
+
+    it.each([
+      { kind: "manual", pool: [] },
+      { kind: "enrolled", pool: accounts },
+    ])("resumes the same agent on a room limit switch ($kind)", async ({ pool }) => {
+      const { harness, choose, agent, backup, turn } = await limitedRoom(
+        alternate.instanceId,
+        pool,
+      );
+
+      await choose();
+      await waitFor(async () => (await projectedSession(harness))?.status === "running");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        threadId: participantSessionKey(turn.threadId, turn.participantId),
+        modelSelection: backup,
+      });
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: backup.instanceId,
+        resumeCursor: { opaque: "resume-1" },
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect((await agent())?.modelSelection).toEqual(backup);
+      expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+    });
+
+    it("keeps the saved account when a room limit switch is undelivered", async () => {
+      const { harness, choose, agent, source, turn } = await limitedRoom();
+      const turnId = asTurnId("undelivered");
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId: turn.threadId, turnId, undelivered: true as const }),
+      );
+
+      await choose();
+      await waitFor(async () => (await projectedSession(harness))?.activeTurnId === turnId);
+
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it.each([
+      { live: { pendingBackgroundTaskCount: 1 }, reason: "background work" },
+      { live: { activeTurnId: asTurnId("live-agent-turn") }, reason: "current turn" },
+      { live: { status: "running" as const }, reason: "current turn" },
+    ])(
+      "refuses a room limit switch when the live agent is busy ($live)",
+      async ({ live, reason }) => {
+        const { harness, choose, agent, source } = await limitedRoom();
+        harness.runtimeSessions[0] = { ...harness.runtimeSessions[0]!, ...live };
+
+        await choose();
+        await waitFor(
+          async () => (await projectedSession(harness))?.lastError?.includes(reason) === true,
+        );
+
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect((await agent())?.modelSelection).toEqual(source);
+      },
+    );
+
+    it("leaves ordinary room retries on the live runtime without a room limit switch", async () => {
+      const { harness, dispatch, turn, backup } = await limitedRoom();
+      harness.runtimeSessions[0] = {
+        ...harness.runtimeSessions[0]!,
+        pendingBackgroundTaskCount: 1,
+      };
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("change-backup"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection: backup,
+        createdAt: turn.createdAt,
+      });
+
+      await dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-busy"),
+        threadId: turn.threadId,
+        createdAt: turn.createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])(
+      "saves a fast room limit switch for its agent on a late acknowledgement (handed over: %s)",
+      async (handedOver) => {
+        const { harness, choose, agent, backup, turn } = await limitedRoom();
+        const { threadId, participantId, createdAt, runtimeMode } = turn;
+        const turnId = asTurnId("fast");
+        const session = {
+          threadId,
+          participantId,
+          providerName: "codex",
+          providerInstanceId: backup.instanceId,
+          runtimeMode,
+          lastError: null,
+          updatedAt: createdAt,
+        };
+        harness.sendTurn.mockImplementationOnce(() =>
+          Effect.gen(function* () {
+            yield* harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("fast-start"),
+              threadId,
+              session: { ...session, status: "running", activeTurnId: turnId },
+              turnStartedBy: { provider: true },
+              createdAt,
+            });
+            yield* harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("fast-ready"),
+              threadId,
+              session: { ...session, status: "ready", activeTurnId: null },
+              createdAt,
+            });
+            yield* harness.engine.dispatch({
+              type: "thread.turn.complete",
+              commandId: CommandId.make("fast-end"),
+              threadId,
+              turnId,
+              state: "completed",
+              completedAt: createdAt,
+              createdAt,
+            });
+            if (handedOver) {
+              yield* harness.engine.dispatch({
+                type: "thread.turn.start",
+                commandId: CommandId.make("original"),
+                threadId,
+                runtimeMode,
+                interactionMode: turn.interactionMode,
+                message: {
+                  messageId: asMessageId("original"),
+                  role: "user",
+                  text: "Next",
+                  attachments: [],
+                },
+                createdAt,
+              });
+            }
+            return { threadId, turnId };
+          }).pipe(Effect.orDie),
+        );
+
+        await choose();
+        await waitFor(async () =>
+          (await harness.listTurns(threadId)).some(
+            (entry) => entry.turnId === turnId && entry.pendingMessageId === asMessageId("switch"),
+          ),
+        );
+
+        expect((await agent())?.modelSelection).toEqual(backup);
+        expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+        if (handedOver) {
+          const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+          expect(thread?.session?.participantId ?? null).toBeNull();
+          expect(thread?.modelSelection.instanceId).not.toBe(backup.instanceId);
+        } else {
+          expect((await projectedSession(harness))?.status).toBe("ready");
+        }
+      },
+    );
+
+    it.each([
+      { action: "retry", busy: false },
+      { action: "new message", busy: false },
+      { action: "retry", busy: true },
+      { action: "typed message", busy: true },
+    ])(
+      "protects the saved account for a $action after a room limit switch reaches its cap during startup (busy: $busy)",
+      async ({ action, busy }) => {
+        const { harness, providers, choose, agent, dispatch, source, turn, backup } =
+          await limitedRoom(alternate.instanceId, accounts);
+        const release = holdNextStart(harness);
+        const switching = choose();
+        try {
+          await waitFor(() => harness.startSession.mock.calls.length === 2);
+          providers[1] = reading(backup.instanceId, 90);
+        } finally {
+          release();
+        }
+        await switching;
+        await waitFor(
+          async () =>
+            (await projectedSession(harness))?.lastError?.includes("Check Usage") === true,
+        );
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect((await agent())?.modelSelection).toEqual(source);
+        expect((await agent())?.pendingUsageSwitch).toBe(backup.instanceId);
+
+        if (busy) {
+          harness.runtimeSessions[0] = {
+            ...harness.runtimeSessions[0]!,
+            pendingBackgroundTaskCount: 1,
+          };
+        }
+        if (action === "retry") {
+          await dispatch({
+            type: "thread.turn.retry",
+            commandId: CommandId.make("retry-old"),
+            threadId: turn.threadId,
+            createdAt: turn.createdAt,
+          });
+        } else {
+          await dispatch({
+            ...turn,
+            commandId: CommandId.make("next"),
+            ...(action === "typed message" ? { modelSelection: source } : {}),
+            message: {
+              messageId: asMessageId("next"),
+              role: "user",
+              text: "Next",
+              attachments: [],
+            },
+          });
+          const thread = (await harness.readModel()).threads.find(
+            (entry) => entry.id === turn.threadId,
+          );
+          expect(
+            thread?.messages.at(-1)?.agentModels?.[turn.participantId]?.modelSelection,
+          ).toEqual(source);
+        }
+        if (busy) {
+          await waitFor(
+            async () =>
+              (await projectedSession(harness))?.lastError?.includes("background work") === true,
+          );
+          expect(harness.startSession).toHaveBeenCalledTimes(2);
+          expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await waitFor(async () => (await projectedSession(harness))?.status === "running");
+
+        expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: source });
+        expect(harness.startSession.mock.calls.at(-1)?.[1]).toMatchObject({
+          providerInstanceId: source.instanceId,
+        });
+        expect((await projectedSession(harness))?.providerInstanceId).toBe(source.instanceId);
+      },
+    );
+
+    /** Leaves the backup's runtime live after its cap check refused the turn. */
+    async function refusedRoomSwitch() {
+      const room = await limitedRoom(alternate.instanceId, accounts);
+      const release = holdNextStart(room.harness);
+      const switching = room.choose();
+      try {
+        await waitFor(() => room.harness.startSession.mock.calls.length === 2);
+        room.providers[1] = reading(room.backup.instanceId, 90);
+      } finally {
+        release();
+      }
+      await switching;
+      await room.harness.drain();
+      expect(room.harness.runtimeSessions[0]?.providerInstanceId).toBe(room.backup.instanceId);
+      return room;
+    }
+
+    it("sets a goal on the saved account after a refused room limit switch", async () => {
+      const { harness, setGoal, source, turn } = await refusedRoomSwitch();
+
+      await setGoal({ objective: "Finish the review" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({
+        threadId: participantSessionKey(turn.threadId, turn.participantId),
+        modelSelection: source,
+      });
+      expect(harness.runtimeSessions.map((session) => session.providerInstanceId)).toEqual([
+        source.instanceId,
+      ]);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+    });
+
+    it.each([
+      { change: "resuming", goal: { status: "active" as const }, moves: true },
+      { change: "pausing", goal: { status: "paused" as const }, moves: false },
+      { change: "editing", goal: { objective: "Finish it all" }, moves: false },
+    ])(
+      "moves an existing goal off a refused backup only when it starts work ($change)",
+      async ({ goal, moves }) => {
+        const { harness, existingGoal, setGoal, source, backup } = await refusedRoomSwitch();
+        await existingGoal();
+
+        await setGoal(goal);
+
+        expect(harness.setThreadGoal).toHaveBeenCalledTimes(1);
+        expect(harness.runtimeSessions.map((session) => session.providerInstanceId)).toEqual([
+          moves ? source.instanceId : backup.instanceId,
+        ]);
+      },
+    );
+
+    it("keeps an existing goal on its account when the agent's saved account changes later", async () => {
+      const { harness, existingGoal, setGoal, pickAccount, source } = await refusedRoomSwitch();
+      await existingGoal();
+      await setGoal({ status: "active" });
+      await setGoal({ status: "paused" });
+      const starts = harness.startSession.mock.calls.length;
+      await pickAccount({ ...source, instanceId: ProviderInstanceId.make("codex-third") });
+
+      await setGoal({ status: "active" });
+
+      expect(harness.setThreadGoal).toHaveBeenCalledTimes(3);
+      expect(harness.startSession).toHaveBeenCalledTimes(starts);
+      expect(harness.runtimeSessions[0]?.providerInstanceId).toBe(source.instanceId);
+    });
+
+    it("resumes a room agent's goal on the model just picked for it", async () => {
+      const { harness, existingGoal, setGoal, pickAccount, source } = await limitedRoom();
+      await existingGoal();
+      const starts = harness.startSession.mock.calls.length;
+      const picked = { ...source, model: "gpt-6-astra" };
+      await pickAccount(picked);
+
+      await setGoal({ status: "active" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({ modelSelection: picked });
+      expect(harness.startSession).toHaveBeenCalledTimes(starts);
+    });
+
+    it("sets a new goal on the account just picked for a room agent", async () => {
+      const { harness, setGoal, pickAccount, backup } = await limitedRoom();
+      await pickAccount(backup);
+
+      await setGoal({ objective: "Finish the review" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
+      expect(harness.startSession.mock.calls.at(-1)?.[1]).toMatchObject({
+        providerInstanceId: backup.instanceId,
+        resumeCursor: { opaque: "resume-1" },
+      });
+    });
+
+    it.each(["returns from a refused backup", "moves to the account just picked"])(
+      "refuses a goal that %s while the agent has background work",
+      async (kind) => {
+        const picked = kind === "moves to the account just picked";
+        const room = picked ? await limitedRoom() : await refusedRoomSwitch();
+        const { harness, setGoal, pickAccount, backup } = room;
+        if (picked) await pickAccount(backup);
+        harness.runtimeSessions[0] = {
+          ...harness.runtimeSessions[0]!,
+          pendingBackgroundTaskCount: 1,
+        };
+        const live = harness.runtimeSessions[0].providerInstanceId;
+        const starts = harness.startSession.mock.calls.length;
+
+        await setGoal({ objective: "Finish the review" });
+
+        expect(harness.setThreadGoal).not.toHaveBeenCalled();
+        expect(harness.startSession).toHaveBeenCalledTimes(starts);
+        expect(harness.runtimeSessions[0]?.providerInstanceId).toBe(live);
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.activities.find((activity) => activity.kind === "provider.goal.failed")?.payload,
+        ).toMatchObject({ detail: expect.stringContaining("background work") });
+      },
+    );
+
+    it("checks history on a room limit switch even when no account is enrolled", async () => {
+      const { providers, choose, agent, source } = await limitedRoom();
+      providers[1] = { ...providers[1]!, continuation: { groupKey: "separate" } };
+
+      await expect(choose()).rejects.toThrow("no longer share");
+
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it("keeps the original account when a room limit switch loses shared history at startup", async () => {
+      const { harness, choose, agent, source } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+
+      await choose();
+
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it("keeps the live model label on the same account after a refused room limit switch", async () => {
+      const { harness, choose, dispatch, turn, source } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+      await choose();
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("change-model"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection: { ...source, model: "gpt-5" },
+        createdAt: turn.createdAt,
+      });
+      await dispatch({
+        ...turn,
+        commandId: CommandId.make("next"),
+        message: { messageId: asMessageId("next"), role: "user", text: "Next", attachments: [] },
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      const thread = (await harness.readModel()).threads.find(
+        (entry) => entry.id === turn.threadId,
+      );
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: source });
+      expect(thread?.messages.at(-1)?.agentModels?.[turn.participantId]?.modelSelection).toEqual(
+        source,
+      );
+    });
+
+    it("allows an explicit handoff before retrying a failed room limit switch", async () => {
+      const { harness, choose, dispatch, turn } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+      await choose();
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("claudeAgent"),
+        "claude-opus-4-6",
+      );
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("manual"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection,
+        createdAt: turn.createdAt,
+      });
+
+      await dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry"),
+        threadId: turn.threadId,
+        createdAt: turn.createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      expect(harness.seedBuildInputs[0]?.forParticipantId).toBe(turn.participantId);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection });
+    });
 
     const restartDuringProbe = async (
       pending: "source" | "peer",
@@ -4447,7 +5192,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  describe("a room moved here (docs/design/fleet.md, Part 3f, (i))", () => {
+  describe("a room moved here", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const moved = ThreadId.make("thread-room-moved");
     const SOL = ThreadParticipantId.make("6f1d7c2a-1b2c-4d3e-8f90-0a1b2c3d4e5f");
@@ -4738,6 +5483,9 @@ describe("ProviderCommandReactor", () => {
     expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
       handoffSteps: {
         queueMs: expect.any(Number),
+        beforePrepareMs: expect.any(Number),
+        restoreMs: expect.any(Number),
+        buildRequestMs: expect.any(Number),
         prepareMs: expect.any(Number),
         checkpointMs: expect.any(Number),
       },
@@ -4892,6 +5640,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.sendTurn.mock.calls.length === 1);
     expect(stageCalls).toBe(0);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { claimWaitMs: expect.any(Number) },
+    });
     expect(publishedCalls).toEqual([]);
     expect(captureCalls).toEqual([]);
 
@@ -4945,6 +5696,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness2.sendTurn.mock.calls.length === 1);
     expect(stageCalls).toBe(1);
+    expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { claimWaitMs: expect.any(Number), fallbackMs: expect.any(Number) },
+    });
     expect(publishedCalls).toEqual([[preTurnRef]]);
     expect(captureCalls).toEqual([]);
   });
@@ -5065,7 +5819,11 @@ describe("ProviderCommandReactor", () => {
     expect(stageCalls).toBe(1);
     expect(captureCalls).toBe(0);
     expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      handoffSteps: { checkpointFailed: true, checkpointFailKind: "timeout" },
+      handoffSteps: {
+        stageMs: expect.any(Number),
+        checkpointFailed: true,
+        checkpointFailKind: "timeout",
+      },
     });
 
     // A late CheckpointReactor duplicate event for key2 also sees "failed" and skips retrying.
@@ -8846,6 +9604,78 @@ describe("ProviderCommandReactor", () => {
     expect(restart?.providerInstanceId).toBe(ProviderInstanceId.make("codex"));
   });
 
+  it("resumes a goal on the model saved since the last message", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const used = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
+    const picked = { ...used, model: "gpt-6-astra" };
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-goal-resume"),
+        threadId,
+        message: {
+          messageId: asMessageId("user-message-goal-resume"),
+          role: "user",
+          text: "first",
+          attachments: [],
+        },
+        modelSelection: used,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-goal-resume-paused"),
+        threadId,
+        goal: {
+          threadId,
+          objective: "Keep the test suite green",
+          status: "paused",
+          tokenBudget: null,
+          tokensUsed: 10,
+          timeUsedSeconds: 5,
+          createdAt: now,
+          updatedAt: now,
+          participantId: null,
+          providerInstanceId: used.instanceId,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // The client saves the pick on the thread, then resumes.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-goal-resume-model"),
+        threadId,
+        modelSelection: picked,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.set",
+        commandId: CommandId.make("cmd-goal-resume"),
+        threadId,
+        status: "active",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.setThreadGoal.mock.calls.length === 1);
+    expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({
+      status: "active",
+      modelSelection: picked,
+    });
+    expect(harness.startSession).toHaveBeenCalledTimes(1);
+  });
+
   it("pauses an active goal when interrupting a turn so it cannot start another turn", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
@@ -9231,6 +10061,265 @@ describe("ProviderCommandReactor", () => {
       role: "user",
       text: "adjust the running command",
       turnId,
+    });
+  });
+
+  it("steers a queued follow-up immediately on thread.follow-up.send-now and leaves others queued", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-send-now");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-send-now-session"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    for (const [id, text, at] of [
+      ["queued-first", "first queued note", "2026-01-01T00:00:02.000Z"],
+      ["queued-second", "urgent correction", "2026-01-01T00:00:03.000Z"],
+    ] as const) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make(`cmd-queue-${id}`),
+          threadId: ThreadId.make("thread-1"),
+          turnId,
+          message: {
+            messageId: asMessageId(id),
+            role: "user",
+            text,
+            attachments: [],
+          },
+          delivery: "queue",
+          composer: "typed",
+          createdAt: at,
+        }),
+      );
+    }
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-send-now-second"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-second"),
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+    expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      expectedTurnId: turnId,
+      messageId: asMessageId("queued-second"),
+      input: "urgent correction",
+    });
+
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+      return thread?.messages.some((entry) => entry.id === asMessageId("queued-second")) ?? false;
+    });
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect((thread?.queuedFollowUps ?? []).map((entry) => entry.messageId)).toEqual([
+      asMessageId("queued-first"),
+    ]);
+  });
+
+  it("starts a paused queued follow-up immediately on thread.follow-up.send-now", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-paused");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-paused-running"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-paused-queue"),
+        threadId: ThreadId.make("thread-1"),
+        turnId,
+        message: {
+          messageId: asMessageId("queued-paused"),
+          role: "user",
+          text: "send this while paused",
+          attachments: [],
+        },
+        delivery: "queue",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await harness.drain();
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-paused-error"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "error",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: "Provider turn failed",
+          updatedAt: "2026-01-01T00:00:03.000Z",
+        },
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+    await harness.drain();
+    // Failed turn holds the queue paused rather than auto-sending.
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-paused-send-now"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-paused"),
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      input: "send this while paused",
+    });
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect(thread?.queuedFollowUps ?? []).toHaveLength(0);
+  });
+
+  it("requeues a promoted follow-up with its settings intact when thread.follow-up.send-now steer fails or steering is unsupported", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-steer-fail");
+    const customModel = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6-astra",
+    };
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-steer-fail-running"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-fail-queue"),
+        threadId: ThreadId.make("thread-1"),
+        turnId,
+        message: {
+          messageId: asMessageId("queued-with-settings"),
+          role: "user",
+          text: "",
+          attachments: [
+            {
+              type: "image",
+              id: "att-1",
+              name: "diagram.png",
+              mimeType: "image/png",
+              sizeBytes: 128,
+            },
+          ],
+          skills: [{ name: "test-skill", path: "/skills/test-skill/SKILL.md" }],
+        },
+        delivery: "queue",
+        modelSelection: customModel,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await harness.drain();
+
+    harness.steerTurn.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProviderAdapterRequestError({
+          provider: "codex",
+          method: "turn/steer",
+          detail: "temporary transport error",
+        }),
+      ),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-steer-fail-send-now"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-with-settings"),
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+      return (
+        (thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed") ?? false) &&
+        (thread?.queuedFollowUps?.some(
+          (entry) => entry.messageId === asMessageId("queued-with-settings"),
+        ) ??
+          false)
+      );
+    });
+
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect(thread?.queuedFollowUps?.[0]).toMatchObject({
+      messageId: asMessageId("queued-with-settings"),
+      attachments: [{ id: "att-1", name: "diagram.png" }],
+      skills: [{ name: "test-skill", path: "/skills/test-skill/SKILL.md" }],
+      modelSelection: customModel,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
     });
   });
 
@@ -11903,7 +12992,9 @@ describe("ProviderCommandReactor", () => {
       oldBranch: "t3code/1234abcd",
       newBranch: expect.stringMatching(/^feat\/[a-z0-9-]+$/),
     });
-    expect(harness.refreshStatus.mock.calls[0]?.[0]).toBe(PROJECT_WORKTREE_ROOT);
+    expect(harness.refreshStatus).toHaveBeenCalledWith(PROJECT_WORKTREE_ROOT, {
+      skipUpstreamFetch: true,
+    });
   });
 
   it("generates thread title and worktree branch in a single call when they share one model", async () => {
@@ -15475,6 +16566,334 @@ describe("ProviderCommandReactor", () => {
     expect(harness.warmUpStandbySpy).not.toHaveBeenCalled();
   });
 
+  it("tracks roomAgentCount on turns and records room agent add/remove events without double-counting guests or imported rooms", async () => {
+    const harness = await createHarness({
+      recordAnalytics: true,
+      instanceInfo: {
+        codex: { driverKind: ProviderDriverKind.make("codex") },
+        claudeAgent_work: { driverKind: ProviderDriverKind.make("claudeAgent") },
+        acp_pi: {
+          driverKind: ProviderDriverKind.make("acpRegistry"),
+          communityAgentId: "pi-acp",
+        },
+      },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    // 1. Single-agent turn sends roomAgentCount: 1.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-room-tel-single-turn"),
+      threadId: ThreadId.make("thread-1"),
+      message: {
+        messageId: asMessageId("msg-single-1"),
+        role: "user",
+        text: "hello single agent",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lane: "main", roomAgentCount: 1 }),
+    );
+
+    // 2. Creating a room with a starting agent records source: "thread_create" with sanitized model.
+    const startingId = ThreadParticipantId.make("a1111111-1111-4111-8111-111111111111");
+    const roomThreadId = ThreadId.make("thread-room-tel");
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-room-tel-create"),
+      threadId: roomThreadId,
+      projectId: asProjectId("project-1"),
+      title: "Room Telemetry",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      participants: [
+        {
+          id: startingId,
+          handle: "Secret Handle Name",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent_work"),
+            model: "claude-opus-4-6",
+          },
+        },
+      ],
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 3. Adding a second room agent records source: "added" and roomAgentCount: 3.
+    const addedId = ThreadParticipantId.make("a2222222-2222-4222-8222-222222222222");
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-room-tel-add"),
+      threadId: roomThreadId,
+      participant: {
+        id: addedId,
+        handle: "Private Community Bot",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("acp_pi"),
+          model: "corp-gateway/internal-secret-model",
+        },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 4. Main-lane turn in this 3-agent room sends roomAgentCount: 3.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-room-tel-room-turn"),
+      threadId: roomThreadId,
+      message: {
+        messageId: asMessageId("msg-room-1"),
+        role: "user",
+        text: "hello room",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lane: "main", roomAgentCount: 3 }),
+    );
+    const activeTurnId = asTurnId("turn-caller");
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-room-tel-session-running"),
+      threadId: roomThreadId,
+      session: {
+        threadId: roomThreadId,
+        status: "running",
+        providerName: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerSessionId: null,
+        providerThreadId: null,
+        runtimeMode: "full-access",
+        checkoutCwd: null,
+        activeTurnId,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Guest invite during the running turn does NOT fire room.agent.added,
+    // and promoting the guest DOES.
+    const guestId = ThreadParticipantId.make("a3333333-3333-4333-8333-333333333333");
+    const guestRequestId = RoomAgentRequestId.make("b3333333-3333-4333-8333-333333333333");
+    const sideTurnId = SideTurnId.make("b4444444-4444-4444-8444-444444444444");
+    await dispatch({
+      type: "thread.agent-request.submit",
+      commandId: CommandId.make("cmd-room-tel-guest-invite"),
+      threadId: roomThreadId,
+      requestId: guestRequestId,
+      kind: "invite",
+      from: { participantId: null },
+      to: { participantId: guestId },
+      callerTurnId: activeTurnId,
+      chainEpoch: 0,
+      sideTurnId,
+      invite: {
+        guest: {
+          handle: "One-off Reviewer",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        },
+        reason: "Second pair of eyes",
+        suggestion: "review",
+        billing: {
+          instanceId: ProviderInstanceId.make("codex"),
+          label: "Codex",
+          perUse: false,
+        },
+      },
+      reviewInput: {
+        batchId: CommandId.make("cmd-room-tel-guest-invite"),
+        basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
+        diff: "+return 2;",
+      },
+      message: {
+        messageId: asMessageId("msg-guest-invite"),
+        text: "Please review",
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Side-lane turn in this 3-agent room (excluding the guest) also sends roomAgentCount: 3.
+    await dispatch({
+      type: "thread.side-turn.start",
+      commandId: CommandId.make("cmd-room-tel-side-turn"),
+      threadId: roomThreadId,
+      participantId: startingId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent_work"),
+        model: "claude-opus-4-6",
+      },
+      sideTurnId: SideTurnId.make("c3333333-3333-4333-8333-333333333333"),
+      message: {
+        messageId: asMessageId("msg-room-side-1"),
+        role: "user",
+        text: "quick question",
+      },
+      createdAt: now,
+    });
+    await waitFor(() =>
+      harness.sendTurn.mock.calls.some(
+        ([request]) => (request as { lane?: string }).lane === "side",
+      ),
+    );
+    const sideTurnCall = harness.sendTurn.mock.calls.find(
+      ([request]) => (request as { lane?: string }).lane === "side",
+    )?.[0];
+    expect(sideTurnCall).toEqual(expect.objectContaining({ lane: "side", roomAgentCount: 3 }));
+
+    // Promoting the guest records source: "promoted_guest" and roomAgentCount: 4.
+    await dispatch({
+      type: "thread.agent-invite.respond",
+      commandId: CommandId.make("cmd-room-tel-promote-guest"),
+      threadId: roomThreadId,
+      requestId: guestRequestId,
+      choice: "teammate",
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Removing an agent records room.agent.removed with roomAgentCount: 3.
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-room-tel-remove"),
+      threadId: roomThreadId,
+      participantId: addedId,
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 5. Importing a moved room suppresses room.agent.added for carried participants,
+    //    but a later genuine addition on the imported thread is still recorded.
+    const importedThreadId = ThreadId.make("thread-imported-room");
+    const carriedId = ThreadParticipantId.make("d1111111-1111-4111-8111-111111111111");
+    await dispatch({
+      type: "thread.import",
+      commandId: CommandId.make("cmd-room-tel-import"),
+      threadId: importedThreadId,
+      projectId: asProjectId("project-1"),
+      title: "Moved Room",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      participants: [
+        {
+          id: carriedId,
+          handle: "Carried Agent",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent_work"),
+            model: "claude-opus-4-6",
+          },
+          joinedAt: now,
+          leftAt: null,
+        },
+      ],
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      movedFrom: {
+        environmentId: EnvironmentId.make("env-source"),
+        label: "Mac Studio",
+        threadId: ThreadId.make("source-thread-1"),
+        movedAt: now,
+      },
+      messages: [],
+      activities: [],
+      createdAt: now,
+    });
+    await harness.drain();
+
+    const laterAddedId = ThreadParticipantId.make("d2222222-2222-4222-8222-222222222222");
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-room-tel-import-later-add"),
+      threadId: importedThreadId,
+      participant: {
+        id: laterAddedId,
+        handle: "Added After Move",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    const roomMembershipEvents = harness.recordedAnalytics.filter(
+      (entry) => entry.event === "room.agent.added" || entry.event === "room.agent.removed",
+    );
+    expect(roomMembershipEvents).toEqual([
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "thread_create",
+          roomAgentCount: 2,
+          provider: "claudeAgent",
+          model: "claude-opus-4-6",
+          modelKind: "known",
+          modelFamily: "claude",
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "added",
+          roomAgentCount: 3,
+          provider: "acpRegistry",
+          communityAgentId: "pi-acp",
+          model: "custom",
+          modelKind: "custom",
+          modelFamily: "other",
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "promoted_guest",
+          roomAgentCount: 4,
+          provider: "codex",
+          model: "gpt-5.4",
+          modelKind: "known",
+          modelFamily: "gpt",
+        },
+      },
+      {
+        event: "room.agent.removed",
+        properties: {
+          roomAgentCount: 3,
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "added",
+          roomAgentCount: 3,
+          provider: "codex",
+          model: "gpt-5.4",
+          modelKind: "known",
+          modelFamily: "gpt",
+        },
+      },
+    ]);
+  });
+
   describe("async question replies", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const requestId = asApprovalRequestId("async-sign-in-question");
@@ -16609,6 +18028,372 @@ describe("ProviderCommandReactor", () => {
     });
     expect(harness.steerTurn.mock.calls[0]?.[0]).not.toHaveProperty("typed");
   });
+
+  it("marks a source proposed plan implemented on provider acceptance without waiting for turn.started, including across room participants", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const claudeParticipantId = ThreadParticipantId.make("11111111-1111-4111-8111-111111111111");
+    const planId = "plan:thread-1:turn:turn-plan-1";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-ready"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-1"),
+          planMarkdown: "# Fix race\n\n- step 1",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-add-claude-implementer"),
+        threadId,
+        participant: {
+          id: claudeParticipantId,
+          handle: "claude",
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-sonnet-4-6",
+          ),
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    const readActionableFlag = async () => {
+      const rows = await Effect.runPromise(
+        harness.sql<{ readonly hasActionableProposedPlan: number }>`
+          SELECT has_actionable_proposed_plan AS hasActionableProposedPlan
+          FROM projection_threads
+          WHERE thread_id = ${threadId}
+        `,
+      );
+      return rows[0]?.hasActionableProposedPlan ?? 0;
+    };
+    expect(await readActionableFlag()).toBe(1);
+
+    // Provider accepts the turn and emits no runtime turn.started event.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-implement-in-room"),
+        threadId,
+        participantId: claudeParticipantId,
+        message: {
+          messageId: asMessageId("msg-impl-room"),
+          role: "user",
+          text: "Implement the plan",
+          attachments: [],
+        },
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-sonnet-4-6",
+        ),
+        sourceProposedPlan: { threadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === threadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const model = await harness.readModel();
+    const plan = model.threads
+      .find((entry) => entry.id === threadId)
+      ?.proposedPlans.find((entry) => entry.id === planId);
+    expect(plan).toMatchObject({
+      id: planId,
+      implementationThreadId: threadId,
+    });
+    expect(plan?.implementedAt).not.toBeNull();
+
+    expect(await readActionableFlag()).toBe(0);
+  });
+
+  it("marks the source proposed plan implemented even when the turn finishes before sendTurn acknowledges", async () => {
+    const turnId = asTurnId("turn-fast-complete");
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const planId = "plan:thread-1:turn:turn-plan-fast";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-fast"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-fast"),
+          planMarkdown: "# Fast turn plan",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Simulate runtime ingestion settling the turn as ready before sendTurn resolves.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.gen(function* () {
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-turn-started"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: "2026-01-01T00:00:03.000Z",
+          },
+          turnStartedBy: { provider: true },
+          createdAt: "2026-01-01T00:00:03.000Z",
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-turn-ready"),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: "2026-01-01T00:00:04.000Z",
+          },
+          createdAt: "2026-01-01T00:00:04.000Z",
+        });
+        return { threadId: turnInput.threadId, turnId };
+      }).pipe(Effect.orDie);
+    });
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-implement-fast"),
+        threadId,
+        message: {
+          messageId: asMessageId("msg-impl-fast"),
+          role: "user",
+          text: "Implement fast",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === threadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const model = await harness.readModel();
+    const thread = model.threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.status).toBe("ready");
+    expect(thread?.proposedPlans.find((entry) => entry.id === planId)).toMatchObject({
+      implementationThreadId: threadId,
+    });
+  });
+
+  it("leaves the source plan ready on undelivered sends and consumes a cross-thread plan after retry succeeds", async () => {
+    const harness = await createHarness();
+    const sourceThreadId = ThreadId.make("thread-1");
+    const targetThreadId = ThreadId.make("thread-impl-cross");
+    const planId = "plan:thread-1:turn:turn-plan-cross";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-cross"),
+        threadId: sourceThreadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-cross"),
+          planMarkdown: "# Cross-thread plan",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Attempt 1: undelivered send on source thread must NOT mark plan implemented.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.succeed({
+        threadId: turnInput.threadId,
+        turnId: asTurnId("turn-undelivered"),
+        undelivered: true as const,
+      });
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-undelivered-impl"),
+        threadId: sourceThreadId,
+        message: {
+          messageId: asMessageId("msg-undelivered-impl"),
+          role: "user",
+          text: "Implement this",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId: sourceThreadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      return (
+        model.threads.find((entry) => entry.id === sourceThreadId)?.session?.activeTurnId ===
+        asTurnId("turn-undelivered")
+      );
+    });
+    const afterUndelivered = await harness.readModel();
+    expect(
+      afterUndelivered.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      implementedAt: null,
+      implementationThreadId: null,
+    });
+
+    // Attempt 2: Implement in a new thread, initial launch fails before acceptance.
+    harness.startSession.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProviderAdapterRequestError({
+          provider: "codex",
+          method: "thread.turn.start",
+          detail: "temporary launch failure",
+        }),
+      ),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-create-cross-target"),
+        threadId: targetThreadId,
+        projectId: asProjectId("project-1"),
+        title: "Cross-thread impl",
+        modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5-codex"),
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        branch: null,
+        worktreePath: null,
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-cross-impl-first"),
+        threadId: targetThreadId,
+        message: {
+          messageId: asMessageId("msg-cross-impl"),
+          role: "user",
+          text: "Implement cross-thread plan",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId: sourceThreadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      return (
+        model.threads
+          .find((entry) => entry.id === targetThreadId)
+          ?.session?.lastError?.includes("temporary launch failure") === true
+      );
+    });
+    const afterFailedStart = await harness.readModel();
+    expect(
+      afterFailedStart.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      implementedAt: null,
+      implementationThreadId: null,
+    });
+
+    // Attempt 3: Retry recovers the original sourceProposedPlan from the event log
+    // and marks the source thread's plan implemented once accepted.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.succeed({
+        threadId: turnInput.threadId,
+        turnId: asTurnId("turn-cross-retry-ok"),
+      });
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("cmd-cross-impl-retry"),
+        threadId: targetThreadId,
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const afterRetry = await harness.readModel();
+    expect(
+      afterRetry.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      id: planId,
+      implementationThreadId: targetThreadId,
+    });
+  });
 });
 
 describe("resolveForkTurnBoundary", () => {
@@ -16631,6 +18416,13 @@ describe("resolveForkTurnBoundary", () => {
     expect(resolveForkTurnBoundary(messages, asMessageId("a2"))).toEqual({
       lastTurnId: asTurnId("turn-2"),
     });
+  });
+
+  it("uses the context seed for a guest review after a regular turn", () => {
+    const review = { ...message("review", "assistant", null), sideTurnId: SideTurnId.make("side") };
+    expect(
+      resolveForkTurnBoundary([message("a1", "assistant", "turn-1"), review], review.id),
+    ).toBeUndefined();
   });
 
   it("cuts before a user anchor so the fork can retry it", () => {

@@ -7,6 +7,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { APP_THREAD_LINK_SCHEMES } from "@threadlines/shared/appThreadLinks";
 import {
   DESKTOP_PASSKEY_KEYCHAIN_GROUP_FIELD,
@@ -28,6 +29,8 @@ import {
   filterPatchedDependenciesForStage,
   resolveMockUpdateServerPort,
   resolveMockUpdateServerUrl,
+  shipsBundledServer,
+  stageServer,
   retryTransientElectronPackaging,
   createDesktopArtifactBuildEnv,
   withMacMinimumSystemVersion,
@@ -93,6 +96,46 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     );
   });
 
+  it("ships the bundled server only in the Windows app", () => {
+    assert.isTrue(shipsBundledServer("win"));
+    assert.isFalse(shipsBundledServer("mac"));
+    assert.isFalse(shipsBundledServer("linux"));
+  });
+
+  it.effect("stages either server build in the same place, with the web client", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-stage-server-" });
+      const serverDist = path.join(root, "dist");
+      const bundledDist = path.join(root, "dist-bundled");
+      yield* fs.makeDirectory(path.join(serverDist, "client"), { recursive: true });
+      yield* fs.makeDirectory(bundledDist);
+      yield* fs.writeFileString(path.join(serverDist, "client/index.html"), "client");
+      yield* fs.writeFileString(path.join(serverDist, "bin.mjs"), "imports libraries");
+      yield* fs.writeFileString(path.join(serverDist, "bin-a.mjs"), "imports libraries");
+      yield* fs.writeFileString(path.join(bundledDist, "bin.mjs"), "bundled");
+      const stage = Effect.fn(function* (bundledServerDist: string | undefined) {
+        const target = path.join(root, bundledServerDist === undefined ? "stage" : "stage-bundled");
+        yield* stageServer({ serverDist, bundledServerDist, target });
+        return {
+          files: (yield* fs.readDirectory(target, { recursive: true })).toSorted(),
+          entry: yield* fs.readFileString(path.join(target, "bin.mjs")),
+        };
+      });
+
+      const clientIndex = path.join("client", "index.html");
+      assert.deepStrictEqual(yield* stage(undefined), {
+        files: ["bin-a.mjs", "bin.mjs", "client", clientIndex],
+        entry: "imports libraries",
+      });
+      assert.deepStrictEqual(yield* stage(bundledDist), {
+        files: ["bin.mjs", "client", clientIndex],
+        entry: "bundled",
+      });
+    }),
+  );
+
   it("keeps only staged dependency patches", () => {
     assert.deepStrictEqual(
       filterPatchedDependenciesForStage(
@@ -145,6 +188,30 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.equal(result, "built");
       assert.equal(attempts, 2);
     }),
+  );
+
+  it.effect(
+    "retries Electron packaging when Windows SignTool hits a wrapped timestamp-server error",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const result = yield* retryTransientElectronPackaging(
+          Effect.suspend(() => {
+            attempts += 1;
+            return attempts < 2
+              ? Effect.fail(
+                  new TestFailure({
+                    message:
+                      "SignTool Error: The specified timestamp server either could not be reached or\r\nreturned an invalid response.\r\nSignTool Error: An error occurred while attempting to sign: OpenConsole.exe",
+                  }),
+                )
+              : Effect.succeed("built");
+          }),
+        );
+
+        assert.equal(result, "built");
+        assert.equal(attempts, 2);
+      }),
   );
 
   it.effect("does not retry non-network packaging failures", () =>
@@ -334,9 +401,14 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         );
         const files = build.extraResources as { from: string; to: string }[];
         assert.deepStrictEqual(
-          files.filter((f) => f.to === WINDOWS_HELPER),
+          files.filter(
+            (f) => f.to === WINDOWS_HELPER || f.to === "bin/threadlines-win32-focus.node",
+          ),
           arch === "x64"
-            ? [{ from: "apps/desktop/resources/" + WINDOWS_HELPER, to: WINDOWS_HELPER }]
+            ? [WINDOWS_HELPER, "bin/threadlines-win32-focus.node"].map((to) => ({
+                from: "apps/desktop/resources/" + to,
+                to,
+              }))
             : [],
         );
       }

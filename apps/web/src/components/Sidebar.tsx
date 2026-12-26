@@ -80,9 +80,10 @@ import {
   useCloseSidebarSheet,
   useSidebar,
 } from "./ui/sidebar";
+import { useCommandPaletteStore } from "../commandPaletteStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useCommandHandlers } from "../commands/commandHandlers";
-import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
+import { isKeyboardOwnedByDialog, isPaletteLaunchedDialogOpen } from "../commands/shortcutBlock";
 import { openAddProject } from "./addProject/addProjectStore";
 import {
   buildInboxSections,
@@ -98,14 +99,14 @@ import {
   inboxLiveRowThreadKeys,
   isNeedsUserStatus,
   labelWrappedRowsByDay,
-  mergeThreadDoneOverride,
+  inboxThreadKey,
+  createInboxRowCache,
   mergeWrappedShelfRows,
   resolveAdjacentThreadId,
   resolveInboxLiveFoldLimit,
   resolveScopedComposeTarget,
   resolveScopedProjectKeys,
   shouldClearThreadSelectionOnMouseDown,
-  sortDoneThreads,
   sortInboxThreadsBy,
   staysOnTop,
   describeInboxGroupMenu,
@@ -205,8 +206,6 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import type { SidebarThreadSummary } from "../types";
-
-import { CommandDialogTrigger } from "./ui/commandDialog";
 
 const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
 /** One empty list for every row with no linked pull requests, so it never reads as a change. */
@@ -633,6 +632,38 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
   );
 });
 
+function sameItems<T>(a: readonly T[], b: readonly T[]) {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+const entryKey = (entry: InboxEntry) => entry.threadKey;
+
+// The order of the store's summaries usually survives a stream update.
+// Keep the positions and read the values from this render's snapshot.
+function useThreadIndex<T>(items: readonly T[], key: (item: T) => string) {
+  const order = useKept(
+    items,
+    (previous, next) =>
+      previous.length === next.length &&
+      previous.every((item, i) => item === next[i] || key(item) === key(next[i]!)),
+  );
+  const positions = useMemo(() => {
+    const map = new Map<string, number>();
+    order.forEach((item, i) => map.set(key(item), i));
+    return map;
+  }, [order, key]);
+  return useMemo(
+    () => ({
+      get(threadKey: string) {
+        const i = positions.get(threadKey);
+        return i === undefined ? undefined : items[i];
+      },
+      has: (threadKey: string) => positions.has(threadKey),
+    }),
+    [positions, items],
+  );
+}
+
 /**
  * The sidebar is an inbox.
  *
@@ -658,7 +689,7 @@ export default function Sidebar() {
     heldOpenKey,
   } = useInboxThreads();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
+
   const childThreadFamilyOpenById = useUiStateStore((store) => store.childThreadFamilyOpenById);
   const setChildThreadFamilyOpen = useUiStateStore((store) => store.setChildThreadFamilyOpen);
   const inboxProjectScopeKeys = useUiStateStore((store) => store.inboxProjectScopeKeys);
@@ -699,6 +730,11 @@ export default function Sidebar() {
   // A pick gets the list out of the way where it covers the page: the phone's
   // sheet, or the list floating over a narrow window.
   const closeSheet = useCloseSidebarSheet();
+  const openCommandPalette = useCallback(() => {
+    if (isPaletteLaunchedDialogOpen()) return;
+    closeSheet();
+    useCommandPaletteStore.getState().setOpen(true);
+  }, [closeSheet]);
   const routeThreadRef = useParams({
     strict: false,
     select: (params) => resolveThreadRouteRef(params),
@@ -755,16 +791,9 @@ export default function Sidebar() {
   const renamingInputRef = useRef<HTMLInputElement | null>(null);
   const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
-  const sidebarThreadByKey = useMemo(
-    () =>
-      new Map(
-        sidebarThreads.map(
-          (thread) =>
-            [scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread] as const,
-        ),
-      ),
-    [sidebarThreads],
-  );
+  const sidebarThreadByKey = useThreadIndex(sidebarThreads, inboxThreadKey);
+  const inboxEntryByKey = useThreadIndex(entries, entryKey);
+  const rowCache = useMemo(() => createInboxRowCache<InboxEntry>(), []);
   // Callbacks read the latest map through a ref so they stay stable across
   // thread-list changes and never invalidate every row's memo.
   const sidebarThreadByKeyRef = useRef(sidebarThreadByKey);
@@ -922,12 +951,10 @@ export default function Sidebar() {
   // parent on one it hides, stands on its own instead.
   const {
     liveEntries: liveEntriesBySort,
-    doneEntries,
-    doneRemoteEntries,
+    doneEntries: nextDone,
+    doneRemoteEntries: nextRemote,
   } = useMemo(() => {
-    const entryByThreadKey = new Map(entries.map((entry) => [entry.threadKey, entry] as const));
-    const lookup = (thread: SidebarThreadSummary) =>
-      entryByThreadKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))!;
+    const lookup = (thread: SidebarThreadSummary) => inboxEntryByKey.get(inboxThreadKey(thread))!;
     const scopedProjectKeySet = new Set(scopedProjectKeys);
     const inScope = (entry: InboxEntry) =>
       (scopedEnvironmentIdValue === null ||
@@ -936,6 +963,8 @@ export default function Sidebar() {
       (scopedProjectKeySet.size === 0 || scopedProjectKeySet.has(entry.projectKey));
     const { live, done, doneRemote } = buildInboxSections({
       entries,
+      index: inboxEntryByKey,
+      rowCache,
       parentKeyOf: (entry) => familyParentKeyOf(entry.thread),
       inScope,
       standsAlone: (child, parent) =>
@@ -944,7 +973,7 @@ export default function Sidebar() {
         inScope(child),
       remoteChildrenOf: (parent) =>
         remoteFamilyChildren(parent.thread, (threadId) =>
-          entryByThreadKey.has(
+          inboxEntryByKey.has(
             scopedThreadKey(scopeThreadRef(parent.thread.environmentId, threadId)),
           ),
         ),
@@ -960,31 +989,30 @@ export default function Sidebar() {
           (thread) => lookup(thread).isLead,
         ).map(lookup),
       sortDone: (heads) =>
-        sortDoneThreads(
-          heads.map((entry) => entry.thread),
-          (thread) =>
-            mergeThreadDoneOverride(
-              doneThreadOverlays[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
-              thread.doneOverride,
-            ),
-        ).map(lookup),
+        heads.toSorted(
+          (left, right) =>
+            (Date.parse(right.doneAt ?? "") || 0) - (Date.parse(left.doneAt ?? "") || 0) ||
+            left.thread.id.localeCompare(right.thread.id),
+        ),
     });
     return { liveEntries: live, doneEntries: done, doneRemoteEntries: doneRemote };
   }, [
     childThreadFamilyOpenById,
-    doneThreadOverlays,
+    inboxEntryByKey,
+    rowCache,
     entries,
     heldOpenKey,
     inboxCustomOrder,
     inboxSort,
-    linkedRouteKey,
+    openInboxKey,
     nowIso,
     roomsFilterActive,
-    routeThreadKey,
     scopedEnvironmentIdValue,
     scopedProjectKeys,
     remoteFamilyChildren,
   ]);
+  const doneEntries = useKept(nextDone, sameItems);
+  const doneRemoteEntries = useKept(nextRemote, sameItems);
   // The Wrapped shelf: wrapped threads, and children on computers this app
   // can't see that left a live family, by when each wrapped.
   const wrappedRows = useMemo(
@@ -1842,10 +1870,6 @@ export default function Sidebar() {
   // command palette offer. A row here renames in place, and the inbox says
   // whether it offers Wrap up or Reopen.
   const threadMenu = useThreadMenu();
-  const inboxEntryByKey = useMemo(
-    () => new Map(entries.map((entry) => [entry.threadKey, entry] as const)),
-    [entries],
-  );
   const inboxEntryByKeyRef = useRef(inboxEntryByKey);
   inboxEntryByKeyRef.current = inboxEntryByKey;
   const handleMultiSelectContextMenu = useCallback(
@@ -2218,14 +2242,12 @@ export default function Sidebar() {
               {/* Outside the scroll container: search and compose are chrome, and
                 chrome does not scroll away. The list clips beneath the rule. */}
               <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
-                <CommandDialogTrigger
-                  render={
-                    <button
-                      type="button"
-                      data-testid="command-palette-trigger"
-                      className={SIDEBAR_LIST_FIELD_CLASS}
-                    />
-                  }
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  data-testid="command-palette-trigger"
+                  className={SIDEBAR_LIST_FIELD_CLASS}
+                  onClick={openCommandPalette}
                 >
                   <SearchIcon className="size-3.5" />
                   <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
@@ -2235,7 +2257,7 @@ export default function Sidebar() {
                       {commandPaletteShortcutLabel}
                     </Kbd>
                   ) : null}
-                </CommandDialogTrigger>
+                </button>
               </SidebarGroup>
               {/* No rule under the search: the boundary is the opaque chrome
                 above and a short fade the rows pass into. The Wrapped shelf
@@ -2514,10 +2536,13 @@ export default function Sidebar() {
                           <TooltipTrigger
                             delay={0}
                             render={
-                              <CommandDialogTrigger
+                              <button
+                                type="button"
+                                aria-haspopup="dialog"
                                 data-testid="inbox-live-search"
                                 aria-label="Search threads"
                                 className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 transition-colors hover:text-foreground focus-ring"
+                                onClick={openCommandPalette}
                               />
                             }
                           >

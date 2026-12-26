@@ -70,7 +70,7 @@ import {
 } from "../lib/threadPullRequestCommands";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
-  PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
+  useCachedSettledPullRequests,
   usePullRequestLists,
 } from "../lib/pullRequestsReactQuery";
 import { usePullRequestLookups } from "../lib/pullRequestLookups";
@@ -454,22 +454,7 @@ function ChatThreadRouteView() {
     refetchIntervalMs: PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
     enabled: pullRequestTabAvailable && (threadBranch !== null || threadHasLinkedPullRequests),
   });
-  // Where a linked pull request has landed. These are the sidebar's own keys,
-  // so the reads are shared with it rather than made twice.
-  const mergedPullRequests = usePullRequestLists({
-    state: "merged",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-    enabled: pullRequestTabAvailable && threadHasLinkedPullRequests,
-  });
-  const closedPullRequests = usePullRequestLists({
-    state: "closed",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-    enabled: pullRequestTabAvailable && threadHasLinkedPullRequests,
-  });
-  const settledPullRequestEntries = useMemo(
-    () => [...mergedPullRequests.entries, ...closedPullRequests.entries],
-    [closedPullRequests.entries, mergedPullRequests.entries],
-  );
+  const settledPullRequestEntries = useCachedSettledPullRequests();
   const pullRequestProjects = useMemo(
     () => (activeProject ? [activeProject] : []),
     [activeProject],
@@ -497,6 +482,7 @@ function ChatThreadRouteView() {
           : [],
       [openPullRequests.entries, pullRequestProjects, pullRequestTabAvailable, pullRequestThread],
     ),
+    { mode: "active", settledEntries: settledPullRequestEntries },
   );
   // What the thread's computer last heard about each pull request, whoever
   // asked; every pull request below is weighed against it.
@@ -779,7 +765,7 @@ function ChatThreadRouteView() {
     const pending = peekPendingAgentDeviceReveal(currentThreadKey);
     if (pending !== null) applyAgentDeviceReveal(pending);
   }, [applyAgentDeviceReveal, currentThreadKey, deviceStateLoaded, deviceTabAvailable, threadRef]);
-  // A device floating over the chat (docs/design/devices.md). "Open in right
+  // A device floating over the chat. "Open in right
   // panel" docks it on its chip in the Device tab, the way an agent opens one.
   const deviceFloat = useDeviceFloat(currentThreadKey);
   const openFloatingDeviceInPanel = useCallback(

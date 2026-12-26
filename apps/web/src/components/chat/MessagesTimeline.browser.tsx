@@ -1,5 +1,6 @@
 import "../../index.css";
 import type { ChatMessage } from "../../types";
+import type { WorkLogEntry } from "../../session-logic";
 
 import {
   CommandId,
@@ -17,6 +18,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  type OrchestrationAgentRequest,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRef, type ReactElement, type ReactNode } from "react";
@@ -347,6 +349,65 @@ function buildTurnSubagent(
 }
 
 describe("MessagesTimeline", () => {
+  it("dates both messages after waking on a new day", async () => {
+    const sent = new Date(MESSAGE_CREATED_AT);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(sent.getTime() + 60_000);
+    onTestFinished(() => {
+      clock.mockRestore();
+    });
+    const screen = await renderTimeline(
+      <div style={{ width: 320 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          onContinueInNewThread={vi.fn()}
+          timestampFormat="12-hour"
+          timelineEntries={[
+            buildUserTimelineEntry("Can we search archived chats?"),
+            buildSubagentResultTimelineEntry("Check the archive"),
+            buildAssistantTimelineEntry("Search only checks active chats right now."),
+          ]}
+        />
+      </div>,
+    );
+    try {
+      await waitForProductionStyles();
+      const stamps = () =>
+        Array.from(
+          document.querySelectorAll("[data-user-message-footer] time, [data-turn-footer] time"),
+          (el) => el.textContent,
+        );
+      const time = sent.toLocaleTimeString(undefined, { hour12: true });
+      expect(stamps()).toEqual([time, time]);
+      const host = page.getByTestId("legend-list").element();
+      clock.mockReturnValue(new Date(sent.getFullYear() + 1, 0, 1).getTime());
+      window.dispatchEvent(new Event("focus"));
+      const day = sent.toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      const dated = `${day}\u00a0· ${time}`;
+      await vi.waitFor(() => expect(stamps()).toEqual([dated, dated]));
+      expect(host.scrollWidth).toBeLessThanOrEqual(host.clientWidth);
+      const name = page.getByText("Check the archive", { exact: true }).element();
+      expect(name.scrollWidth).toBeLessThanOrEqual(name.clientWidth);
+      await page.getByText(dated).first().click();
+      await expect
+        .element(
+          page.getByText(
+            sent.toLocaleString(undefined, {
+              dateStyle: "full",
+              timeStyle: "medium",
+              hour12: true,
+            }),
+          ),
+        )
+        .toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("shows a follow-up below the original conversation after a clock correction", async () => {
     const entries = deriveTimelineEntries(
       [
@@ -920,10 +981,10 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("keeps live controls out of the side question status", async () => {
+  describe("side questions", () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
-    await waitForProductionStyles();
-    const sideTurnId = SideTurnId.make("side-live");
+    const ACTIVE_TURN = TurnId.make("turn-side");
+    const at = (second: number) => `2026-04-13T12:00:${String(second).padStart(2, "0")}.000Z`;
     const [entry] = deriveProviderInstanceEntries([
       {
         driver: ProviderDriverKind.make("codex"),
@@ -940,75 +1001,560 @@ describe("MessagesTimeline", () => {
         skills: [],
       },
     ]);
-    const roomAgents = new Map([
-      [
-        astra as string,
-        {
-          name: "GPT-6-Astra",
-          modelName: "GPT-6-Astra",
-          role: null,
-          left: false,
-          guest: false,
-          reasoning: null,
-          entry,
-        },
-      ],
-    ]);
-    const reading = (file: string): SideAnswerView => ({
-      sideTurnId,
-      participantId: astra,
-      kind: "ask",
-      askedBy: null,
-      question: {
-        id: MessageId.make("side-question"),
-        role: "user",
-        text: "Is the lock released on every path?",
-        participantId: astra,
-        sideTurnId,
-        createdAt: MESSAGE_CREATED_AT,
-        streaming: false,
-      },
-      answer: null,
-      steps: [
-        {
-          id: "astra-read",
-          createdAt: MESSAGE_CREATED_AT,
-          label: "Read file",
-          tone: "tool",
-          itemType: "dynamic_tool_call",
-          toolTitle: "Read file",
-          detail: `src/${file}`,
-          executionState: "running",
-        },
-      ],
-      state: "answering",
-      error: null,
+    const agent = (name: string, mark: typeof entry | undefined) => ({
+      name,
+      modelName: name,
+      role: null,
+      left: false,
+      guest: false,
+      reasoning: null,
+      entry: mark,
     });
-    const timeline = (sideAnswer: SideAnswerView) => (
+    const neon = ThreadParticipantId.make("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    const roomAgents = new Map([
+      ["primary", agent("Opus 5.5", undefined)],
+      [astra as string, agent("GPT-6-Astra", entry)],
+      [neon as string, agent("Gemini 4 Neon", undefined)],
+    ]);
+    const QUESTION = "Is the lock released on every path?";
+    const ANSWER = "The lock is released in finally.\n\nThe early return skips it, though.";
+    const read = (file: string, running: boolean): WorkLogEntry => ({
+      id: "astra-read-" + file,
+      createdAt: at(3),
+      label: "Read file",
+      tone: "tool",
+      itemType: "dynamic_tool_call",
+      toolTitle: "Read file",
+      detail: `src/${file}`,
+      executionState: running ? "running" : "completed",
+    });
+    const sideView = (options: {
+      id?: string;
+      fromAgent?: boolean;
+      kind?: SideAnswerView["kind"];
+      state: SideAnswerView["state"];
+      answer?: string;
+      steps?: WorkLogEntry[];
+      question?: string;
+      outcome?: "timeout" | "cancelled";
+      requestError?: string;
+      error?: string;
+      asker?: ThreadParticipantId | null;
+    }): SideAnswerView => {
+      const sideTurnId = SideTurnId.make(options.id ?? "side-q");
+      const askedBy = options.fromAgent ? { participantId: options.asker ?? null } : null;
+      return {
+        sideTurnId,
+        participantId: astra,
+        kind: options.kind ?? "ask",
+        askedBy,
+        question: {
+          id: MessageId.make(sideTurnId + "-question"),
+          role: "user",
+          text: options.question ?? QUESTION,
+          participantId: astra,
+          sideTurnId,
+          createdAt: at(2),
+          streaming: false,
+          ...(askedBy ? { fromAgent: askedBy, requestKind: options.kind ?? "ask" } : {}),
+          ...(options.outcome ? { requestOutcome: options.outcome } : {}),
+          ...(options.requestError ? { requestError: options.requestError } : {}),
+        },
+        answer:
+          options.answer === undefined
+            ? null
+            : {
+                id: MessageId.make(sideTurnId + "-answer"),
+                role: "assistant",
+                text: options.answer,
+                participantId: astra,
+                sideTurnId,
+                createdAt: at(5),
+                streaming: false,
+              },
+        steps: options.steps ?? [],
+        state: options.state,
+        error: options.error ?? null,
+      };
+    };
+    // The main agent at work, so an agent's question sits in its line.
+    const entries = [
+      buildUserTimelineEntry("Fix the lock."),
+      {
+        id: "opus-read",
+        kind: "work" as const,
+        createdAt: at(1),
+        entry: {
+          ...read("retry.ts", false),
+          id: "opus-read",
+          createdAt: at(1),
+          turnId: ACTIVE_TURN,
+        },
+      },
+    ];
+    const timeline = (
+      views: SideAnswerView[],
+      stop = vi.fn(),
+      requests: OrchestrationAgentRequest[] = [],
+    ) => (
       <div className="w-[420px]">
         <MessagesTimeline
           {...buildProps()}
           isWorking
+          activeTurnId={ACTIVE_TURN}
+          activeTurnInProgress
           activeTurnStartedAt={MESSAGE_CREATED_AT}
           roomAgents={roomAgents}
-          sideAnswers={[sideAnswer]}
-          onStopSideAnswer={vi.fn()}
-          timelineEntries={[buildUserTimelineEntry("Fix the lock.")]}
+          sideAnswers={views}
+          onStopSideAnswer={stop}
+          openAgentRequests={requests}
+          timelineEntries={entries}
         />
       </div>
     );
-    const screen = await renderTimeline(timeline(reading("lock.ts")));
-
-    try {
-      await expect.element(page.getByText("GPT-6-Astra is answering")).toBeVisible();
-      expect(document.querySelector("[data-side-answer-status] button")).toBeNull();
-      await screen.rerender(timeline(reading("other.ts")));
-      expect(document.querySelector("[data-side-answer-status]")?.textContent).toBe(
-        "GPT-6-Astra is answering",
+    const row = (id = "side-q") =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-timeline-row-id="review-arrival:${id}"] [data-side-summary] button`,
       );
-    } finally {
-      await screen.unmount();
-    }
+
+    const answerFooter = () =>
+      document.querySelector<HTMLElement>('[data-message-id="side-q-answer"] [data-turn-footer]');
+
+    it.each(["user", "agent", "review"])(
+      "copies and branches from an open %s side answer",
+      async (source) => {
+        await waitForProductionStyles();
+        const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+        const onContinueInNewThread = vi.fn();
+        const view = sideView({
+          fromAgent: source !== "user",
+          kind: source === "review" ? "review" : "ask",
+          state: "answered",
+          answer: ANSWER,
+        });
+        const screen = await renderTimeline(
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={[view]}
+            timelineEntries={entries}
+            onContinueInNewThread={onContinueInNewThread}
+          />,
+        );
+        try {
+          if (source !== "user") {
+            await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+            expect(answerFooter()).toBeNull();
+            row()!.click();
+          }
+          await vi.waitFor(() => expect(answerFooter()).toBeTruthy());
+          const footer = answerFooter()!;
+          expect(footer.querySelector("time")?.dateTime).toBe(at(5));
+          expect(footer.textContent).toMatch(/\d{2}:\d{2}:05$/);
+          const [branch, copy] = footer.querySelectorAll("button[aria-label]");
+          expect(branch?.getAttribute("aria-label")).toBe("Branch from here");
+          expect(copy?.getAttribute("aria-label")).toBe("Copy link");
+          await page.getByText("The early return skips it, though.").hover();
+          await vi.waitFor(() => {
+            expect(getComputedStyle(branch!).opacity).toBe("1");
+            expect(getComputedStyle(copy!.parentElement!).opacity).toBe("1");
+          });
+          await page.elementLocator(branch!).click();
+          expect(onContinueInNewThread).toHaveBeenCalledExactlyOnceWith(view.answer!.id);
+          await page.elementLocator(copy!).click();
+          expect(writeText).toHaveBeenCalledExactlyOnceWith(ANSWER);
+          row()!.click();
+          await vi.waitFor(() => expect(answerFooter()).toBeNull());
+        } finally {
+          await screen.unmount();
+        }
+      },
+    );
+
+    it("keeps actions off a live answer and hides Branch while the main agent works", async () => {
+      const render = (state: SideAnswerView["state"], isWorking: boolean) => (
+        <MessagesTimeline
+          {...buildProps()}
+          roomAgents={roomAgents}
+          sideAnswers={[sideView({ fromAgent: true, state, answer: ANSWER })]}
+          isWorking={isWorking}
+          timelineEntries={entries}
+          onContinueInNewThread={vi.fn()}
+        />
+      );
+      const screen = await renderTimeline(render("answering", false));
+      try {
+        await vi.waitFor(() => expect(row()).toBeTruthy());
+        row()!.click();
+        await vi.waitFor(() =>
+          expect(
+            document.querySelector('[data-message-id="side-q-answer"]')?.textContent,
+          ).toContain("The early return skips it, though."),
+        );
+        expect(answerFooter()).toBeNull();
+        await screen.rerender(render("answered", true));
+        await vi.waitFor(() =>
+          expect(answerFooter()?.querySelector('[aria-label="Copy link"]')).toBeTruthy(),
+        );
+        expect(answerFooter()?.querySelector('[aria-label="Branch from here"]')).toBeNull();
+        await screen.rerender(render("stopped", false));
+        await vi.waitFor(() => {
+          expect(answerFooter()?.querySelector('[aria-label="Branch from here"]')).toBeTruthy();
+          expect(answerFooter()?.querySelector('[aria-label="Copy link"]')).toBeTruthy();
+        });
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("names who a message went to by mark and name, in the normal font", async () => {
+      await waitForProductionStyles();
+      const direct = buildUserTimelineEntry("Check the tests too.", "message-direct");
+      const screen = await renderTimeline(
+        <div className="w-[420px]">
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={[sideView({ state: "answering" })]}
+            timelineEntries={[{ ...direct, message: { ...direct.message, participantId: astra } }]}
+          />
+        </div>,
+      );
+      try {
+        await expect.element(page.getByText(QUESTION)).toBeVisible();
+        const captions = [...document.querySelectorAll<HTMLElement>("[data-message-addressee]")];
+        // The mark's own text (an instance's letter) aside.
+        const words = (caption: HTMLElement) => {
+          const copy = caption.cloneNode(true) as HTMLElement;
+          copy
+            .querySelectorAll("[data-chat-caption-agent] > :not(:last-child)")
+            .forEach((mark) => mark.remove());
+          return copy.textContent;
+        };
+        expect(captions.map(words).toSorted()).toEqual([
+          "to GPT-6-Astra",
+          "to GPT-6-Astra · on the side",
+        ]);
+        const bubble = page.getByText(QUESTION).element();
+        for (const caption of captions) {
+          expect(caption.querySelector("svg")).not.toBeNull();
+          expect(getComputedStyle(caption).fontFamily).toBe(getComputedStyle(bubble).fontFamily);
+          expect(getComputedStyle(caption).fontSize).toBe("12px");
+          const name = [...caption.querySelectorAll("span")].find(
+            (span) => span.textContent === "GPT-6-Astra",
+          )!;
+          expect(getComputedStyle(name).fontWeight).toBe("500");
+          expect(getComputedStyle(name).color).not.toBe(getComputedStyle(caption).color);
+          // Right aligned, over the bubble's right edge.
+          expect(
+            Math.abs(
+              caption.getBoundingClientRect().right -
+                caption.nextElementSibling!.getBoundingClientRect().right,
+            ),
+          ).toBeLessThanOrEqual(4);
+        }
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("leaves your side question to the box, then lands its answer open below", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ state: "answering", steps: [read("lock.ts", true)] })]),
+      );
+      try {
+        await expect.element(page.getByText(QUESTION)).toBeVisible();
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        expect(row()).toBeNull();
+        expect(page.getByText(/is answering/u).elements()).toHaveLength(0);
+
+        await screen.rerender(
+          timeline([
+            sideView({ state: "answered", answer: ANSWER, steps: [read("lock.ts", false)] }),
+          ]),
+        );
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("GPT-6-Astra");
+        expect(row()!.textContent).toContain("Answered you");
+        await expect.element(page.getByText("The early return skips it, though.")).toBeVisible();
+        expect(document.querySelector("[data-review-detail]")?.textContent).toContain("lock.ts");
+        // No author heading over the answer under its row: it starts with its text.
+        const answerRow = document.querySelector<HTMLElement>(
+          '[data-timeline-row-id="side-q-answer"]',
+        )!;
+        expect(answerRow.textContent).not.toContain("GPT-6-Astra");
+        expect(answerRow.textContent).not.toMatch(/on the side|answering/u);
+        expect(answerRow.textContent?.trim()).toMatch(/^The lock is released in finally\./u);
+
+        const below = page.getByRole("button", { name: "Answered below" });
+        await expect.element(below).toBeVisible();
+        const link = below.element().getBoundingClientRect();
+        const bubble = page.getByText(QUESTION).element().getBoundingClientRect();
+        expect(link.top).toBeGreaterThan(bubble.bottom);
+        expect(link.right).toBeGreaterThan(bubble.right - 8);
+
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(row()!.textContent).not.toContain("Answered you");
+        expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
+        expect(document.querySelector("[data-review-detail]")).toBeNull();
+
+        scrollToRowSpy.mockClear();
+        await below.click();
+        await vi.waitFor(() => {
+          expect(row()?.getAttribute("aria-expanded")).toBe("true");
+          expect(scrollToRowSpy).toHaveBeenCalledWith("review-arrival:side-q");
+        });
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("keeps a short note under your side question when it ends with no answer", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([
+          sideView({ id: "side-stopped", state: "stopped" }),
+          sideView({ id: "side-failed", state: "failed", error: "The agent crashed" }),
+        ]),
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(
+            [...document.querySelectorAll("[data-side-answer-status]")].map((n) => n.textContent),
+          ).toEqual([
+            "Stopped before GPT-6-Astra finished.",
+            "GPT-6-Astra couldn't answer: The agent crashed",
+          ]),
+        );
+        expect(row("side-stopped")).toBeNull();
+        expect(row("side-failed")).toBeNull();
+        expect(page.getByRole("button", { name: "Answered below" }).elements()).toHaveLength(0);
+        for (const note of document.querySelectorAll("[data-side-answer-status]")) {
+          expect(getComputedStyle(note).textAlign).toBe("right");
+        }
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("shows an agent's side question as a step, its live answer folded under a row", async () => {
+      await waitForProductionStyles();
+      const stop = vi.fn();
+      const screen = await renderTimeline(
+        timeline(
+          [
+            sideView({
+              fromAgent: true,
+              state: "answering",
+              steps: [read("lock.ts", false), read("timer.ts", true)],
+            }),
+          ],
+          stop,
+        ),
+      );
+      try {
+        const step = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>("[data-side-question]");
+          expect(element).not.toBeNull();
+          return element!;
+        });
+        expect(step.textContent).toBe(`Asked GPT-6-Astra · ${QUESTION}`);
+        expect(step.querySelector("svg")?.getBoundingClientRect().width).toBe(14);
+        expect(page.getByText(/on the side/u).elements()).toHaveLength(0);
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        expect(row()?.getAttribute("aria-expanded")).toBe("false");
+        expect(row()!.textContent).toContain("GPT-6-Astra");
+        expect(row()!.textContent).toContain("timer.ts");
+        expect(document.querySelector("[data-review-detail]")).toBeNull();
+        // The row sits right under the question.
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-timeline-row-id]")];
+        const questionIndex = rows.findIndex((r) => r.contains(step));
+        expect(rows[questionIndex + 1]?.dataset.timelineRowId).toBe("review-arrival:side-q");
+
+        await page.getByRole("button", { name: "Stop answer by GPT-6-Astra" }).click();
+        expect(stop).toHaveBeenCalledExactlyOnceWith("side-q");
+        expect(row()?.getAttribute("aria-expanded")).toBe("false");
+
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        // Settled steps show under the open row. The live one stays on the row.
+        await vi.waitFor(() =>
+          expect(document.querySelector("[data-review-detail]")?.textContent).toContain("lock.ts"),
+        );
+        expect(document.querySelector("[data-review-detail]")?.textContent).not.toContain(
+          "timer.ts",
+        );
+        expect(row()!.textContent).toContain("timer.ts");
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("folds an agent's answered side question to its first line", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, state: "answered", answer: ANSWER })]),
+      );
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("Answered Opus 5.5");
+        expect(row()!.textContent).not.toContain("The lock is released in finally.");
+        await expect.element(page.getByText("The early return skips it, though.")).toBeVisible();
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it.each([
+      [
+        "timed out",
+        { outcome: "timeout" as const, state: "stopped" as const },
+        "Timed out",
+        "Timed out before GPT-6-Astra answered.",
+      ],
+      [
+        "failed",
+        { state: "failed" as const, error: "The agent crashed" },
+        "Failed · The agent crashed",
+        "Failed · The agent crashed",
+      ],
+    ])("says an agent's side question %s, folded and open", async (_, options, status, note) => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(timeline([sideView({ fromAgent: true, ...options })]));
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain(status);
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain(status);
+        expect(row()!.textContent).not.toContain("Answered");
+        // The open row says how it ended under it.
+        expect(document.querySelector("[data-side-outcome]")?.textContent).toBe(note);
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("names another agent's question in the working agent's line by its asker", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, asker: neon, state: "answering" })]),
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(document.querySelector("[data-side-question]")?.textContent).toBe(
+            `Gemini 4 Neon asked GPT-6-Astra · ${QUESTION}`,
+          ),
+        );
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("says why a partial answer ended, above its answer", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([
+          sideView({
+            fromAgent: true,
+            state: "stopped",
+            outcome: "cancelled",
+            requestError: "The server restarted before this finished.",
+            answer: "The lock is released in finally.",
+            steps: [read("lock.ts", false)],
+          }),
+        ]),
+      );
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("Cancelled · The lock is released in finally.");
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("Cancelled");
+        const outcome = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>("[data-side-outcome]");
+          expect(element?.textContent).toBe(
+            "Cancelled before GPT-6-Astra answered. The server restarted before this finished.",
+          );
+          return element!;
+        });
+        const answer = document.querySelector('[data-timeline-row-id="side-q-answer"]')!;
+        const steps = document.querySelector("[data-review-detail]")!;
+        expect(answer.textContent).toContain("The lock is released in finally.");
+        expect(outcome.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+          steps.getBoundingClientRect().top + 1,
+        );
+        expect(steps.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+          answer.getBoundingClientRect().top + 1,
+        );
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("says where a detached answer goes only while it is being written", async () => {
+      await waitForProductionStyles();
+      const requestId = RoomAgentRequestId.make("request-detached");
+      const view = (state: "answering" | "stopping") => {
+        const base = sideView({ fromAgent: true, state, steps: [read("lock.ts", true)] });
+        return { ...base, question: { ...base.question, requestId } };
+      };
+      const requests = [
+        {
+          requestId,
+          kind: "ask" as const,
+          from: { participantId: null },
+          to: { participantId: astra },
+          callerTurnId: ACTIVE_TURN,
+          chainEpoch: 0,
+          status: "running" as const,
+          requestMessageId: MessageId.make("side-q-question"),
+          sideTurnId: SideTurnId.make("side-q"),
+          replyAsMessage: true,
+          createdAt: MESSAGE_CREATED_AT,
+        },
+      ];
+      const screen = await renderTimeline(timeline([view("answering")], vi.fn(), requests));
+      try {
+        await vi.waitFor(() =>
+          expect(row()?.parentElement?.textContent).toContain("goes to Opus 5.5 when done"),
+        );
+        await screen.rerender(timeline([view("stopping")], vi.fn(), requests));
+        await vi.waitFor(() => expect(row()?.textContent).toContain("Stopping"));
+        expect(document.body.textContent).not.toContain("goes to Opus 5.5 when done");
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("clamps a long agent question to three lines and opens it on a click", async () => {
+      await waitForProductionStyles();
+      const long = Array.from({ length: 6 }, (_, i) => `Line ${i + 1} of the question.`).join("\n");
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, state: "answering", question: long })]),
+      );
+      try {
+        const toggle = () =>
+          document.querySelector<HTMLButtonElement>("[data-side-question] button[aria-expanded]");
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+        const folded = toggle()!.getBoundingClientRect().height;
+        expect(folded).toBeLessThanOrEqual(3 * 20 + 1);
+        toggle()!.click();
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(toggle()!.getBoundingClientRect().height).toBeGreaterThan(folded + 30);
+        toggle()!.click();
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+      } finally {
+        await screen.unmount();
+      }
+    });
   });
 
   it("says when the agent will check back, and cancels from the line", async () => {
@@ -1190,9 +1736,84 @@ describe("MessagesTimeline", () => {
     );
     try {
       await page.getByRole("button", { name: /Searched the web/ }).click();
+      const releasesLink = page.getByRole("link", { name: "Codex releases" });
       await expect
-        .element(page.getByRole("link", { name: "Codex releases" }))
+        .element(releasesLink)
         .toHaveAttribute("href", "https://github.com/openai/codex/releases");
+      await expect.element(releasesLink).toHaveAttribute("data-standalone", "");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("renders clickable web links and bare localhost addresses in user messages", async () => {
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-user-links",
+            kind: "message",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            message: {
+              id: MessageId.make("msg-user-links"),
+              role: "user",
+              text: "Check https://github.com/vitejs/vite/issues/1234 and localhost:5173/app please.",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              streaming: false,
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      const issueLink = page.getByRole("link", {
+        name: "https://github.com/vitejs/vite/issues/1234",
+      });
+      await expect
+        .element(issueLink)
+        .toHaveAttribute("href", "https://github.com/vitejs/vite/issues/1234");
+      await expect.element(issueLink).toHaveClass("web-link");
+
+      const localLink = page.getByRole("link", { name: "localhost:5173/app" });
+      await expect.element(localLink).toHaveAttribute("href", "http://localhost:5173/app");
+      await expect.element(localLink).toHaveClass("web-link");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("highlights search queries that cross a user message link boundary", async () => {
+    const messageId = MessageId.make("msg-user-link-search");
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        searchTarget={{
+          messageId,
+          query: "(https://example.com/guide)",
+          requestKey: "user-link-search-1",
+        }}
+        timelineEntries={[
+          {
+            id: "entry-user-link-search",
+            kind: "message",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            message: {
+              id: messageId,
+              role: "user",
+              text: "See (https://example.com/guide) next.",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              streaming: false,
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      const marks = [...screen.container.querySelectorAll("mark.thread-search-inline-match")].map(
+        (mark) => mark.textContent,
+      );
+      expect(marks).toEqual(["(", "https://example.com/guide", ")"]);
     } finally {
       await screen.unmount();
     }
@@ -2704,5 +3325,276 @@ describe("MessagesTimeline", () => {
     } finally {
       await screen.unmount();
     }
+  });
+  describe("chat captions", () => {
+    const at = (second: number) => `2026-04-13T12:01:${String(second).padStart(2, "0")}.000Z`;
+    const entries = deriveProviderInstanceEntries(
+      (["claudeAgent", "codex"] as const).map((driver) => ({
+        driver: ProviderDriverKind.make(driver),
+        instanceId: ProviderInstanceId.make(driver),
+        displayName: driver,
+        enabled: true,
+        installed: true,
+        status: "ready" as const,
+        auth: { status: "authenticated" as const },
+        checkedAt: MESSAGE_CREATED_AT,
+        version: null,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      })),
+    );
+    const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const neon = ThreadParticipantId.make("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    const gone = ThreadParticipantId.make("9f8e7d6c-5b4a-4398-8877-665544332211");
+    const label = (name: string, driver: string | null) => ({
+      name,
+      modelName: name,
+      role: null,
+      left: false,
+      guest: false,
+      reasoning: "High",
+      entry: driver === null ? undefined : entries.find((e) => e.driverKind === driver),
+    });
+    const roomAgents = new Map([
+      ["primary", label("Opus 5.5", "claudeAgent")],
+      [astra as string, label("GPT-6.3-Astra", "codex")],
+      // No provider entry: its name shows with no mark.
+      [neon as string, label("Gemini 4 Neon", null)],
+    ]);
+    const turn = TurnId.make("turn-captions");
+    const message = (
+      id: string,
+      second: number,
+      text: string,
+      more: Partial<ChatMessage> = {},
+    ) => ({
+      id,
+      kind: "message" as const,
+      createdAt: at(second),
+      message: {
+        id: MessageId.make(id),
+        role: "user" as const,
+        createdAt: at(second),
+        streaming: false,
+        text,
+        ...more,
+      } as ChatMessage,
+    });
+    const reviewInput = {
+      batchId: CommandId.make("batch-captions"),
+      basis: { kind: "uncommitted" as const, files: 2, capturedAt: at(1), truncated: false },
+      diff: "+try {",
+    };
+    const review = (id: string, participantId: ThreadParticipantId): SideAnswerView => {
+      const sideTurnId = SideTurnId.make("side-" + id);
+      return {
+        sideTurnId,
+        participantId,
+        kind: "review",
+        askedBy: { participantId: null },
+        question: {
+          id: MessageId.make("q-" + id),
+          role: "user",
+          createdAt: at(40),
+          streaming: false,
+          text: "Check the retry fix for lock leaks.",
+          sideTurnId,
+          participantId,
+          requestId: RoomAgentRequestId.make("r-" + id),
+          fromAgent: { participantId: null },
+          requestKind: "review",
+          reviewInput,
+        },
+        answer: null,
+        steps: [],
+        state: "answering",
+        error: null,
+      };
+    };
+    const lateAsk = SideTurnId.make("side-late");
+    const lateRequest = RoomAgentRequestId.make("r-late");
+    const sideAnswers: SideAnswerView[] = [
+      {
+        sideTurnId: lateAsk,
+        participantId: astra,
+        kind: "ask",
+        askedBy: { participantId: null },
+        question: {
+          id: MessageId.make("q-late"),
+          role: "user",
+          createdAt: at(30),
+          streaming: false,
+          text: "Why does the retry loop?",
+          sideTurnId: lateAsk,
+          participantId: astra,
+          requestId: lateRequest,
+          fromAgent: { participantId: null },
+          requestKind: "ask",
+          requestOutcome: "answered",
+        },
+        answer: {
+          id: MessageId.make("a-late"),
+          role: "assistant",
+          createdAt: at(32),
+          streaming: false,
+          text: "The backoff never caps.",
+          participantId: astra,
+          sideTurnId: lateAsk,
+        },
+        steps: [],
+        state: "answered",
+        error: null,
+      },
+      review("astra", astra),
+      review("neon", neon),
+    ];
+    const timelineEntries = [
+      message("to-astra", 0, "Review the retry fix.", { participantId: astra }),
+      {
+        id: "work-1",
+        kind: "work" as const,
+        createdAt: at(2),
+        entry: {
+          id: "work-1",
+          createdAt: at(2),
+          label: "Read file",
+          tone: "tool" as const,
+          itemType: "dynamic_tool_call" as const,
+          toolTitle: "Read file",
+          detail: "src/retry.ts",
+          executionState: "completed" as const,
+          turnId: turn,
+        },
+      },
+      message("own-hand-off", 3, "Take the migration from here.", {
+        participantId: astra,
+        fromAgent: { participantId: null },
+        requestKind: "hand_off",
+        turnId: turn,
+      }),
+      message("other-review", 4, "Check the lock is released on every path.", {
+        participantId: astra,
+        fromAgent: { participantId: neon },
+        requestKind: "review",
+        reviewInput,
+        turnId: turn,
+      }),
+      {
+        id: "answer-1",
+        kind: "message" as const,
+        createdAt: at(5),
+        message: {
+          id: MessageId.make("answer-1"),
+          role: "assistant" as const,
+          createdAt: at(5),
+          completedAt: at(6),
+          streaming: false,
+          text: "Astra has the migration.",
+          turnId: turn,
+        } as ChatMessage,
+      },
+      message("thanks", 7, "Thanks."),
+      message("reply", 8, "The migration is in.", {
+        fromAgent: { participantId: astra },
+        requestKind: "reply",
+      }),
+      message("from-gone", 9, "Here is what I found.", {
+        fromAgent: { participantId: gone },
+        requestKind: "hand_off",
+      }),
+      message("thread", 10, "Add a test for the timeout path.", {
+        fromThread: {
+          threadId: ThreadId.make("thread-parent"),
+          requestId: ChildRequestId.make("request-parent"),
+          kind: "request",
+        },
+      }),
+      message("outside", 11, "Fix the flaky upload test.", {
+        fromOutside: {
+          connectionId: OutsideAgentConnectionId.make("connection-claude"),
+          name: "Claude Code",
+        },
+      }),
+      message("after-move", 12, "Carry on with the retry fix.", { afterMove: true }),
+      message("invite", 13, "Review the retry fix.", {
+        participantId: neon,
+        fromAgent: { participantId: null },
+        requestKind: "invite",
+        invite: {
+          reason: "A second model should check the backoff.",
+          suggestion: "review",
+          billing: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            label: "Antigravity · API key",
+            perUse: true,
+          },
+        },
+      }),
+      message("late-reply", 33, "The backoff never caps.", {
+        fromAgent: { participantId: astra },
+        requestId: lateRequest,
+        requestKind: "reply",
+      }),
+    ];
+    const captionScene = (width: number) => (
+      <div style={{ width }}>
+        <MessagesTimeline
+          {...buildProps()}
+          roomAgents={roomAgents}
+          sideAnswers={sideAnswers}
+          onStopSideAnswer={vi.fn()}
+          onOpenThread={vi.fn()}
+          timelineEntries={timelineEntries as never}
+        />
+      </div>
+    );
+
+    it("draws every caption in the body font, with a mark for each agent that has a provider", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(captionScene(700));
+      try {
+        await expect.element(page.getByText("The backoff never caps.").first()).toBeVisible();
+        // A caption's words, without its copy button.
+        const text = (element: Element) => {
+          const copy = element.cloneNode(true) as Element;
+          copy.querySelectorAll('[aria-label^="Copy"]').forEach((button) => button.remove());
+          return (copy.textContent ?? "").replace(/\s+/gu, " ").trim();
+        };
+        const captions = [...document.querySelectorAll("[data-chat-caption]")];
+        expect(captions.map(text)).toEqual([
+          "to GPT-6.3-Astra",
+          "to GPT-6.3-Astra",
+          "to GPT-6.3-Astra",
+          "to Opus 5.5",
+          "an agent that left",
+          "The thread that started it · request",
+          "Claude Code · outside Threadlines",
+          "Threadlines · to the agent, about the move",
+          "Opus 5.5 to Gemini 4 Neon · wants a review",
+          "Antigravity · API key · billed per use · the request",
+          "Sent GPT-6.3-Astra's answer to Opus 5.5",
+          "to GPT-6.3-Astra and Gemini 4 Neon · independent review",
+        ]);
+        // No arrows, and nothing in a caption in the typewriter font.
+        expect(captions.some((caption) => caption.textContent?.includes("→"))).toBe(false);
+        for (const element of captions.flatMap((caption) => [
+          caption,
+          ...caption.querySelectorAll("*"),
+        ])) {
+          expect(getComputedStyle(element).fontFamily.toLowerCase()).not.toMatch(/mono/u);
+        }
+        // An agent with a provider shows its mark before its name; one without shows none.
+        const marked = (name: string) =>
+          [
+            ...document.querySelectorAll(`[data-chat-caption] [data-chat-caption-agent="${name}"]`),
+          ].map((agent) => agent.childElementCount === 2);
+        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true, true]);
+        expect(marked("Opus 5.5")).toEqual([true, true, true]);
+        expect(marked("Gemini 4 Neon")).toEqual([false, false]);
+      } finally {
+        await screen.unmount();
+      }
+    });
   });
 });

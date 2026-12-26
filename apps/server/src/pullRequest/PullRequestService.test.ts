@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
 import { ChildProcessSpawner } from "effect/process";
 import {
@@ -535,6 +536,93 @@ afterEach(() => {
 });
 
 describe("PullRequestService.list", () => {
+  it.effect("starts both GraphQL reads without auth and traces only operation metadata", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      mockExecute.mockImplementation((input) => {
+        assert.equal(input.args[1], "graphql");
+        const body = JSON.parse(input.stdin ?? "{}");
+        assert.include(body.query, "viewer { login }");
+        const authored = body.query.includes("search(query:");
+        if (authored)
+          assert.equal(body.variables.q, "is:pr author:@me is:open -repo:octocat/example-app");
+        const data = authored
+          ? {
+              viewer: { login: "signed-in" },
+              search: {
+                nodes: [
+                  authoredSearchNode({ number: 1, repository: "Octocat/Example-App" }),
+                  authoredSearchNode({ number: 2, repository: "other/repo", author: "signed-in" }),
+                ],
+              },
+            }
+          : {
+              viewer: { login: "signed-in" },
+              repository: { viewerPermission: "READ", pullRequests: { nodes: [] } },
+            };
+        return Effect.succeed(processOutput(JSON.stringify({ data }))).pipe(
+          Effect.delay("1 second"),
+        );
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const pending = yield* service
+        .list({ state: "open" })
+        .pipe(Effect.withSpan("listRpc"), Effect.withTracer(tracer), Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      const joined = yield* service
+        .list({ state: "open" })
+        .pipe(Effect.withSpan("listRpc"), Effect.withTracer(tracer), Effect.forkChild);
+      assert.lengthOf(mockExecute.mock.calls, 2);
+      yield* TestClock.adjust("1 second");
+      const result = yield* Fiber.join(pending);
+      yield* Fiber.join(joined);
+      yield* service
+        .list({ state: "open" })
+        .pipe(Effect.withSpan("listRpc"), Effect.withTracer(tracer));
+      assert.deepStrictEqual(
+        spans
+          .filter((span) => span.name === "listRpc")
+          .map((span) => Object.fromEntries(span.attributes)),
+        [
+          { state: "open", force: false, cacheHit: false, cacheJoin: false },
+          { state: "open", force: false, cacheHit: false, cacheJoin: true },
+          { state: "open", force: false, cacheHit: true, cacheJoin: false },
+        ],
+      );
+      assert.equal(result.viewer, "signed-in");
+      assert.deepStrictEqual(
+        result.entries.map((entry) => [entry.number, entry.viewerIsAuthor]),
+        [[2, true]],
+      );
+      assert.lengthOf(mockExecute.mock.calls, 2);
+      for (const name of [
+        "GitHubPullRequestProvider.repositoryList",
+        "GitHubPullRequestProvider.authoredSearch",
+      ]) {
+        const span = spans.find((candidate) => candidate.name === name);
+        assert.equal(span?.attributes.get("state"), "open");
+        assert.isAbove(Number(span?.attributes.get("responseBytes")), 0);
+        assert.isNumber(span?.attributes.get("count"));
+        assert.notMatch(
+          JSON.stringify([...span!.attributes]),
+          /signed-in|octocat|example-app|other\/repo/,
+        );
+      }
+      assert.equal(
+        spans.find((span) => span.name === "PullRequestService.viewer")?.attributes.get("cacheHit"),
+        true,
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("shares the first finished repository with late viewers while a slower one loads", () =>
     Effect.gen(function* () {
       withProjects(
@@ -628,6 +716,12 @@ describe("PullRequestService.list", () => {
       listAnswers({
         list: () => oneOpenRow().pipe(Effect.delay("1 second")),
         repository: () => Effect.succeed(processOutput(repositoryJson())),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { viewer: { login: "old-account" }, search: { nodes: [] } } }),
+            ),
+          ).pipe(Effect.delay("500 millis")),
       });
       const service = yield* PullRequestService.PullRequestService;
       const onProject = vi.fn();
@@ -639,6 +733,13 @@ describe("PullRequestService.list", () => {
       yield* TestClock.adjust("1 second");
       assert.match((yield* Fiber.join(first)).detail, /account changed/);
       expect(onProject).not.toHaveBeenCalled();
+      // The old search finished after sign-out. Its login must not survive in the host cache.
+      listAnswers({
+        list: oneOpenRow,
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      const next = yield* service.list({ state: "open", includeAuthored: false });
+      assert.equal(next.viewer, "octocat");
     }).pipe(Effect.provide(layer)),
   );
 
@@ -861,6 +962,33 @@ describe("PullRequestService.list", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect(
+    "retries incomplete settled permissions without repeating the raw repository list",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        let reads = 0;
+        listAnswers({
+          list: oneOpenRow,
+          repository: () =>
+            ++reads === 1
+              ? Effect.fail(
+                  new GitHubCli.GitHubCliError({
+                    operation: "execute",
+                    detail: "Not Found (HTTP 404)",
+                  }),
+                )
+              : Effect.succeed(processOutput(repositoryJson())),
+        });
+        const service = yield* PullRequestService.PullRequestService;
+        const read = service.list({ state: "closed" });
+        assert.isUndefined((yield* read).entries[0]?.viewerCanWrite);
+        yield* TestClock.adjust("31 seconds");
+        assert.isTrue((yield* read).entries[0]?.viewerCanWrite);
+        expect(prListCalls()).toHaveLength(1);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("leaves the viewer's rights unsaid when the repository read fails", () =>
     Effect.gen(function* () {
       onlyGitHubProject();
@@ -1012,6 +1140,90 @@ describe("PullRequestService.list", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  for (const state of ["open", "merged", "closed"] as const) {
+    it.effect(
+      "shares " + state + " searches and rows across callers until expiry, refresh or sign-out",
+      () =>
+        Effect.gen(function* () {
+          onlyGitHubProject();
+          const authored = vi.fn(() =>
+            Effect.succeed(processOutput(authoredSearchJson())).pipe(Effect.delay("1 second")),
+          );
+          listAnswers({
+            list: () => Effect.succeed(processOutput("[]")),
+            repository: () => Effect.succeed(processOutput(repositoryJson())),
+            authored,
+          });
+          const service = yield* PullRequestService.PullRequestService;
+          const scoped = { state, projectId: pullRequestReference.projectId };
+          const read = (force = false) =>
+            Effect.gen(function* () {
+              const pending = yield* Effect.all(
+                [service.list({ state, force }), service.list(scoped)],
+                { concurrency: 2 },
+              ).pipe(Effect.forkChild);
+              yield* TestClock.adjust("1 second");
+              yield* Fiber.join(pending);
+            });
+          yield* read();
+          yield* TestClock.adjust(state === "open" ? "25 seconds" : "4 minutes");
+          yield* read();
+          expect(authored).toHaveBeenCalledTimes(1);
+          expect(prListCalls()).toHaveLength(1);
+          yield* TestClock.adjust(state === "open" ? "5 seconds" : "1 minute");
+          yield* read();
+          expect(authored).toHaveBeenCalledTimes(2);
+          expect(prListCalls()).toHaveLength(2);
+          yield* read(true);
+          expect(authored).toHaveBeenCalledTimes(3);
+          expect(prListCalls()).toHaveLength(3);
+          yield* service.invalidateAuthCaches!;
+          yield* read();
+          expect(authored).toHaveBeenCalledTimes(4);
+          expect(prListCalls()).toHaveLength(4);
+        }).pipe(Effect.provide(layer)),
+    );
+  }
+
+  it.effect(
+    "keeps authored search exclusions separate and retries partial history after 30 seconds",
+    () =>
+      Effect.gen(function* () {
+        withProjects(
+          ["first", "second"].map((id) =>
+            project({ id, title: id, provider: "github", repository: "octocat/" + id }),
+          ),
+        );
+        let attempts = 0;
+        const authored = vi.fn(() =>
+          ++attempts === 1
+            ? Effect.fail(
+                new GitHubCli.GitHubCliError({
+                  operation: "execute",
+                  detail: "API rate limit exceeded for user.",
+                }),
+              )
+            : Effect.succeed(processOutput(authoredSearchJson())),
+        );
+        listAnswers({
+          list: () => Effect.succeed(processOutput("[]")),
+          repository: () => Effect.succeed(processOutput(repositoryJson())),
+          authored,
+        });
+        const service = yield* PullRequestService.PullRequestService;
+        const first = yield* service.list({ state: "closed" });
+        assert.lengthOf(first.errors, 1);
+        yield* service.list({ state: "closed", projectId: ProjectId.make("first") });
+        yield* TestClock.adjust("31 seconds");
+        const retry = yield* service.list({ state: "closed" });
+        assert.lengthOf(retry.errors, 0);
+        expect(authored).toHaveBeenCalledTimes(3);
+        expect(prListCalls()).toHaveLength(2);
+        yield* service.list({ state: "closed", projectId: ProjectId.make("second") });
+        expect(authored).toHaveBeenCalledTimes(4);
+      }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("serves a repeated listing from the cache until force asks for a fresh read", () =>
     Effect.gen(function* () {
       withProjects([
@@ -1135,6 +1347,74 @@ describe("PullRequestService.list", () => {
       assert.strictEqual(known[0]?.mergeQueueStatus, "failed");
       assert.strictEqual(known[0]?.needsBranchUpdate, false);
     }).pipe(Effect.provide(Layer.mergeAll(layer, PullRequestObservations.layer))),
+  );
+
+  it.effect("reuses the authored login when a slower workspace list omits its viewer", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () => oneOpenRow().pipe(Effect.delay("1 second")),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { viewer: { login: "hubot" }, search: { nodes: [] } } }),
+            ),
+          ),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const pending = yield* service.list({ state: "open" }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const result = yield* Fiber.join(pending);
+      assert.equal(result.entries[0]?.viewerIsAuthor, true);
+      assert.isFalse(mockExecute.mock.calls.some(([input]) => input.args[0] === "auth"));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("uses the search login when the workspace repository no longer exists", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () =>
+          Effect.fail(
+            new GitHubCli.GitHubCliError({ operation: "execute", detail: "Repository not found" }),
+          ),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { viewer: { login: "viewer-from-search" }, search: { nodes: [] } },
+              }),
+            ),
+          ),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const result = yield* service.list({ state: "open" });
+      assert.equal(result.viewer, "viewer-from-search");
+      assert.lengthOf(result.errors, 1);
+      assert.isFalse(mockExecute.mock.calls.some(([input]) => input.args[0] === "auth"));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps the workspace sign-in failure as the only notice on a signed-out host", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      mockExecute.mockImplementation(() =>
+        Effect.fail(
+          new GitHubCli.GitHubCliError({
+            operation: "execute",
+            detail: "Run gh auth login",
+          }),
+        ),
+      );
+      const service = yield* PullRequestService.PullRequestService;
+      const result = yield* service.list({ state: "open" });
+      assert.equal(result.viewer, null);
+      assert.deepStrictEqual(
+        result.errors.map((error) => [error.repository, error.reason]),
+        [["octocat/example-app", "unauthenticated"]],
+      );
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect("keeps the listing when the account-wide search fails", () =>
@@ -1417,7 +1697,14 @@ describe("PullRequestService pull request reads", () => {
       yield* service.detail(reference);
       expect(prCalls("view")).toHaveLength(2);
 
+      const searches = () =>
+        mockExecute.mock.calls.filter(([input]) => input.stdin?.includes("search(query:"));
+      yield* service.list({ state: "closed" });
+      expect(searches()).toHaveLength(1);
       const result = yield* service.comment({ ...reference, body: "Looks good to me" });
+      yield* service.list({ state: "closed" });
+      expect(searches()).toHaveLength(2);
+      expect(prListCalls()).toHaveLength(2);
 
       assert.equal(result.url, "https://github.com/octocat/example-app/pull/12#issuecomment-1");
       assert.equal(commentBody, "Looks good to me");
@@ -1692,9 +1979,114 @@ describe("PullRequestService.lookup", () => {
       assert.equal(mockExecute.mock.calls.length, 1);
 
       // Later, a branch may have taken a new pull request; a merged number cannot change.
-      yield* TestClock.adjust("31 seconds");
+      yield* TestClock.adjust("14 minutes");
       yield* service.lookup({ ...lookupTarget, items });
-      assert.deepStrictEqual(lookupRequests()[1], ["fix/issue-542", "never-pushed"]);
+      assert.equal(lookupRequests().length, 1);
+      yield* TestClock.adjust("1 minute");
+      yield* service.lookup({ ...lookupTarget, items });
+      assert.deepStrictEqual(lookupRequests()[1], ["never-pushed"]);
+      yield* TestClock.adjust("15 minutes");
+      yield* service.lookup({ ...lookupTarget, items });
+      assert.deepStrictEqual(lookupRequests()[2], ["fix/issue-542", "never-pushed"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps an older branch read from caching a miss after a new open list", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([]);
+      const answer = mockExecute.getMockImplementation()!;
+      const gate = yield* Deferred.make<void>();
+      mockExecute.mockImplementationOnce((input) =>
+        Deferred.await(gate).pipe(Effect.andThen(answer(input))),
+      );
+      const service = yield* PullRequestService.PullRequestService;
+      const input = { ...lookupTarget, items: [{ branch: "new" }] };
+      const first = yield* service.lookup(input).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("1 second");
+      const row = lookupNode({ number: 42, headRefName: "new", state: "OPEN" });
+      listAnswers({
+        list: () => Effect.succeed(processOutput(JSON.stringify([row]))),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      yield* service.list({ state: "open", includeAuthored: false });
+      yield* Deferred.succeed(gate, undefined);
+      assert.isNull((yield* Fiber.join(first)).answers[0]?.pullRequest);
+      lookupHost([row]);
+      assert.equal((yield* service.lookup(input)).answers[0]?.pullRequest?.number, 42);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("forces a fresh branch answer after PR creation", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([]);
+      const service = yield* PullRequestService.PullRequestService;
+      const input = { ...lookupTarget, items: [{ branch: "new" }] };
+      assert.isNull((yield* service.lookup(input)).answers[0]?.pullRequest);
+      lookupHost([lookupNode({ number: 1, headRefName: "new", state: "OPEN" })]);
+      assert.equal(
+        (yield* service.lookup({ ...input, force: true })).answers[0]?.pullRequest?.number,
+        1,
+      );
+      assert.equal((yield* service.lookup(input)).answers[0]?.pullRequest?.number, 1);
+      assert.equal(lookupRequests().length, 2);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("expires open branches before closed branches and numbers", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([
+        lookupNode({ number: 1, headRefName: "active", state: "OPEN" }),
+        lookupNode({ number: 2, headRefName: "done", state: "CLOSED" }),
+      ]);
+      const service = yield* PullRequestService.PullRequestService;
+      const read = () =>
+        service.lookup({
+          ...lookupTarget,
+          items: [{ branch: "active" }, { branch: "done" }, { number: 2 }],
+        });
+      yield* read();
+      yield* TestClock.adjust("30 seconds");
+      yield* read();
+      assert.deepStrictEqual(lookupRequests()[1], ["active"]);
+      yield* TestClock.adjust("29 minutes");
+      yield* read();
+      assert.deepStrictEqual(lookupRequests()[2], ["active"]);
+      yield* TestClock.adjust("30 seconds");
+      yield* read();
+      assert.sameMembers(lookupRequests()[3]!, ["active", "done", 2]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("rechecks missing and reused branches when an open list sees a new PR", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([merged545]);
+      const service = yield* PullRequestService.PullRequestService;
+      const read = () =>
+        service.lookup({
+          ...lookupTarget,
+          items: [{ branch: "new" }, { branch: "fix/agent-env" }],
+        });
+      yield* read();
+      yield* TestClock.adjust("1 second");
+      const rows = ["new", "fix/agent-env"].map((headRefName, i) =>
+        lookupNode({ headRefName, number: 550 + i, state: "OPEN" }),
+      );
+      listAnswers({
+        list: () => Effect.succeed(processOutput(JSON.stringify(rows))),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      yield* service.list({ state: "open", includeAuthored: false });
+      lookupHost(rows);
+      const result = yield* read();
+      assert.deepStrictEqual(
+        result.answers.map((answer) => answer.pullRequest?.number),
+        [550, 551],
+      );
     }).pipe(Effect.provide(layer)),
   );
 
@@ -1799,13 +2191,21 @@ describe("PullRequestService.lookup", () => {
       );
       const service = yield* PullRequestService.PullRequestService;
 
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          if (span.name === "PullRequestService.lookup") spans.push(span);
+          return span;
+        },
+      });
       const first = yield* service
         .lookup({ ...lookupTarget, items: [{ number: 545 }] })
-        .pipe(Effect.forkChild);
+        .pipe(Effect.withTracer(tracer), Effect.forkChild);
       yield* Effect.yieldNow;
       const second = yield* service
         .lookup({ ...lookupTarget, items: [{ number: 545 }, { number: 547 }] })
-        .pipe(Effect.forkChild);
+        .pipe(Effect.withTracer(tracer), Effect.forkChild);
       yield* Effect.yieldNow;
       // What nobody else is reading goes out at once, without queueing behind
       // the first read; what the first is reading is waited for, not read twice.
@@ -1814,6 +2214,17 @@ describe("PullRequestService.lookup", () => {
       yield* Fiber.join(first);
       const result = yield* Fiber.join(second);
 
+      yield* service
+        .lookup({ ...lookupTarget, items: [{ number: 545 }] })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepStrictEqual(
+        spans.map((span) => Object.fromEntries(span.attributes)),
+        [
+          { input_count: 1, cache_hits: 0, in_flight_joins: 0, provider_count: 1, force: false },
+          { input_count: 2, cache_hits: 0, in_flight_joins: 1, provider_count: 1, force: false },
+          { input_count: 1, cache_hits: 1, in_flight_joins: 0, provider_count: 0, force: false },
+        ],
+      );
       assert.equal(mockExecute.mock.calls.length, 2);
       assert.deepStrictEqual(
         result.answers.map((entry) => entry.pullRequest?.number),
@@ -2168,13 +2579,19 @@ describe("PullRequestService viewed files", () => {
             ]),
           listAuthoredChangeRequests: (input) => {
             authoredHosts.push(input.host ?? "github.com");
+            assert.deepStrictEqual(input.excludeRepositories, ["acme/app"]);
+            input.onViewer?.(input.host === "github.acme.internal" ? "corp-user" : "oss-user");
             return Effect.succeed([
               {
                 repository: "other/repo",
                 number: 9,
                 title: `Authored on ${input.host}`,
                 url: `https://${input.host}/other/repo/pull/9`,
-                author: { login: input.viewer, avatarUrl: null, isBot: false },
+                author: {
+                  login: input.host === "github.acme.internal" ? "corp-user" : "oss-user",
+                  avatarUrl: null,
+                  isBot: false,
+                },
                 headBranch: "feat/authored",
                 baseBranch: "main",
                 state: "open",
@@ -2233,6 +2650,11 @@ describe("PullRequestService viewed files", () => {
 
           assert.deepStrictEqual(authoredHosts.toSorted(), ["github.acme.internal", "github.com"]);
           assert.equal(listed.entries.length, 4);
+          assert.ok(
+            listed.entries
+              .filter((entry) => entry.origin === "authored")
+              .every((entry) => entry.viewerIsAuthor),
+          );
 
           const cloudEntry = listed.entries.find(
             (entry) => entry.host === "github.com" && entry.origin === "workspace",
@@ -2244,6 +2666,17 @@ describe("PullRequestService viewed files", () => {
           assert.equal(cloudEntry?.viewerIsAuthor, false);
           assert.equal(enterpriseEntry?.viewerCanWrite, true);
           assert.equal(enterpriseEntry?.viewerIsAuthor, true);
+
+          // Both cloud searches exclude acme/app. Only the workspace covers GHES too.
+          authoredHosts.length = 0;
+          const scoped = yield* service.list({ state: "open", projectId: cloudProject.id });
+          assert.deepStrictEqual(authoredHosts, ["github.com"]);
+          assert.deepStrictEqual(
+            scoped.entries
+              .filter((entry) => entry.origin === "authored")
+              .map((entry) => entry.host),
+            ["github.com"],
+          );
 
           const detail = yield* service.detail({
             projectId: enterpriseProject.id,
@@ -3112,6 +3545,7 @@ describe("PullRequestService viewed files", () => {
         const projectId = ProjectId.make("project-release-test");
         let invalidations = 0;
         let resolveCount = 0;
+        const emptyReady = yield* Deferred.make<void>();
 
         const projectShell = {
           id: projectId,
@@ -3138,7 +3572,16 @@ describe("PullRequestService viewed files", () => {
         };
         const projectionsLayer = Layer.succeed(ProjectionSnapshotQuery, {
           getSnapshot: () => Effect.die("unused"),
-          listProjectShells: () => Effect.succeed([projectShell]),
+          listProjectShells: () =>
+            Effect.succeed([
+              projectShell,
+              project({
+                id: "empty",
+                title: "Empty",
+                provider: "github",
+                repository: "Threadlines/empty",
+              }),
+            ]),
           getShellSnapshot: () =>
             Effect.succeed({
               snapshotSequence: 1,
@@ -3162,36 +3605,39 @@ describe("PullRequestService viewed files", () => {
               autoMergeAllowed: true,
             }),
           listChangeRequests: (input) =>
-            Effect.succeed(
-              input.state === "merged"
-                ? [
-                    {
-                      number: 1287,
-                      title: "Add release markers",
-                      url: "https://github.com/Threadlines/threadlines/pull/1287",
-                      author: { login: "will", isBot: false, avatarUrl: null },
-                      headBranch: "feat/releases",
-                      baseBranch: "main",
-                      state: "merged" as const,
-                      isDraft: false,
-                      additions: 120,
-                      deletions: 10,
-                      createdAt: "2026-12-08T20:00:00Z",
-                      updatedAt: "2026-12-08T22:00:00Z",
-                      settledAt: "2026-12-08T22:00:00Z",
-                      mergeCommitShas: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-                      reviewRequestedLogins: [],
-                      labels: [],
-                    },
-                  ]
-                : [],
-            ),
+            input.state === "merged" && input.repository === "Threadlines/empty"
+              ? Deferred.await(emptyReady).pipe(Effect.as([]))
+              : Effect.succeed(
+                  input.state === "merged"
+                    ? [
+                        {
+                          number: 1287,
+                          title: "Add release markers",
+                          url: "https://github.com/Threadlines/threadlines/pull/1287",
+                          author: { login: "will", isBot: false, avatarUrl: null },
+                          headBranch: "feat/releases",
+                          baseBranch: "main",
+                          state: "merged" as const,
+                          isDraft: false,
+                          additions: 120,
+                          deletions: 10,
+                          createdAt: "2026-12-08T20:00:00Z",
+                          updatedAt: "2026-12-08T22:00:00Z",
+                          settledAt: "2026-12-08T22:00:00Z",
+                          mergeCommitShas: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+                          reviewRequestedLogins: [],
+                          labels: [],
+                        },
+                      ]
+                    : [],
+                ),
         };
 
         const mockTracker = PullRequestReleaseTracker.of({
-          resolveForProject: () =>
+          resolveForProject: (_project, options) =>
             Effect.sync(() => {
               resolveCount += 1;
+              if (resolveCount === 1) options?.onRefreshFailure?.();
               return {
                 track: {
                   projectId,
@@ -3254,7 +3700,14 @@ describe("PullRequestService viewed files", () => {
           assert.isUndefined(openList.projectReleases);
           assert.equal(resolveCount, 0);
 
-          const mergedFirst = yield* service.list({ state: "merged", includeAuthored: false });
+          const pending = yield* service
+            .list({ state: "merged", includeAuthored: false })
+            .pipe(Effect.forkChild);
+          yield* TestClock.adjust("1 second");
+          assert.equal(resolveCount, 1);
+          yield* Deferred.succeed(emptyReady, undefined);
+          const mergedFirst = yield* Fiber.join(pending);
+          assert.equal(resolveCount, 1);
           assert.equal(mergedFirst.projectReleases?.length, 1);
           assert.equal(mergedFirst.projectReleases?.[0]?.unreleasedCommitCount, 1);
           assert.deepStrictEqual(mergedFirst.entries[0]?.release, {
@@ -3263,12 +3716,17 @@ describe("PullRequestService viewed files", () => {
           });
           assert.equal(invalidations, 0);
 
+          yield* TestClock.adjust("1 minute");
+          const recovered = yield* service.list({ state: "merged", includeAuthored: false });
+          assert.equal(resolveCount, 2);
+          assert.equal(recovered.entries[0]?.release?.channel, "prerelease");
           const mergedForced = yield* service.list({
             state: "merged",
             includeAuthored: false,
             force: true,
           });
           assert.equal(invalidations, 1);
+          assert.equal(resolveCount, 3);
           assert.equal(mergedForced.projectReleases?.[0]?.unreleasedCommitCount, 0);
           assert.deepStrictEqual(mergedForced.entries[0]?.release, {
             channel: "prerelease",

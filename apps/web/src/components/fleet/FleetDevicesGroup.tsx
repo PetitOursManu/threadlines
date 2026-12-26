@@ -142,12 +142,20 @@ function AppUpdateAccess({
   const mutation = useDesktopCommand(id, label);
   const [asking, setAsking] = useState(false);
   const grants = query.data?.grants;
+  const supportsForce = query.data?.forceGrants !== undefined;
   if (!grants || query.isError) return null;
   const allowed = grants.includes(session.sessionId);
   if (!allowed && !query.data?.desktop) return null;
-  const change = (allowed: boolean) => {
+  const change = (nextAllowed: boolean) => {
     setAsking(false);
-    mutation.mutate({ command: { action: "access", sessionId: session.sessionId, allowed } });
+    mutation.mutate({
+      command: {
+        action: "access",
+        sessionId: session.sessionId,
+        allowed: nextAllowed,
+        ...(nextAllowed && supportsForce ? { forceAllowed: true } : {}),
+      },
+    });
   };
   return (
     <>
@@ -169,8 +177,9 @@ function AppUpdateAccess({
                 Allow {name} to update Threadlines on {label}?
               </AlertDialogTitle>
               <AlertDialogDescription>
-                This device can download updates and restart Threadlines when {label} is idle. You
-                can turn this off at any time.
+                {supportsForce
+                  ? `This device can download updates and restart Threadlines on ${label}, including while threads or terminals are active. Active transfers and agent updates still block restarts. You can turn this off at any time.`
+                  : `This device can download updates and restart Threadlines when ${label} is idle. You can turn this off at any time.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

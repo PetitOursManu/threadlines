@@ -54,7 +54,7 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import { useStore } from "../../store";
 import { resetGitActionProgressStateForTests } from "../gitActionProgressState";
 import { resetParentRepositoryApprovalForTests } from "./parentRepositoryApproval";
-import { gitCheckoutMutationOptions } from "~/lib/gitReactQuery";
+import { gitCheckoutMutationOptions, gitQueryKeys } from "~/lib/gitReactQuery";
 import { isMacPlatform } from "~/lib/utils";
 import { RightPanelSheet } from "../RightPanelSheet";
 import { HeaderSourceChanges } from "../chat/HeaderSourceChanges";
@@ -1134,6 +1134,34 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it.each(["success", "failure"])(
+    "refreshes pull queries once on %s without requesting another status fetch",
+    async (outcome) => {
+      const pull: EnvironmentApi["vcs"]["pull"] = vi.fn(async () => {
+        if (outcome === "failure") throw new Error("Pull failed");
+        return { status: "pulled" as const, refName: "main", upstreamRef: "origin/main" };
+      });
+      const mounted = await renderPanel({
+        status: makeStatus({ behindCount: 1 }),
+        environmentApi: makeEnvironmentApi({ vcs: { pull } }),
+      });
+      try {
+        const invalidate = vi.spyOn(mounted.queryClient, "invalidateQueries");
+        const button = page.getByRole("button", { name: "Pull" });
+        await button.click();
+        await vi.waitFor(() => expect(pull).toHaveBeenCalledOnce());
+        await expect.element(button).not.toBeDisabled();
+        expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
+          gitQueryKeys.refs(ENVIRONMENT_ID, CWD),
+          gitQueryKeys.commitGraphPrefix(ENVIRONMENT_ID, CWD),
+        ]);
+        expect(gitStatusMock.refreshGitStatus).not.toHaveBeenCalled();
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("holds Pull while a branch switch started elsewhere changes this checkout", async () => {
     const switched = createDeferredPromise<VcsSwitchRefResult>();
     const switchRef: EnvironmentApi["vcs"]["switchRef"] = vi.fn(async () => switched.promise);
@@ -2117,6 +2145,35 @@ describe("SourceControlPanel changes", () => {
       const titleStrip = heading?.closest(".drag-region")?.firstElementChild;
       expect(titleStrip).toBeInstanceOf(HTMLElement);
       expect((titleStrip as HTMLElement).getBoundingClientRect().height).toBeGreaterThanOrEqual(48);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("pulses the current commit's halo between the graph's lanes and its node, off the main thread", async () => {
+    const mounted = await renderPanel();
+    try {
+      const halo = await vi.waitFor(() => {
+        const found = document.querySelectorAll(".thread-halo[data-graph-node-halo]");
+        expect(found).toHaveLength(1);
+        return found[0]!;
+      });
+      expect(halo).toBeInstanceOf(HTMLElement);
+      expect(document.querySelectorAll("svg .thread-halo")).toHaveLength(0);
+      const lanes = halo.previousElementSibling!;
+      const node = halo.nextElementSibling!;
+      expect([lanes.tagName, node.tagName]).toEqual(["svg", "svg"]);
+      for (const key of ["left", "top", "width", "height"] as const) {
+        expect(node.getBoundingClientRect()[key]).toBe(lanes.getBoundingClientRect()[key]);
+      }
+      for (const animation of halo.getAnimations()) {
+        animation.pause();
+        animation.currentTime = Number(animation.effect!.getTiming().delay);
+      }
+      const ring = halo.querySelector("circle")!.getBoundingClientRect();
+      const dot = node.querySelector("circle")!.getBoundingClientRect();
+      expect(ring.left + ring.width / 2).toBeCloseTo(dot.left + dot.width / 2, 1);
+      expect(ring.top + ring.height / 2).toBeCloseTo(dot.top + dot.height / 2, 1);
     } finally {
       await mounted.cleanup();
     }

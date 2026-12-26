@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
@@ -15,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
+import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
@@ -43,6 +45,7 @@ import {
   isRecoverableThreadResumeError,
   makeCodexStderrLineClassifier,
   makeCodexSessionRuntime,
+  type CodexSessionRuntimeShape,
   openCodexThread,
   readCollabChildThreadMetadata,
   readCollabParentTurnId,
@@ -260,7 +263,7 @@ describe("buildTurnStartParams", () => {
       assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
       assert.equal(
         controls?.value.includes("mcp__threadlines_computer__computer_apps"),
-        process.platform !== "win32",
+        process.platform === "darwin",
       );
       assert.equal(
         Boolean(params.additionalContext?.threadlines_browser_demos),
@@ -2228,6 +2231,7 @@ const opened = (id) => ({
   },
 });
 let rest = "";
+let goal = null;
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   rest += chunk;
@@ -2246,11 +2250,29 @@ process.stdin.on("data", (chunk) => {
     } else if (method === "thread/start") {
       write({ id, result: opened("thread-new") });
     } else if (method === "thread/resume") {
-      write({ id, result: opened(params.threadId) });
+      if (params.threadId === "missing-conversation") write({ id, error: { code: -32603, message: "thread not found" } });
+      else write({ id, result: opened(params.threadId) });
     } else if (method === "thread/fork") {
       write({ id, result: opened("thread-forked") });
     } else if (method === "thread/inject_items") {
       write({ id, result: {} });
+    } else if (method === "model/list" && process.env.PEER_SETTINGS === "no-models") {
+      write({ id, error: { code: -32603, message: "models are unavailable" } });
+    } else if (method === "model/list") {
+      const model = (id, defaultReasoningEffort) => ({ id, model: id, displayName: id, description: "", hidden: false, isDefault: false, defaultReasoningEffort, supportedReasoningEfforts: [] });
+      write({ id, result: { data: [model("gpt-6.3-astra", "medium"), model("gpt-6.2-sol", "low")] } });
+    } else if (method === "thread/settings/update" && process.env.PEER_SETTINGS !== "unsupported") {
+      if (process.env.PEER_SETTINGS === "fail") write({ id, error: { code: -32603, message: "settings are locked" } });
+      else write({ id, result: {} });
+    } else if (method === "thread/settings/update") {
+      write({ id, error: { code: -32600, message: "Invalid request: unknown variant \`thread/settings/update\`, expected one of \`initialize\`" } });
+    } else if (method === "thread/goal/set") {
+      goal = { createdAt: 0, updatedAt: 0, objective: params.objective ?? goal?.objective, status: params.status ?? goal?.status ?? "active", threadId: params.threadId, timeUsedSeconds: 0, tokenBudget: params.tokenBudget ?? null, tokensUsed: 0 };
+      write({ id, result: { goal } });
+    } else if (method === "thread/goal/get") {
+      write({ id, result: { goal } });
+    } else if (method === "turn/start") {
+      write({ id, result: { turn: { id: "turn-1", items: [], status: "inProgress", error: null } } });
     } else {
       write({ id, error: { code: -32601, message: "Unhandled request: " + method } });
     }
@@ -2259,12 +2281,18 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
   const BRIEF = "Use pnpm here. Never touch the generated folder.";
+  type PeerSettings = "unsupported" | "fail" | "no-models";
   type PeerRequest = { readonly method: string; readonly params: Record<string, unknown> };
 
   /** Start a runtime against the peer; returns its session and the requests the peer got. */
   const startAgainstPeer = (
     config: "own" | "none" | "fail",
     options: Omit<Parameters<typeof makeCodexSessionRuntime>[0], "binaryPath" | "cwd">,
+    warmResume?: string,
+    afterStart?: {
+      readonly settings?: PeerSettings;
+      readonly use: (runtime: CodexSessionRuntimeShape) => Effect.Effect<unknown>;
+    },
   ) =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2283,12 +2311,21 @@ process.stdin.on("end", () => process.exit(0));
           spawn: () =>
             spawner.spawn(
               ChildProcess.make(process.execPath, ["-e", PEER], {
-                env: { ...process.env, PEER_LOG: log, PEER_CONFIG: config },
+                env: {
+                  ...process.env,
+                  PEER_LOG: log,
+                  PEER_CONFIG: config,
+                  PEER_SETTINGS: afterStart?.settings ?? "",
+                },
               }),
             ),
         }),
       );
-      const session = yield* runtime.start();
+      if (warmResume) yield* runtime.initializeOnly!();
+      const session = yield* runtime.start(
+        warmResume ? { resumeCursor: { threadId: warmResume } } : undefined,
+      );
+      if (afterStart) yield* afterStart.use(runtime);
       yield* runtime.close;
       const requests = readFileSync(log, "utf8")
         .trim()
@@ -2312,6 +2349,261 @@ process.stdin.on("end", () => process.exit(0));
           }>,
       )
       .map((item) => `${item.role}: ${item.content.map((part) => part.text).join("")}`);
+
+  describe("goal model", () => {
+    type Goal = Parameters<CodexSessionRuntimeShape["setGoal"]>[0];
+    /** Sets each goal or sends a message in turn; returns how each ended, the
+     *  session's model, and what the peer got. */
+    const setGoals = (steps: ReadonlyArray<Goal | "message">, settings?: PeerSettings) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const outcomes: string[] = [];
+          let model: string | undefined;
+          const { requests } = yield* startAgainstPeer(
+            "none",
+            { threadId: ThreadId.make("goal-model"), serverPort: 0, runtimeMode: "full-access" },
+            undefined,
+            {
+              ...(settings !== undefined ? { settings } : {}),
+              use: (runtime) =>
+                Effect.gen(function* () {
+                  for (const step of steps) {
+                    outcomes.push(
+                      yield* (
+                        step === "message"
+                          ? runtime.sendTurn({ input: "Hello" }).pipe(Effect.as("sent"))
+                          : runtime.setGoal(step).pipe(Effect.as("set"))
+                      ).pipe(Effect.catch((error) => Effect.succeed(error.message))),
+                    );
+                  }
+                  model = (yield* runtime.getSession).model;
+                }),
+            },
+          );
+          return {
+            outcomes,
+            model,
+            sent: requests.filter(({ method }) =>
+              [
+                "thread/inject_items",
+                "thread/settings/update",
+                "thread/goal/set",
+                "turn/start",
+              ].includes(method),
+            ),
+          };
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.timeout("10 seconds")),
+      );
+    const goal = (settings?: Goal["settings"]): Goal => ({
+      objective: "Ship it",
+      origin: "user",
+      ...(settings !== undefined ? { settings } : {}),
+    });
+
+    it("sets the model before the goal, with its default effort when none was picked", async () => {
+      const { outcomes, model, sent } = await setGoals([
+        goal({ model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" }),
+        // A resume.
+        { origin: "user", status: "active", settings: { model: "gpt-6.2-sol" } },
+        goal(),
+      ]);
+
+      assert.deepEqual(outcomes, ["set", "set", "set"]);
+      assert.equal(model, "gpt-6.2-sol");
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        [
+          "thread/settings/update",
+          "thread/goal/set",
+          "thread/settings/update",
+          "thread/goal/set",
+          "thread/goal/set",
+        ],
+      );
+      const threadId = "thread-new";
+      assert.deepEqual(sent[0]?.params, {
+        threadId,
+        model: "gpt-6.3-astra",
+        effort: "high",
+        serviceTier: "fast",
+      });
+      // The fast tier sticks to the thread until it is cleared.
+      assert.deepEqual(sent[2]?.params, {
+        threadId,
+        model: "gpt-6.2-sol",
+        effort: "low",
+        serviceTier: null,
+      });
+    });
+
+    it("changes nothing when a goal Codex already holds is edited", async () => {
+      const { outcomes, model, sent } = await setGoals([
+        goal({ model: "gpt-6.3-astra", effort: "high" }),
+        { ...goal({ model: "gpt-6.2-sol" }), tokenBudget: 5000 },
+      ]);
+
+      assert.deepEqual(outcomes, ["set", "set"]);
+      assert.equal(model, "gpt-6.3-astra");
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        ["thread/settings/update", "thread/goal/set", "thread/goal/set"],
+      );
+    });
+
+    it("never leaves the last model's effort in place when the default can't be read", async () => {
+      const { sent } = await setGoals([goal({ model: "gpt-6.2-sol" })], "no-models");
+
+      assert.equal(sent[0]?.params.effort, "medium");
+    });
+
+    it("sets the model last, right before the goal", async () => {
+      const { sent } = await setGoals([
+        { ...goal({ model: "gpt-6.3-astra", effort: "high" }), context: "You lead this chat." },
+      ]);
+
+      assert.deepEqual(
+        sent.map(({ method }) => method),
+        ["thread/inject_items", "thread/settings/update", "thread/goal/set"],
+      );
+    });
+
+    it("forgets a fast tier the app-server refused", async () => {
+      const { outcomes, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" }), "message"],
+        "unsupported",
+      );
+
+      assert.deepEqual(outcomes, ["set", "sent"]);
+      assert.equal(sent.at(-1)?.method, "turn/start");
+      assert.ok(!("serviceTier" in (sent.at(-1)?.params ?? {})));
+    });
+
+    it("still sets the goal on an app-server that can't change the model", async () => {
+      const { outcomes, model, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high" })],
+        "unsupported",
+      );
+
+      assert.deepEqual(outcomes, ["set"]);
+      assert.equal(model, "gpt-5.6-sol");
+      assert.equal(sent.at(-1)?.method, "thread/goal/set");
+    });
+
+    it("doesn't start the goal on the wrong model when the change fails", async () => {
+      const { outcomes, sent } = await setGoals(
+        [goal({ model: "gpt-6.3-astra", effort: "high" })],
+        "fail",
+      );
+
+      assert.match(outcomes[0] ?? "", /settings are locked/);
+      assert.ok(sent.every(({ method }) => method !== "thread/goal/set"));
+    });
+  });
+
+  it("traces only the startup steps executed, with fixed thread open modes", async () => {
+    const spans: Tracer.NativeSpan[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (options.name.startsWith("CodexSessionRuntime.")) spans.push(span);
+        return span;
+      },
+    });
+    const input = {
+      threadId: ThreadId.make("startup-trace"),
+      serverPort: 0,
+      runtimeMode: "full-access" as const,
+    };
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* startAgainstPeer("own", {
+          ...input,
+          projectInstructions: BRIEF,
+          resumeCursor: { threadId: "thread-old" },
+        });
+        const phases = [
+          "spawn",
+          "connect",
+          "initialize",
+          "initialized",
+          "configRead",
+          "threadOpen",
+          "applyProjectBrief",
+        ].map((name) => "CodexSessionRuntime." + name);
+        assert.deepEqual(
+          spans.map((span) => span.name).filter((name) => phases.includes(name)),
+          phases,
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("none", input, "missing-conversation");
+        yield* startAgainstPeer("none", {
+          ...input,
+          forkFrom: { providerThreadId: "thread-source" },
+        });
+        assert.ok(
+          !spans.some(
+            (span) =>
+              span.name === "CodexSessionRuntime.configRead" ||
+              span.name === "CodexSessionRuntime.applyProjectBrief",
+          ),
+        );
+        assert.deepEqual(
+          spans
+            .filter((span) => span.name === "CodexSessionRuntime.threadOpen")
+            .map((span) => Object.fromEntries(span.attributes)),
+          [
+            { "codex.thread_open_mode": "resume", "codex.failed": true },
+            { "codex.thread_open_mode": "start" },
+            { "codex.thread_open_mode": "fork" },
+          ],
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("fail", { ...input, projectInstructions: BRIEF });
+        const failed = spans.find((span) => span.name === "CodexSessionRuntime.configRead");
+        assert.ok(failed);
+        const record = spanToTraceRecord(failed);
+        assert.deepEqual(record.attributes, { "codex.failed": true });
+        assert.ok(!JSON.stringify(record).includes("config.toml is invalid"));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.withTracer(tracer)),
+    );
+  });
+
+  it("resumes an idle thread after standby initialization without opening a new one", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-thread"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "saved-conversation",
+        );
+        assert.equal(requests.filter((r) => r.method === "initialize").length, 1);
+        assert.equal(paramsOf(requests, "thread/resume")?.threadId, "saved-conversation");
+        assert.equal(paramsOf(requests, "thread/start"), undefined);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
+
+  it("reports a failed resume on a parked process so the reactor restores history", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { session, requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-fallback"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "missing-conversation",
+        );
+        assert.equal(session.resumeFailed, true);
+        assert.equal(requests.filter((r) => r.method === "thread/start").length, 1);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
 
   it("opens a thread with the user's developer instructions, then the brief, and keeps its hash", async () => {
     await Effect.runPromise(

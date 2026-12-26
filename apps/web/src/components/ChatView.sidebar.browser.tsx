@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
+import { useChatFindStore } from "../chatFindStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import type { SidebarThreadSummary } from "../types";
 import {
@@ -213,7 +214,7 @@ describe("ChatView (full app): sidebar", () => {
     };
   }
 
-  it("lists projects A to Z in the sidebar and keeps recent activity first in the new-thread picker", async () => {
+  it("lists projects A to Z in the sidebar and project pickers while keeping Home's map and default target on recent activity", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: withProjectRepository(
@@ -236,11 +237,7 @@ describe("ChatView (full app): sidebar", () => {
       }
       await userEvent.keyboard("{Escape}");
 
-      await mounted.router.navigate({ to: "/" });
-      // "Project" is still the most recently active, even though Alpha sorts first.
       const target = page.getByRole("heading", { name: /What's next in/ }).getByRole("button");
-      await expect.element(target).toHaveAccessibleName("Project");
-      await target.click();
       const folders = () =>
         Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
           row.getAttribute("title"),
@@ -249,13 +246,43 @@ describe("ChatView (full app): sidebar", () => {
       const project = "/repo/project";
       const two = "/repo/quiet/studio 2";
       const ten = "/repo/quiet/Studio 10";
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
 
+      // The draft still starts in Project, even though Alpha sorts first.
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.element(page.getByText("Switch project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+      await page.getByRole("menuitem", { name: "studio 2", exact: true }).click();
+      await expect.element(target).toHaveAccessibleName("studio 2");
+
+      // Home keeps Project on top of the workspace map and as the default target,
+      // while its Aim at a project menu also lists projects A to Z.
+      await mounted.router.navigate({ to: "/" });
+      await expect.element(target).toHaveAccessibleName("Project");
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await target.click();
+      await expect.element(page.getByText("Aim at a project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+
+      // Dragging inside the picker customizes the picker without reordering Home
+      // or changing the default new-thread project.
       await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Studio 10" }),
         page.getByRole("menuitem", { name: "Alpha" }),
-        page.getByRole("menuitem", { name: "Project", exact: true }),
       );
-      await expect.poll(folders).toEqual([alpha, project, ten, two]);
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await userEvent.keyboard("{Escape}");
+
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
 
       // A pin on a second checkout brings the single grouped row to the top.
       injectRemoteEnvironmentProjects(REMOTE_ENVIRONMENT_ID, [
@@ -267,14 +294,9 @@ describe("ChatView (full app): sidebar", () => {
         },
       ]);
       useUiStateStore.getState().setProjectPinned(["/remote/project"], true);
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
-      await userEvent.dragAndDrop(
-        page.getByRole("menuitem", { name: "Studio 10" }),
-        page.getByRole("menuitem", { name: "Alpha" }),
-      );
       await expect.poll(folders).toEqual([project, ten, alpha, two]);
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
+      await expect.poll(folders).toEqual([project, alpha, two, ten]);
     } finally {
       useUiStateStore.getState().setProjectPinned(["/remote/project"], false);
       await mounted.cleanup();
@@ -454,6 +476,78 @@ describe("ChatView (full app): sidebar", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-timeline-row-id]")).toBeNull());
     return { rowId, top };
   };
+
+  it("remembers the live row and clears find and selection between two long chats", async () => {
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-switch" as MessageId,
+        targetText: "switch target",
+      }),
+      SCROLL_OTHER_THREAD,
+    );
+    const messages = snapshot.threads[0]!.messages.map((message) => ({
+      ...message,
+      id: MessageId.make(`other-${message.id}`),
+    }));
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === SCROLL_OTHER_THREAD ? { ...thread, messages } : thread,
+        ),
+      },
+    });
+    try {
+      const list = await waitForElement(chatList, "The chat should show its messages.");
+      await vi.waitFor(() => expect(listAtEnd(list)).toBe(true), { timeout: 5_000 });
+      useChatFindStore.getState().requestOpen();
+      await expect.element(page.getByTestId("chat-find-input")).toBeVisible();
+      const touch = new Touch({ identifier: 1, target: list, clientY: 300 });
+      list.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch] }));
+      list.scrollTop -= 450;
+      await nextFrames(2);
+      const rowId = firstRowInView(list)!;
+      const top = rowTop(list, rowId)!;
+      expect(listAtEnd(list)).toBe(false);
+      await openThread(mounted, SCROLL_OTHER_THREAD);
+      await vi.waitFor(
+        () => {
+          expect(rowTop(chatList()!, "other-msg-assistant-21")).not.toBeNull();
+          expect(listAtEnd(chatList()!)).toBe(true);
+          expect(useChatFindStore.getState().open).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      await waitForLayout();
+      const body = await waitForElement(
+        () =>
+          chatList()?.querySelector<HTMLElement>(
+            '[data-transcript-message-id="other-msg-assistant-21"]',
+          ) ?? null,
+        "The other chat should show its last reply.",
+      );
+      body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      const text = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+      window.getSelection()!.setBaseAndExtent(text, 0, text, text.textContent!.length);
+      body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      const selectionActions = () => document.querySelector("[data-transcript-selection-popover]");
+      await vi.waitFor(() => expect(selectionActions()).not.toBeNull(), { timeout: 5_000 });
+
+      await openThread(mounted, THREAD_ID);
+      await vi.waitFor(
+        () => {
+          expect(selectionActions()).toBeNull();
+          const restored = rowTop(chatList()!, rowId);
+          expect(restored).not.toBeNull();
+          expect(Math.abs(restored! - top)).toBeLessThanOrEqual(2);
+        },
+        { timeout: 5_000 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("opens a chat where it was left, from the first frame it draws", async () => {
     const mounted = await mountTwoThreads();
@@ -2443,7 +2537,7 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("follows a side answer's links between its question and where it was posted", async () => {
+  it("follows a side question's link down to the row its answer landed on", async () => {
     const agentId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
     const sideTurnId = "side-reveal" as SideTurnId;
     const base = createSnapshotForTargetUser({
@@ -2510,10 +2604,10 @@ describe("ChatView (full app): sidebar", () => {
       );
       // Where a followed link puts its row: a fifth of the way down the list,
       // or as far as the list goes when the row is near its end.
-      const expectRevealed = async (messageId: string) => {
+      const expectRevealed = async (selector: string) => {
         await vi.waitFor(
           () => {
-            const row = document.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
+            const row = document.querySelector<HTMLElement>(selector);
             expect(row).not.toBeNull();
             const listRect = list.getBoundingClientRect();
             const top = row!.getBoundingClientRect().top;
@@ -2529,28 +2623,42 @@ describe("ChatView (full app): sidebar", () => {
         );
       };
 
-      // Up from the answer, which the list opens at, to its question...
-      const back = await waitForElement(
-        () =>
-          [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
-            button.textContent?.includes("Is the lock released"),
-          ) ?? null,
-        "Unable to find the answer's link back to its question.",
-      );
-      back.click();
-      await expectRevealed("side-question-reveal");
-
-      // ...and down again from the line under the question.
-      const below = await waitForElement(
+      // The list opens at the end, on the answer's row, open. Fold it, then go
+      // up to the question.
+      const toggle = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side-reveal"] [data-side-summary] button',
+        );
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      toggle()!.click();
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+      const link = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-side-answer-status="answered-below"] button',
+        );
+      // Scrolled up by the wheel, as a reader goes back to the question.
+      for (let step = 0; step < 40 && !link(); step += 1) {
+        list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -300 }));
+        list.scrollTop -= 300;
+        await nextFrames(2);
+      }
+      const below = await waitForElement(link, "Unable to find the link leading to the answer.");
+      expect(below.textContent).toBe("Answered below");
+      await userEvent.click(below);
+      await expectRevealed('[data-timeline-row-id="review-arrival:side-reveal"]');
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      const branch = await waitForElement(
         () =>
           document.querySelector<HTMLButtonElement>(
-            '[data-side-answer-status="answered-below"] button',
+            '[data-message-id="side-answer-reveal"] button[aria-label="Branch from here"]',
           ),
-        "Unable to find the line leading to the answer.",
+        "Unable to branch from the revealed side answer.",
       );
-      expect(below.textContent).toContain("answer is below");
-      below.click();
-      await expectRevealed("side-answer-reveal");
+      await userEvent.hover(branch.closest<HTMLElement>("[data-assistant-message-section]")!);
+      await userEvent.click(branch);
+      await vi.waitFor(() =>
+        expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(answer.text),
+      );
     } finally {
       await mounted.cleanup();
     }
@@ -3146,6 +3254,23 @@ describe("ChatView (full app): sidebar", () => {
         const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
         expect(liveNode).not.toBeNull();
         const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
+        // The pulse stands on the node, as an HTML layer the compositor can move.
+        const halo = document.querySelector("[data-chat-column] > span > .no-thread-halo");
+        expect(halo).toBeInstanceOf(HTMLElement);
+        const haloStyle = getComputedStyle(halo!);
+        const haloBox = halo!.parentElement!.getBoundingClientRect();
+        const [originX, originY] = haloStyle.transformOrigin.split(" ").map(Number.parseFloat);
+        expect(haloBox.left + Number.parseFloat(haloStyle.left) + originX!).toBeCloseTo(
+          liveLineX,
+          1,
+        );
+        expect(
+          haloBox.top -
+            liveSvg!.getBoundingClientRect().top +
+            Number.parseFloat(haloStyle.top) +
+            originY!,
+        ).toBeCloseTo(Number(liveNode!.getAttribute("cy")), 1);
+        expect(liveSvg!.querySelector(".no-thread-halo")).toBeNull();
         const nowX = nowAnchor!.getBoundingClientRect().left;
 
         // The live line bends rightward from the target project's now dot into

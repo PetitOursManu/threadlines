@@ -1,6 +1,6 @@
 /**
  * Child threads: threads an agent starts, the answers they owe it, and the
- * family they form in the sidebar (docs/design/child-threads.md). The
+ * family they form in the sidebar. The
  * decider enforces these rules; the room MCP server reads the same ones first
  * so a refused call gets a precise outcome instead of a bare rejection, and
  * the projections and the web store fold events through one reducer.
@@ -121,7 +121,7 @@ export function childStartRefusal(
   if (caller !== null) {
     return caller;
   }
-  // No fan-out (docs/design/lead-chat.md): one message in a lead chat must
+  // No fan-out: one message in a lead chat must
   // not start threads through every thread it is passed to. Messaging this
   // thread's own children still works, within the pass's ceiling
   // (childSendRefusal).
@@ -348,7 +348,7 @@ export interface LeadPassTarget {
 
 /**
  * Why the project's lead chat may not pass a message to `target`, a thread it
- * did not start (docs/design/lead-chat.md, "Tools"), or null. The caller has
+ * did not start, or null. The caller has
  * already sent a thread it started down the child path. `isLead` is whether
  * the caller is its project's lead chat now.
  */
@@ -625,7 +625,7 @@ export const remoteChildStartsOf = (
 /**
  * Whether a request is a start on this computer that is still setting its
  * child up: the child's thread is made only when its start commits, with its
- * first turn (docs/design/thread-setup-state.md), which moves the request on.
+ * first turn, which moves the request on.
  */
 export const isSettingUpChildStart = (request: OrchestrationChildRequest): boolean =>
   request.kind === "start" && request.remote === undefined && request.status === "starting";
@@ -1050,6 +1050,8 @@ export interface StillGoingInput {
   readonly waitsForReset: boolean;
   /** A room agent answering on the side. */
   readonly sideAnswerRunning: boolean;
+  /** A project verification check or pending verification retry. */
+  readonly verificationRunning?: boolean | undefined;
   readonly checkBacks?: ReadonlyArray<{ readonly dormant?: true | undefined }> | undefined;
 }
 
@@ -1069,6 +1071,7 @@ export function isStillGoing(thread: StillGoingInput): boolean {
     thread.openRequestCount > 0 ||
     thread.waitsForReset ||
     thread.sideAnswerRunning ||
+    thread.verificationRunning === true ||
     hasLiveCheckBack(thread)
   );
 }
@@ -1093,6 +1096,7 @@ export function stillGoingInputOfShell(
     readonly hasActionableProposedPlan: boolean;
     readonly awaitedChildThreadCount?: number | undefined;
     readonly pendingChildApproval?: boolean | undefined;
+    readonly verificationStatus?: string | null | undefined;
     readonly checkBacks?: StillGoingInput["checkBacks"];
   },
 ): StillGoingInput {
@@ -1111,6 +1115,7 @@ export function stillGoingInputOfShell(
     openRequestCount: (shell.awaitedChildThreadCount ?? 0) + (shell.pendingChildApproval ? 1 : 0),
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(shell),
+    verificationRunning: shell.verificationStatus === "running",
     checkBacks: shell.checkBacks,
   };
 }

@@ -21,6 +21,10 @@ import {
 import { childRequestStateOn } from "@threadlines/shared/childThreads";
 import { applySettingsChangeEvent } from "@threadlines/shared/settingsChangeState";
 import { applyPeerMessageEvent } from "@threadlines/shared/peerMessageState";
+import {
+  applyVerificationEvent,
+  pruneVerificationRunsForRevert,
+} from "@threadlines/shared/threadVerification";
 import { applySecretRequestEvent } from "@threadlines/shared/secretRequestState";
 import {
   ApprovalRequestId,
@@ -103,6 +107,7 @@ import {
   OrchestrationProjectionPipeline,
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
+import { activityMayAffectThreadShellSummary } from "../shellStreamCoalescing.ts";
 import {
   threadClipReferences,
   attachmentRelativePath,
@@ -166,20 +171,6 @@ function extractActivityRequestId(payload: unknown): ApprovalRequestId | null {
   }
   const requestId = (payload as Record<string, unknown>).requestId;
   return typeof requestId === "string" ? ApprovalRequestId.make(requestId) : null;
-}
-
-function activityMayAffectThreadShellSummary(activity: { readonly kind: string }): boolean {
-  switch (activity.kind) {
-    case "approval.requested":
-    case "approval.resolved":
-    case "provider.approval.respond.failed":
-    case "user-input.requested":
-    case "user-input.resolved":
-    case "provider.user-input.respond.failed":
-      return true;
-    default:
-      return false;
-  }
 }
 
 function legacyTurnDiffEventCompletesTurn(input: {
@@ -1017,6 +1008,25 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.verification-requested":
+        case "thread.verification-started":
+        case "thread.verification-finished":
+        case "thread.verification-skipped":
+        case "thread.verification-cancelled":
+        case "thread.verification-retry-failed":
+        case "thread.verification-pause-set": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row)) {
+            const verification = applyVerificationEvent(row.value.verification, event);
+            if (verification !== row.value.verification) {
+              yield* projectionThreadRepository.upsert({ ...row.value, verification });
+            }
+          }
+          return;
+        }
+
         case "thread.secret-request-created":
         case "thread.secret-request-claimed":
         case "thread.secret-request-settled":
@@ -1683,9 +1693,24 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                   ),
             turnCount: event.payload.turnCount,
           });
+          const retainedTurnIds = new Set(
+            retainedTurns
+              .filter(
+                (turn) =>
+                  turn.turnId !== null &&
+                  turn.checkpointTurnCount !== null &&
+                  turn.checkpointTurnCount <= event.payload.turnCount,
+              )
+              .map((turn) => turn.turnId!),
+          );
+          const verification = pruneVerificationRunsForRevert(
+            existingRow.value.verification,
+            retainedTurnIds,
+          );
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
             latestTurnId,
+            ...(verification !== undefined ? { verification } : {}),
             ...(owesSeed ? { historySeedOwed: 1, historySeedMessageId: null } : {}),
             updatedAt: event.occurredAt,
           });

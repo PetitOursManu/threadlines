@@ -31,6 +31,10 @@ import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../../config.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { stageOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
 import { openCodeRoomServerName, openCodeThreadToolKey } from "../opencode/OpenCodeRules.ts";
@@ -1328,11 +1332,74 @@ describe("OpenCodeAdapter", () => {
         reason: "auto",
         tokens: { input: 1200, output: 300, cache: { read: 500 } },
       });
+      const compactionCompleted = yield* next(
+        (event) =>
+          event.type === "item.completed" && event.payload.itemType === "context_compaction",
+      );
+      expect(compactionCompleted.payload).toMatchObject({
+        status: "completed",
+        data: { trigger: "auto", postTokens: 2000 },
+      });
       const usageEvent = yield* next((event) => event.type === "thread.token-usage.updated");
       expect(usageEvent.payload).toMatchObject({
         usage: { usedTokens: 2000, lastInputTokens: 1200, lastCachedInputTokens: 500 },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "tracks idle compaction busy/ready transitions, preserves failure errors, and assigns unique itemIds",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, send, next, threadId, cwd } = yield* harnessWith({});
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+        });
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "auto" });
+        const firstStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect((yield* adapter.listSessions())[0]?.status).toBe("running");
+
+        yield* send("session.compaction.failed", {
+          sessionID: ROOT,
+          reason: "auto",
+          error: {
+            type: "ApiError",
+            message: "Context summary failed upstream",
+          },
+        });
+        const firstFail = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(firstFail.itemId).toBe(firstStart.itemId);
+        expect(firstFail.payload).toMatchObject({
+          itemType: "context_compaction",
+          status: "failed",
+          detail: "Context summary failed upstream",
+          data: { trigger: "auto", error: "Context summary failed upstream" },
+        });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "manual" });
+        const secondStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondStart.itemId).not.toBe(firstStart.itemId);
+        yield* send("session.compaction.ended", { sessionID: ROOT, reason: "manual" });
+        const secondEnd = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondEnd.itemId).toBe(secondStart.itemId);
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.live("skips loopback MCP registration for remote external servers and warns gracefully", () =>
@@ -2390,5 +2457,150 @@ describe("OpenCodeAdapter", () => {
         expect(completed.type).toBe("turn.completed");
         yield* legacy.adapter.stopSession(legacy.threadId);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "records token telemetry for root steps, child subagents, compactions, and prompt suggestions",
+    () => {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+      return Effect.gen(function* () {
+        const { adapter, send, next, threadId, cwd } = yield* harnessWith(
+          {
+            "session.generate": () => ({
+              text: "Run the test suite.",
+              tokens: {
+                input: 120,
+                output: 15,
+                reasoning: 5,
+                cache: { read: 40, write: 10 },
+              },
+            }),
+          },
+          {
+            promptSuggestions: { shouldSuggest: () => Effect.succeed(true) },
+          },
+        );
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+          modelSelection: {
+            instanceId: INSTANCE_ID,
+            model: "anthropic/claude-sonnet-4-6",
+          },
+        });
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          input: "Check tokens",
+          suggestNextMessage: true,
+        });
+        yield* send("session.execution.started", { sessionID: ROOT });
+        yield* send("session.inbox.delivered", { sessionID: ROOT, inboxID: turn.turnId });
+
+        // Root step with reasoning tokens added into outputTokens.
+        yield* send("session.step.started", {
+          sessionID: ROOT,
+          assistantMessageID: "msg-root-1",
+          model: { providerID: "anthropic", id: "claude-sonnet-4-6" },
+        });
+        yield* send("session.step.ended", {
+          sessionID: ROOT,
+          assistantMessageID: "msg-root-1",
+          tokens: {
+            input: 400,
+            output: 70,
+            reasoning: 30,
+            cache: { read: 200, write: 50 },
+          },
+        });
+
+        // Child subagent session running on a distinct model.
+        yield* send("session.created", {
+          sessionID: "ses_child_tokens",
+          parentID: ROOT,
+          agent: "general",
+        });
+        yield* send("session.step.started", {
+          sessionID: "ses_child_tokens",
+          assistantMessageID: "msg-child-1",
+          model: { providerID: "anthropic", id: "claude-haiku-4-5" },
+        });
+        yield* send("session.step.ended", {
+          sessionID: "ses_child_tokens",
+          assistantMessageID: "msg-child-1",
+          tokens: {
+            input: 90,
+            output: 25,
+            cache: { read: 10 },
+          },
+        });
+
+        // Compaction summary tokens.
+        yield* send("session.compaction.ended", {
+          sessionID: ROOT,
+          reason: "auto",
+          tokens: { input: 300, output: 60, cache: { read: 100 } },
+        });
+
+        // Finish turn -> triggers session.generate prompt suggestion.
+        yield* send("session.execution.succeeded", { sessionID: ROOT });
+        yield* next((event) => event.type === "turn.prompt-suggestion.updated");
+
+        expect(recorded).toEqual([
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 400,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 50,
+              outputTokens: 100,
+              reasoningTokens: 30,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-haiku-4-5",
+            totals: {
+              uncachedInputTokens: 90,
+              cachedInputTokens: 10,
+              cacheCreationTokens: 0,
+              outputTokens: 25,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 300,
+              cachedInputTokens: 100,
+              cacheCreationTokens: 0,
+              outputTokens: 60,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "opencode",
+            model: "anthropic/claude-sonnet-4-6",
+            totals: {
+              uncachedInputTokens: 120,
+              cachedInputTokens: 40,
+              cacheCreationTokens: 10,
+              outputTokens: 20,
+              reasoningTokens: 5,
+            },
+          },
+        ]);
+        yield* adapter.stopSession(threadId);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testLayer, telemetryLayer)));
+    },
   );
 });

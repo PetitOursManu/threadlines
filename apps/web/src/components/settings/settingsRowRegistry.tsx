@@ -17,7 +17,11 @@ import { AgentDeviceAccessRow, UseDevicesRow } from "./DevicesSettings";
 import {
   InspectWindowsRow,
   InteractWindowsRow,
+  WindowsLaunchRow,
   WindowsForegroundRow,
+  WindowsApprovalsRow,
+  MacApprovalsRow,
+  ChromeApprovalsRow,
   ControlMacAppsRow,
   ControlRealChromeRow,
 } from "./ComputerSettings";
@@ -111,7 +115,7 @@ import {
 } from "./ThreadsSettings";
 
 /**
- * How the settings search draws each settings row (docs/design/settings-search.md).
+ * How the settings search draws each settings row.
  *
  * - `live`: the row's own component, the one its page draws, so a result is
  *   the real switch, menu or field and works where it stands.
@@ -254,7 +258,11 @@ export const SETTINGS_ROWS = {
   // Computer & Chrome
   "computer.enableWindows": live(InspectWindowsRow),
   "computer.enableWindowsInteraction": live(InteractWindowsRow),
+  "computer.enableWindowsLaunch": live(WindowsLaunchRow),
   "computer.enableWindowsForeground": live(WindowsForegroundRow),
+  "computer.windowsApprovals": live(WindowsApprovalsRow),
+  "computer.macApprovals": live(MacApprovalsRow),
+  "computer.chromeApprovals": live(ChromeApprovalsRow),
   "computer.enableMac": live(ControlMacAppsRow),
   "computer.enableChrome": live(ControlRealChromeRow),
   "computer.alwaysAllowed": LINK,

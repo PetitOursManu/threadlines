@@ -30,6 +30,7 @@ export function computerToolsEnabled(
   settings:
     | {
         readonly enableWindowsAppInspection?: boolean;
+        readonly enableWindowsAppLaunch?: boolean;
         readonly enableWindowsForegroundControl?: boolean;
         readonly enableWindowsAppInteraction?: boolean;
         readonly enableComputerUse?: boolean;
@@ -79,7 +80,18 @@ export function windowsForegroundAvailable(
 ) {
   return windowsInteractionAvailable(config, platform) && config?.windowsForegroundControl === true;
 }
+export function windowsLaunchAvailable(
+  config:
+    | (Parameters<typeof windowsInspectionAvailable>[0] & {
+        windowsAppLaunch?: boolean | undefined;
+      })
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+) {
+  return windowsInspectionAvailable(config, platform) && config?.windowsAppLaunch === true;
+}
 export type WindowsTools = {
+  launch: boolean;
   foreground: boolean;
   browser: boolean;
   inspection: boolean;
@@ -90,6 +102,7 @@ export function windowsTools(
     | {
         enableChromeControl?: boolean;
         enableWindowsAppInspection?: boolean;
+        enableWindowsAppLaunch?: boolean;
         enableWindowsForegroundControl?: boolean;
         enableWindowsAppInteraction?: boolean;
       }
@@ -97,6 +110,7 @@ export function windowsTools(
   available: boolean,
   interactionAvailable: boolean,
   foregroundAvailable = false,
+  launchAvailable = false,
 ): WindowsTools {
   const interaction =
     available &&
@@ -104,11 +118,36 @@ export function windowsTools(
     settings?.enableWindowsAppInspection === true &&
     settings.enableWindowsAppInteraction === true;
   return {
+    launch:
+      available &&
+      launchAvailable &&
+      settings?.enableWindowsAppInspection === true &&
+      settings.enableWindowsAppLaunch === true,
     foreground:
       interaction && foregroundAvailable && settings?.enableWindowsForegroundControl === true,
     browser: settings?.enableChromeControl === true,
     interaction,
     inspection: available && settings?.enableWindowsAppInspection === true,
+  };
+}
+
+export type UnixComputerTools = {
+  readonly browser: boolean;
+  readonly nativeApps: boolean;
+};
+
+export function unixComputerTools(
+  settings:
+    | {
+        readonly enableComputerUse?: boolean;
+        readonly enableChromeControl?: boolean;
+      }
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+): UnixComputerTools {
+  return {
+    browser: settings?.enableChromeControl === true,
+    nativeApps: platform === "darwin" && settings?.enableComputerUse === true,
   };
 }
 
@@ -120,12 +159,39 @@ export function setProviderWindowsTools(next: WindowsTools | undefined) {
 }
 export function providerWindowsTools() {
   return (
-    providerSelection ?? { browser: true, inspection: false, interaction: false, foreground: false }
+    providerSelection ?? {
+      launch: false,
+      browser: true,
+      inspection: false,
+      interaction: false,
+      foreground: false,
+    }
   );
+}
+let providerUnixSelection: UnixComputerTools | undefined;
+export function setProviderUnixComputerTools(next: UnixComputerTools | undefined) {
+  providerUnixSelection = next;
+}
+export function providerUnixComputerTools(
+  platform: NodeJS.Platform = process.platform,
+): UnixComputerTools {
+  const nativeApps = platform === "darwin";
+  if (providerUnixSelection === undefined) {
+    return { browser: true, nativeApps };
+  }
+  return {
+    browser: providerUnixSelection.browser,
+    nativeApps: nativeApps && providerUnixSelection.nativeApps,
+  };
 }
 // A warm provider may already have cached its MCP tool list.
 export function computerStandbyKey(attached: boolean) {
-  return attached && process.platform === "win32" ? providerWindowsTools() : attached;
+  if (!attached) return false;
+  return process.platform === "win32" ? providerWindowsTools() : providerUnixComputerTools();
+}
+
+export function enabledUnixTool(name: string, flags: UnixComputerTools) {
+  return name.startsWith("chrome_") ? flags.browser : flags.nativeApps;
 }
 
 export function enabledWindowsTool(name: string, flags: WindowsTools) {
@@ -133,8 +199,8 @@ export function enabledWindowsTool(name: string, flags: WindowsTools) {
     ? flags.browser
     : flags.inspection &&
         (["computer_apps", "computer_snapshot", "computer_screenshot"].includes(name) ||
+          (name === "computer_app" && (flags.launch || flags.interaction || flags.foreground)) ||
           (flags.interaction &&
             (["computer_click", "computer_type", "computer_scroll"].includes(name) ||
-              (flags.foreground &&
-                ["computer_app", "computer_drag", "computer_press"].includes(name)))));
+              (flags.foreground && ["computer_drag", "computer_press"].includes(name)))));
 }

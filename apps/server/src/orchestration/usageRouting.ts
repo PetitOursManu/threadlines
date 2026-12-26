@@ -7,21 +7,31 @@ import type {
   OrchestrationThread,
   ProviderInstanceId,
   ServerProvider,
+  SourceProposedPlanReference,
   OrchestrationCommand,
   UsageSwitchAccount,
 } from "@threadlines/contracts";
+import { sameProviderOptionSelections } from "@threadlines/shared/model";
 import {
   APPROVAL_ACTIVITY_KINDS,
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
 import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
-import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
+import {
+  compatibleUsageModel,
+  selectUsageAccount,
+  sharesUsageHistory,
+} from "@threadlines/shared/usageAccountSelection";
 import { usageWorkspace } from "@threadlines/shared/usageLimits";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
-import { isRoomThread, roomAgentKey } from "@threadlines/shared/threadParticipants";
+import {
+  activeParticipants,
+  isRoomThread,
+  roomAgentKey,
+} from "@threadlines/shared/threadParticipants";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { hasPendingChildApproval } from "@threadlines/shared/childThreads";
 import * as Context from "effect/Context";
@@ -123,6 +133,15 @@ function ownsSlot(thread: OrchestrationThread, session: OrchestrationSession | n
 
 type TurnStart = Extract<OrchestrationCommand, { readonly type: "thread.turn.start" }>;
 
+/** The limit notice addresses the agent that stopped, even if the composer moved on. */
+export function isRoomAccountSwitch(command: OrchestrationCommand | undefined): boolean {
+  return (
+    command?.type === "thread.turn.start" &&
+    command.trigger === "accountSwitch" &&
+    command.participantId != null
+  );
+}
+
 function hasUnansweredInput(thread: OrchestrationThread, start?: TurnStart): boolean {
   const open = collectOpenPendingRequests(thread.activities, USER_INPUT_ACTIVITY_KINDS);
   if (!open.length) return false;
@@ -150,9 +169,11 @@ function busy(
   thread: OrchestrationThread,
   session: OrchestrationSession | null,
   start?: TurnStart,
+  sourceProposedPlan?: SourceProposedPlanReference,
 ): boolean {
+  const planReference = start?.sourceProposedPlan ?? sourceProposedPlan;
   const implementingPlanId =
-    start?.sourceProposedPlan?.threadId === thread.id ? start.sourceProposedPlan.planId : undefined;
+    planReference?.threadId === thread.id ? planReference.planId : undefined;
   return (
     hasBackgroundWork(session, "any") ||
     hasLiveSideTurn(thread) ||
@@ -178,7 +199,20 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   command: TurnStart,
   draining: boolean,
 ) {
-  if (
+  if (isRoomAccountSwitch(command)) {
+    // The normal send fallback would reuse a previous account without a choice.
+    if (
+      !command.modelSelection ||
+      command.fromThread ||
+      command.fromOutside ||
+      command.scheduledTaskId
+    ) {
+      return yield* new OrchestrationCommandInvariantError({
+        commandType: command.type,
+        detail: "Choose a backup account for this agent in the usage limit notice.",
+      });
+    }
+  } else if (
     command.participantId != null ||
     command.fromOutside ||
     command.scheduledTaskId ||
@@ -242,10 +276,13 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   selection: ModelSelection,
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
+  sourceProposedPlan?: SourceProposedPlanReference,
 ) {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
-  if (thread && !ownsSlot(thread, thread.session)) return undefined;
+  // A direct room choice still needs a cap check when a goal precludes automatic switching.
+  const roomChoice = isRoomAccountSwitch(start);
+  if (thread && !roomChoice && !ownsSlot(thread, thread.session)) return undefined;
   const snapshot = yield* yield* UsageRouting;
   const refuse = (detail: string, isUsageRefusal = true) =>
     new OrchestrationCommandInvariantError({
@@ -253,6 +290,48 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       detail,
       ...(isUsageRefusal ? { refusal: "usage_routing" as const } : {}),
     });
+  if (roomChoice && thread && start) {
+    const session = thread.session;
+    const saved = activeParticipants(thread).find(
+      (agent) => agent.id === start.participantId,
+    )?.modelSelection;
+    // Another client can resume work or change this agent while the notice is open.
+    if (
+      !session ||
+      session.participantId !== start.participantId ||
+      !session.lastErrorUsageLimit ||
+      session.lastErrorDismissedAt ||
+      session.status === "starting" ||
+      session.status === "running" ||
+      hasBackgroundWork(session, "any") ||
+      thread.messages.some((message) => message.id === start.message.messageId) ||
+      !saved ||
+      saved.instanceId === selection.instanceId ||
+      (session.providerInstanceId && session.providerInstanceId !== saved.instanceId) ||
+      saved.model !== selection.model ||
+      !sameProviderOptionSelections(saved.options, selection.options)
+    ) {
+      return yield* refuse(
+        "This agent or its usage limit has changed. Check the current account and try again.",
+        false,
+      );
+    }
+    // Never save a stale shortcut as a handoff to a separate conversation.
+    if (!snapshot || "blocked" in snapshot) {
+      return yield* refuse("Couldn't check the accounts. Check your settings and retry.");
+    }
+    const source = snapshot.providers.find((p) => p.instanceId === saved.instanceId);
+    const target = snapshot.providers.find((p) => p.instanceId === selection.instanceId);
+    if (!target || !sharesUsageHistory(source, target)) {
+      return yield* refuse(
+        "The accounts no longer share this conversation. Choose an account before continuing.",
+        false,
+      );
+    }
+    if (!compatibleUsageModel(target, selection, thread.runtimeMode)) {
+      return yield* refuse("This account cannot run the selected model and settings.", false);
+    }
+  }
   const restoring =
     commandType === "thread.continue-at-reset.fire" &&
     thread?.session?.lastErrorUsageLimit?.retryInstanceId !== undefined;
@@ -365,7 +444,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       );
     }
   }
-  if (busy(thread, session, start)) {
+  if (busy(thread, session, start, sourceProposedPlan)) {
     // If the thread is too busy to switch accounts (for example, background work
     // or an open approval), stay on the bound account when it is still eligible
     // rather than blocking the user's send.

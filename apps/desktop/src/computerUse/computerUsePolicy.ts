@@ -6,6 +6,7 @@
  * Kept free of Electron and Node process imports so every security boundary
  * and concurrency invariant can be exhaustively verified in unit tests.
  */
+import { type ComputerApprovalMode, windowsAccessAllows } from "@threadlines/contracts";
 import { randomBytes } from "node:crypto";
 
 export const DEFAULT_GRANT_LEASE_MS = 15_000;
@@ -86,12 +87,15 @@ export interface WindowInspection {
   readonly blockId: string;
   readonly windowId: number;
   readonly pid: number;
-  readonly operation: "snapshot" | "screenshot" | "interact" | "foreground";
+  readonly unified?: boolean;
+  operation: "snapshot" | "screenshot" | "interact" | "foreground";
   readonly once: boolean;
 }
 export interface ComputerGrantRecord {
+  readonly automatic?: boolean;
   readonly inspection?: WindowInspection;
   consumed?: boolean;
+  pauseEpoch?: number;
   readonly startByMs?: number;
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
@@ -108,6 +112,11 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly computerAppApprovalMode?: ComputerApprovalMode;
+  readonly chromeApprovalMode?: ComputerApprovalMode;
+  readonly computerBlockedApps?: readonly string[];
+  readonly blockedBrowserIds?: readonly string[];
+  readonly enableWindowsAppLaunch?: boolean;
   readonly enableWindowsForegroundControl?: boolean;
   readonly enableWindowsAppInteraction?: boolean;
   readonly enableWindowsAppInspection?: boolean;
@@ -167,6 +176,10 @@ export class ForegroundInputMutex {
   private holderGrantId: string | null = null;
   private readonly waiters: ForegroundWaiter[] = [];
 
+  isIdle() {
+    return !this.holderGrantId && !this.readers.size && !this.waiters.length;
+  }
+
   currentHolder(): string | null {
     return this.holderGrantId;
   }
@@ -221,7 +234,11 @@ export interface ComputerGrantRegistryCallbacks {
   readonly onActiveGrantsChanged?: (activeCount: number) => void;
   readonly onGrantRevoked?: (grant: ComputerGrantRecord, reason: string) => void;
   readonly onGrantPausedChanged?: (grant: ComputerGrantRecord) => void;
-  readonly onAbortInFlightNeeded?: (reason: string, grant: ComputerGrantRecord) => void;
+  readonly onAbortInFlightNeeded?: (
+    reason: string,
+    grant: ComputerGrantRecord,
+    foreground: boolean,
+  ) => void;
 }
 
 export class ComputerGrantRegistry {
@@ -262,6 +279,30 @@ export class ComputerGrantRegistry {
     const prev = this.flags;
     this.flags = next;
     for (const g of this.grants.values()) {
+      if (g.status !== "revoked" && g.automatic && !this.permitsAutomatic(g.kind, g.bundleId)) {
+        this.revokeGrant(g.grantId, "APPROVAL_CHANGED");
+        continue;
+      }
+      const w = g.inspection;
+      if (
+        w?.unified &&
+        g.status !== "revoked" &&
+        next.enableWindowsAppInspection &&
+        !next.windowsBlockedApps?.includes(w.blockId)
+      ) {
+        const reduced = !next.enableWindowsAppInteraction
+          ? "snapshot"
+          : w.operation === "foreground" && !next.enableWindowsForegroundControl
+            ? "interact"
+            : w.operation;
+        if (w.operation !== reduced) {
+          w.operation = reduced;
+          const task = this.inFlightByGrant.get(g.grantId);
+          if (task?.started && (task.isForeground || reduced === "snapshot"))
+            this.callbacks.onAbortInFlightNeeded?.("INTERACTION_DISABLED", g, task.isForeground);
+        }
+        continue;
+      }
       if (
         g.inspection &&
         (!next.enableWindowsAppInspection ||
@@ -324,7 +365,19 @@ export class ComputerGrantRegistry {
     return out;
   }
 
+  private permitsAutomatic(kind: ComputerGrantKind, bundleId?: string) {
+    if (kind === "chrome_tab") return this.flags.chromeApprovalMode === "always";
+    return (
+      this.flags.computerAppApprovalMode === "always" &&
+      !!bundleId &&
+      !isBrowserBundle(bundleId) &&
+      !this.flags.computerBlockedApps?.includes(bundleId.trim().toLowerCase()) &&
+      !this.flags.windowsBlockedApps?.includes(bundleId)
+    );
+  }
+
   registerGrant(input: {
+    readonly automatic?: boolean;
     readonly inspection?: WindowInspection;
     readonly kind: ComputerGrantKind;
     readonly caller: ComputerCallerIdentity;
@@ -338,6 +391,16 @@ export class ComputerGrantRegistry {
   }):
     | { readonly ok: true; readonly grant: ComputerGrantRecord }
     | { readonly ok: false; readonly error: ComputerPolicyError } {
+    if (input.automatic && !this.permitsAutomatic(input.kind, input.bundleId)) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_APPROVAL_DECISION",
+          message: "Automatic approval is unavailable.",
+          retryable: false,
+        },
+      };
+    }
     if (input.kind === "app") {
       if (
         input.inspection &&
@@ -357,7 +420,7 @@ export class ComputerGrantRegistry {
         !(input.inspection
           ? this.flags.enableWindowsAppInspection &&
             (input.inspection.operation === "foreground"
-              ? input.inspection.once &&
+              ? (input.inspection.unified || input.inspection.once) &&
                 this.flags.enableWindowsAppInteraction &&
                 this.flags.enableWindowsForegroundControl
               : input.inspection.operation !== "interact" || this.flags.enableWindowsAppInteraction)
@@ -444,6 +507,7 @@ export class ComputerGrantRegistry {
     // Cap lease duration at the registry's maximum lease TTL so callers cannot defeat heartbeat expiry.
     const ttl = Math.min(this.leaseMs, Math.max(2_000, input.leaseMs ?? this.leaseMs));
     const record: ComputerGrantRecord = {
+      ...(input.automatic ? { automatic: true } : {}),
       ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId,
       kind: input.kind,
@@ -458,7 +522,9 @@ export class ComputerGrantRegistry {
         this.now() + (input.inspection?.operation === "foreground" ? Math.min(ttl, 25_000) : ttl),
       // A foreground request may wait behind one 20s UIA call. Heartbeats
       // keep the lease alive but cannot extend the deadline for starting it.
-      ...(input.inspection?.operation === "foreground" ? { startByMs: this.now() + 25_000 } : {}),
+      ...(input.inspection?.operation === "foreground" && input.inspection.once
+        ? { startByMs: this.now() + 25_000 }
+        : {}),
       status: "active",
       revokedReason: null,
     };
@@ -587,7 +653,9 @@ export class ComputerGrantRegistry {
           !input.inspection ||
           w.pid !== input.inspection.pid ||
           w.windowId !== input.inspection.windowId ||
-          w.operation !== input.inspection.operation ||
+          (w.unified && w.operation !== "screenshot"
+            ? !windowsAccessAllows(w.operation, input.inspection.operation)
+            : w.operation !== input.inspection.operation) ||
           input.expectedBundleId !== record.bundleId ||
           record.consumed
         ) {
@@ -669,6 +737,10 @@ export class ComputerGrantRegistry {
 
   cancelQueuedForeground() {
     for (const grant of this.grants.values()) {
+      if (grant.inspection?.unified && grant.inspection.operation === "foreground") {
+        this.setPaused(grant.grantId, true);
+        continue;
+      }
       if (
         grant.inspection?.operation === "foreground" &&
         !this.inFlightByGrant.get(grant.grantId)?.started
@@ -771,7 +843,7 @@ export class ComputerGrantRegistry {
             task.started = true;
             const fg = input.inspection?.operation === "foreground";
             if (fg) {
-              postLockAuth.grant.consumed = true;
+              if (postLockAuth.grant.inspection?.once) postLockAuth.grant.consumed = true;
               postLockAuth.grant.expiresAtMs = this.now() + this.leaseMs;
             }
             const result = await input.execute(postLockAuth.grant);
@@ -850,15 +922,20 @@ export class ComputerGrantRegistry {
   setPaused(grantId: string, paused: boolean): boolean {
     const record = this.grants.get(grantId);
     if (record === undefined || record.status === "revoked") return false;
-    if (paused && record.inspection) return this.revokeGrant(grantId, "USER_PAUSED");
+    if (paused && record.inspection && !record.inspection.unified)
+      return this.revokeGrant(grantId, "USER_PAUSED");
     const nextStatus = paused ? "paused" : "active";
     if (record.status === nextStatus) return true;
     record.status = nextStatus;
     if (paused) {
+      record.pauseEpoch = (record.pauseEpoch ?? 0) + 1;
+      if (record.inspection)
+        this.windowsLocks.get(record.inspection.pid)?.cancelWaitersForGrant(grantId);
       this.foregroundMutex.cancelWaitersForGrant(grantId);
       this.cancelQueuedForGrant(grantId, "GRANT_PAUSED", "Control was paused by the user.");
-      if (this.inFlightByGrant.has(grantId)) {
-        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED", record);
+      const task = this.inFlightByGrant.get(grantId);
+      if (task?.started) {
+        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED", record, task.isForeground);
       }
     }
     this.callbacks.onGrantPausedChanged?.(record);
@@ -937,7 +1014,7 @@ export class ComputerGrantRegistry {
             inspectBeforeRetry: true,
           },
         });
-        this.callbacks.onAbortInFlightNeeded?.(reason, record);
+        this.callbacks.onAbortInFlightNeeded?.(reason, record, inFlight.isForeground);
       }
     }
 

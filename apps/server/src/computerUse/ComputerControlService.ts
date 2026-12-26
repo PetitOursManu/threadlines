@@ -15,14 +15,25 @@
  * - Publishes reactive `ComputerControlStatus` snapshots for Settings, inline
  *   approval cards, and the composer live control bar.
  */
-import { validWindowsAction } from "@threadlines/contracts";
+import {
+  isWindowsOcrRef,
+  validWindowsAction,
+  stableWindowsAppId,
+  windowsAccessAllows,
+  type WindowsWindowAccess,
+  type ServerSettings,
+} from "@threadlines/contracts";
 import { hostname } from "node:os";
 import {
+  setProviderUnixComputerTools,
   setProviderWindowsTools,
+  unixComputerTools,
   windowsInteractionAvailable,
+  windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInspectionAvailable,
   windowsTools,
+  type UnixComputerTools,
   type WindowsTools,
 } from "./platform.ts";
 import crypto from "node:crypto";
@@ -332,8 +343,11 @@ type DesktopBridgeResponse<T = Record<string, unknown>> =
   | { readonly ok: false; readonly error: DesktopBridgeErrorPayload };
 
 interface TrackedGrant {
+  readonly automatic?: boolean;
   readonly inspection?: {
-    operation: "snapshot" | "screenshot" | "interact" | "foreground";
+    operation: WindowsWindowAccess;
+    savedPublisher?: string;
+    threadToken?: string;
     windowId: number;
     pid: number;
   };
@@ -349,6 +363,7 @@ interface TrackedGrant {
   readonly approvedOrigin?: string | undefined;
   readonly allowOnce: boolean;
   allowOnceClaimed: boolean;
+  pausingForTakeover?: boolean;
   status: "active" | "paused";
   lastActionSeq: number;
   lastMode?: ComputerControlMode | undefined;
@@ -368,6 +383,7 @@ type PendingApprovalOutcome =
   | { readonly approved: false; readonly code: string; readonly detail: string };
 
 interface PendingApprovalEntry {
+  readonly automatic?: boolean;
   readonly pickerId?: string;
   request: ComputerApprovalRequest;
   readonly caller: DesktopCallerPayload;
@@ -387,6 +403,7 @@ interface PendingApprovalEntry {
 interface ProbeCache {
   windowsHelperReady?: boolean;
   windowsInteractionReady?: boolean;
+  windowsLaunchReady?: boolean;
   windowsForegroundReady?: boolean;
   accessibility: ComputerPermissionStatus;
   screenRecording: ComputerPermissionStatus;
@@ -397,6 +414,8 @@ interface ProbeCache {
 
 export interface ComputerControlServiceShape {
   readonly windowsTools?: () => WindowsTools | undefined;
+  readonly unixTools?: () => UnixComputerTools | undefined;
+  readonly resolveUnixTools?: () => Effect.Effect<UnixComputerTools | undefined>;
   readonly supportsNativeApps: boolean;
   readonly getState: (
     session: ComputerApprovalClientSession,
@@ -437,7 +456,15 @@ export interface ComputerControlServiceShape {
   // MCP tool operations
   readonly listApps: (
     caller: McpInvocationScope,
-    input: { readonly includeHidden?: boolean | undefined },
+    input: {
+      readonly includeHidden?: boolean | undefined;
+      readonly includeInstalled?: boolean;
+      readonly query?: string;
+    },
+  ) => Effect.Effect<Record<string, unknown>, ComputerControlError>;
+  readonly launchWindowsApp: (
+    caller: McpInvocationScope,
+    input: { readonly launchId: string; readonly reason?: string },
   ) => Effect.Effect<Record<string, unknown>, ComputerControlError>;
   readonly snapshotWindow: (
     caller: McpInvocationScope,
@@ -845,8 +872,15 @@ export const makeComputerControlService = (
     const isWindows = (options.platform ?? process.platform) === "win32";
     const blockIds = new Map<string, string>();
     const blockId = (id: string) => blockIds.get(id) ?? id;
-    if (isWindows && options.platform === undefined)
-      yield* Effect.addFinalizer(() => Effect.sync(() => setProviderWindowsTools(undefined)));
+    if (options.platform === undefined) {
+      if (isWindows) {
+        yield* Effect.addFinalizer(() => Effect.sync(() => setProviderWindowsTools(undefined)));
+      } else {
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => setProviderUnixComputerTools(undefined)),
+        );
+      }
+    }
     const inspectionAvailable = windowsInspectionAvailable(
       config,
       options.platform ?? process.platform,
@@ -855,13 +889,17 @@ export const makeComputerControlService = (
       config,
       options.platform ?? process.platform,
     );
+    const launchAvailable = windowsLaunchAvailable(config, options.platform ?? process.platform);
     const foregroundAvailable = windowsForegroundAvailable(
       config,
       options.platform ?? process.platform,
     );
     let enabled: WindowsTools | undefined = isWindows
-      ? { browser: false, inspection: false, interaction: false, foreground: false }
+      ? { browser: false, inspection: false, interaction: false, foreground: false, launch: false }
       : undefined;
+    let unixEnabled: UnixComputerTools | undefined = isWindows
+      ? undefined
+      : { browser: false, nativeApps: false };
     const inspectionError = (detail: string, code = "TARGET_MISMATCH") =>
       new ComputerControlError({
         code,
@@ -874,7 +912,29 @@ export const makeComputerControlService = (
       ),
     );
 
+    let foregroundBatches = 0;
+    const savedWindowsApp = (settings: ServerSettings, bundleId: string, publisher: string) =>
+      stableWindowsAppId(bundleId) && publisher?.trim()
+        ? settings.windowsAllowedApps.find(
+            (app) => app.bundleId === bundleId && app.publisher === publisher,
+          )
+        : undefined;
+    function windowAccess(
+      settings: ServerSettings,
+      limit: WindowsWindowAccess = "foreground",
+    ): WindowsWindowAccess {
+      if (!interactionAvailable || !settings.enableWindowsAppInteraction || limit === "snapshot")
+        return "snapshot";
+      return foregroundAvailable &&
+        settings.enableWindowsForegroundControl &&
+        limit === "foreground"
+        ? "foreground"
+        : "interact";
+    }
     const grantsById = new Map<string, TrackedGrant>();
+    // Window IDs are local to each worker. Serialize registration for overlapping
+    // requests without holding up controls on other windows or threads.
+    const openingWindows = new Set<string>();
     const pendingApprovals = new Map<string, PendingApprovalEntry>();
     const inFlightChromeConnects = new Map<string, ChromeBrowserId | undefined>();
     const threadsWithOverlay = new Set<string>();
@@ -1014,6 +1074,106 @@ export const makeComputerControlService = (
     const threadApprovalCallerKey = (caller: DesktopCallerPayload): string =>
       `${caller.sessionKey}:${caller.sessionGeneration}:${caller.threadId}:${caller.participantId ?? ""}:${caller.agentId}`;
 
+    // The desktop owns the receipt. A Stop between turns invalidates it even
+    // when there is no live grant for the heartbeat to renew.
+    type WindowsThreadApproval = {
+      automatic?: never;
+      caller: DesktopCallerPayload;
+      bundleId: string;
+      token: string;
+      publisher: string;
+      signed: boolean;
+      access: WindowsWindowAccess;
+      localApproved: boolean;
+      pid: number;
+      windowId: number;
+    };
+    // Saved app aliases locate a window. Only a current Settings entry can authorize it.
+    type SavedWindowAlias = Pick<
+      WindowsThreadApproval,
+      "caller" | "bundleId" | "publisher" | "access"
+    > & { token?: undefined; automatic?: boolean };
+    const threadApprovedWindowsApps = new Map<string, WindowsThreadApproval>();
+    const recentEndedWindowsGrants = new Map<
+      string,
+      { approval: WindowsThreadApproval | SavedWindowAlias; pid: number; windowId: number }
+    >();
+    const approvalKeyForWindows = (caller: DesktopCallerPayload, id: string) =>
+      JSON.stringify([threadApprovalCallerKey(caller), id]);
+    const approvalForWindows = (caller: DesktopCallerPayload, id: string) => {
+      const a = threadApprovedWindowsApps.get(approvalKeyForWindows(caller, id));
+      return a && sameDesktopCaller(a.caller, caller) ? a : undefined;
+    };
+    const forgetWindows = (matches: (a: WindowsThreadApproval | SavedWindowAlias) => boolean) => {
+      for (const [key, a] of threadApprovedWindowsApps)
+        if (matches(a)) threadApprovedWindowsApps.delete(key);
+      for (const [id, ended] of recentEndedWindowsGrants)
+        if (matches(ended.approval)) recentEndedWindowsGrants.delete(id);
+    };
+    const recordWindowsApproval = (g: TrackedGrant, publisher: string, localApproved: boolean) => {
+      const w = g.inspection;
+      if (!g.bundleId || g.allowOnce || !w?.threadToken) return;
+      const key = approvalKeyForWindows(g.caller, g.bundleId);
+      const prior = threadApprovedWindowsApps.get(key);
+      if (prior?.token === w.threadToken) {
+        prior.pid = w.pid;
+        prior.windowId = w.windowId;
+        return;
+      }
+      if (prior) forgetWindows((a) => a === prior);
+      threadApprovedWindowsApps.set(key, {
+        caller: g.caller,
+        bundleId: g.bundleId,
+        token: w.threadToken,
+        publisher,
+        localApproved,
+        access: w.operation,
+        pid: w.pid,
+        windowId: w.windowId,
+        signed:
+          stableWindowsAppId(g.bundleId) &&
+          !!publisher.trim() &&
+          blockId(g.bundleId) === g.bundleId,
+      });
+    };
+    const endWindowsGrant = (g: TrackedGrant) => {
+      const w = g.inspection;
+      if (!w || !g.bundleId || g.allowOnce) return;
+      const approval: WindowsThreadApproval | SavedWindowAlias | undefined =
+        w.savedPublisher || g.automatic
+          ? {
+              caller: g.caller,
+              bundleId: g.bundleId,
+              publisher: w.savedPublisher ?? "",
+              automatic: g.automatic === true,
+              access: w.operation,
+            }
+          : approvalForWindows(g.caller, g.bundleId);
+      if (!approval || approval.token !== w.threadToken) return;
+      if (g.status !== "active") {
+        forgetWindows((a) => a === approval);
+        return;
+      }
+      recentEndedWindowsGrants.set(g.grantId, { approval, pid: w.pid, windowId: w.windowId });
+      if (recentEndedWindowsGrants.size > 64)
+        recentEndedWindowsGrants.delete(recentEndedWindowsGrants.keys().next().value!);
+    };
+    type RegisteredWindow = {
+      grantId: string;
+      expiresAtMs?: number;
+      threadToken?: string;
+      exitedGrantIds?: string[];
+    };
+    const pruneExitedWindows = (reg: RegisteredWindow) => {
+      for (const id of reg.exitedGrantIds ?? []) {
+        const g = grantsById.get(id);
+        if (g?.inspection) {
+          grantsById.delete(id);
+          endWindowsGrant(g);
+        }
+      }
+    };
+
     const hasOtherPendingChromeApproval = (
       excludeRequestId: string,
       browserId?: ChromeBrowserId,
@@ -1062,6 +1222,12 @@ export const makeComputerControlService = (
 
     const dropThreadApprovalForGrant = (grant: TrackedGrant | undefined): void => {
       if (grant === undefined || grant.kind !== "app" || grant.bundleId === undefined) return;
+      if (grant.inspection) {
+        recentEndedWindowsGrants.delete(grant.grantId);
+        if (grant.inspection.threadToken)
+          forgetWindows((a) => a.token === grant.inspection?.threadToken);
+        return;
+      }
       dropThreadApproval(grant.caller, grant.bundleId);
     };
 
@@ -1141,6 +1307,12 @@ export const makeComputerControlService = (
                       : {}),
                   }
                 : {}),
+              ...(launchAvailable
+                ? {
+                    enableWindowsAppLaunch: enabled?.launch === true,
+                    windowsLaunchReady: probeCache.windowsLaunchReady ?? true,
+                  }
+                : {}),
               windowsHelperReady: probeCache.windowsHelperReady ?? true,
             }
           : {}),
@@ -1152,7 +1324,14 @@ export const makeComputerControlService = (
         chromeBrowsers: [...probeCache.chromeBrowsers],
         connectedChromeBrowsers: [...probeCache.connectedChromeBrowsers],
         activeGrants,
-        pendingApprovals: [...pendingApprovals.values()].map((entry) => entry.request),
+        pendingApprovals: [...pendingApprovals.values()]
+          .filter((p) =>
+            p.automatic
+              ? (p.request.kind === "chrome_tab" || p.request.kind === "chrome_open_tab") &&
+                p.request.phase === "connecting"
+              : !(p.resolving && p.request.kind === "app" && p.request.launch),
+          )
+          .map((entry) => entry.request),
       } satisfies ComputerControlStatus;
     });
 
@@ -1247,10 +1426,26 @@ export const makeComputerControlService = (
         Effect.flatMap((res) => (res.ok ? Effect.succeed(res.value) : Effect.fail(res.error))),
       );
 
+    const resolveUnixTools = (): Effect.Effect<UnixComputerTools | undefined> =>
+      isWindows
+        ? Effect.succeed(undefined)
+        : settingsService.getSettings.pipe(
+            Effect.map((settings) => {
+              unixEnabled = unixComputerTools(settings, options.platform ?? process.platform);
+              if (options.platform === undefined) setProviderUnixComputerTools(unixEnabled);
+              return unixEnabled;
+            }),
+            Effect.orElseSucceed(() => unixEnabled),
+          );
+
     const syncFlagsToDesktop = (flags: {
+      readonly computerAppApprovalMode?: ServerSettings["computerAppApprovalMode"];
+      readonly chromeApprovalMode?: ServerSettings["chromeApprovalMode"];
       readonly enableWindowsAppInspection?: boolean;
       readonly enableWindowsAppInteraction?: boolean;
+      readonly enableWindowsAppLaunch?: boolean;
       readonly enableWindowsForegroundControl?: boolean;
+      readonly windowsAllowedApps?: ServerSettings["windowsAllowedApps"];
       readonly windowsBlockedApps?: readonly { bundleId: string }[];
       readonly enableComputerUse: boolean;
       readonly enableChromeControl: boolean;
@@ -1258,24 +1453,59 @@ export const makeComputerControlService = (
     }): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (isWindows) {
+          const prior = enabled;
           enabled = windowsTools(
             bridgeAvailable ? flags : undefined,
             inspectionAvailable,
             interactionAvailable,
             foregroundAvailable,
+            launchAvailable,
+          );
+          if (
+            !enabled.inspection ||
+            (prior?.launch && !enabled.launch) ||
+            (prior?.interaction && !enabled.interaction) ||
+            (prior?.foreground && !enabled.foreground)
+          )
+            forgetWindows(() => true);
+          forgetWindows(
+            (a) =>
+              (!a.token &&
+                (a.automatic
+                  ? flags.computerAppApprovalMode !== "always"
+                  : !flags.windowsAllowedApps?.some(
+                      (saved) =>
+                        saved.bundleId === a.bundleId &&
+                        saved.publisher === a.publisher &&
+                        windowsAccessAllows(saved.access, a.access),
+                    ))) ||
+              !!flags.windowsBlockedApps?.some(
+                (b) => b.bundleId === a.bundleId || b.bundleId === blockId(a.bundleId),
+              ),
           );
           if (options.platform === undefined) setProviderWindowsTools(enabled);
+        } else {
+          unixEnabled = unixComputerTools(flags, options.platform ?? process.platform);
+          if (options.platform === undefined) setProviderUnixComputerTools(unixEnabled);
         }
         if (!bridgeAvailable) return;
         const blockedWindows = inspectionAvailable
           ? (flags.windowsBlockedApps?.map((a) => a.bundleId) ?? [])
           : [];
+        const blockedSet = new Set((flags.computerBlockedApps ?? []).map(normalizeBundleId));
         yield* postBridge("/v1/settings/sync", {
+          computerAppApprovalMode: flags.computerAppApprovalMode ?? "ask",
+          chromeApprovalMode: flags.chromeApprovalMode ?? "ask",
+          computerBlockedApps: [...blockedSet],
+          blockedBrowserIds: ALL_CHROME_BROWSER_IDS.filter((id) =>
+            blockedSet.has(browserBundleIdFor(id) ?? ""),
+          ),
           ...(inspectionAvailable
             ? {
                 enableWindowsAppInspection: enabled?.inspection === true,
                 enableWindowsAppInteraction: enabled?.interaction === true,
                 enableWindowsForegroundControl: enabled?.foreground === true,
+                enableWindowsAppLaunch: enabled?.launch === true,
                 windowsBlockedApps: blockedWindows,
               }
             : {}),
@@ -1284,24 +1514,89 @@ export const makeComputerControlService = (
         }).pipe(Effect.ignore);
         // Mirror local revocations when toggles flip off or apps are added to the blocklist.
         let changed = false;
-        const blockedSet = new Set(
-          supportsNativeApps ? (flags.computerBlockedApps ?? []).map(normalizeBundleId) : [],
-        );
+        const automaticAllowed = (app: boolean) =>
+          (app ? flags.computerAppApprovalMode : flags.chromeApprovalMode) === "always";
+        for (const [id, pending] of pendingApprovals) {
+          if (!pending.automatic || automaticAllowed(pending.request.kind === "app")) continue;
+          pending.cancelled = true;
+          pending.abortConnect?.();
+          pendingApprovals.delete(id);
+          yield* Deferred.succeed(pending.deferred, {
+            approved: false,
+            code: "USER_STOPPED",
+            detail: "Approval settings changed.",
+          });
+        }
+        for (const [id, grant] of grantsById) {
+          if (!grant.automatic || automaticAllowed(grant.kind === "app")) continue;
+          grantsById.delete(id);
+          clearRedirectAliasesForGrant(id);
+          changed = true;
+          yield* postBridge("/v1/grants/revoke", { grantId: id, reason: "APPROVAL_CHANGED" }).pipe(
+            Effect.ignore,
+          );
+        }
         for (const id of blockedWindows) blockedSet.add(id);
         for (const [id, key] of blockIds) if (blockedSet.has(key)) blockedSet.add(id);
+        for (const [id, grant] of grantsById) {
+          const w = grant.inspection;
+          if (!w) continue;
+          if (
+            w.savedPublisher &&
+            !flags.windowsAllowedApps?.some(
+              (app) =>
+                app.bundleId === grant.bundleId &&
+                app.publisher === w.savedPublisher &&
+                windowsAccessAllows(app.access, w.operation),
+            )
+          ) {
+            grantsById.delete(id);
+            changed = true;
+            yield* postBridge("/v1/grants/revoke", { grantId: id, reason: "APP_REMOVED" }).pipe(
+              Effect.ignore,
+            );
+            continue;
+          }
+          const reduced = !enabled?.interaction
+            ? "snapshot"
+            : !enabled.foreground && w.operation === "foreground"
+              ? "interact"
+              : w.operation;
+          if (reduced !== w.operation) {
+            w.operation = reduced;
+            changed = true;
+          }
+        }
+        for (const [id, pending] of pendingApprovals) {
+          if (pending.request.kind !== "app") continue;
+          const launch = pending.request.launch;
+          if (
+            !launch ||
+            (enabled?.launch &&
+              (!launch.includesForeground || enabled.foreground) &&
+              (!launch.includesInteraction || enabled.interaction) &&
+              !blockedSet.has(pending.request.bundleId))
+          )
+            continue;
+          pending.cancelled = true;
+          pending.abortConnect?.();
+          pendingApprovals.delete(id);
+          yield* Deferred.succeed(pending.deferred, {
+            approved: false,
+            code: "USER_STOPPED",
+            detail: "Launch access changed.",
+          });
+          changed = true;
+        }
         for (const operation of ["interact", "foreground"] as const) {
           if (operation === "interact" ? enabled?.interaction : enabled?.foreground) continue;
-          for (const [id, grant] of grantsById)
-            if (grant.inspection?.operation === operation) {
-              grantsById.delete(id);
-              changed = true;
-              yield* postBridge("/v1/grants/revoke", {
-                grantId: id,
-                reason: "INTERACTION_DISABLED",
-              }).pipe(Effect.ignore);
-            }
           for (const [id, pending] of pendingApprovals) {
-            if (pending.request.kind !== "app" || pending.request.windows?.operation !== operation)
+            if (
+              pending.request.kind !== "app" ||
+              !(operation === "foreground"
+                ? pending.request.windows?.includesForeground
+                : pending.request.windows?.includesInteraction)
+            )
               continue;
             pending.cancelled = true;
             pendingApprovals.delete(id);
@@ -1511,6 +1806,7 @@ export const makeComputerControlService = (
             : postBridge<{
                 readonly canInspect?: boolean;
                 readonly protocolVersion?: number;
+                readonly canLaunch?: boolean;
                 readonly canForeground?: boolean;
                 readonly accessibility?: unknown;
                 readonly screenRecording?: unknown;
@@ -1528,6 +1824,11 @@ export const makeComputerControlService = (
           probeRes?._tag === "Success" &&
           probeRes.success.canInspect === true &&
           probeRes.success.accessibility === "ready";
+      if (launchAvailable)
+        probeCache.windowsLaunchReady =
+          probeCache.windowsHelperReady === true &&
+          probeRes?._tag === "Success" &&
+          probeRes.success.canLaunch === true;
       if (interactionAvailable)
         probeCache.windowsInteractionReady =
           probeCache.windowsHelperReady === true &&
@@ -1599,8 +1900,12 @@ export const makeComputerControlService = (
       prevEnableComputerUse = nextSettings.enableComputerUse;
       prevEnableChromeControl = nextSettings.enableChromeControl;
       return syncFlagsToDesktop(nextSettings).pipe(
-        Effect.andThen(turnedOn ? refreshProbes : Effect.void),
         Effect.andThen(publishStatus),
+        Effect.andThen(
+          turnedOn
+            ? refreshProbes.pipe(Effect.andThen(publishStatus), Effect.ignore, Effect.forkScoped)
+            : Effect.void,
+        ),
       );
     }).pipe(Effect.ignore, Effect.forkScoped);
 
@@ -1609,12 +1914,15 @@ export const makeComputerControlService = (
       // A desktop Stop or a native worker restart invalidates outstanding pickers.
       // Only reconcile requests that existed before this round trip.
       const waiting = [...pendingApprovals.values()].filter((p) => p.pickerId && !p.resolving);
-      if (waiting.length) {
-        const current = yield* postBridge<{ pickerIds: string[] }>(
+      const remembered = new Set(threadApprovedWindowsApps.values());
+      if (waiting.length || remembered.size) {
+        const current = yield* postBridge<{ pickerIds: string[]; threadTokens?: string[] }>(
           "/v1/grants/pending-windows",
           {},
         ).pipe(Effect.result);
         if (current._tag === "Success") {
+          const tokens = new Set(current.success.threadTokens);
+          forgetWindows((a) => !!a.token && remembered.has(a) && !tokens.has(a.token));
           const active = new Set(current.success.pickerIds);
           for (const entry of waiting) {
             const id = entry.request.requestId;
@@ -1652,14 +1960,37 @@ export const makeComputerControlService = (
           }).pipe(Effect.ignore);
           continue;
         }
-        const renewed = yield* postBridge<{ readonly expiresAtMs?: number }>("/v1/grants/renew", {
-          grantId: grant.grantId,
-          caller: grant.caller,
-          leaseMs: LEASE_TTL_MS,
-        }).pipe(Effect.result);
+        const statusBeforeRenew = grant.pausingForTakeover ? undefined : grant.status;
+        const renewed = yield* postBridge<{ readonly expiresAtMs?: number; paused?: boolean }>(
+          "/v1/grants/renew",
+          {
+            grantId: grant.grantId,
+            caller: grant.caller,
+            leaseMs: LEASE_TTL_MS,
+          },
+        ).pipe(Effect.result);
         if (renewed._tag === "Success") {
+          // The local pill can change either state without a server round trip.
+          // Ignore an older renewal if a chat control changed it in the meantime.
+          const paused = renewed.success.paused;
+          if (
+            (isWindows || grant.inspection) &&
+            typeof paused === "boolean" &&
+            !grant.pausingForTakeover &&
+            grant.status === statusBeforeRenew &&
+            paused !== (grant.status === "paused")
+          ) {
+            grant.status = paused ? "paused" : "active";
+            if (paused && grant.inspection) dropThreadApprovalForGrant(grant);
+            changed = true;
+          }
           if (typeof renewed.success.expiresAtMs === "number") {
             grant.expiresAtMs = renewed.success.expiresAtMs;
+          }
+        } else if (renewed.failure.code === "TARGET_EXITED" && grant.inspection) {
+          if (grantsById.delete(grant.grantId)) {
+            endWindowsGrant(grant);
+            changed = true;
           }
         } else if (
           renewed.failure.code === "GRANT_REVOKED" ||
@@ -1696,6 +2027,9 @@ export const makeComputerControlService = (
     // Subscribe to McpSessionRegistry revocations so stopped/replaced sessions lose desktop grants immediately.
     const unsubscribeRevoke = registry.onRevoke((sessionKey, generation) => {
       const keyStr = String(sessionKey);
+      forgetWindows(
+        (a) => a.caller.sessionKey === keyStr && a.caller.sessionGeneration === generation,
+      );
       const approvalPrefix = `${keyStr}:${generation}:`;
       for (const key of Array.from(threadApprovedApps.keys())) {
         if (key.startsWith(approvalPrefix)) {
@@ -1773,6 +2107,7 @@ export const makeComputerControlService = (
     );
 
     const registerDesktopAppGrant = (input: {
+      readonly automatic?: boolean;
       readonly caller: DesktopCallerPayload;
       readonly agentLabel: string;
       readonly bundleId: string;
@@ -1787,6 +2122,7 @@ export const makeComputerControlService = (
           readonly expiresAtMs?: number;
         }>("/v1/grants/register", {
           kind: "app",
+          automatic: input.automatic === true,
           caller: input.caller,
           agentLabel: input.agentLabel,
           targetLabel: input.appName,
@@ -1810,6 +2146,11 @@ export const makeComputerControlService = (
         );
         const disabledNow =
           !currentSettings.enableComputerUse ||
+          (input.automatic &&
+            !(
+              "computerAppApprovalMode" in currentSettings &&
+              currentSettings.computerAppApprovalMode === "always"
+            )) ||
           (isBrowserBundle(input.bundleId) && !currentSettings.enableChromeControl);
         if (!stillLive || epochAtStart !== stopAllEpoch || blockedNow || disabledNow) {
           const reason = blockedNow
@@ -1833,6 +2174,7 @@ export const makeComputerControlService = (
         }
         const tracked: TrackedGrant = {
           grantId: reg.grantId,
+          automatic: input.automatic === true,
           kind: "app",
           caller: input.caller,
           agentLabel: input.agentLabel,
@@ -1850,13 +2192,18 @@ export const makeComputerControlService = (
         return tracked;
       });
 
-    const revokeGrantInternal = (grantId: string, reason: string): Effect.Effect<boolean> =>
+    const revokeGrantInternal = (
+      grantId: string,
+      reason: string,
+      userStop = false,
+    ): Effect.Effect<boolean> =>
       Effect.gen(function* () {
         grantsById.delete(grantId);
         clearRedirectAliasesForGrant(grantId);
         const res = yield* postBridge<{ readonly revoked?: boolean }>("/v1/grants/revoke", {
           grantId,
           reason,
+          ...(userStop ? { userStop: true } : {}),
         }).pipe(Effect.result);
         yield* publishStatus;
         return res._tag === "Success" ? res.success.revoked === true : false;
@@ -1922,6 +2269,7 @@ export const makeComputerControlService = (
         for (const existing of grantsById.values()) {
           if (
             existing.kind === "app" &&
+            (!existing.automatic || settings.computerAppApprovalMode === "always") &&
             !existing.allowOnce &&
             existing.bundleId === bundleId &&
             sameDesktopCaller(existing.caller, caller)
@@ -1940,7 +2288,12 @@ export const makeComputerControlService = (
           settings.computerAlwaysAllowedApps.some((b) => normalizeBundleId(b) === bundleId);
         const threadApproved =
           threadApprovedApps.get(threadApprovalCallerKey(caller))?.has(bundleId) === true;
-        if (alwaysAllowed || threadApproved) {
+        const automatic =
+          !browserApp &&
+          !alwaysAllowed &&
+          !threadApproved &&
+          settings.computerAppApprovalMode === "always";
+        if (alwaysAllowed || threadApproved || automatic) {
           const dedupeKey = `${threadApprovalCallerKey(caller)}:${bundleId}`;
           const existingRegistration = inFlightAppGrantRegistrations.get(dedupeKey);
           if (existingRegistration !== undefined) {
@@ -1950,6 +2303,7 @@ export const makeComputerControlService = (
           const regDeferred = yield* Deferred.make<TrackedGrant, ComputerControlError>();
           inFlightAppGrantRegistrations.set(dedupeKey, regDeferred);
           const grant = yield* registerDesktopAppGrant({
+            automatic,
             caller,
             agentLabel,
             bundleId,
@@ -2091,7 +2445,18 @@ export const makeComputerControlService = (
       session: ComputerApprovalClientSession,
     ): ComputerControlStatus =>
       isTrustedComputerApprovalClient(session)
-        ? { ...status, trustedClient: true, localDesktopClient: isLocalDesktopApproval(session) }
+        ? {
+            ...status,
+            trustedClient: true,
+            localDesktopClient: isLocalDesktopApproval(session),
+            pendingApprovals: isLocalDesktopApproval(session)
+              ? status.pendingApprovals
+              : status.pendingApprovals.map((request) => {
+                  if (request.kind !== "app" || !request.launch) return request;
+                  const { resolvedTarget: _, ...launch } = request.launch;
+                  return { ...request, launch };
+                }),
+          }
         : {
             ...status,
             trustedClient: false,
@@ -2132,33 +2497,70 @@ export const makeComputerControlService = (
           });
         }
         const pending = pendingApprovals.get(input.requestId);
-        if (pending === undefined || pending.cancelled) {
+        if (
+          pending === undefined ||
+          pending.cancelled ||
+          (pending.automatic && (input.decision !== "deny" || pending.request.kind === "app"))
+        ) {
           return yield* new ComputerControlError({
             code: "APPROVAL_NOT_FOUND",
             detail: "This approval request is no longer pending.",
             retryable: false,
           });
         }
-        if (pending.request.kind === "app" && pending.request.windows?.operation === "foreground") {
+        const launch = pending.request.kind === "app" && pending.request.launch;
+        const launchChoice = input.decision === "launch_thread" || input.decision === "launch_only";
+        if (launch && input.decision !== "deny") {
+          if (!isLocalDesktopApproval(session))
+            return yield* inspectionError(
+              "Approve on the Windows PC.",
+              "UNTRUSTED_APPROVAL_CLIENT",
+            );
+          if (pending.resolving)
+            return yield* inspectionError("Launch already confirmed.", "APPROVAL_ALREADY_PENDING");
+          if (
+            !launchChoice ||
+            input.confirmLaunch !== true ||
+            (input.decision === "launch_thread" &&
+              ((launch.includesInteraction && input.confirmInteraction !== true) ||
+                (launch.includesForeground && input.confirmForeground !== true)))
+          )
+            return yield* inspectionError(
+              "Confirm the launch and requested access.",
+              "INVALID_APPROVAL_DECISION",
+            );
+          if (foregroundBatches > 0)
+            return yield* inspectionError("Another foreground action is active.", "BUSY");
+          pending.resolving = true;
+          yield* Deferred.succeed(pending.deferred, { approved: true, decision: input.decision });
+          yield* publishStatus;
+          return { requestId: input.requestId, decision: input.decision };
+        }
+        if (launchChoice)
+          return yield* inspectionError(
+            "This request cannot launch an app.",
+            "INVALID_APPROVAL_DECISION",
+          );
+        if (pending.request.kind === "app" && pending.request.windows?.includesForeground) {
           if (!isLocalDesktopApproval(session))
             return yield* inspectionError(
               "Answer this request on the Windows PC.",
               "UNTRUSTED_APPROVAL_CLIENT",
             );
           if (input.decision !== "deny" && input.decision !== "block") {
-            if (input.decision !== "allow_once" || input.confirmForeground !== true)
+            if (input.confirmForeground !== true)
               return yield* inspectionError(
-                "Foreground input requires explicit Allow once.",
+                "Confirm mouse and keyboard access on the Windows PC.",
                 "INVALID_APPROVAL_DECISION",
               );
             if (
-              [...grantsById.values()].some((g) => g.inspection?.operation === "foreground") ||
+              foregroundBatches > 0 ||
               [...pendingApprovals.values()].some(
                 (p) =>
                   p !== pending &&
                   p.resolving &&
                   p.request.kind === "app" &&
-                  p.request.windows?.operation === "foreground",
+                  p.request.windows?.includesForeground,
               )
             )
               return yield* inspectionError("Another foreground action is active.", "BUSY");
@@ -2256,14 +2658,23 @@ export const makeComputerControlService = (
           const req = pending.request;
           const w = req.windows;
           const windowId = input.windowId;
-          if (w?.operation === "interact" && input.confirmInteraction !== true)
+          const access: WindowsWindowAccess = w?.includesForeground
+            ? "foreground"
+            : w?.includesInteraction
+              ? "interact"
+              : "snapshot";
+          if (
+            w &&
+            (input.confirmWindow !== true ||
+              (w.includesInteraction && input.confirmInteraction !== true))
+          )
             return yield* inspectionError(
-              "Approve from a client that shows Windows interaction permissions.",
+              "Confirm all permissions for this window in an updated Threadlines app.",
               "INVALID_APPROVAL_DECISION",
             );
           if (
             w &&
-            (input.decision === "always_allow" ||
+            ((input.decision === "always_allow" && !w.canAlwaysAllow) ||
               !w.candidates.some((v) => v.windowId === windowId))
           )
             return yield* inspectionError(
@@ -2280,20 +2691,22 @@ export const makeComputerControlService = (
           }
 
           pending.resolving = true;
-          const reg = yield* postBridge<{
-            readonly grantId: string;
-            readonly expiresAtMs?: number;
-          }>("/v1/grants/register", {
+          const reg = yield* postBridge<RegisteredWindow>("/v1/grants/register", {
             kind: "app",
             caller: pending.caller,
             agentLabel: req.agentLabel,
             targetLabel: req.appName,
             ...(w
               ? {
-                  ...(w.operation === "foreground" ? { confirmForeground: true } : {}),
+                  confirmWindow: true,
+                  confirmInteraction: w.includesInteraction,
+                  confirmForeground: w.includesForeground,
                   pickerId: pending.pickerId,
                   windowId,
                   once: input.decision === "allow_once",
+                  ...(input.decision === "allow_thread"
+                    ? { remember: isLocalDesktopApproval(session) ? "local" : "remote" }
+                    : {}),
                 }
               : {}),
             bundleId: req.bundleId,
@@ -2351,11 +2764,13 @@ export const makeComputerControlService = (
                 !inspectionAvailable ||
                 !("enableWindowsAppInspection" in latest) ||
                 !latest.enableWindowsAppInspection ||
-                (w.operation === "foreground" &&
+                (w.includesForeground &&
                   (!foregroundAvailable || !latest.enableWindowsForegroundControl)) ||
-                ((w.operation === "interact" || w.operation === "foreground") &&
+                (w.includesInteraction &&
                   (!interactionAvailable || !latest.enableWindowsAppInteraction)) ||
-                latest.windowsBlockedApps.some((a) => a.bundleId === blockId(req.bundleId))
+                latest.windowsBlockedApps.some(
+                  (a) => a.bundleId === req.bundleId || a.bundleId === blockId(req.bundleId),
+                )
               )
                 return {
                   ok: false as const,
@@ -2409,6 +2824,33 @@ export const makeComputerControlService = (
                       retryable: false,
                     }),
                   );
+                }
+                if (w) {
+                  if (
+                    !w.canAlwaysAllow ||
+                    !stableWindowsAppId(req.bundleId) ||
+                    !w.publisher.trim() ||
+                    current.windowsBlockedApps.some(
+                      (app) => app.bundleId === blockId(req.bundleId),
+                    ) ||
+                    !current.enableWindowsAppInspection ||
+                    (w.includesInteraction && !current.enableWindowsAppInteraction) ||
+                    (w.includesForeground && !current.enableWindowsForegroundControl)
+                  )
+                    return Effect.fail(
+                      inspectionError("This app cannot be saved.", "TARGET_BLOCKED"),
+                    );
+                  return Effect.succeed({
+                    windowsAllowedApps: [
+                      ...current.windowsAllowedApps.filter((app) => app.bundleId !== req.bundleId),
+                      {
+                        bundleId: req.bundleId,
+                        appName: req.appName,
+                        publisher: w.publisher,
+                        access,
+                      },
+                    ],
+                  });
                 }
                 if (!current.enableComputerUse) {
                   return Effect.fail(
@@ -2484,13 +2926,39 @@ export const makeComputerControlService = (
             bundleId: req.bundleId,
             allowOnce: input.decision === "allow_once",
             ...(w
-              ? { inspection: { pid: w.pid, operation: w.operation, windowId: windowId! } }
+              ? {
+                  inspection: {
+                    pid: w.pid,
+                    ...(input.decision === "allow_thread" && reg.threadToken
+                      ? { threadToken: reg.threadToken }
+                      : {}),
+                    operation: access,
+                    windowId: windowId!,
+                    ...(input.decision === "always_allow" ? { savedPublisher: w.publisher } : {}),
+                  },
+                }
               : {}),
             allowOnceClaimed: false,
             status: "active",
             lastActionSeq: 0,
             expiresAtMs: reg.expiresAtMs ?? Date.now() + LEASE_TTL_MS,
           };
+          pruneExitedWindows(reg);
+          if (w) recordWindowsApproval(grant, w.publisher, isLocalDesktopApproval(session));
+          const replaced: string[] = [];
+          if (w && !grant.allowOnce) {
+            for (const prior of grantsById.values()) {
+              if (
+                prior.inspection?.windowId === windowId &&
+                prior.inspection?.pid === w.pid &&
+                prior.bundleId === grant.bundleId &&
+                sameDesktopCaller(prior.caller, grant.caller)
+              ) {
+                grantsById.delete(prior.grantId);
+                replaced.push(prior.grantId);
+              }
+            }
+          }
           grantsById.set(grant.grantId, grant);
           if (!w && input.decision === "allow_thread") {
             const approvalKey = threadApprovalCallerKey(pending.caller);
@@ -2503,6 +2971,11 @@ export const makeComputerControlService = (
           }
           threadsWithOverlay.add(pending.caller.threadId);
           pendingApprovals.delete(input.requestId);
+          for (const id of replaced)
+            yield* postBridge("/v1/grants/revoke", {
+              grantId: id,
+              reason: "APPROVAL_REPLACED",
+            }).pipe(Effect.ignore);
           yield* Deferred.succeed(pending.deferred, {
             approved: true,
             decision: input.decision,
@@ -2516,6 +2989,20 @@ export const makeComputerControlService = (
           } satisfies ComputerRespondApprovalResult;
         }
 
+        return yield* approveChrome(pending, input);
+      });
+
+    const approveChrome = (
+      pending: PendingApprovalEntry,
+      input: ComputerRespondApprovalInput,
+    ): Effect.Effect<ComputerRespondApprovalResult, ComputerControlError> =>
+      Effect.gen(function* () {
+        if (
+          pending.request.kind === "app" ||
+          pending.cancelled ||
+          pendingApprovals.get(input.requestId) !== pending
+        )
+          return yield* inspectionError("This tab request ended.", "APPROVAL_NOT_FOUND");
         if (pending.request.kind === "chrome_redirect") {
           const req = pending.request;
           if (input.decision === "always_allow") {
@@ -2604,6 +3091,7 @@ export const makeComputerControlService = (
               browserId: req.browserId,
               targetId,
               expectedOrigin: req.toOrigin,
+              ...(pending.automatic ? { automatic: true } : {}),
               caller: pending.caller,
               agentLabel: req.agentLabel,
               leaseMs: LEASE_TTL_MS,
@@ -2656,6 +3144,9 @@ export const makeComputerControlService = (
             !pending.cancelled &&
             pendingApprovals.get(input.requestId) === pending &&
             latestSettings.enableChromeControl &&
+            (!pending.automatic ||
+              ("chromeApprovalMode" in latestSettings &&
+                latestSettings.chromeApprovalMode === "always")) &&
             !browserBlockedAfterAttach &&
             (yield* registry.isLive(
               pending.caller.sessionKey as ThreadId,
@@ -2679,6 +3170,7 @@ export const makeComputerControlService = (
           const tracked: TrackedGrant = {
             grantId: attached.grantId,
             kind: "chrome_tab",
+            ...(pending.automatic ? { automatic: true } : {}),
             caller: pending.caller,
             agentLabel: req.agentLabel,
             targetLabel: `${req.browserId === "chrome" ? "Chrome" : req.browserLabel} (${new URL(approvedOrigin).host})`,
@@ -2811,6 +3303,7 @@ export const makeComputerControlService = (
               browserId: req.browserId,
               url: req.url,
               expectedOrigin: req.origin,
+              ...(pending.automatic ? { automatic: true } : {}),
               caller: pending.caller,
               agentLabel: req.agentLabel,
               leaseMs: LEASE_TTL_MS,
@@ -2887,6 +3380,9 @@ export const makeComputerControlService = (
             !pending.cancelled &&
             pendingApprovals.get(input.requestId) === pending &&
             latestOpenSettings.enableChromeControl &&
+            (!pending.automatic ||
+              ("chromeApprovalMode" in latestOpenSettings &&
+                latestOpenSettings.chromeApprovalMode === "always")) &&
             !browserBlockedAfterOpen &&
             (yield* registry.isLive(
               pending.caller.sessionKey as ThreadId,
@@ -2910,6 +3406,7 @@ export const makeComputerControlService = (
           const tracked: TrackedGrant = {
             grantId: opened.grantId,
             kind: "chrome_tab",
+            ...(pending.automatic ? { automatic: true } : {}),
             caller: pending.caller,
             agentLabel: req.agentLabel,
             targetLabel: `${req.browserId === "chrome" ? "Chrome" : req.browserLabel} (${new URL(approvedOrigin).host})`,
@@ -3015,6 +3512,7 @@ export const makeComputerControlService = (
           browserId: selectedTab.browserId,
           targetId: selectedTab.targetId,
           expectedOrigin: selectedTab.origin,
+          ...(pending.automatic ? { automatic: true } : {}),
           caller: pending.caller,
           agentLabel: pending.request.agentLabel,
           leaseMs: LEASE_TTL_MS,
@@ -3046,6 +3544,9 @@ export const makeComputerControlService = (
           !pending.cancelled &&
           pendingApprovals.get(input.requestId) === pending &&
           latestChromeSettings.enableChromeControl &&
+          (!pending.automatic ||
+            ("chromeApprovalMode" in latestChromeSettings &&
+              latestChromeSettings.chromeApprovalMode === "always")) &&
           !browserBlockedAfterAttach &&
           (yield* registry.isLive(
             pending.caller.sessionKey as ThreadId,
@@ -3068,6 +3569,7 @@ export const makeComputerControlService = (
         const tracked: TrackedGrant = {
           grantId: attached.grantId,
           kind: "chrome_tab",
+          ...(pending.automatic ? { automatic: true } : {}),
           caller: pending.caller,
           agentLabel: pending.request.agentLabel,
           targetLabel: `${selectedTab.browserId === "chrome" ? "Chrome" : selectedTab.browserLabel} (${new URL(selectedTab.origin).host})`,
@@ -3101,6 +3603,54 @@ export const makeComputerControlService = (
         } satisfies ComputerRespondApprovalResult;
       });
 
+    // Keep automatic operations cancellable by Stop and Disconnect. Only the
+    // browser's connection prompt needs a visible explanation in this mode.
+    const requestChromeApproval = (entry: PendingApprovalEntry) =>
+      Effect.gen(function* () {
+        const request = entry.request;
+        const { requestId } = request;
+        pendingApprovals.set(requestId, entry);
+        if (!entry.automatic) return yield* publishStatus;
+        yield* publishStatus;
+        const current = yield* settingsService.getSettings.pipe(Effect.option);
+        if (
+          current._tag === "None" ||
+          !current.value.enableChromeControl ||
+          current.value.chromeApprovalMode !== "always"
+        ) {
+          pendingApprovals.delete(requestId);
+          yield* Deferred.succeed(entry.deferred, {
+            approved: false,
+            code: "USER_STOPPED",
+            detail: "Chrome approval settings changed.",
+          });
+          return;
+        }
+        const tab = request.kind === "chrome_tab" ? request.tabs[0] : undefined;
+        yield* approveChrome(entry, {
+          requestId,
+          decision: "allow_thread",
+          ...(tab
+            ? { targetId: tab.targetId, browserId: tab.browserId, expectedOrigin: tab.origin }
+            : {}),
+        }).pipe(
+          Effect.catch((err) =>
+            Deferred.succeed(entry.deferred, {
+              approved: false,
+              code: err.code,
+              detail: err.detail,
+            }),
+          ),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              entry.cancelled = true;
+              entry.abortConnect?.();
+              pendingApprovals.delete(requestId);
+            }),
+          ),
+        );
+      });
+
     const refreshApprovalTabs: ComputerControlServiceShape["refreshApprovalTabs"] = (
       session,
       input,
@@ -3115,7 +3665,7 @@ export const makeComputerControlService = (
           });
         }
         const pending = pendingApprovals.get(input.requestId);
-        if (pending === undefined || pending.cancelled) {
+        if (pending === undefined || pending.automatic || pending.cancelled) {
           return yield* new ComputerControlError({
             code: "APPROVAL_NOT_FOUND",
             detail: "This approval request is no longer pending.",
@@ -3347,17 +3897,29 @@ export const makeComputerControlService = (
             retryable: false,
           });
         }
-        if (input.paused && grantsById.get(input.grantId)?.inspection) {
-          yield* revokeGrantInternal(input.grantId, "USER_PAUSED");
-          return { grantId: input.grantId, paused: true };
-        }
+        if (!input.paused && isWindows && !grantsById.has(input.grantId))
+          return yield* inspectionError("This approval is no longer active.", "GRANT_NOT_FOUND");
+        if (
+          !input.paused &&
+          grantsById.get(input.grantId)?.inspection?.operation === "foreground" &&
+          !isLocalDesktopApproval(session)
+        )
+          return yield* inspectionError(
+            "Resume mouse and keyboard access on the Windows PC.",
+            "UNTRUSTED_APPROVAL_CLIENT",
+          );
         const res = yield* postBridge<{ readonly grantId: string; readonly paused: boolean }>(
           "/v1/grants/pause",
-          { grantId: input.grantId, paused: input.paused },
+          {
+            grantId: input.grantId,
+            paused: input.paused,
+            localDesktopClient: isLocalDesktopApproval(session),
+          },
         );
         const tracked = grantsById.get(input.grantId);
         if (tracked !== undefined) {
           tracked.status = res.paused ? "paused" : "active";
+          if (tracked.inspection && res.paused) dropThreadApprovalForGrant(tracked);
           yield* publishStatus;
         }
         return res;
@@ -3367,7 +3929,32 @@ export const makeComputerControlService = (
       Effect.gen(function* () {
         const active = grantsById.get(input.grantId);
         const ended = recentEndedAppGrants.get(input.grantId);
+        const previous = recentEndedWindowsGrants.get(input.grantId)?.approval;
+        if (previous) {
+          forgetWindows((a) => a === previous);
+          for (const other of grantsById.values())
+            if (previous.token && other.inspection?.threadToken === previous.token)
+              yield* revokeGrantInternal(other.grantId, input.reason ?? "USER_STOPPED").pipe(
+                Effect.ignore,
+              );
+        }
         if (active !== undefined) {
+          for (const [id, pending] of pendingApprovals) {
+            if (
+              pending.request.kind !== "app" ||
+              !pending.request.launch ||
+              !sameDesktopCaller(active.caller, pending.caller)
+            )
+              continue;
+            pending.cancelled = true;
+            pending.abortConnect?.();
+            pendingApprovals.delete(id);
+            yield* Deferred.succeed(pending.deferred, {
+              approved: false,
+              code: "USER_STOPPED",
+              detail: "Launch stopped.",
+            });
+          }
           dropThreadApprovalForGrant(active);
           if (!active.inspection && active.kind === "app" && active.bundleId !== undefined) {
             for (const [otherId, otherGrant] of Array.from(grantsById.entries())) {
@@ -3387,7 +3974,11 @@ export const makeComputerControlService = (
           recentEndedAppGrants.delete(input.grantId);
           dropThreadApproval(ended.caller, ended.bundleId);
         }
-        const revoked = yield* revokeGrantInternal(input.grantId, input.reason ?? "USER_STOPPED");
+        const revoked = yield* revokeGrantInternal(
+          input.grantId,
+          input.reason ?? "USER_STOPPED",
+          true,
+        );
         if (active?.kind === "chrome_tab") {
           const chromeChanged = yield* refreshConnectedChromeBrowsers;
           if (chromeChanged) {
@@ -3407,6 +3998,7 @@ export const makeComputerControlService = (
         threadsWithOverlay.clear();
         threadApprovedApps.clear();
         recentEndedAppGrants.clear();
+        forgetWindows(() => true);
         probeCache.connectedChromeBrowsers = [];
         for (const [reqId, pending] of Array.from(pendingApprovals.entries())) {
           const cancelReason = {
@@ -3659,140 +4251,339 @@ export const makeComputerControlService = (
             return yield* inspectionError("Windows interaction is off.", "COMPUTER_USE_DISABLED");
           if (
             operation === "foreground" &&
-            (!foregroundAvailable ||
-              !settings.enableWindowsForegroundControl ||
-              input.grantId !== undefined)
+            (!foregroundAvailable || !settings.enableWindowsForegroundControl)
           )
-            return yield* inspectionError(
-              "Foreground input needs a new local approval.",
-              "COMPUTER_USE_DISABLED",
-            );
-          if (settings.windowsBlockedApps.some((a) => a.bundleId === blockId(bundleId)))
+            return yield* inspectionError("Foreground control is off.", "COMPUTER_USE_DISABLED");
+          if (
+            settings.windowsBlockedApps.some(
+              (a) => a.bundleId === bundleId || a.bundleId === blockId(bundleId),
+            )
+          )
             return yield* inspectionError("The user blocked this app.", "TARGET_BLOCKED");
           if (
             !(yield* registry.isLive(scope.sessionKey, scope.generation)) ||
             epoch !== stopAllEpoch
           )
             return yield* inspectionError("Inspection stopped.", "SESSION_STOPPED");
+          return settings;
         });
-        yield* check;
-        if (input.ocr)
-          return yield* inspectionError("OCR is unavailable on Windows.", "OCR_UNAVAILABLE");
-        let grant = input.grantId ? grantsById.get(input.grantId) : undefined;
-        if ((!write && input.windowId !== undefined) || input.grantId !== undefined) {
-          if (
-            !grant ||
-            !grant.inspection ||
-            grant.allowOnce ||
-            grant.status !== "active" ||
-            !sameDesktopCaller(grant.caller, caller) ||
-            grant.bundleId !== bundleId ||
-            grant.inspection.pid !== pid ||
+        const initial = yield* check;
+        const prior = approvalForWindows(caller, bundleId);
+        const remembered =
+          prior &&
+          windowsAccessAllows(prior.access, operation) &&
+          windowAccess(initial, prior.access) === prior.access &&
+          (prior.access !== "foreground" || prior.localApproved)
+            ? prior
+            : undefined;
+        const ended = input.grantId ? recentEndedWindowsGrants.get(input.grantId) : undefined;
+        const savedAlias =
+          ended &&
+          !ended.approval.token &&
+          sameDesktopCaller(caller, ended.approval.caller) &&
+          bundleId === ended.approval.bundleId &&
+          windowsAccessAllows(ended.approval.access, operation) &&
+          (ended.approval.automatic
+            ? initial.computerAppApprovalMode === "always"
+            : savedWindowsApp(initial, bundleId, ended.approval.publisher));
+        const requestedId =
+          ended &&
+          (savedAlias || ended.approval === remembered) &&
+          ended.pid === pid &&
+          ended.windowId === input.windowId
+            ? undefined
+            : input.grantId;
+        const matches = [...grantsById.values()].filter(
+          (g) =>
+            g.inspection &&
+            (!g.automatic || initial.computerAppApprovalMode === "always") &&
+            !g.allowOnce &&
+            sameDesktopCaller(g.caller, caller) &&
+            g.bundleId === bundleId &&
+            g.inspection.pid === pid &&
+            (input.windowId === undefined || g.inspection.windowId === input.windowId),
+        );
+        let grant =
+          requestedId !== undefined
+            ? matches.find((g) => g.grantId === requestedId)
+            : matches.length === 1 &&
+                (input.windowId !== undefined ||
+                  (!matches[0]?.inspection?.savedPublisher && !matches[0]?.automatic)) &&
+                windowsAccessAllows(matches[0]!.inspection!.operation, operation)
+              ? matches[0]
+              : undefined;
+        if (
+          requestedId !== undefined &&
+          (!grant?.inspection ||
             grant.inspection.windowId !== input.windowId ||
-            grant.inspection.operation !== operation
+            !windowsAccessAllows(grant.inspection.operation, operation))
+        )
+          return yield* inspectionError(
+            "No active approval for this window and operation.",
+            "GRANT_MISMATCH",
+          );
+        if (grant?.status === "paused" || (!grant && matches.some((g) => g.status === "paused")))
+          return yield* inspectionError("Window access is paused.", "GRANT_PAUSED");
+        if (!grant) {
+          const key = JSON.stringify([caller, bundleId, pid]);
+          const windowKey = key + ":" + (input.windowId ?? "*");
+          if (
+            openingWindows.has(windowKey) ||
+            openingWindows.has(key + ":*") ||
+            (input.windowId === undefined &&
+              [...openingWindows].some((k) => k.startsWith(key + ":")))
           )
             return yield* inspectionError(
-              "No active approval for this window and operation.",
-              "GRANT_MISMATCH",
+              "An approval for this window is already pending.",
+              "APPROVAL_ALREADY_PENDING",
             );
-        } else {
-          const picker = yield* postBridge<{
-            pickerId: string;
-            blockId?: string;
-            appName: string;
-            publisher: string;
-            windows: { windowId: number; title: string }[];
-          }>(write ? "/v1/computer/window_info" : "/v1/computer/app_windows", {
-            caller,
-            bundleId,
-            pid,
-            operation,
-            ...(write ? { windowId: input.windowId } : {}),
-          });
-          if (
-            write &&
-            (picker.windows.length !== 1 || picker.windows[0]?.windowId !== input.windowId)
-          )
-            return yield* inspectionError("Window identity changed.");
-          if (picker.blockId && picker.blockId !== bundleId) blockIds.set(bundleId, picker.blockId);
-          if (!picker.windows.length)
-            return yield* inspectionError("No eligible windows are open.", "TARGET_NOT_FOUND");
-          yield* check;
-          const requestId = "cappr_" + crypto.randomUUID();
-          const deferred = yield* Deferred.make<PendingApprovalOutcome>();
-          const entry: PendingApprovalEntry = {
-            caller,
-            pickerId: picker.pickerId,
-            resolving: false,
-            cancelled: false,
-            deferred,
-            request: {
-              kind: "app",
-              requestId,
-              threadId: scope.threadId,
-              participantId: scope.participantId,
-              agentLabel: agentLabelFor(scope),
+          openingWindows.add(windowKey);
+          grant = yield* Effect.gen(function* () {
+            const saved = initial.windowsAllowedApps.find(
+              (app) => app.bundleId === bundleId && windowsAccessAllows(app.access, operation),
+            );
+            const autoEnabled = initial.computerAppApprovalMode === "always";
+            const access = windowAccess(
+              initial,
+              autoEnabled ? undefined : (remembered?.access ?? saved?.access),
+            );
+            // A single window_info result cannot prove the relaunched app has just one window.
+            const single = write && (!remembered || remembered.pid === pid);
+            const picker = yield* postBridge<{
+              pickerId: string;
+              threadToken?: string;
+              requiresConfirmation?: boolean;
+              blockId?: string;
+              appName: string;
+              publisher: string;
+              windows: { windowId: number; title: string }[];
+            }>(single ? "/v1/computer/window_info" : "/v1/computer/app_windows", {
+              caller,
               bundleId,
-              appName: picker.appName,
-              isBrowser: false,
-              allowWholeWindowBrowser: false,
-              ...(input.reason ? { reason: input.reason } : {}),
-              createdAt: new Date().toISOString(),
-              windows: {
-                computer: hostname(),
-                publisher: picker.publisher,
-                pid,
-                operation,
-                ...(input.mutation
-                  ? {
-                      actionSummary: input.mutation.label,
-                      // A thread approval permits later replacements even when the first action scrolls.
-                      overwriteWarning:
-                        operation !== "foreground" || input.mutation.params.clear === true,
+              pid,
+              operation: write && !single ? "snapshot" : operation,
+              access,
+              ...(remembered ? { threadToken: remembered.token } : {}),
+              ...(single ? { windowId: input.windowId } : {}),
+            });
+            if (
+              single &&
+              (picker.windows.length !== 1 || picker.windows[0]?.windowId !== input.windowId)
+            )
+              return yield* inspectionError("Window identity changed.");
+            if (picker.blockId && picker.blockId !== bundleId)
+              blockIds.set(bundleId, picker.blockId);
+            if (!picker.windows.length)
+              return yield* inspectionError("No eligible windows are open.", "TARGET_NOT_FOUND");
+            const latest = yield* check;
+            const canAlwaysAllow =
+              stableWindowsAppId(bundleId) &&
+              !!picker.publisher?.trim() &&
+              blockId(bundleId) === bundleId;
+            const singleCandidate = picker.windows.length === 1;
+            if (input.windowId !== undefined)
+              picker.windows = picker.windows.filter((w) => w.windowId === input.windowId);
+            if (!picker.windows.length)
+              return yield* inspectionError("Window identity changed.", "GRANT_MISMATCH");
+            const reuse =
+              remembered &&
+              windowsAccessAllows(remembered.access, access) &&
+              picker.threadToken === remembered.token &&
+              approvalForWindows(caller, bundleId) === remembered &&
+              remembered.publisher === picker.publisher &&
+              picker.windows.length === 1 &&
+              ((remembered.pid === pid && remembered.windowId === picker.windows[0]!.windowId) ||
+                (singleCandidate && remembered.pid !== pid && remembered.signed && canAlwaysAllow))
+                ? remembered
+                : undefined;
+            const persistent =
+              saved &&
+              canAlwaysAllow &&
+              windowsAccessAllows(saved.access, access) &&
+              savedWindowsApp(latest, bundleId, picker.publisher)?.access === saved.access;
+            const automatic =
+              autoEnabled && latest.computerAppApprovalMode === "always" && !reuse && !persistent;
+            if (!picker.requiresConfirmation && (reuse || persistent || automatic)) {
+              if (picker.windows.length !== 1) {
+                yield* postBridge("/v1/computer/cancel_picker", {
+                  caller,
+                  pickerId: picker.pickerId,
+                }).pipe(Effect.ignore);
+                return yield* inspectionError(
+                  "Choose a windowId from computer_apps.",
+                  "WINDOW_REQUIRED",
+                );
+              }
+              const selectedId = picker.windows[0]!.windowId;
+              const existing = matches.find((g) => g.inspection?.windowId === selectedId);
+              if (
+                existing?.inspection &&
+                windowsAccessAllows(existing.inspection.operation, operation)
+              ) {
+                yield* postBridge("/v1/computer/cancel_picker", {
+                  caller,
+                  pickerId: picker.pickerId,
+                }).pipe(Effect.ignore);
+                return existing;
+              }
+              const reg = yield* postBridge<RegisteredWindow>("/v1/grants/register", {
+                kind: "app",
+                caller,
+                agentLabel: agentLabelFor(scope),
+                targetLabel: picker.appName,
+                bundleId,
+                pickerId: picker.pickerId,
+                windowId: selectedId,
+                once: false,
+                leaseMs: LEASE_TTL_MS,
+                ...(reuse
+                  ? { threadToken: reuse.token }
+                  : automatic
+                    ? { automatic: true }
+                    : { savedApproval: true }),
+                confirmWindow: true,
+                confirmInteraction: access !== "snapshot",
+                confirmForeground: access === "foreground",
+              });
+              const current = yield* check.pipe(
+                Effect.tapError(() => revokeGrantInternal(reg.grantId, "APP_REMOVED")),
+              );
+              if (
+                (reuse
+                  ? approvalForWindows(caller, bundleId) !== reuse ||
+                    reg.threadToken !== reuse.token
+                  : automatic
+                    ? current.computerAppApprovalMode !== "always"
+                    : !saved ||
+                      savedWindowsApp(current, bundleId, picker.publisher)?.access !==
+                        saved.access) ||
+                windowAccess(current, access) !== access
+              ) {
+                yield* revokeGrantInternal(reg.grantId, "APP_REMOVED");
+                return yield* inspectionError("The saved approval changed.", "GRANT_REVOKED");
+              }
+              const created: TrackedGrant = {
+                automatic,
+                grantId: reg.grantId,
+                kind: "app",
+                caller,
+                agentLabel: agentLabelFor(scope),
+                targetLabel: picker.appName,
+                bundleId,
+                inspection: {
+                  windowId: selectedId,
+                  pid,
+                  operation: access,
+                  ...(reuse
+                    ? { threadToken: reuse.token }
+                    : automatic
+                      ? {}
+                      : { savedPublisher: picker.publisher }),
+                },
+                allowOnce: false,
+                allowOnceClaimed: false,
+                status: "active",
+                lastActionSeq: 0,
+                expiresAtMs: reg.expiresAtMs ?? Date.now() + LEASE_TTL_MS,
+              };
+              pruneExitedWindows(reg);
+              if (reuse) recordWindowsApproval(created, picker.publisher, reuse.localApproved);
+              grantsById.set(created.grantId, created);
+              if (existing) yield* revokeGrantInternal(existing.grantId, "APPROVAL_REPLACED");
+              threadsWithOverlay.add(caller.threadId);
+              return created;
+            } else {
+              const requestId = "cappr_" + crypto.randomUUID();
+              const deferred = yield* Deferred.make<PendingApprovalOutcome>();
+              const entry: PendingApprovalEntry = {
+                caller,
+                pickerId: picker.pickerId,
+                resolving: false,
+                cancelled: false,
+                deferred,
+                request: {
+                  kind: "app",
+                  requestId,
+                  threadId: scope.threadId,
+                  participantId: scope.participantId,
+                  agentLabel: agentLabelFor(scope),
+                  bundleId,
+                  appName: picker.appName,
+                  isBrowser: false,
+                  allowWholeWindowBrowser: false,
+                  ...(input.reason ? { reason: input.reason } : {}),
+                  createdAt: new Date().toISOString(),
+                  windows: {
+                    computer: hostname(),
+                    publisher: picker.publisher,
+                    pid,
+                    operation,
+                    includesForeground: access === "foreground",
+                    includesInteraction: access !== "snapshot",
+                    canAlwaysAllow,
+                    overwriteWarning: access !== "snapshot",
+                    ...(input.mutation ? { actionSummary: input.mutation.label } : {}),
+                    candidates: picker.windows.map(({ windowId, title }) => ({ windowId, title })),
+                  },
+                },
+              };
+              pendingApprovals.set(requestId, entry);
+              const outcome = yield* publishStatus.pipe(
+                Effect.andThen(Deferred.await(deferred)),
+                Effect.timeoutOption(approvalTimeout),
+                Effect.ensuring(
+                  Effect.gen(function* () {
+                    if (pendingApprovals.delete(requestId)) {
+                      entry.cancelled = true;
+                      yield* publishStatus;
                     }
-                  : {}),
-                candidates: picker.windows.map(({ windowId, title }) => ({ windowId, title })),
-              },
-            },
-          };
-          pendingApprovals.set(requestId, entry);
-          const outcome = yield* publishStatus.pipe(
-            Effect.andThen(Deferred.await(deferred)),
-            Effect.timeoutOption(approvalTimeout),
-            Effect.ensuring(
-              Effect.gen(function* () {
-                if (pendingApprovals.delete(requestId)) {
-                  entry.cancelled = true;
-                  yield* publishStatus;
-                }
-                if (entry.cancelled) {
-                  yield* postBridge("/v1/computer/cancel_picker", {
-                    caller,
-                    pickerId: picker.pickerId,
-                  }).pipe(Effect.ignore);
-                }
-              }),
-            ),
-          );
-          if (outcome._tag === "None")
-            return yield* inspectionError("Window approval timed out.", "APPROVAL_TIMED_OUT");
-          if (!outcome.value.approved)
-            return yield* inspectionError(outcome.value.detail, outcome.value.code);
-          grant = outcome.value.grant;
+                    if (entry.cancelled) {
+                      yield* postBridge("/v1/computer/cancel_picker", {
+                        caller,
+                        pickerId: picker.pickerId,
+                      }).pipe(Effect.ignore);
+                    }
+                  }),
+                ),
+              );
+              if (outcome._tag === "None")
+                return yield* inspectionError("Window approval timed out.", "APPROVAL_TIMED_OUT");
+              if (!outcome.value.approved)
+                return yield* inspectionError(outcome.value.detail, outcome.value.code);
+              return outcome.value.grant;
+            }
+          }).pipe(Effect.ensuring(Effect.sync(() => openingWindows.delete(windowKey))));
         }
         if (!grant?.inspection) return yield* inspectionError("No window was approved.");
         const selected = grant;
+        const verifyWindow = Effect.gen(function* () {
+          const settings = yield* check;
+          const w = selected.inspection!;
+          if (w.savedPublisher) {
+            const saved = savedWindowsApp(settings, bundleId, w.savedPublisher);
+            if (!saved || !windowsAccessAllows(saved.access, operation))
+              return yield* inspectionError("This saved approval has ended.", "GRANT_REVOKED");
+          }
+          if (
+            !windowsAccessAllows(w.operation, operation) ||
+            selected.status !== "active" ||
+            grantsById.get(selected.grantId) !== selected
+          )
+            return yield* inspectionError("Window access stopped.", "GRANT_REVOKED");
+        });
         const windowId = grant.inspection.windowId;
         const grantId = grant.grantId;
         return yield* Effect.gen(function* () {
-          yield* check;
-          if (epoch !== stopAllEpoch || grantsById.get(grantId) !== selected)
-            return yield* inspectionError("Inspection stopped.", "GRANT_REVOKED");
+          yield* verifyWindow;
           recordGrantActivity(
             selected,
             operation === "foreground" ? "foreground" : "background",
             input.mutation?.label ??
-              (operation === "snapshot" ? "Reading controls" : "Taking a screenshot"),
+              (operation === "snapshot"
+                ? input.ocr
+                  ? "Reading window with OCR"
+                  : "Reading controls"
+                : "Taking a screenshot"),
           );
           yield* publishStatus;
           if (input.mutation) {
@@ -3804,15 +4595,19 @@ export const makeComputerControlService = (
                 inspectBeforeRetry: true,
                 retryable: false,
               });
-            yield* check;
-            if (grantsById.get(grantId) !== selected)
-              return yield* inspectionError("Interaction ended.", "GRANT_REVOKED");
+            yield* verifyWindow;
+            if (operation === "foreground") foregroundBatches++;
             const result = yield* postBridge<A>("/v1/computer/action", {
               caller,
               grantId,
               action: input.mutation.action,
               params: { ...input.mutation.params, bundleId, pid, windowId },
             }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (operation === "foreground") foregroundBatches--;
+                }),
+              ),
               Effect.mapError((err) =>
                 [
                   "DESKTOP_BRIDGE_UNREACHABLE",
@@ -3825,23 +4620,37 @@ export const makeComputerControlService = (
                   : err,
               ),
             );
-            yield* check.pipe(Effect.mapError(unknown));
-            if (grantsById.get(grantId) !== selected || epoch !== stopAllEpoch)
-              return yield* unknown();
+            yield* verifyWindow.pipe(Effect.mapError(unknown));
             return { ...result, windowId, grantId };
           }
           const result = yield* postBridge<A>("/v1/computer/" + operation, {
             caller,
             grantId,
-            params: { bundleId, pid, windowId, maxNodes: input.maxNodes, crop: input.crop },
+            params: {
+              bundleId,
+              pid,
+              windowId,
+              maxNodes: input.maxNodes,
+              crop: input.crop,
+              ...(operation === "snapshot" && input.ocr === true ? { ocr: true } : {}),
+            },
           });
-          yield* check;
-          if (epoch !== stopAllEpoch || grantsById.get(grantId) !== selected)
-            return yield* inspectionError("Inspection stopped.", "GRANT_REVOKED");
+          yield* verifyWindow;
           return { ...result, windowId, grantId };
         }).pipe(
           Effect.tapError((err) => {
-            if (!input.mutation) return revokeGrantInternal(grantId, "READ_FAILED");
+            if (selected.status === "paused" || err.code === "GRANT_PAUSED") return Effect.void;
+            if (err.code === "TARGET_NOT_FOUND" && input.mutation?.params.action === "menu")
+              return Effect.void;
+            if (err.code === "TARGET_NOT_FOUND" || err.code === "TARGET_EXITED") {
+              if (!grantsById.has(grantId)) return Effect.void;
+              endWindowsGrant(selected);
+              return revokeGrantInternal(grantId, "TARGET_EXITED");
+            }
+            if (!input.mutation)
+              return ["GRANT_REVOKED", "TARGET_BLOCKED", "GRANT_NOT_FOUND"].includes(err.code)
+                ? revokeGrantInternal(grantId, "READ_FAILED")
+                : Effect.void;
             if (
               [
                 "NEEDS_FOREGROUND",
@@ -3855,7 +4664,27 @@ export const makeComputerControlService = (
             )
               return Effect.void;
             return Effect.gen(function* () {
-              yield* revokeGrantInternal(grantId, "INTERACTION_FAILED");
+              if (
+                operation === "foreground" &&
+                (err.code === "USER_TOOK_CONTROL" || err.code === "OUTCOME_UNKNOWN")
+              ) {
+                forgetWindows(() => true);
+                for (const g of grantsById.values())
+                  if (g.inspection?.operation === "foreground" && !g.allowOnce) {
+                    g.status = "paused";
+                    g.pausingForTakeover = true;
+                    try {
+                      yield* postBridge("/v1/grants/pause", {
+                        grantId: g.grantId,
+                        paused: true,
+                      }).pipe(Effect.ignore);
+                    } finally {
+                      g.pausingForTakeover = false;
+                    }
+                  }
+                yield* publishStatus;
+              } else if (err.code === "GRANT_REVOKED" || err.code === "TARGET_BLOCKED")
+                yield* revokeGrantInternal(grantId, "INTERACTION_FAILED");
               // A takeover may be reported as uncertain after partial input.
               if (operation === "foreground" && (yield* reconcilePickers)) yield* publishStatus;
             });
@@ -3865,22 +4694,408 @@ export const makeComputerControlService = (
           ),
         );
       });
+    type InstalledApp = {
+      appName: string;
+      publisher: string;
+      bundleId: string;
+      blockId?: string;
+      launchId: string;
+      source: string;
+      resolvedTarget: string;
+    };
+    const launchBlocked = (settings: ServerSettings, app: InstalledApp) =>
+      !stableWindowsAppId(app.bundleId) ||
+      !app.publisher?.trim() ||
+      settings.windowsBlockedApps.some(
+        (b) => b.bundleId === app.bundleId || b.bundleId === app.blockId,
+      );
+
+    const launchWindowsApp: ComputerControlServiceShape["launchWindowsApp"] = (scope, input) =>
+      Effect.gen(function* () {
+        const caller = toDesktopCaller(scope);
+        const epoch = stopAllEpoch;
+        const check = (app?: InstalledApp, access?: WindowsWindowAccess) =>
+          Effect.gen(function* () {
+            const settings = yield* inspectionSettings;
+            if (
+              !enabled?.launch ||
+              !settings.enableWindowsAppInspection ||
+              !settings.enableWindowsAppLaunch
+            )
+              return yield* inspectionError(
+                "Turn on Launch Windows apps in Settings.",
+                "COMPUTER_USE_DISABLED",
+              );
+            if (app && launchBlocked(settings, app))
+              return yield* inspectionError("This app is blocked.", "TARGET_BLOCKED");
+            if (access && windowAccess(settings, access) !== access)
+              return yield* inspectionError("Window access changed.", "GRANT_REVOKED");
+            if (
+              !(yield* registry.isLive(scope.sessionKey, scope.generation)) ||
+              epoch !== stopAllEpoch
+            )
+              return yield* inspectionError("Launch stopped.", "USER_STOPPED");
+            return settings;
+          });
+        const initial = yield* check();
+        const { launchId } = input;
+        if (
+          !launchId ||
+          Object.keys(input).some((key) => !["launchId", "reason", "action"].includes(key))
+        )
+          return yield* inspectionError("Choose an installed app.", "INVALID_REQUEST");
+        const app = yield* postBridge<
+          InstalledApp & {
+            requiresConfirmation?: boolean;
+            launchTicket: string;
+            access: WindowsWindowAccess;
+            reuseToken?: string;
+          }
+        >("/v1/computer/launch_info", { caller, launchId });
+        const pickerId = app.launchTicket;
+        if (!pickerId) return yield* inspectionError("Launch information is unavailable.");
+        const requestId = "cappr_" + crypto.randomUUID();
+        const deferred = yield* Deferred.make<PendingApprovalOutcome>();
+        const reason = input.reason
+          ?.replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+          .trim()
+          .slice(0, 240);
+        const prior = approvalForWindows(caller, app.bundleId);
+        const reuse =
+          prior?.signed &&
+          prior.localApproved &&
+          app.reuseToken === prior.token &&
+          app.publisher === prior.publisher &&
+          windowsAccessAllows(app.access, prior.access)
+            ? prior
+            : undefined;
+        const automatic =
+          !reuse &&
+          !app.requiresConfirmation &&
+          foregroundBatches === 0 &&
+          initial.computerAppApprovalMode === "always";
+        const access = reuse?.access ?? app.access;
+        const controller = new AbortController();
+        const entry: PendingApprovalEntry = {
+          caller,
+          pickerId,
+          automatic,
+          deferred,
+          resolving: false,
+          cancelled: false,
+          abortConnect: () => controller.abort(),
+          request: {
+            kind: "app",
+            agentLabel: agentLabelFor(scope),
+            requestId,
+            threadId: scope.threadId,
+            participantId: scope.participantId,
+            bundleId: app.bundleId,
+            appName: app.appName,
+            isBrowser: false,
+            allowWholeWindowBrowser: false,
+            createdAt: new Date().toISOString(),
+            ...(reason ? { reason } : {}),
+            launch: {
+              computerName: hostname(),
+              publisher: app.publisher,
+              source: app.source,
+              resolvedTarget: app.resolvedTarget,
+              includesInteraction: access !== "snapshot",
+              includesForeground: access === "foreground",
+              overwriteWarning: access !== "snapshot",
+            },
+          },
+        };
+        if (app.blockId) blockIds.set(app.bundleId, app.blockId);
+        const valid = () =>
+          (!reuse || approvalForWindows(caller, app.bundleId) === reuse) &&
+          !entry.cancelled &&
+          pendingApprovals.get(requestId) === entry &&
+          epoch === stopAllEpoch;
+        return yield* Effect.gen(function* () {
+          if (
+            app.launchId !== launchId ||
+            !app.resolvedTarget ||
+            !["snapshot", "interact", "foreground"].includes(access)
+          )
+            return yield* inspectionError("Launch information is unavailable.");
+          yield* check(app, access);
+          entry.resolving = !!reuse || automatic;
+          pendingApprovals.set(requestId, entry);
+          if (reuse || automatic)
+            yield* Deferred.succeed(deferred, { approved: true, decision: "launch_thread" });
+          else yield* publishStatus;
+          const answer = yield* Deferred.await(deferred).pipe(
+            Effect.timeoutOption(approvalTimeout),
+          );
+          if (answer._tag === "None")
+            return yield* inspectionError("Launch approval timed out.", "APPROVAL_TIMED_OUT");
+          if (!answer.value.approved)
+            return yield* inspectionError(answer.value.detail, answer.value.code);
+          const bind = answer.value.decision === "launch_thread";
+          if (!bind && answer.value.decision !== "launch_only")
+            return yield* inspectionError("Launch denied.", "APPROVAL_DENIED");
+          const verify = Effect.gen(function* () {
+            const latest = yield* check(app, bind ? access : undefined);
+            if (automatic && (latest.computerAppApprovalMode !== "always" || foregroundBatches > 0))
+              return yield* inspectionError("Launch access changed.", "USER_STOPPED");
+            if (!valid() || (bind && access === "foreground" && foregroundBatches > 0))
+              return yield* inspectionError("Launch stopped.", "USER_STOPPED");
+          });
+          yield* verify;
+          const confirmation = {
+            confirmLaunch: true,
+            ...(bind && access !== "snapshot" ? { confirmInteraction: true } : {}),
+            ...(bind && access === "foreground" ? { confirmForeground: true } : {}),
+          };
+          const uncertain = () =>
+            new ComputerControlError({
+              code: "OUTCOME_UNKNOWN",
+              detail: "The app may have opened. Check before retrying.",
+              retryable: false,
+              inspectBeforeRetry: true,
+            });
+          const result = yield* postBridge<{
+            launched: boolean;
+            bound: boolean;
+            disabled?: boolean;
+            reason?: string;
+            pid: number;
+            bundleId: string;
+            windowId: number;
+            title: string;
+          }>(
+            "/v1/computer/launch_app",
+            {
+              caller,
+              launchId,
+              launchTicket: pickerId,
+              automatic,
+              ...(reuse ? { reuseToken: reuse.token } : {}),
+              bundleId: app.bundleId,
+              access,
+              bind,
+              ...confirmation,
+            },
+            controller.signal,
+          ).pipe(
+            Effect.mapError((error) =>
+              [
+                "CONNECT_CANCELLED",
+                "DESKTOP_BRIDGE_UNREACHABLE",
+                "TIMEOUT",
+                "HELPER_DISCONNECTED",
+                "OUTCOME_UNKNOWN",
+              ].includes(error.code)
+                ? uncertain()
+                : error,
+            ),
+          );
+          yield* verify.pipe(Effect.mapError(uncertain));
+          if (result.launched !== true) return yield* uncertain();
+          if (!bind) return { launched: true, bound: false };
+          const identity = { bundleId: app.bundleId, pid: result.pid };
+          if (
+            !result.bound ||
+            result.bundleId !== app.bundleId ||
+            !Number.isSafeInteger(result.pid) ||
+            result.pid <= 0 ||
+            !Number.isSafeInteger(result.windowId) ||
+            result.windowId <= 0 ||
+            typeof result.title !== "string"
+          ) {
+            if (
+              result.reason === "MULTIPLE_WINDOWS" &&
+              result.bundleId === app.bundleId &&
+              Number.isSafeInteger(result.pid)
+            )
+              return {
+                launched: true,
+                bound: false,
+                reason: "MULTIPLE_WINDOWS",
+                ...identity,
+                appName: app.appName,
+              };
+            return { launched: true, bound: false, reason: "UNBOUND" };
+          }
+          const { windowId, title } = result;
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const reg = yield* postBridge<RegisteredWindow>("/v1/grants/register", {
+                caller,
+                kind: "app",
+                pickerId,
+                windowId,
+                bundleId: app.bundleId,
+                ...(reuse
+                  ? { threadToken: reuse.token }
+                  : automatic
+                    ? { automatic: true }
+                    : { remember: "local" }),
+                once: false,
+                confirmWindow: true,
+                ...confirmation,
+                targetLabel: app.appName,
+                agentLabel: entry.request.agentLabel,
+                leaseMs: LEASE_TTL_MS,
+              }).pipe(Effect.mapError(uncertain));
+              const final = yield* verify.pipe(Effect.result);
+              if (
+                final._tag === "Failure" ||
+                !valid() ||
+                (reuse && reg.threadToken !== reuse.token)
+              ) {
+                yield* postBridge("/v1/grants/revoke", {
+                  grantId: reg.grantId,
+                  reason: "USER_STOPPED",
+                }).pipe(Effect.ignore);
+                return yield* uncertain();
+              }
+              pruneExitedWindows(reg);
+              const launchedGrant: TrackedGrant = {
+                automatic,
+                grantId: reg.grantId,
+                kind: "app",
+                caller,
+                agentLabel: entry.request.agentLabel,
+                targetLabel: app.appName,
+                bundleId: app.bundleId,
+                inspection: {
+                  pid: result.pid,
+                  windowId,
+                  operation: access,
+                  ...(reg.threadToken ? { threadToken: reg.threadToken } : {}),
+                },
+                status: "active",
+                allowOnce: false,
+                allowOnceClaimed: false,
+                lastActionSeq: 0,
+                expiresAtMs: reg.expiresAtMs ?? Date.now() + LEASE_TTL_MS,
+              };
+              recordWindowsApproval(launchedGrant, app.publisher, true);
+              grantsById.set(reg.grantId, launchedGrant);
+              threadsWithOverlay.add(caller.threadId);
+              return {
+                launched: true,
+                bound: true,
+                ...(result.disabled === true ? { disabled: true } : {}),
+                ...identity,
+                windowId,
+                title,
+                grantId: reg.grantId,
+              };
+            }),
+          );
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              controller.abort();
+              pendingApprovals.delete(requestId);
+              yield* postBridge("/v1/computer/cancel_picker", { caller, pickerId }).pipe(
+                Effect.ignore,
+              );
+              yield* publishStatus;
+            }),
+          ),
+        );
+      });
+
     const listApps: ComputerControlServiceShape["listApps"] = (scope, input) =>
       Effect.gen(function* () {
         if (isWindows) {
           const settings = yield* inspectionSettings;
           if (!inspectionAvailable || !settings.enableWindowsAppInspection)
             return yield* inspectionError("Windows inspection is off.", "COMPUTER_USE_DISABLED");
-          const result = yield* postBridge<{ apps: { bundleId: string; blockId?: string }[] }>(
-            "/v1/computer/apps",
-            { caller: toDesktopCaller(scope) },
-          );
+          const caller = toDesktopCaller(scope);
+          const epoch = stopAllEpoch;
+          if (
+            (input.includeInstalled !== undefined || input.query !== undefined) &&
+            (!enabled?.launch || !settings.enableWindowsAppLaunch)
+          )
+            return yield* inspectionError(
+              "Windows launch discovery is off.",
+              "COMPUTER_USE_DISABLED",
+            );
+          const installed =
+            input.includeInstalled || input.query !== undefined
+              ? (yield* postBridge<{ apps: InstalledApp[] }>("/v1/computer/installed_apps", {
+                  caller,
+                  ...(input.query ? { query: input.query } : {}),
+                })).apps
+              : undefined;
+          const result = yield* postBridge<{
+            apps: { bundleId: string; blockId?: string; pid: number; publisher: string }[];
+          }>("/v1/computer/apps", { caller });
+          const apps: Record<string, unknown>[] = [];
+          for (const { blockId: key, ...app } of result.apps) {
+            if (
+              settings.windowsBlockedApps.some(
+                (b) => b.bundleId === app.bundleId || b.bundleId === key,
+              )
+            )
+              continue;
+            const row: Record<string, unknown> = { ...app, approved: false };
+            apps.push(row);
+            if (
+              settings.computerAppApprovalMode !== "always" &&
+              !savedWindowsApp(settings, app.bundleId, app.publisher)
+            )
+              continue;
+            if (
+              [...grantsById.values()].some(
+                (g) =>
+                  g.bundleId === app.bundleId &&
+                  sameDesktopCaller(g.caller, caller) &&
+                  g.status === "paused",
+              )
+            )
+              continue;
+            const listed = yield* postBridge<{ windows: unknown[]; publisher: string }>(
+              "/v1/computer/app_windows",
+              {
+                caller,
+                bundleId: app.bundleId,
+                pid: app.pid,
+                operation: "snapshot",
+                listOnly: true,
+              },
+            ).pipe(Effect.result);
+            if (listed._tag === "Success" && listed.success.publisher === app.publisher) {
+              row.approved = true;
+              row.windows = listed.success.windows;
+            }
+          }
+          const current = yield* inspectionSettings;
+          if (
+            epoch !== stopAllEpoch ||
+            !current.enableWindowsAppInspection ||
+            apps.some(
+              (app) =>
+                app.approved &&
+                current.computerAppApprovalMode !== "always" &&
+                !savedWindowsApp(current, String(app.bundleId), String(app.publisher)),
+            )
+          )
+            return yield* inspectionError("Window access changed.", "GRANT_REVOKED");
+          if (installed && (!enabled?.launch || !current.enableWindowsAppLaunch))
+            return yield* inspectionError("Launch stopped.", "USER_STOPPED");
           return {
-            apps: result.apps.flatMap(({ blockId: key, ...app }) =>
-              settings.windowsBlockedApps.some((b) => b.bundleId === (key ?? app.bundleId))
-                ? []
-                : [app],
-            ),
+            apps,
+            ...(installed
+              ? {
+                  installedApps: installed
+                    .filter((app) => !launchBlocked(settings, app) && !launchBlocked(current, app))
+                    .map(({ launchId, bundleId, appName, publisher, resolvedTarget, source }) => ({
+                      launchId,
+                      bundleId,
+                      appName,
+                      publisher,
+                      source,
+                      resolvedTarget: resolvedTarget.split(/[\\/]/u).pop(),
+                    })),
+                }
+              : {}),
           };
         }
         yield* requireNativeApps;
@@ -3998,13 +5213,22 @@ export const makeComputerControlService = (
         !validWindowsAction(action, input.params, enabled?.foreground === true)
       )
         return Effect.fail(inspectionError("Unsupported Windows action.", "UNSUPPORTED_ACTION"));
+      if (isWindowsOcrRef(params.ref) && params.mode !== "foreground")
+        return Effect.fail(
+          inspectionError("OCR refs require explicit foreground control.", "NEEDS_FOREGROUND"),
+        );
       const label = {
         click: "Clicking a control",
         type: "Filling a field",
         scroll: "Scrolling",
         drag: "Dragging in the window",
         press: "Pressing " + String(params.key),
-        app: params.action === "restore" ? "Restoring the window" : "Focusing the window",
+        app:
+          params.action === "menu"
+            ? "Choosing menu item"
+            : params.action === "restore"
+              ? "Restoring the window"
+              : "Focusing the window",
       }[action];
       return inspectWindow(
         scope,
@@ -4121,8 +5345,9 @@ export const makeComputerControlService = (
           input.browserId !== undefined
             ? (probeCache.chromeBrowsers.find((b) => b.id === input.browserId)?.label ??
               CHROME_BROWSER_LABELS[input.browserId])
-            : (probeCache.chromeBrowsers.find((b) => b.status === "ready")?.label ??
-              (!supportsNativeApps ? "your browser" : "Chrome"));
+            : (probeCache.chromeBrowsers.find(
+                (b) => b.status === "ready" && !blockedSet.has(browserBundleIdFor(b.id) ?? ""),
+              )?.label ?? (!supportsNativeApps ? "your browser" : "Chrome"));
         const alreadyConnected =
           input.browserId !== undefined
             ? probeCache.connectedChromeBrowsers.some((b) => b.id === input.browserId)
@@ -4134,6 +5359,7 @@ export const makeComputerControlService = (
           participantId: scope.participantId,
           agentLabel: agentLabelFor(scope),
           phase: "connecting",
+          ...(settings.chromeApprovalMode === "always" ? { automatic: true } : {}),
           connectingBrowserLabel,
           tabs: [],
           ...(input.reason !== undefined && input.reason.trim().length > 0
@@ -4142,6 +5368,7 @@ export const makeComputerControlService = (
           createdAt: new Date().toISOString(),
         };
         const entry: PendingApprovalEntry = {
+          automatic: settings.chromeApprovalMode === "always",
           request: connectingRequest,
           caller,
           requestedBrowserId: input.browserId,
@@ -4204,7 +5431,10 @@ export const makeComputerControlService = (
           readonly connectedBrowsers?: unknown;
         }>(
           "/v1/chrome/tabs",
-          input.browserId !== undefined ? { browserId: input.browserId } : {},
+          {
+            ...(entry.automatic ? { automatic: true } : {}),
+            ...(input.browserId !== undefined ? { browserId: input.browserId } : {}),
+          },
           connectAbort.signal,
         ).pipe(
           Effect.result,
@@ -4255,10 +5485,34 @@ export const makeComputerControlService = (
 
         const allTabs = asEligibleChromeTabs(tabsRes.tabs);
         const tabs = allTabs.filter((tab) => {
+          if (entry.automatic) {
+            const validated = validateChromeUrlOnServer(tab.origin, config.port);
+            if (
+              !validated.ok ||
+              validated.origin !== tab.origin ||
+              (input.browserId && input.browserId !== tab.browserId)
+            )
+              return false;
+          }
           const browserBundle = browserBundleIdFor(tab.browserId);
           return browserBundle === undefined || !blockedSet.has(browserBundle);
         });
-        if (tabs.length === 0 && allTabs.length > 0) {
+        const allBlocked =
+          allTabs.length > 0 &&
+          allTabs.every((tab) => blockedSet.has(browserBundleIdFor(tab.browserId) ?? ""));
+        // Only the desktop can identify the active tab. Filtering multiple candidates
+        // down to one here would silently select a different tab.
+        if (entry.automatic && !allBlocked && (allTabs.length !== 1 || tabs.length !== 1)) {
+          pendingApprovals.delete(requestId);
+          yield* disconnectUnsharedPicker("TAB_REQUIRED");
+          yield* publishStatus;
+          return yield* new ComputerControlError({
+            code: "TAB_REQUIRED",
+            detail: "Open or select a web page first, or use chrome_open_tab.",
+            retryable: false,
+          });
+        }
+        if (allBlocked) {
           pendingApprovals.delete(requestId);
           yield* disconnectUnsharedPicker("TARGET_BLOCKED");
           yield* publishStatus;
@@ -4288,8 +5542,7 @@ export const makeComputerControlService = (
             : {}),
           createdAt: connectingRequest.createdAt,
         };
-        pendingApprovals.set(requestId, entry);
-        yield* publishStatus;
+        yield* requestChromeApproval(entry);
 
         const decisionOpt = yield* Deferred.await(deferred).pipe(
           Effect.timeoutOption(approvalTimeout),
@@ -4391,6 +5644,7 @@ export const makeComputerControlService = (
           createdAt: new Date().toISOString(),
         };
         const entry: PendingApprovalEntry = {
+          automatic: "chromeApprovalMode" in settings && settings.chromeApprovalMode === "always",
           request: redirectRequest,
           caller,
           requestedBrowserId: input.redirect.browserId,
@@ -4419,8 +5673,7 @@ export const makeComputerControlService = (
                 }),
               );
 
-        pendingApprovals.set(requestId, entry);
-        yield* publishStatus;
+        yield* requestChromeApproval(entry);
 
         const decisionOpt = yield* Deferred.await(deferred).pipe(
           Effect.timeoutOption(approvalTimeout),
@@ -4608,6 +5861,7 @@ export const makeComputerControlService = (
           participantId: scope.participantId,
           agentLabel: agentLabelFor(scope),
           phase: "connecting",
+          ...(settings.chromeApprovalMode === "always" ? { automatic: true } : {}),
           connectingBrowserLabel: resolvedBrowserLabel,
           browserId: resolvedBrowserId,
           browserLabel: resolvedBrowserLabel,
@@ -4618,6 +5872,7 @@ export const makeComputerControlService = (
           createdAt,
         };
         const entry: PendingApprovalEntry = {
+          automatic: settings.chromeApprovalMode === "always",
           request: connectingRequest,
           caller,
           requestedBrowserId: resolvedBrowserId,
@@ -4777,8 +6032,7 @@ export const makeComputerControlService = (
           ...(reason !== undefined ? { reason } : {}),
           createdAt,
         };
-        pendingApprovals.set(requestId, entry);
-        yield* publishStatus;
+        yield* requestChromeApproval(entry);
 
         const decisionOpt = yield* Deferred.await(deferred).pipe(
           Effect.timeoutOption(approvalTimeout),
@@ -4922,7 +6176,7 @@ export const makeComputerControlService = (
             }
             return yield* new ComputerControlError({
               code: "STALE_DOCUMENT_REF",
-              detail: `The Chrome tab moved to ${followed.tab.origin} and the user allowed following it (grantId: ${followed.grant.grantId}). Call chrome_snapshot before acting on the new page.`,
+              detail: `The Chrome tab moved to ${followed.tab.origin} and Threadlines followed it (grantId: ${followed.grant.grantId}). Call chrome_snapshot before acting on the new page.`,
               retryable: false,
             });
           });
@@ -4969,6 +6223,10 @@ export const makeComputerControlService = (
               "This Chrome tab grant belongs to another thread, participant, or desktop launch.",
             retryable: false,
           });
+        }
+        if (tracked.automatic && settings.chromeApprovalMode !== "always") {
+          yield* revokeGrantInternal(resolvedGrantId, "APPROVAL_CHANGED");
+          return yield* inspectionError("Tab access ended.", "GRANT_REVOKED");
         }
         if (tracked.bundleId !== undefined && blockedSet.has(tracked.bundleId)) {
           yield* revokeGrantInternal(resolvedGrantId, "TARGET_BLOCKED");
@@ -5101,13 +6359,11 @@ export const makeComputerControlService = (
         for (const [grantId, grant] of Array.from(grantsById.entries())) {
           if (grant.caller.threadId !== threadId) continue;
           hasGrantForThread = true;
-          // Immediately clear active Mac app grants locally so the live control bar
-          // above the composer vanishes without waiting on desktop HTTP I/O;
-          // `threadApprovedApps` retains `allow_thread` permissions unless the
-          // desktop reports the grant was already revoked (e.g. via the Stop pill).
-          if (grant.kind === "app" && (!grant.inspection || grant.allowOnce)) {
+          // Remove live rows before waiting for the desktop to close the pill.
+          if (grant.kind === "app") {
             grantsById.delete(grantId);
-            rememberEndedAppGrant(grant);
+            if (grant.inspection) endWindowsGrant(grant);
+            else rememberEndedAppGrant(grant);
             appGrantsToEnd.push(grant);
           }
         }
@@ -5117,15 +6373,24 @@ export const makeComputerControlService = (
         if (appGrantsToEnd.length > 0) {
           yield* Effect.all(
             appGrantsToEnd.map((grant) =>
-              postBridge<{ readonly revoked?: boolean }>("/v1/grants/revoke", {
-                grantId: grant.grantId,
-                reason: "TURN_ENDED",
-              }).pipe(
+              postBridge<{ revoked?: boolean; paused?: boolean; reason?: string }>(
+                "/v1/grants/revoke",
+                {
+                  grantId: grant.grantId,
+                  reason: "TURN_ENDED",
+                },
+              ).pipe(
                 Effect.result,
                 Effect.map((res) => {
                   // If the desktop already revoked this grant before turn end (for example
                   // via Stop on the floating pill or panic shortcut), drop thread approval too.
-                  if (res._tag === "Success" && res.success.revoked === false) {
+                  if (
+                    grant.inspection
+                      ? res._tag === "Failure" ||
+                        res.success.paused ||
+                        (!res.success.revoked && res.success.reason !== "TARGET_EXITED")
+                      : res._tag === "Success" && res.success.revoked === false
+                  ) {
                     dropThreadApprovalForGrant(grant);
                   }
                 }),
@@ -5135,12 +6400,19 @@ export const makeComputerControlService = (
           );
         }
         if (!hadRecentOverlay && !hasGrantForThread) return;
-        yield* postBridge("/v1/overlay/thread-idle", { threadId }).pipe(Effect.ignore);
+        yield* postBridge("/v1/overlay/thread-idle", {
+          threadId,
+          ...(isWindows
+            ? { endedWindows: appGrantsToEnd.filter((g) => g.inspection).map((g) => g.grantId) }
+            : {}),
+        }).pipe(Effect.ignore);
       });
 
     return ComputerControlService.of({
       supportsNativeApps,
       windowsTools: () => enabled,
+      unixTools: () => unixEnabled,
+      resolveUnixTools,
       getState,
       streamFor,
       respondApproval,
@@ -5152,6 +6424,7 @@ export const makeComputerControlService = (
       updateAppList,
       notifyThreadTurnEnded,
       listApps,
+      launchWindowsApp,
       snapshotWindow,
       screenshotWindow,
       runComputerAction,

@@ -391,6 +391,25 @@ it.effect("decodes thread.fork client command defaults", () =>
   }),
 );
 
+it.effect("decodes thread.follow-up.send-now client command", () =>
+  Effect.gen(function* () {
+    const parsed = yield* decodeClientOrchestrationCommand({
+      type: "thread.follow-up.send-now",
+      commandId: "cmd-send-now-1",
+      threadId: "thread-1",
+      messageId: "msg-queued-1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    assert.strictEqual(parsed.type, "thread.follow-up.send-now");
+    if (parsed.type !== "thread.follow-up.send-now") {
+      return;
+    }
+    assert.strictEqual(parsed.threadId, "thread-1");
+    assert.strictEqual(parsed.messageId, "msg-queued-1");
+  }),
+);
+
 it.effect(
   "decodes thread.turn-start-requested defaults for provider, runtime mode, and interaction mode",
   () =>
@@ -605,7 +624,7 @@ it.effect("ChatAttachment rejects unknown file kinds", () =>
   }),
 );
 
-// An app from before Move v2 step 2 (docs/design/fleet.md, Part 3c) decodes
+// An app from before Move v2 step 2 decodes
 // thread shells with the move schema below, copied from that revision. Every
 // new move state must reach it as an optional field it ignores, never as a
 // new member of a closed union it reads: one value it can't decode fails its
@@ -645,7 +664,7 @@ it("an app from before step 2 still reads a move waiting for its target", () => 
   assert.strictEqual(read.phase, "exporting");
 });
 
-// What an app from before step 4a (docs/design/fleet.md, Part 3e) decodes of a
+// What an app from before step 4a decodes of a
 // queued move and a check-back: the fields it knew, no more.
 const BaseThreadPendingMove = Schema.Struct({
   requestId: Schema.String,
@@ -709,8 +728,8 @@ it("an app from before step 4a still reads a move that carries what its thread h
   );
 });
 
-// What an app or a computer from before step 4b (docs/design/fleet.md, Part
-// 3f) decodes of a room's move, a moved-in agent and a computer that takes
+// What an app or a computer from before step 4b
+// decodes of a room's move, a moved-in agent and a computer that takes
 // rooms: the fields it knew, no more. A room is never sent to such a computer
 // (`moveRooms`), but it still reads the thread shells and descriptors.
 const BaseOrchestrationThreadParticipant = Schema.Struct({
@@ -809,8 +828,8 @@ it("an app or computer from before step 4b still reads a room's move", () => {
   assert.strictEqual(Schema.decodeUnknownSync(BasePeerDescriptor)(descriptor).moves, true);
 });
 
-// What an app or a computer from before families moved (docs/design/fleet.md,
-// Part 3f, (g)) decodes of a family's move, a thread that moved with its
+// What an app or a computer from before families moved
+// decodes of a family's move, a thread that moved with its
 // family, and its manifest: the fields it knew, no more. A family is never
 // sent to such a computer (`moveFamilies`), and an app that sends no
 // `familySelection` gets the whole family.
@@ -918,7 +937,7 @@ it("an app or computer from before families moved still reads a family's move", 
 });
 
 // What an app or a computer from before threads crossed the link they came
-// over (docs/design/fleet.md, Part 3f, (h)) decodes of that move: the fields
+// over decodes of that move: the fields
 // it knew, no more. A child alone and a thread going home are never sent to
 // such a computer (`moveLinkLineage`), but it still reads descriptors, move
 // answers, previews and a parent's record of its children.

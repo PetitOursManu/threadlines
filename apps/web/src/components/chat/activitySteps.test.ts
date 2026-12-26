@@ -766,6 +766,44 @@ describe("other steps", () => {
     });
   });
 
+  it.each([
+    ["computer_apps", "Checked open apps", "Checking open apps"],
+    ["computer_snapshot", "Read an app window", "Reading an app window"],
+    ["computer_screenshot", "Took a window screenshot", "Taking a window screenshot"],
+    ["computer_click", "Clicked in an app", "Clicking in an app"],
+    ["computer_type", "Typed in an app", "Typing in an app"],
+    ["computer_press", "Pressed a key in an app", "Pressing a key in an app"],
+    ["computer_drag", "Dragged in an app", "Dragging in an app"],
+    ["computer_scroll", "Scrolled an app window", "Scrolling an app window"],
+    ["computer_app", "Controlled an app", "Controlling an app"],
+  ])("describes %s without guessing the computer's OS", (tool, label, liveLabel) => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_computer", tool },
+        }),
+      ),
+    ).toMatchObject({ label, liveLabel });
+  });
+
+  it("names a launch without guessing the OS", () => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: {
+            server: "threadlines_computer",
+            tool: "computer_app",
+            arguments: { action: "launch", launchId: "opaque" },
+          },
+        }),
+      ),
+    ).toMatchObject({ label: "Launched an app", liveLabel: "Launching an app" });
+  });
+
   it("words every Threadlines MCP tool in plain English", () => {
     for (const [server, tools] of Object.entries(THREADLINES_MCP_TOOL_INVENTORY)) {
       for (const tool of tools) {
@@ -1369,5 +1407,44 @@ describe("agent transcripts", () => {
     );
     expect(plainAgentStep("Read the config")).toBe("Read the config");
     expect(plainAgentStep("Repaint building exterior art")).toBe("Repaint building exterior art");
+  });
+
+  it("formats context compaction steps with warning tone on failure and expandable details", () => {
+    const completed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "info",
+        label: "Context compacted",
+        detail: "Auto · 184k to 18.2k tokens",
+        executionState: "completed",
+      }),
+    );
+    const failed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "warning",
+        label: "Context compaction failed",
+        detail: "Auto · Rate limit exceeded",
+        executionState: "failed",
+      }),
+    );
+
+    expect(completed).toMatchObject({
+      routine: false,
+      icon: "info",
+      tone: "neutral",
+      label: "Context compacted",
+      liveLabel: "Compacting context",
+      note: "Auto · 184k to 18.2k tokens",
+      detail: { call: "Auto · 184k to 18.2k tokens" },
+    });
+    expect(failed).toMatchObject({
+      routine: false,
+      icon: "warning",
+      tone: "warning",
+      label: "Context compaction failed",
+      note: "Auto · Rate limit exceeded",
+      detail: { call: "Auto · Rate limit exceeded" },
+    });
   });
 });

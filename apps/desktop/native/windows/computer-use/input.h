@@ -64,6 +64,7 @@ inline Batch shortcut(Text const& key) {
         {L"pageup", VK_PRIOR}, {L"pagedown", VK_NEXT}
     };
     auto name = lower(key);
+    if (name == L"arrowdown" || name == L"arrowup" || name == L"arrowleft" || name == L"arrowright") name.erase(0, 5);
     if (name == L"shift+tab") {
         auto shift = keyInput(VK_LSHIFT), tab = keyInput(VK_TAB);
         return {shift, tab, releaseInput(tab), releaseInput(shift)};
@@ -97,12 +98,17 @@ class InputState {
     void cancelDrag() const {
         if (!dragRoot) return;
         GUITHREADINFO gui{sizeof(GUITHREADINFO)};
-        auto thread = GetWindowThreadProcessId(dragRoot, nullptr);
-        auto source = thread && GetGUIThreadInfo(thread, &gui) && gui.hwndCapture ?
+        auto thread = GetWindowThreadProcessId(dragSource, nullptr);
+        auto belongs = [&](HWND window) {
+            DWORD pid{};
+            return window && GetWindowThreadProcessId(window, &pid) && pid == dragPid &&
+                   GetAncestor(window, GA_ROOT) == dragRoot;
+        };
+        // A drag loop may transfer capture to a separate top-level window.
+        // Keep cancellation inside the approved host even then.
+        auto source = thread && GetGUIThreadInfo(thread, &gui) && belongs(gui.hwndCapture) ?
                       gui.hwndCapture : dragSource;
-        DWORD pid{};
-        if (source && GetWindowThreadProcessId(source, &pid) && pid == dragPid &&
-            GetAncestor(source, GA_ROOT) == dragRoot) {
+        if (belongs(source)) {
             // Ask the original control to abandon capture before releasing
             // the button. Never send Escape to an unrelated foreground app.
             DWORD_PTR result{};
@@ -132,6 +138,7 @@ class InputState {
         return true;
     }
 public:
+    InputHistory history;
     std::atomic<uint64_t> epoch{};
     std::atomic<bool> sent{};
     explicit InputState(Sink sink = SendInput) : inject(sink) {}
@@ -173,11 +180,13 @@ public:
         std::lock_guard guard(gate);
         return releaseLocked();
     }
-    void poll() {
+    bool poll() {
         std::lock_guard guard(gate);
-        if (!current) return;
+        if (!current) return false;
         if (current->armed && !current->healthy(GetTickCount64())) current->failed = true;
-        if (current->taken || current->failed) releaseLocked();
+        if (!current->taken && !current->failed) return false;
+        releaseLocked();
+        return true;
     }
     bool finish() {
         std::lock_guard guard(gate);

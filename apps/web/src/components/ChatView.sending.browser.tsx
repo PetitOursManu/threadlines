@@ -29,6 +29,7 @@ import {
 import { applySettingsUpdated } from "../rpc/serverState";
 import { useRoomRecipientStore } from "../rooms";
 import { useTerminalStateStore } from "../terminalStateStore";
+import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
   THREAD_ID,
@@ -288,6 +289,82 @@ describe("ChatView (full app): first sends and worktree setup", () => {
         },
         { timeout: 8_000, interval: 16 },
       );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { picked: "another model", instanceId: "codex", saved: true },
+    // Taking it would hand the thread over and end the goal.
+    { picked: "a model on another account", instanceId: "codex_work", saved: false },
+  ])("resumes a paused goal with $picked picked", async ({ instanceId, saved }) => {
+    const codex = ProviderInstanceId.make("codex");
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("paused-goal"),
+      targetText: "Earlier message",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (nextFixture) => {
+        withCodexModels(nextFixture);
+        const [provider] = nextFixture.serverConfig.providers;
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            provider!,
+            { ...provider!, instanceId: ProviderInstanceId.make("codex_work") },
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          modelSelection: createModelSelection(codex, "gpt-5.6-sol"),
+          session: { ...thread.session!, providerInstanceId: codex },
+          goal: {
+            threadId: THREAD_ID,
+            objective: "Get the flaky test green",
+            status: "paused" as const,
+            tokenBudget: null,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+            participantId: null,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codex,
+          },
+        })),
+      },
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+          ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+          : undefined,
+    });
+    try {
+      await waitForComposerEditor();
+      const pick = createModelSelection(ProviderInstanceId.make(instanceId), "gpt-6-astra");
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, pick);
+      await nextFrames(2);
+      await page.getByRole("button", { name: "Resume goal" }).click();
+
+      const sent = () =>
+        wsRequests.filter(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            (request.type === "thread.meta.update" || request.type === "thread.goal.set"),
+        );
+      await vi.waitFor(
+        () => expect(sent().at(-1)).toMatchObject({ type: "thread.goal.set", status: "active" }),
+        { timeout: 8_000, interval: 16 },
+      );
+      // Saved first, so the resume runs on it.
+      expect(sent().slice(0, -1)).toMatchObject(
+        saved ? [{ type: "thread.meta.update", modelSelection: pick }] : [],
+      );
+      expect(sent()).toHaveLength(saved ? 2 : 1);
     } finally {
       await mounted.cleanup();
     }
@@ -3075,6 +3152,55 @@ describe("ChatView (full app): first sends and worktree setup", () => {
 
       await pressComposerKey("[");
       await waitForComposerText("([selected])");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("follows a sent message while the message box empties and the phone keyboard closes", async () => {
+    const keyboardHeight = 300;
+    const withKeyboard = (open: number) => ({
+      ...PHONE_VIEWPORT,
+      height: PHONE_VIEWPORT.height - keyboardHeight * open,
+    });
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-send-follows" as MessageId,
+        targetText: "initial",
+      }),
+    });
+
+    try {
+      const list = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-chat-messages-list="true"]'),
+        "Unable to find messages list.",
+      );
+      const distanceFromEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight;
+      await mounted.setContainerSize(withKeyboard(1));
+      const emptyBoxListHeight = list.clientHeight;
+      useComposerDraftStore
+        .getState()
+        .setPrompt(THREAD_REF, Array.from({ length: 10 }, (_, i) => `draft line ${i}`).join("\n"));
+      await vi.waitFor(() => {
+        expect(list.clientHeight).toBeLessThan(emptyBoxListHeight - 100);
+        expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      });
+
+      // The keyboard closes over the same frames that empty the box and add
+      // the message, so the list gets taller while its content grows.
+      (await waitForSendButton()).click();
+      const steps = 12;
+      for (let step = 1; step <= steps; step += 1) {
+        void mounted.setContainerSize(withKeyboard(1 - step / steps));
+        await nextFrames(1);
+      }
+      await vi.waitFor(() => expect(list.textContent).toContain("draft line 0"));
+      // The button waits 150ms before it shows.
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      expect(document.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
     } finally {
       await mounted.cleanup();
     }

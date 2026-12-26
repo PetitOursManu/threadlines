@@ -1,7 +1,7 @@
 /**
  * The `threadlines` commands for scripts and for agents that run shell
- * commands but don't speak MCP (docs/design/outside-agents.md, "The
- * `threadlines` command"). The command is one more outside agent: it signs in
+ * commands but don't speak MCP.
+ * The command is one more outside agent: it signs in
  * with `connect`, the user approves it in Threadlines as "Threadlines
  * command", and every other command calls one of `/mcp/connect`'s tools
  * under the same rules as any agent.
@@ -447,9 +447,15 @@ const resolveAgent = (client: ConnectClient, flags: SharedFlags, raw: string) =>
     const model =
       agents.default?.instanceId === raw ? agents.default.model : agent?.models[0]?.model;
     if (agent === undefined || model === undefined) {
+      const unavailable = agents.unavailable.find((candidate) => candidate.instanceId === raw);
+      const message = unavailable
+        ? `${unavailable.name} (${raw}) can't take a thread: ${unavailable.reason}.`
+        : agent
+          ? `${agent.name} (${raw}) has no listed models.`
+          : `No agent called ${raw} can take a thread.`;
       return yield* exitWith(
         EXIT.refused,
-        `No ready agent is called ${raw}. Run threadlines agents to see them.`,
+        `${message} Run threadlines agents to see your options.`,
       );
     }
     return { instanceId: raw, model };

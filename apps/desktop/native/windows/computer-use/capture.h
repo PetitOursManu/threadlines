@@ -1,5 +1,5 @@
 #pragma once
-#include "identity.h"
+#include "masks.h"
 #include <d3d11.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -42,10 +42,85 @@ inline GraphicsCaptureItem windowItem(HWND hwnd) {
     return item;
 }
 
-inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop) {
+// Windows can stretch a legacy app's bitmap on screen while PrintWindow still
+// uses its original size. Masks and click targets require physical pixels.
+inline void checkPrintScale(HWND hwnd, int width, int height) {
+    if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) ==
+        DPI_AWARENESS_PER_MONITOR_AWARE) return;
+    auto dc = GetWindowDC(hwnd);
+    if (!dc) unavailable();
+    BITMAP bitmap{};
+    auto image = GetCurrentObject(dc, OBJ_BITMAP);
+    bool measured = image && GetObjectW(image, sizeof(bitmap), &bitmap) == sizeof(bitmap);
+    ReleaseDC(hwnd, dc);
+    if (!measured || bitmap.bmWidth != width || bitmap.bmHeight != height) unavailable();
+}
+
+// Print only the verified window, never the desktop behind or in front of it.
+// PrintWindow renders the outer rectangle, including invisible resize borders.
+inline std::vector<uint8_t> printWindow(HWND hwnd, Bounds bounds, Crop crop) {
+    checkCapture(hwnd);
+    RECT outer{};
+    if (!GetWindowRect(hwnd, &outer) || boundsOf(hwnd) != bounds) unavailable();
+    auto width = int64_t(outer.right) - outer.left;
+    auto height = int64_t(outer.bottom) - outer.top;
+    if (width <= 0 || height <= 0 || width > 40'000'000 || width * height > 40'000'000) unavailable();
+    checkPrintScale(hwnd, int(width), int(height));
+    crop = frameCrop(bounds, outer, int(width), int(height), crop);
+    if (crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0 ||
+        crop.x + int64_t(crop.width) > width || crop.y + int64_t(crop.height) > height) unavailable();
+
+    std::vector<uint8_t> pixels(size_t(crop.width) * crop.height * 4);
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof(header);
+    header.biWidth = LONG(width);
+    header.biHeight = -LONG(height);
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    void* bits{};
+    auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) unavailable();
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    auto old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    bool printed = old && PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+    if (printed) {
+        GdiFlush();
+        for (int row = 0; row < crop.height; ++row) {
+            auto offset = (size_t(crop.y + row) * size_t(width) + crop.x) * 4;
+            memcpy(pixels.data() + size_t(row) * crop.width * 4,
+                   static_cast<BYTE*>(bits) + offset, size_t(crop.width) * 4);
+        }
+    }
+    if (old) SelectObject(dc, old);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    checkCapture(hwnd);
+    RECT current{};
+    if (!printed || boundsOf(hwnd) != bounds || !GetWindowRect(hwnd, &current) ||
+        !EqualRect(&outer, &current)) unavailable();
+    checkPrintScale(hwnd, int(width), int(height));
+    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+    return pixels;
+}
+
+inline std::vector<uint8_t> printPopup(HWND host, DWORD pid, HWND popup, Bounds b) {
+    if (!isOwnedPopup(host, pid, popup)) unavailable();
+    auto pixels = printWindow(popup, b, {0, 0, b.width, b.height});
+    if (!isOwnedPopup(host, pid, popup)) unavailable();
+    return pixels;
+}
+
+inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop, bool popup = false) {
     checkCapture(hwnd);
     if (!GraphicsCaptureSession::IsSupported()) unavailable();
-    auto item = windowItem(hwnd);
+    GraphicsCaptureItem item{nullptr};
+    try { item = windowItem(hwnd); }
+    catch (hresult_error const&) {
+        // Owned popups have a separate fallback that rechecks ownership.
+        if (popup || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) throw;
+        return printWindow(hwnd, bounds, crop);
+    }
     auto size = item.Size();
     RECT outer{};
     if (!GetWindowRect(hwnd, &outer) || boundsOf(hwnd) != bounds ||
@@ -106,13 +181,45 @@ inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop) {
     return pixels;
 }
 
+inline std::vector<uint8_t> captureWithPopups(HWND hwnd, Bounds b, Crop crop) {
+    auto pid = windowPid(hwnd);
+    auto popups = activePopups(hwnd, pid);
+    auto pixels = captureWindow(hwnd, b, crop);
+    RECT dest{b.x+crop.x, b.y+crop.y, b.x+crop.x+crop.width, b.y+crop.y+crop.height};
+    for (auto it = popups.rbegin(); it != popups.rend(); ++it) {
+        HWND w = *it;
+        if (!isOwnedPopup(hwnd, pid, w)) unavailable();
+        checkCapture(w);
+        auto box = boundsOf(w);
+        RECT src{box.x,box.y,box.x+box.width,box.y+box.height}, hit{};
+        if (!IntersectRect(&hit, &dest, &src)) continue;
+        if (int64_t(box.width)*box.height > 16000000) unavailable();
+        OcrMasks before(w);
+        std::vector<uint8_t> layer;
+        try { layer = captureWindow(w, box, {0,0,box.width,box.height}, true); }
+        catch (hresult_error const&) { layer = printPopup(hwnd, pid, w, box); }
+        catch (Failure const&) { layer = printPopup(hwnd, pid, w, box); }
+        OcrMasks after(w);
+        checkCapture(w);
+        if (!isOwnedPopup(hwnd, pid, w) || boundsOf(w) != box || !before.matches(after)) unavailable();
+        after.apply(layer, box);
+        for (LONG y=hit.top; y<hit.bottom; ++y) {
+            auto from = (size_t(y-src.top)*box.width + hit.left-src.left)*4;
+            auto to = (size_t(y-dest.top)*crop.width + hit.left-dest.left)*4;
+            memcpy(pixels.data()+to, layer.data()+from, size_t(hit.right-hit.left)*4);
+        }
+    }
+    if (activePopups(hwnd, pid) != popups) unavailable();
+    return pixels;
+}
+
 inline Object screenshot(HWND hwnd, Bounds bounds, Object const& params) {
     using namespace winrt::Windows::Graphics::Imaging;
     using namespace winrt::Windows::Storage::Streams;
     auto crop = cropFor(bounds, params);
     auto budget = std::min(1'200'000u, integer(params, L"maxBytes", 1'200'000));
     if (!budget) invalid();
-    auto pixels = captureWindow(hwnd, bounds, crop);
+    auto pixels = captureWithPopups(hwnd, bounds, crop);
     auto w = std::max(1, int(std::round(crop.width / bounds.scale())));
     auto h = std::max(1, int(std::round(crop.height / bounds.scale())));
     for (int attempt = 0; attempt < 10; ++attempt) {

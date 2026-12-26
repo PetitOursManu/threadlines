@@ -73,6 +73,7 @@ import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
 import { ProviderSessionRuntimeRepository } from "../../persistence/Services/ProviderSessionRuntime.ts";
+import { projectNotesText } from "../../projectContext/projectNotesAccess.ts";
 import {
   makeSqlitePersistenceLive,
   SqlitePersistenceMemory,
@@ -468,10 +469,16 @@ function makeProviderServiceLayer() {
   // The project's brief and General Chat membership; tests change them.
   const project = {
     brief: undefined as string | undefined,
+    notes: [] as ReadonlyArray<{ readonly title: string; readonly summary: string }>,
     generalChatThreads: new Set<string>(),
   };
   const projectInstructionsLayer = Layer.succeed(ProjectInstructions, {
-    forSession: () => Effect.sync(() => project.brief),
+    forSession: ({ canUseNoteTools }) =>
+      Effect.sync(() =>
+        project.notes.length > 0
+          ? projectNotesText({ notes: project.notes, mode: "ask", canUseNoteTools })
+          : project.brief,
+      ),
     isGeneralChat: (sessionKey) => Effect.sync(() => project.generalChatThreads.has(sessionKey)),
   });
 
@@ -793,7 +800,22 @@ it.effect(
           runtimeMode: "full-access",
         });
         yield* advanceTestClock(300);
-        const turn = yield* provider.sendTurn({ threadId, input: "hello", requestedAt });
+        const turn = yield* provider.sendTurn({
+          threadId,
+          input: "hello",
+          requestedAt,
+          handoffSteps: {
+            queueMs: 100,
+            prepareMs: 800,
+            checkpointMs: 200,
+            beforePrepareMs: 75,
+            restoreMs: 10,
+            buildRequestMs: 780,
+            stageMs: 720,
+            fallbackMs: 150,
+          },
+          roomAgentCount: 3,
+        });
         const turnEvent = (eventId: string) => ({
           eventId: asEventId(eventId),
           provider: ProviderDriverKind.make("codex"),
@@ -830,6 +852,8 @@ it.effect(
 
       const started = recorded.find((entry) => entry.event === "provider.session.started");
       assert.include(started?.properties, { sessionStartKind: "fresh", startMs: 700 });
+      const sent = recorded.find((entry) => entry.event === "provider.turn.sent");
+      assert.include(sent?.properties, { roomAgentCount: 3 });
       const samples = recorded.filter((entry) => entry.event === "provider.turn.first_output");
       assert.equal(samples.length, 1);
       const sample = samples[0]?.properties;
@@ -840,6 +864,12 @@ it.effect(
         agentStartMs: 700,
         attachmentCount: 0,
         handoffMs: 1_200,
+        handoffBeforePrepareMs: 75,
+        handoffRestoreMs: 10,
+        handoffBuildRequestMs: 780,
+        handoffStageMs: 720,
+        handoffFallbackMs: 150,
+        handoffRouteMs: 0,
       });
       const firstOutputMs = Number(sample?.firstOutputMs);
       assert.isAtLeast(firstOutputMs, 2_700);
@@ -1710,7 +1740,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const codex = makeFakeCodexAdapter();
-      const codexWarmUps: Array<{ readonly threadId: ThreadId; readonly poolOnly?: boolean }> = [];
+      const codexWarmUps: Array<{
+        readonly threadId: ThreadId;
+        readonly poolOnly?: boolean;
+        readonly resumeCursor?: unknown;
+      }> = [];
+      const claudeKind = ProviderDriverKind.make("claudeAgent");
+      const claudeWarmUp = vi.fn(() => Effect.void);
       const codexDiscards: Array<ThreadId | "pool"> = [];
       const pooledFx = makeFakeCodexAdapter();
       const fxWarmUps: Array<{
@@ -1722,6 +1758,11 @@ it.effect(
       const fxDriver = ProviderDriverKind.make("fx");
       const fxInstanceId = ProviderInstanceId.make("fx");
       const registry = makeAdapterRegistryMock({
+        [claudeKind]: {
+          ...makeFakeCodexAdapter(claudeKind).adapter,
+          warmUpStandby: claudeWarmUp,
+          discardStandby: () => Effect.void,
+        },
         [ProviderDriverKind.make("codex")]: {
           ...codex.adapter,
           standbyPoolScope: "thread" as const,
@@ -1729,6 +1770,7 @@ it.effect(
             Effect.sync(() => {
               codexWarmUps.push({
                 threadId: input.threadId,
+                resumeCursor: input.resumeCursor,
                 ...(input.poolOnly ? { poolOnly: true } : {}),
               });
             }),
@@ -1767,7 +1809,7 @@ it.effect(
       const layer = makeProviderServiceWithScrubber().pipe(
         Layer.provide(ThreadSessionAdmissionPermissive),
         Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
-        Layer.provide(directoryLayer),
+        Layer.provideMerge(directoryLayer),
         Layer.provide(defaultServerSettingsLayer),
         Layer.provide(
           Layer.succeed(AnalyticsService, {
@@ -1783,6 +1825,53 @@ it.effect(
         const t1 = asThreadId("thread-budget-1");
         const t2 = asThreadId("thread-budget-2");
         const t3 = asThreadId("thread-budget-3");
+
+        const directory = yield* ProviderSessionDirectory;
+        const savedClaude = asThreadId("saved-claude");
+        const savedCodex = asThreadId("saved-codex");
+        const cursor = { threadId: "existing-provider-thread" };
+        yield* directory.upsert({
+          threadId: savedClaude,
+          provider: claudeKind,
+          providerInstanceId: claudeAgentInstanceId,
+          resumeCursor: { resume: "existing-claude" },
+        });
+        yield* directory.upsert({
+          threadId: savedCodex,
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          resumeCursor: cursor,
+        });
+        const focus = { cwd: "/tmp/idle", runtimeMode: "full-access" as const };
+        yield* provider.warmUpStandby!(savedCodex, {
+          ...focus,
+          threadId: savedCodex,
+          providerInstanceId: codexInstanceId,
+        });
+        assert.deepEqual(codexWarmUps.pop()?.resumeCursor, cursor);
+        yield* provider.warmUpStandby!(savedClaude, {
+          ...focus,
+          threadId: savedClaude,
+          providerInstanceId: claudeAgentInstanceId,
+        });
+        assert.equal(claudeWarmUp.mock.calls.length, 0);
+        yield* provider.discardStandbysForCwd!(focus.cwd);
+        assert.deepEqual(codexDiscards.splice(0), [savedCodex]);
+
+        const switched = asThreadId("thread-budget-switch");
+        yield* provider.warmUpStandby!(switched, {
+          ...focus,
+          threadId: switched,
+          providerInstanceId: codexInstanceId,
+        });
+        assert.equal(codexWarmUps.pop()?.threadId, switched);
+        yield* provider.startSession(switched, {
+          ...focus,
+          threadId: switched,
+          provider: claudeKind,
+          providerInstanceId: claudeAgentInstanceId,
+        });
+        assert.deepEqual(codexDiscards.splice(0), [switched]);
 
         // poolOnly skips thread-scoped Codex without burning a budget slot, and runs on pooled fx.
         yield* provider.warmUpStandby!(t1, {
@@ -3291,6 +3380,145 @@ routing.layer("ProviderServiceLive routing", (it) => {
       }),
   );
 
+  it.effect(
+    "stopIdleSession aborts if the live session becomes running while beforeStop runs",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-stop-idle-compaction-race");
+        routing.claude.stopSession.mockClear();
+
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeAgentInstanceId,
+          threadId,
+          cwd: "/tmp/project-stop-idle-race",
+          runtimeMode: "full-access",
+        });
+
+        let afterStopCalls = 0;
+        const originalListSessions = routing.claude.listSessions.getMockImplementation();
+        try {
+          const stopped = yield* provider.stopIdleSession!({
+            threadId,
+            expectedCreatedAt: session.createdAt,
+            expectedUpdatedAt: session.updatedAt,
+            requireLiveSession: true,
+            beforeStop: () =>
+              Effect.sync(() => {
+                // Simulate automatic idle compaction flipping the live session to running mid-reap.
+                routing.claude.listSessions.mockImplementation(() =>
+                  Effect.succeed([{ ...session, status: "running" }]),
+                );
+              }),
+            afterStop: () =>
+              Effect.sync(() => {
+                afterStopCalls += 1;
+              }),
+          });
+          assert.equal(stopped, false);
+          assert.equal(afterStopCalls, 0);
+          assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+
+          // Also abort if the session flips to running AFTER stopIdleSession's pre-checks
+          // (during stopSessionCore's binding lookup right before adapter.stopSession).
+          let listCalls = 0;
+          routing.claude.listSessions.mockImplementation(() => {
+            listCalls += 1;
+            // Calls 1-3 are stopIdleSession's pre-checks; call 4 is stopSessionCore's check right before stopSession.
+            return Effect.succeed([
+              listCalls >= 4 ? { ...session, status: "running" as const } : session,
+            ]);
+          });
+          const stoppedLateRace = yield* provider.stopIdleSession!({
+            threadId,
+            expectedCreatedAt: session.createdAt,
+            expectedUpdatedAt: session.updatedAt,
+            requireLiveSession: true,
+            afterStop: () =>
+              Effect.sync(() => {
+                afterStopCalls += 1;
+              }),
+          });
+          assert.equal(listCalls, 4);
+          assert.equal(stoppedLateRace, false);
+          assert.equal(afterStopCalls, 0);
+          assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+        } finally {
+          if (originalListSessions) {
+            routing.claude.listSessions.mockImplementation(originalListSessions);
+          } else {
+            routing.claude.listSessions.mockReset();
+          }
+          yield* provider.stopSession({ threadId });
+        }
+      }),
+  );
+
+  it.effect(
+    "compactContext failure emits a failed compaction item with unique itemId and restores ready state when idle",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-compact-failure-recovery");
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: "/tmp/project-compact-fail",
+          runtimeMode: "full-access",
+        });
+
+        const eventsRef = yield* Ref.make<Array<ProviderRuntimeEvent>>([]);
+        const consumer = yield* Stream.runForEach(provider.streamEvents, (event) =>
+          Ref.update(eventsRef, (current) => [...current, event]),
+        ).pipe(Effect.forkChild);
+        yield* advanceTestClock(50);
+
+        routing.codex.compactContext.mockImplementationOnce(() =>
+          Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: "codex",
+              method: "compactContext",
+              detail: "Compaction rejected by provider",
+            }),
+          ),
+        );
+
+        const error = yield* Effect.flip(provider.compactContext({ threadId: session.threadId }));
+        assert.include(error.message, "Compaction rejected by provider");
+        yield* advanceTestClock(50);
+        const events = (yield* Ref.get(eventsRef)).filter(
+          (event) => event.threadId === session.threadId,
+        );
+        yield* Fiber.interrupt(consumer);
+
+        const failedItem = events.find(
+          (event) =>
+            event.type === "item.completed" &&
+            event.payload.itemType === "context_compaction" &&
+            event.payload.status === "failed",
+        );
+        assert.isDefined(failedItem);
+        assert.isDefined(failedItem?.itemId);
+        if (failedItem?.type === "item.completed") {
+          assert.include(failedItem.payload.detail ?? "", "Compaction rejected by provider");
+          assert.equal(
+            (failedItem.payload.data as { trigger?: string } | undefined)?.trigger,
+            "manual",
+          );
+        }
+        const readyReset = events.find(
+          (event) =>
+            event.type === "session.state.changed" &&
+            event.payload.state === "ready" &&
+            event.payload.reason === "status:compact_failed",
+        );
+        assert.isDefined(readyReset);
+        yield* provider.stopSession({ threadId });
+      }),
+  );
+
   it.effect("dies when an active session conflicts with its persisted binding", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
@@ -3686,6 +3914,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
         | undefined;
       assert.equal(recovered?.projectInstructions, "Brief v2");
       routing.project.brief = undefined;
+    }),
+  );
+
+  it.effect("sends the note summaries along when the list goes by title", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const note = { title: "Flaky test", summary: "x".repeat(200) };
+      const startWith = (id: string, notes: ReadonlyArray<typeof note>) =>
+        Effect.gen(function* () {
+          routing.project.notes = notes;
+          routing.codex.startSession.mockClear();
+          yield* provider.startSession(asThreadId(id), {
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            threadId: asThreadId(id),
+            cwd: "/tmp/project-notes",
+            runtimeMode: "full-access",
+            roomTools: true,
+          });
+          return routing.codex.startSession.mock.calls[0]?.[0] as ProviderSessionStartInput;
+        });
+
+      const long = yield* startWith(
+        "thread-notes-long",
+        Array.from({ length: 40 }, () => note),
+      );
+      assert.notInclude(long.projectInstructions ?? "", note.summary);
+      assert.include(long.projectInstructionsWithoutNoteTools ?? "", note.summary);
+      assert.notInclude(long.projectInstructionsWithoutNoteTools ?? "", "project_note_");
+
+      const short = yield* startWith("thread-notes-short", [note]);
+      assert.include(short.projectInstructions ?? "", note.summary);
+      assert.isUndefined(short.projectInstructionsWithoutNoteTools);
+      routing.project.notes = [];
     }),
   );
 
@@ -4809,7 +5071,7 @@ validation.layer("ProviderServiceLive validation", (it) => {
 });
 
 /**
- * The session fence and the proven stop (docs/design/fleet.md, Part 3b),
+ * The session fence and the proven stop,
  * against an admission whose fenced threads the test sets.
  */
 function makeFencedProviderServiceLayer() {

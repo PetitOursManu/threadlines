@@ -22,6 +22,7 @@ import {
 } from "../../environments/runtime";
 import { isElectron } from "../../env";
 import { usePrimarySessionAccess } from "../../hooks/useAuthAccess";
+import { useComputerServerSettings } from "../../hooks/useComputerServerSettings";
 import { useSettings } from "../../hooks/useSettings";
 import { pushAlertsSupport, relayLinkOf, usePushAlertsStore } from "../../pushAlerts/pushAlerts";
 import { useStore } from "../../store";
@@ -36,7 +37,7 @@ import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
 
 /**
- * Which settings places are on screen here (docs/design/settings-search.md).
+ * Which settings places are on screen here.
  * A page and the settings search ask the same question, so search counts and
  * results never include a row the page doesn't draw.
  */
@@ -101,7 +102,10 @@ export interface PlaceSignals {
   readonly devices: boolean;
   readonly windowsAppInspection?: boolean;
   readonly windowsAppInteraction?: boolean;
+  readonly windowsAppLaunch?: boolean;
   readonly windowsForegroundControl?: boolean;
+  readonly appApprovalsEnabled?: boolean;
+  readonly chromeApprovalsEnabled?: boolean;
   readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
 }
@@ -170,7 +174,18 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.tools": (s) => !s.phone && s.devices,
   // Both desktops offer Chrome. Only Macs offer native app control.
   "settings.computer": (s) => s.computerControl !== null,
+  "computer.windowsApprovals": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.appApprovalsEnabled === true,
+  "computer.macApprovals": (s) => s.computerControl === "darwin" && s.appApprovalsEnabled === true,
+  "computer.chromeApprovals": (s) =>
+    s.computerControl !== null && s.chromeApprovalsEnabled === true,
   "computer.windows": (s) => s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.enableWindowsLaunch": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppLaunch === true,
   "computer.enableWindowsInteraction": (s) =>
     s.computerControl === "windows" &&
     s.windowsAppInspection === true &&
@@ -232,6 +247,8 @@ export const STATIC_SIGNALS: PlaceSignals = {
   vcsJujutsu: true,
   devices: true,
   computerControl: "darwin",
+  appApprovalsEnabled: true,
+  chromeApprovalsEnabled: true,
   suggestionProviders: new Set(Object.keys(SUGGESTION_SETTINGS)),
 };
 
@@ -345,6 +362,13 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const devices = capabilities?.devices === true;
   const computer = useComputerSettingsDescriptor();
   const computerControl = controlPlatform(computer);
+  const { settings: computerSettings } = useComputerServerSettings(computer?.environmentId ?? null);
+  const appApprovalsEnabled =
+    computerControl === "windows"
+      ? computerSettings.enableWindowsAppInspection
+      : computerSettings.enableComputerUse;
+  const chromeApprovalsEnabled = computerSettings.enableChromeControl;
+  const windowsAppLaunch = computer?.capabilities.windowsAppLaunch === true;
   const windowsForegroundControl = computer?.capabilities.windowsForegroundControl === true;
   const windowsAppInteraction = computer?.capabilities.windowsAppInteraction === true;
   const windowsAppInspection = computer?.capabilities.windowsAppInspection === true;
@@ -377,8 +401,11 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       vcsJujutsu,
       devices,
       computerControl,
+      appApprovalsEnabled,
+      chromeApprovalsEnabled,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsAppLaunch,
       windowsForegroundControl,
       suggestionProviders,
     }),
@@ -394,8 +421,11 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       canSetBackground,
       suggestionProviders,
       computerControl,
+      appApprovalsEnabled,
+      chromeApprovalsEnabled,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsAppLaunch,
       windowsForegroundControl,
       customWorktreesDirectory,
       desktopReach,

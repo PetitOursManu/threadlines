@@ -718,7 +718,7 @@ html[data-glass][data-glass-framed][data-glass-page="art"]
   }
 }
 
-/* Glass (docs/design/custom-themes.md, "Glass in the app"): only while the
+/* Glass: only while the
    active theme has live art, set on <html> by theme/themeApply.ts. The art
    is drawn behind the page (ThemeBackdropLayer); while it runs, its frame
    frosts and tints each calm zone itself, so these surfaces turn clear and
@@ -1177,6 +1177,88 @@ label:has(> select#reasoning-effort) select {
   margin: 0.65rem 0;
 }
 
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.chat-markdown h1 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: 1.2857em; /* 18px */
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+
+.chat-markdown h2 {
+  margin: 1.25rem 0 0.375rem;
+  font-size: 1.1429em; /* 16px */
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+.chat-markdown h3 {
+  margin: 1.125rem 0 0.25rem;
+  font-size: 1.0714em; /* 15px */
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+}
+
+.chat-markdown :is(h4, h5, h6) {
+  margin: 0.875rem 0 0.25rem;
+  font-size: 0.9286em; /* 13px */
+  line-height: 1.5;
+}
+
+.chat-markdown h4 {
+  font-size: 1em;
+}
+
+.chat-markdown h6 {
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+[data-settled-note] .chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: var(--muted-foreground);
+}
+
+/* The inspector keeps its own block spacing and inline sizes. */
+.chat-markdown:not(:where(.chat-markdown-dense *)) :is(h1, h2, h3, h4, h5, h6) {
+  /* A first paragraph's margin can collapse through a quote or loose list. */
+  & + *,
+  & + :is(.chat-markdown-codeblock-group, .chat-markdown-math-display),
+  & + blockquote > p:first-child,
+  & + :is(ul, ol) > li:first-child > p:first-child {
+    margin-top: 0;
+  }
+
+  & + :is(h1, h2, h3, h4, h5, h6) {
+    margin-top: 0.375rem;
+  }
+
+  & :is(strong, b) {
+    font-weight: inherit;
+  }
+
+  & :is(code, .chat-markdown-file-link, .chat-markdown-pull-request-chip) {
+    font-size: 0.857em;
+  }
+
+  & .chat-markdown-file-link-icon {
+    width: 1.167em;
+    height: 1.167em;
+  }
+
+  & .chat-markdown-pull-request-chip svg {
+    width: 1em;
+    height: 1em;
+  }
+}
+
+.chat-markdown :where(li, blockquote) > :is(h1, h2, h3, h4, h5, h6):first-child {
+  margin-top: 0;
+}
+
 .chat-markdown ul {
   padding-left: 1.25rem;
   list-style-type: disc;
@@ -1209,12 +1291,6 @@ label:has(> select#reasoning-effort) select {
 
 .chat-markdown a {
   color: var(--info-foreground);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--info-foreground) 40%, transparent);
-}
-
-.chat-markdown a:hover {
-  opacity: 0.8;
 }
 
 /* A pull request chip is a link drawn as a badge: the badge carries the
@@ -1258,6 +1334,153 @@ label:has(> select#reasoning-effort) select {
   font-size: 0.75rem;
 }
 
+/* Web links across chat, user bubbles, notices, and the composer: typographic
+   link blue with a solid 1px underline, lifted slightly toward --foreground in
+   dark mode so contrast clears 4.5:1 on bubbles, composer cards, and inline
+   code. File, place, and pull-request chips stay untouched. */
+:is(
+  .web-link,
+  .composer-link-token,
+  .chat-markdown
+    a:where(
+      :not(
+        .chat-markdown-file-link,
+        .chat-markdown-place-link,
+        .chat-markdown-pull-request-chip,
+        [data-file-mention]
+      )
+    )
+) {
+  --web-link-color: var(--primary-readable);
+  color: var(--web-link-color);
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in srgb, var(--web-link-color) 55%, transparent);
+  transition:
+    color 120ms ease,
+    text-decoration-color 120ms ease;
+
+  @variant dark {
+    --web-link-color: color-mix(in oklab, var(--primary-readable) 80%, var(--foreground));
+  }
+}
+
+:is(
+  .web-link,
+  .chat-markdown
+    a:where(
+      :not(
+        .chat-markdown-file-link,
+        .chat-markdown-place-link,
+        .chat-markdown-pull-request-chip,
+        [data-file-mention]
+      )
+    )
+) {
+  border-radius: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  -webkit-tap-highlight-color: color-mix(in srgb, var(--primary-readable) 16%, transparent);
+
+  @media (hover: hover) {
+    &:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+
+  &:active {
+    color: color-mix(in oklab, var(--primary-readable) 55%, var(--foreground));
+    text-decoration-color: currentColor;
+  }
+
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1px var(--focus-ring);
+  }
+}
+
+/* A link standing alone as a row or label: color at rest, underline on hover. */
+.web-link[data-standalone] {
+  text-decoration-color: transparent;
+}
+
+@media (hover: hover) {
+  .web-link[data-standalone]:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.web-link[data-standalone]:active {
+  text-decoration-color: currentColor;
+}
+
+/* [`code`](url) reads as a link. Placed after `.chat-markdown :not(pre) > code`
+   so equal specificity resolves in favor of the link color. In dark mode, inline
+   code boxes add a 9% white tint over raised surfaces like --popover dialogs, so
+   lift inline-code links further toward --foreground to keep >= 4.5:1 contrast. */
+.chat-markdown a code {
+  color: inherit;
+}
+
+.chat-markdown :not(pre) > code a,
+.chat-markdown
+  a:where(
+    :not(
+      .chat-markdown-file-link,
+      .chat-markdown-place-link,
+      .chat-markdown-pull-request-chip,
+      [data-file-mention]
+    )
+  ):has(> code) {
+  @variant dark {
+    --web-link-color: color-mix(in oklab, var(--primary-readable) 60%, var(--foreground));
+  }
+}
+
+/* Composer URLs stay editable text at rest, and act as clickable links while
+   the open modifier is held or while the floating action pill is open. */
+.composer-link-token {
+  cursor: text;
+  overflow-wrap: anywhere;
+}
+
+.composer-link-token[data-link-active] {
+  text-decoration-color: currentColor;
+}
+
+[data-link-modifier] .composer-link-token {
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  [data-link-modifier] .composer-link-token:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.composer-link-pill {
+  animation: composer-link-pill-in 120ms ease-out;
+}
+
+@keyframes composer-link-pill-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-link-pill {
+    animation: none;
+  }
+}
+
 /* Agent prose in a sidebar inspector. The same markdown the conversation
    renders, at the density of the rows around it: the drill-in is detail about a
    thread, not a second copy of the thread. Scoped by an opt-in wrapper class so
@@ -1290,6 +1513,11 @@ label:has(> select#reasoning-effort) select {
 
 .chat-markdown-dense .chat-markdown > :last-child {
   margin-bottom: 0;
+}
+
+.chat-markdown-dense .chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: inherit;
+  letter-spacing: normal;
 }
 
 .chat-markdown-dense .chat-markdown h1,
@@ -1685,9 +1913,11 @@ label:has(> select#reasoning-effort) select {
   }
 }
 
+/* Halos go on HTML elements only: on a scaled display an SVG shape's transform
+   animates on the main thread. GraphNodeHalo (components/ui/threadline.tsx) puts
+   one over a graph. */
 .no-thread-halo {
   opacity: 0;
-  transform-box: fill-box;
   transform-origin: center;
 }
 
@@ -1740,10 +1970,9 @@ label:has(> select#reasoning-effort) select {
 }
 
 /* Brand live node halo: the one allowed infinite animation per surface.
-   transform/opacity only; transform-box makes it work on SVG circles too. */
+   transform/opacity only, on HTML elements only (see .no-thread-halo). */
 .thread-halo {
   opacity: 0;
-  transform-box: fill-box;
   transform-origin: center;
 }
 
@@ -3059,11 +3288,15 @@ label:has(> select#reasoning-effort) select {
   height: 36px;
   line-height: 20px;
 }
+/* The name takes the width it needs, so the step follows straight after it.
+   A long name gives way before it can starve the step. */
 .side-name {
-  flex: 0 0 min(40%, 13rem);
+  flex: 0 1 auto;
+  max-width: min(45%, 20rem);
 }
 .side-tail {
   flex: 1;
+  margin-left: 4px;
 }
 [data-timeline-row-kind="review-arrival"] {
   --side-middle: 18px;
@@ -3100,10 +3333,12 @@ label:has(> select#reasoning-effort) select {
   }
   .side-name {
     flex: 1;
+    max-width: none;
   }
   .side-tail {
     order: 1;
     flex: 0 0 100%;
+    margin-left: 0;
     padding-left: 22px;
   }
   /* Stop sits beside the first of the row's two lines. */

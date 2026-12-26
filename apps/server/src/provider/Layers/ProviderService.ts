@@ -18,6 +18,7 @@ import {
   MessageId,
   ModelSelection,
   NonNegativeInt,
+  RuntimeItemId,
   ThreadId,
   ProviderInterruptTurnInput,
   ProviderExternalThreadListInput,
@@ -55,6 +56,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { restartAdmission } from "../../fleet/restartAdmission.ts";
+import { listsNotesByTitle } from "../../projectContext/projectNotesAccess.ts";
 import * as Fiber from "effect/Fiber";
 import { parseSessionKey, sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import * as Layer from "effect/Layer";
@@ -536,7 +538,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const registry = yield* ProviderAdapterRegistry;
   const directory = yield* ProviderSessionDirectory;
   // Watched keys are hidden here, before anything stores, logs or sends an
-  // event (docs/design/secret-scrubbing.md, "Where it runs").
+  // event.
   const secretScrubber = yield* SecretScrubber;
   const admission = yield* ThreadSessionAdmission;
   const projectInstructions = yield* Effect.serviceOption(ProjectInstructions);
@@ -548,7 +550,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
    */
   const withProjectInstructions = <T extends ProviderSessionStartInput>(input: T) =>
     Effect.gen(function* () {
-      const { projectInstructions: _ignored, ...rest } = input;
+      const {
+        projectInstructions: _ignored,
+        projectInstructionsWithoutNoteTools: _ignoredToo,
+        ...rest
+      } = input;
       if (Option.isNone(projectInstructions)) return rest;
       // General Chats have no Device tab; strip persisted or passed `deviceTools`
       // on start, standby, and recovery alike.
@@ -558,12 +564,22 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           : false;
       const { deviceTools: _strippedDeviceTools, ...withoutDeviceTools } = rest;
       const gated = generalChat ? withoutDeviceTools : rest;
-      const text = yield* projectInstructions.value.forSession({
-        sessionKey: input.threadId,
-        runtimeMode: input.runtimeMode,
-        canUseNoteTools: input.roomTools === true || input.guideTools === true,
-      });
-      return text === undefined ? gated : { ...gated, projectInstructions: text };
+      const textFor = (canUseNoteTools: boolean) =>
+        projectInstructions.value.forSession({
+          sessionKey: input.threadId,
+          runtimeMode: input.runtimeMode,
+          canUseNoteTools,
+        });
+      const text = yield* textFor(input.roomTools === true || input.guideTools === true);
+      if (text === undefined) return gated;
+      const withoutNoteTools = listsNotesByTitle(text) ? yield* textFor(false) : undefined;
+      return {
+        ...gated,
+        projectInstructions: text,
+        ...(withoutNoteTools !== undefined
+          ? { projectInstructionsWithoutNoteTools: withoutNoteTools }
+          : {}),
+      };
     });
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -603,6 +619,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         yield* adapterOption.value.discardStandby(entry.discardKey, options).pipe(Effect.ignore);
       }
     });
+  const discardOtherThreadStandby = (threadId: ThreadId, instanceId: ProviderInstanceId) => {
+    const entry = activeStandbys.get(threadId);
+    return entry !== undefined && entry.instanceId !== instanceId
+      ? evictStandbyEntry(threadId, entry, { awaitInterrupt: true })
+      : Effect.void;
+  };
   const pruneExpiredStandbys = (nowMs: number) =>
     Effect.gen(function* () {
       const expired: Array<readonly [string, ActiveStandbyEntry]> = [];
@@ -747,14 +769,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ? {
                 sessionStartKind: latency.sessionStart.kind,
                 agentStartMs: latency.sessionStart.startMs,
+                ...(latency.sessionStart.standbyAdopted !== undefined
+                  ? { standbyAdopted: latency.sessionStart.standbyAdopted }
+                  : {}),
               }
             : {}),
           handoffMs: latency.handoffMs,
+          ...(latency.routeMs !== undefined ? { handoffRouteMs: latency.routeMs } : {}),
           ...(latency.handoffSteps !== undefined
             ? {
                 handoffQueueMs: latency.handoffSteps.queueMs,
                 handoffPrepareMs: latency.handoffSteps.prepareMs,
                 handoffCheckpointMs: latency.handoffSteps.checkpointMs,
+                ...(latency.handoffSteps.beforePrepareMs !== undefined
+                  ? { handoffBeforePrepareMs: latency.handoffSteps.beforePrepareMs }
+                  : {}),
+                ...(latency.handoffSteps.restoreMs !== undefined
+                  ? { handoffRestoreMs: latency.handoffSteps.restoreMs }
+                  : {}),
+                ...(latency.handoffSteps.buildRequestMs !== undefined
+                  ? { handoffBuildRequestMs: latency.handoffSteps.buildRequestMs }
+                  : {}),
+                ...(latency.handoffSteps.stageMs !== undefined
+                  ? { handoffStageMs: latency.handoffSteps.stageMs }
+                  : {}),
+                ...(latency.handoffSteps.claimWaitMs !== undefined
+                  ? { handoffClaimWaitMs: latency.handoffSteps.claimWaitMs }
+                  : {}),
+                ...(latency.handoffSteps.fallbackMs !== undefined
+                  ? { handoffFallbackMs: latency.handoffSteps.fallbackMs }
+                  : {}),
                 ...(latency.handoffSteps.checkpointFailed !== undefined
                   ? { handoffCheckpointFailed: latency.handoffSteps.checkpointFailed }
                   : {}),
@@ -1415,6 +1459,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
         const startBeganAtMs = yield* Clock.currentTimeMillis;
         const startBeganNanos = yield* Clock.monotonicTimeNanos;
+        yield* discardOtherThreadStandby(input.binding.threadId, bindingInstanceId);
         const resumed = yield* adapter.startSession(
           yield* withProjectInstructions({
             threadId: input.binding.threadId,
@@ -1459,6 +1504,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             runtimeMode: input.binding.runtimeMode ?? "full-access",
           }),
         );
+        if (activeStandbys.get(input.binding.threadId)?.instanceId === bindingInstanceId) {
+          activeStandbys.delete(input.binding.threadId);
+        }
         if (resumed.provider !== adapter.provider) {
           return yield* toValidationError(
             input.operation,
@@ -1467,11 +1515,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
 
         const startMs = yield* millisSince(startBeganNanos);
+        const standby =
+          resumed.standbyAdopted !== undefined ? { standbyAdopted: resumed.standbyAdopted } : {};
         turnLatency.sessionStarted(input.binding.threadId, {
           beganAtMs: startBeganAtMs,
           atMs: yield* Clock.currentTimeMillis,
           instanceId: bindingInstanceId,
-          timing: { kind: "resume", startMs },
+          timing: { kind: "resume", startMs, ...standby },
         });
         // As after any start: a conversation it couldn't reopen owes the
         // thread's history, kept in the binding until a send carries it.
@@ -1487,6 +1537,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             communityAgentId: yield* communityAgentIdOf(bindingInstanceId),
           }),
           strategy: "resume-thread",
+          ...standby,
           hasResumeCursor: resumed.resumeCursor !== undefined,
           resumeFailed: historyOwed,
           startMs,
@@ -1797,6 +1848,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           bumpHandoffEpoch(threadId);
           startingInstancesByThread.set(threadId, inFlightHandoff);
         });
+        yield* discardOtherThreadStandby(threadId, resolvedInstanceId);
         const session = yield* adapter.startSession(
           yield* withProjectInstructions({
             ...startInput,
@@ -1817,7 +1869,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
         // Release any standby that this start adopted or discarded (never drop
         // a cwd-scoped pool entry that belonged to a different checkout).
-        activeStandbys.delete(threadId);
+        if (activeStandbys.get(threadId)?.instanceId === resolvedInstanceId) {
+          activeStandbys.delete(threadId);
+        }
         const poolEntry = activeStandbys.get(`pool:${resolvedInstanceId}`);
         if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
           activeStandbys.delete(`pool:${resolvedInstanceId}`);
@@ -1830,6 +1884,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           );
         }
         const sessionStart = {
+          ...(session.standbyAdopted !== undefined
+            ? { standbyAdopted: session.standbyAdopted }
+            : {}),
           kind: classifyProviderSessionStart({
             hasPreviousBinding: persistedBinding !== undefined,
             previousProvider: persistedBinding?.provider,
@@ -1909,6 +1966,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           communityAgentId: instanceInfo.communityAgentId,
         }),
         sessionStartKind: sessionStart.kind,
+        ...(sessionStart.standbyAdopted !== undefined
+          ? { standbyAdopted: sessionStart.standbyAdopted }
+          : {}),
         startMs: sessionStart.startMs,
         previousProvider: persistedBinding?.provider ?? "none",
         providerChanged:
@@ -1962,26 +2022,16 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       input.modelSelection?.model ?? "",
     ].join("\u0000");
 
-  const startEarlySession: ProviderServiceShape["startEarlySession"] = Effect.fn(
-    "startEarlySession",
-  )(function* (threadId, input) {
-    const adapterOption = yield* registry
-      .getByInstance(input.providerInstanceId)
-      .pipe(Effect.option);
-    const earlyMode = Option.isSome(adapterOption)
-      ? adapterOption.value.capabilities.earlySessionStart
-      : undefined;
-    if (earlyMode !== "supported" && earlyMode !== "resume-only") {
-      return "unsupported" as const;
-    }
-    // Resume-only early starts only run when the thread has a usable resume
-    // cursor (never for brand-new threads or threads whose history is owed).
-    if (earlyMode === "resume-only") {
+  // Focus and typing must agree about which saved conversation Send
+  // can reopen, including accounts with a shared continuation identity.
+  const earlyResumeCursor = (
+    threadId: ThreadId,
+    input: Parameters<ProviderServiceShape["startEarlySession"]>[1],
+    instanceInfo: Effect.Success<ReturnType<typeof registry.getInstanceInfo>> | undefined,
+  ) =>
+    Effect.gen(function* () {
       const persistedBinding = Option.getOrUndefined(
         yield* directory.getBinding(threadId).pipe(Effect.orElseSucceed(() => Option.none())),
-      );
-      const instanceInfo = Option.getOrUndefined(
-        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
       );
       const persistedInstanceId = persistedBinding?.providerInstanceId;
       const persistedSharesHistory =
@@ -2001,11 +2051,32 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         persistedSharesHistory && readPersistedHistoryOwed(persistedBinding?.runtimePayload);
       const persistedCursorUsable =
         persistedSharesHistory && !readPersistedEarlyUnused(persistedBinding?.runtimePayload);
-      const hasUsableCursor =
-        !historyOwed &&
-        (input.resumeCursor !== undefined ||
-          (persistedCursorUsable && persistedBinding?.resumeCursor !== undefined));
-      if (!hasUsableCursor) {
+      return historyOwed
+        ? undefined
+        : (input.resumeCursor ??
+            (persistedCursorUsable ? persistedBinding?.resumeCursor : undefined));
+    });
+
+  const startEarlySession: ProviderServiceShape["startEarlySession"] = Effect.fn(
+    "startEarlySession",
+  )(function* (threadId, input) {
+    const adapterOption = yield* registry
+      .getByInstance(input.providerInstanceId)
+      .pipe(Effect.option);
+    const earlyMode = Option.isSome(adapterOption)
+      ? adapterOption.value.capabilities.earlySessionStart
+      : undefined;
+    if (earlyMode !== "supported" && earlyMode !== "resume-only") {
+      return "unsupported" as const;
+    }
+    // Resume-only early starts only run when the thread has a usable resume
+    // cursor (never for brand-new threads or threads whose history is owed).
+    if (earlyMode === "resume-only") {
+      const instanceInfo = Option.getOrUndefined(
+        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
+      );
+      const cursor = yield* earlyResumeCursor(threadId, input, instanceInfo);
+      if (cursor === undefined) {
         return "unsupported" as const;
       }
     }
@@ -2052,7 +2123,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     // Transfer any standby slot this early start will actually adopt (thread
     // slot, process pool, or matching-cwd pool); a mismatched cwd pool stays
     // counted so budget eviction discards it cleanly instead of leaking a 3rd.
-    activeStandbys.delete(threadId);
+    yield* discardOtherThreadStandby(threadId, input.providerInstanceId);
+    if (activeStandbys.get(threadId)?.instanceId === input.providerInstanceId) {
+      activeStandbys.delete(threadId);
+    }
     const poolSlotKey = `pool:${input.providerInstanceId}`;
     const poolEntry = activeStandbys.get(poolSlotKey);
     if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
@@ -2203,6 +2277,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           return;
         }
       }
+      // Claude can claim only fresh chats. Skip resumed chats before
+      // taking a slot that could evict another thread's usable standby.
+      const cursor =
+        input.poolOnly !== true &&
+        (adapter.provider === "claudeAgent" || adapter.provider === "codex")
+          ? yield* earlyResumeCursor(threadId, input, instanceInfo)
+          : undefined;
+      if (adapter.provider === "claudeAgent" && cursor !== undefined) return;
+
       // Prepare project instructions BEFORE reserving a budget slot so another
       // thread cannot evict our reservation before the adapter starts the child.
       const warmInput =
@@ -2215,6 +2298,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             }
           : yield* withProjectInstructions({
               ...input,
+              ...(cursor !== undefined ? { resumeCursor: cursor } : {}),
               threadId,
               providerInstanceId: input.providerInstanceId,
             });
@@ -2230,7 +2314,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       }
       // Process-holding adapters declare `discardStandby` and count against
       // the server-wide `EARLY_SESSION_LIMIT` budget; lightweight metadata /
-      // shared-server warmers (Claude, Pi, OpenCode) do not hold per-thread
+      // shared-server warmers (Pi, OpenCode) do not hold per-thread
       // child processes and still respect blocked-checkout checks above.
       if (adapter.discardStandby !== undefined) {
         const isPooled = poolScope === "process" || poolScope === "cwd";
@@ -2468,8 +2552,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
 
   /**
-   * An early runtime isn't its thread's until something uses it
-   * (docs/early-agent-start.md), so nothing it says reaches any consumer:
+   * An early runtime isn't its thread's until something uses it,
+   * so nothing it says reaches any consumer:
    * the thread, its checkpoints, sleep. Its warnings are held for the thread
    * until it is used. One that starts work or asks the user something on its
    * own is stopped, and isn't started early in that checkout again. Returns
@@ -2660,6 +2744,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     return yield* withTurnAdmissionInFlight(
       input.threadId,
       Effect.gen(function* () {
+        const routeStartedAt = yield* Clock.currentTimeMillis;
         // Using an early session makes it the thread's.
         yield* adoptEarlySession(input.threadId);
         const sessionStartedEarly = earlySessions.takeFirstTurn(input.threadId);
@@ -2690,9 +2775,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           input.requestedAt !== undefined ? Date.parse(input.requestedAt) : Number.NaN;
         let latencySendId: number | undefined;
         if (Number.isFinite(requestedAtMs)) {
+          const nowMs = yield* Clock.currentTimeMillis;
           const { handoffMs, sendId } = turnLatency.sending(input.threadId, {
             requestedAtMs,
-            nowMs: yield* Clock.currentTimeMillis,
+            nowMs,
+            routeMs: Math.max(0, nowMs - routeStartedAt),
             provider: routed.adapter.provider,
             communityAgentId,
             instanceId: routed.instanceId,
@@ -2870,6 +2957,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             hasInput: typeof input.input === "string" && input.input.trim().length > 0,
             ...(input.origin !== undefined ? { origin: input.origin } : {}),
             ...(input.lane !== undefined ? { lane: input.lane } : {}),
+            ...(input.roomAgentCount !== undefined ? { roomAgentCount: input.roomAgentCount } : {}),
             ...providerTurnClientAnalyticsProperties(input.clientDevice),
           });
         }).pipe(
@@ -3489,6 +3577,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           yield* routed.adapter.compactContext(routed.threadId).pipe(
             Effect.catchCause((cause) =>
               Effect.gen(function* () {
+                const failureDetail = Cause.pretty(cause);
+                const failedAt = yield* nowIso;
                 yield* processRuntimeEvent(
                   {
                     instanceId: routed.instanceId,
@@ -3499,19 +3589,48 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                     provider: routed.adapter.provider,
                     providerInstanceId: routed.instanceId,
                     threadId: input.threadId,
-                    createdAt: yield* nowIso,
+                    itemId: RuntimeItemId.make(`manual-compact-failed:${crypto.randomUUID()}`),
+                    createdAt: failedAt,
                     type: "item.completed",
                     payload: {
                       itemType: "context_compaction",
                       status: "failed",
                       title: "Context compaction failed",
-                      detail: Cause.pretty(cause),
+                      detail: failureDetail,
                       data: {
                         trigger: "manual",
+                        error: failureDetail,
                       },
                     },
                   },
                 );
+                const liveAfterFailure = yield* getSession(input.threadId);
+                if (
+                  liveAfterFailure?.activeTurnId === undefined &&
+                  liveAfterFailure?.status !== "closed"
+                ) {
+                  yield* processRuntimeEvent(
+                    {
+                      instanceId: routed.instanceId,
+                      provider: routed.adapter.provider,
+                    },
+                    {
+                      eventId: EventId.make(crypto.randomUUID()),
+                      provider: routed.adapter.provider,
+                      providerInstanceId: routed.instanceId,
+                      threadId: input.threadId,
+                      createdAt: failedAt,
+                      type: "session.state.changed",
+                      payload: {
+                        state: "ready",
+                        reason: "status:compact_failed",
+                        detail: {
+                          trigger: "manual",
+                        },
+                      },
+                    },
+                  );
+                }
                 return yield* Effect.failCause(cause);
               }),
             ),
@@ -4295,6 +4414,54 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         } else if (input.requireLiveSession === true) {
           return false;
         }
+        const isLiveSessionStillReapable = (candidate: ProviderSession | undefined): boolean => {
+          if (
+            (turnAdmissionsInFlight.get(input.threadId) ?? 0) > 0 ||
+            startingInstancesByThread.has(input.threadId) ||
+            earlySessions.waiting(input.threadId) !== undefined ||
+            earlyStartedSessions.has(input.threadId)
+          ) {
+            return false;
+          }
+          if (candidate === undefined) {
+            return input.requireLiveSession !== true;
+          }
+          if (input.expectNoLiveSession === true) {
+            return false;
+          }
+          if (
+            candidate.status === "connecting" ||
+            candidate.status === "running" ||
+            candidate.activeTurnId !== undefined
+          ) {
+            return false;
+          }
+          if (
+            input.allowPendingBackgroundTasks !== true &&
+            (candidate.pendingBackgroundTaskCount ?? 0) > 0
+          ) {
+            return false;
+          }
+          if (
+            input.requireResumable === true &&
+            (candidate.sessionPersistenceDisabled === true || candidate.resumeFailed === true)
+          ) {
+            return false;
+          }
+          if (
+            input.expectedCreatedAt !== undefined &&
+            candidate.createdAt !== input.expectedCreatedAt
+          ) {
+            return false;
+          }
+          if (
+            input.expectedUpdatedAt !== undefined &&
+            candidate.updatedAt !== input.expectedUpdatedAt
+          ) {
+            return false;
+          }
+          return true;
+        };
         if (input.requireResumable === true) {
           const latestBinding = Option.getOrUndefined(
             yield* directory
@@ -4318,11 +4485,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ) {
             return false;
           }
+          // Re-check live status after binding lookup so a compaction or turn
+          // that started during the lookup aborts before running `beforeStop`.
+          if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+            return false;
+          }
         }
         if (input.beforeStop !== undefined) {
           yield* input.beforeStop();
         }
-        turnLatency.sessionStopped(input.threadId);
+        // Re-check live session right before stopping so automatic compaction
+        // or a new turn started during `beforeStop` is never killed mid-flight.
+        if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+          return false;
+        }
         const standbysToDiscard: Array<readonly [string, ActiveStandbyEntry]> = [];
         for (const [slotKey, entry] of activeStandbys) {
           if (slotKey === input.threadId || entry.warmedByThreadId === input.threadId) {
@@ -4332,7 +4508,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         for (const [slotKey, entry] of standbysToDiscard) {
           yield* evictStandbyEntry(slotKey, entry);
         }
-        yield* stopSessionCore({ threadId: input.threadId });
+        if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+          return false;
+        }
+        const stopped = yield* stopSessionCore({
+          threadId: input.threadId,
+          shouldAbort: (live) => !isLiveSessionStillReapable(live),
+        });
+        if (!stopped) {
+          return false;
+        }
+        turnLatency.sessionStopped(input.threadId);
         if (input.afterStop !== undefined) {
           yield* input.afterStop();
         }
@@ -4344,6 +4530,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   /** Stops the key's runtime and marks its binding stopped; nothing else. */
   const stopSessionCore = Effect.fn("stopSessionCore")(function* (input: {
     readonly threadId: ThreadId;
+    readonly shouldAbort?: (live: ProviderSession | undefined) => boolean;
   }) {
     let metricProvider = "unknown";
     return yield* Effect.gen(function* () {
@@ -4362,9 +4549,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // each prompt landed after its turn ends, past the turn's own save.
       let lastResumeCursor: unknown;
       if (routed.isActive) {
-        lastResumeCursor = (yield* routed.adapter.listSessions()).find(
+        let liveSession = (yield* routed.adapter.listSessions()).find(
           (session) => session.threadId === routed.threadId,
-        )?.resumeCursor;
+        );
+        if (input.shouldAbort !== undefined && input.shouldAbort(liveSession)) {
+          return false;
+        }
+        lastResumeCursor = liveSession?.resumeCursor;
         // A thread the session fence holds is stopping for a move: what its
         // agent started is noted first, so the move can prove it gone
         // (quiesceThread). Every other stop skips the process table.
@@ -4373,6 +4564,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           (yield* admission.refusal(parseSessionKey(routed.threadId).threadId)) !== null
         ) {
           yield* routed.adapter.noteBeforeStop(routed.threadId);
+          if (input.shouldAbort !== undefined) {
+            liveSession = (yield* routed.adapter.listSessions()).find(
+              (session) => session.threadId === routed.threadId,
+            );
+            if (input.shouldAbort(liveSession)) {
+              return false;
+            }
+            lastResumeCursor = liveSession?.resumeCursor;
+          }
         }
         // Two stops of one session can race (a move's quiesce and the
         // reactor's session stop): the one that finds it already gone, or
@@ -4383,6 +4583,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ProviderAdapterSessionClosedError: () => Effect.void,
           }),
         );
+      } else if (input.shouldAbort !== undefined && input.shouldAbort(undefined)) {
+        return false;
       }
       const stoppedRunning = managedTurnRunning.get(input.threadId);
       if (stoppedRunning !== undefined && stoppedRunning.instanceId === routed.instanceId) {
@@ -4429,6 +4631,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           communityAgentId: yield* communityAgentIdOf(routed.instanceId),
         }),
       );
+      return true;
     }).pipe(
       withMetrics({
         counter: providerSessionsTotal,

@@ -105,6 +105,8 @@ is off unless you turn it on, and applies to every Claude account.
   use Code Mode usually switches to ordinary tools for good, and Threadlines clears Code Mode from
   that chat's resume state once it opens. On older Claude Code versions (or when Claude Code refuses
   a resume over a temporary error), the chat keeps Code Mode until the cause is fixed.
+- **Starting a chat.** Claude Code refuses Code Mode in a process started ahead of time, so with
+  Code Mode on, a new chat starts Claude when you send the first message instead of while you type.
 - **Auto mode.** Claude Code's safety check reads each program once before it runs, not each tool
   call the program makes, so it can't see values the program works out as it runs.
 - **Rooms.** On Claude Code 2.1.339 and later with a direct Anthropic connection, a quick side
@@ -401,17 +403,33 @@ Fable has content-based fallback for some cybersecurity, biology, chemistry, and
 requests. If a request is flagged, Claude Code may switch that session to Opus and show a transcript
 notice. This can happen from repository context alone in security-heavy or biology-heavy workspaces.
 
+## Claude Opus And Sonnet 5.6
+
+Threadlines shows Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`)
+when Claude Code lists them, which it does from `2.1.354`. That version also points the bare `opus`
+and `sonnet` aliases at them. Threadlines has no entry of its own for either: their names, levels and
+default come from Claude Code, as described under
+[New Claude Models Need No Threadlines Update](#new-claude-models-need-no-threadlines-update). Both
+have a native 1M context window, support `low` through `max` effort, and reason at Medium unless you
+pick another level.
+
+Fast Mode on Opus 5.6 depends on the account. Anthropic offers it on Google Cloud, but not on Claude
+subscriptions or the Claude API, so the picker shows the switch only when Claude Code reports it.
+Opus 5.5 keeps Fast Mode on subscriptions and the API.
+
 ## Claude Opus 5 And 5.5, And Live Model Discovery
 
 Threadlines shows Claude Opus 5.5 when the configured Claude Code binary is `2.1.280` or newer, and
 Claude Opus 5 from `2.1.219`. The canonical model ids are `claude-opus-5-5` and `claude-opus-5`.
-Claude Code `2.1.280` makes Opus 5.5 the model its bare `opus` alias resolves to. Threadlines gives
-a bare `opus` no meaning of its own; `opus-5` still means Claude Opus 5. Both use a native 1M context
-window, support `low` through `max` effort, and expose Claude Code fast mode.
+Claude Code `2.1.280` through `2.1.353` resolve their bare `opus` alias to Opus 5.5. Threadlines
+gives a bare `opus` no meaning of its own; `opus-5` still means Claude Opus 5. Both use a native 1M
+context window, support `low` through `max` effort, and expose Claude Code fast mode. As in Claude
+Code, Opus 5.5 reasons at Medium unless you pick another level, and Opus 5 at High.
 
-Claude Code lists native-1M models only as `<model>[1m]` and labels its `default` row
-"Default (recommended)". Threadlines strips the suffix for known native-1M models and always names
-a live model from its id, so the picker shows the model name rather than the alias label.
+Older Claude Code versions list native-1M models only as `<model>[1m]`, and the `default` row carries a
+label such as "Default (recommended)". Threadlines drops the suffix from a model it knows, or Claude
+Code says, has no other window. It always names a live model from its id, so the picker shows the
+model name rather than the alias label.
 
 Threadlines also reads the model catalog returned by Claude Agent SDK initialization. Models reported
 by the active Claude account appear before Threadlines' curated historical catalog, and the model
@@ -427,11 +445,16 @@ heard of and one it would otherwise expect a newer Claude Code for.
 
 - **Options.** A model Threadlines has no entry of its own for takes the options Claude Code
   reports: its reasoning levels, Fast Mode, and Ultracode when Extra High is among the levels.
-- **Default reasoning.** Claude Code names a model's levels but not which one it defaults to. So
-  such a model starts on `Default`: Threadlines sends no level and Claude Code picks. Choosing
-  `Default` again later clears a level you set. A model with an entry of its own keeps the default
-  that entry marks, once your Claude Code is new enough for that entry. Before that it starts on
-  `Default` too.
+- **Default reasoning.** Claude Code's list names a model's levels but not which one it defaults to.
+  So the status check asks: it switches its own short session to each listed model and reads the
+  level Claude Code would run it at (`applyFlagSettings`, then `getSettings`). Claude Code answers
+  from memory, in a few milliseconds a model, with no request to Anthropic. That level is marked as
+  the default, also over the one in a Threadlines entry. A level you saved in Claude Code with
+  `/effort` is not used, but `CLAUDE_CODE_EFFORT_LEVEL` and an organization's effort limit are,
+  since they decide what runs.
+- **When it does not say.** The SDK leaves `getSettings` out of its published types, so it may
+  change. Without an answer a model keeps the default its Threadlines entry marks. One with no entry
+  starts on `Default`: Threadlines sends no level and Claude Code picks.
 - **A check that cannot ask.** When a status check cannot reach Claude Code, the models it last
   reported stay, in the picker and for chat, titles and commit messages alike. An answer that no
   longer lists a model removes it.

@@ -26,6 +26,7 @@ import {
   type PullRequestWatchEntry,
 } from "~/lib/pullRequestWatch.logic";
 import {
+  invalidateBranchLookup,
   markPullRequestListSettled,
   startPullRequestAttentionRefresh,
 } from "~/lib/pullRequestsReactQuery";
@@ -40,14 +41,17 @@ function readDuePullRequests(queryClient: QueryClient): void {
   for (const pullRequest of watchedPullRequestsOnScreen()) {
     const host =
       canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
-    const options = pullRequestLookupQueryOptions({
-      key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
-      environmentId: pullRequest.environmentId,
-      projectId: pullRequest.projectId,
-      ...(host ? { host } : {}),
-      repository: pullRequest.repository,
-      item: { number: pullRequest.number },
-    });
+    const options = pullRequestLookupQueryOptions(
+      {
+        key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
+        environmentId: pullRequest.environmentId,
+        projectId: pullRequest.projectId,
+        ...(host ? { host } : {}),
+        repository: pullRequest.repository,
+        item: { number: pullRequest.number },
+      },
+      "active",
+    );
     const query = queryClient.getQueryState(options.queryKey);
     if (query?.fetchStatus === "fetching") continue;
     const data = query?.data;
@@ -105,8 +109,16 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
   const stopAttention = startPullRequestAttentionRefresh(queryClient);
   const stopWatch = startPullRequestWatch(queryClient);
   const stopRecords = startPullRequestRecordsSync({
-    onSettled: (environmentId, record) => {
-      if (record.state === "open") return;
+    onStateChange: (environmentId, record, previous) => {
+      invalidateBranchLookup(queryClient, environmentId, {
+        branch: record.headBranch,
+        record,
+        wasOpen: previous?.state === "open",
+      });
+      if (previous && previous.headBranch !== record.headBranch) {
+        invalidateBranchLookup(queryClient, environmentId, { branch: previous.headBranch, record });
+      }
+      if (previous?.state !== "open" || record.state === "open") return;
       markPullRequestListSettled(queryClient, { environmentId, state: record.state });
     },
   });

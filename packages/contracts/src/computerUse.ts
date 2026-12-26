@@ -92,6 +92,8 @@ export const ComputerActiveGrantSummary = Schema.Struct({
 export type ComputerActiveGrantSummary = typeof ComputerActiveGrantSummary.Type;
 
 export const ComputerApprovalDecision = Schema.Literals([
+  "launch_thread",
+  "launch_only",
   "allow_once",
   "allow_thread",
   "block",
@@ -100,13 +102,38 @@ export const ComputerApprovalDecision = Schema.Literals([
 ]);
 export type ComputerApprovalDecision = typeof ComputerApprovalDecision.Type;
 
+export type WindowsWindowAccess = "snapshot" | "interact" | "foreground";
+
+export function windowsAccessAllows(access: WindowsWindowAccess, operation: string) {
+  return (
+    operation === "snapshot" ||
+    operation === "screenshot" ||
+    (operation === "interact" && access !== "snapshot") ||
+    (operation === "foreground" && access === "foreground")
+  );
+}
+
 export const ComputerAppApprovalRequest = Schema.Struct({
+  launch: Schema.optionalKey(
+    Schema.Struct({
+      computerName: Schema.String,
+      publisher: TrimmedNonEmptyString,
+      source: Schema.String,
+      resolvedTarget: Schema.optionalKey(Schema.String),
+      includesInteraction: Schema.Boolean,
+      includesForeground: Schema.Boolean,
+      overwriteWarning: Schema.Boolean,
+    }),
+  ),
   windows: Schema.optionalKey(
     Schema.Struct({
       computer: Schema.String,
       publisher: Schema.String,
       pid: Schema.Int,
       operation: Schema.Literals(["snapshot", "screenshot", "interact", "foreground"]),
+      includesInteraction: Schema.optionalKey(Schema.Boolean),
+      includesForeground: Schema.optionalKey(Schema.Boolean),
+      canAlwaysAllow: Schema.optionalKey(Schema.Boolean),
       actionSummary: Schema.optionalKey(Schema.String),
       overwriteWarning: Schema.optionalKey(Schema.Boolean),
       candidates: Schema.Array(Schema.Struct({ windowId: Schema.Int, title: Schema.String })),
@@ -143,6 +170,7 @@ export const ComputerChromeTabApprovalRequest = Schema.Struct({
   phase: Schema.optionalKey(ComputerChromeTabApprovalPhase),
   /** Browser name to show while `phase === "connecting"` (e.g. `"Google Chrome"`). */
   connectingBrowserLabel: Schema.optionalKey(Schema.String),
+  automatic: Schema.optionalKey(Schema.Boolean),
   tabs: Schema.Array(EligibleChromeTabSummary),
   reason: Schema.optionalKey(Schema.String),
   createdAt: TrimmedNonEmptyString,
@@ -166,6 +194,7 @@ export const ComputerChromeOpenTabApprovalRequest = Schema.Struct({
   phase: Schema.optionalKey(ComputerChromeOpenTabApprovalPhase),
   /** Browser name to show while `phase === "connecting"` (e.g. `"Google Chrome"`). */
   connectingBrowserLabel: Schema.optionalKey(Schema.String),
+  automatic: Schema.optionalKey(Schema.Boolean),
   browserId: ChromeBrowserId,
   browserLabel: TrimmedNonEmptyString,
   url: TrimmedNonEmptyString,
@@ -204,8 +233,10 @@ export type ComputerApprovalRequest = typeof ComputerApprovalRequest.Type;
 export const ComputerControlStatus = Schema.Struct({
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppLaunch: Schema.optionalKey(Schema.Boolean),
   enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   windowsInteractionReady: Schema.optionalKey(Schema.Boolean),
+  windowsLaunchReady: Schema.optionalKey(Schema.Boolean),
   windowsForegroundReady: Schema.optionalKey(Schema.Boolean),
   windowsHelperReady: Schema.optionalKey(Schema.Boolean),
   desktopBridgeAvailable: Schema.Boolean,
@@ -237,6 +268,8 @@ export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
   /** Only clients that displayed the write permission can approve it. */
+  confirmLaunch: Schema.optionalKey(Schema.Boolean),
+  confirmWindow: Schema.optionalKey(Schema.Boolean),
   confirmInteraction: Schema.optionalKey(Schema.Boolean),
   confirmForeground: Schema.optionalKey(Schema.Boolean),
   windowId: Schema.optionalKey(Schema.Int),
@@ -616,7 +649,11 @@ export const ChromeReleaseToolInput = Schema.Struct({
 // Windows has a separate schema so Mac tools never advertise Windows-only modes.
 const windowsWindow = { bundleId: TrimmedNonEmptyString, pid: Schema.Int, windowId: Schema.Int };
 const windowsMode = Schema.optionalKey(Schema.Literals(["background", "foreground"]));
-const windowsForeground = { ...windowsWindow, mode: Schema.Literal("foreground") };
+const windowsForeground = {
+  ...windowsWindow,
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  mode: Schema.Literal("foreground"),
+};
 const windowsRef = { snapshotId: TrimmedNonEmptyString, ref: TrimmedNonEmptyString };
 const windowsFrame = {
   snapshotId: Schema.optionalKey(TrimmedNonEmptyString),
@@ -630,6 +667,16 @@ const windowsPointer = {
   point: Schema.optionalKey(ComputerPointSchema),
   grantId: Schema.optionalKey(TrimmedNonEmptyString),
 };
+export const WindowsAppsToolInput = Schema.Struct({
+  ...ComputerAppsToolInput.fields,
+  includeInstalled: Schema.optionalKey(Schema.Boolean),
+  query: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export const WindowsLaunchInput = Schema.Struct({
+  action: Schema.Literal("launch"),
+  launchId: TrimmedNonEmptyString,
+  reason: Schema.optionalKey(Schema.String),
+});
 export const WindowsActionInputs = {
   click: Schema.Struct({
     ...windowsPointer,
@@ -656,14 +703,25 @@ export const WindowsActionInputs = {
     from: ComputerPointSchema,
     to: ComputerPointSchema,
   }),
-  app: Schema.Struct({ ...windowsForeground, action: Schema.Literals(["focus", "restore"]) }),
+  app: Schema.Struct({
+    ...windowsWindow,
+    grantId: windowsForeground.grantId,
+    mode: windowsMode,
+    action: Schema.Literals(["focus", "restore", "menu"]),
+    menuPath: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  }),
 };
+
+export function isWindowsOcrRef(ref: unknown): boolean {
+  return typeof ref === "string" && /^t[0-9]+$/u.test(ref);
+}
 
 export function validWindowsAction(
   action: string,
   p: Record<string, unknown>,
   foregroundEnabled: boolean,
 ) {
+  if (isWindowsOcrRef(p.ref) && action !== "click" && action !== "scroll") return false;
   const foreground = p.mode === "foreground";
   if (p.mode !== undefined && p.mode !== "background" && !foreground) return false;
   if (
@@ -683,16 +741,35 @@ export function validWindowsAction(
     !!p.ref &&
     p.frameId === undefined &&
     p.point === undefined;
+  if (action === "app" && p.action === "menu")
+    return (
+      !foreground &&
+      Array.isArray(p.menuPath) &&
+      p.menuPath.length >= 1 &&
+      p.menuPath.length <= 6 &&
+      p.menuPath.every(
+        (s: unknown) =>
+          typeof s === "string" &&
+          s.length > 0 &&
+          s.length <= 160 &&
+          s === s.trim() &&
+          !s.includes("\0"),
+      ) &&
+      Object.keys(p).every((k) =>
+        ["bundleId", "pid", "windowId", "grantId", "action", "menuPath", "mode"].includes(k),
+      )
+    );
+  if (p.menuPath !== undefined) return false;
   const basic = action === "click" || action === "type" || action === "scroll";
   if (!foreground)
     return basic && ref && !p.doubleClick && (p.button === undefined || p.button === "left");
-  if (!foregroundEnabled || p.grantId !== undefined) return false;
+  if (!foregroundEnabled) return false;
   if (action === "app") return p.action === "focus" || p.action === "restore";
   if (action === "press")
     return (
       ref &&
       typeof p.key === "string" &&
-      /^(enter|tab|shift\+tab|escape|space|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$/iu.test(
+      /^(enter|tab|shift\+tab|escape|space|backspace|delete|home|end|(?:arrow)?(?:left|right|up|down)|pageup|pagedown)$/iu.test(
         p.key,
       )
     );

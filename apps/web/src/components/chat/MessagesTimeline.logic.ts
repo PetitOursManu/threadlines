@@ -49,8 +49,8 @@ import {
   isSideRow,
   placeSideExchanges,
   planSideExchanges,
-  sideAnswerLiveWork,
   sideExchangeBreaks,
+  sideLive,
   type SideAnswerView,
   type SideExchangePlan,
 } from "./sideAnswers";
@@ -167,7 +167,8 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         /** A side answer's steps (sideAnswers.ts); absent for the working
          *  agent's own. */
         sideTurnId?: SideTurnId | undefined;
-        sideReview?: ChatMessage | undefined;
+        /** Set on a side answer's steps under its open row: the question. */
+        sideDetail?: ChatMessage | undefined;
         groupedEntries: WorkLogEntry[];
         /** Agent lifecycle entries this group swallowed. Never rendered and never
          *  counted, but kept so the group still exists on a turn that did nothing
@@ -213,11 +214,13 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         assistantModelFallback?: ModelFallbackState | undefined;
         assistantTurnDiffSummary?: TurnDiffSummary | undefined;
         revertTurnCount?: number | undefined;
+        /** Set on a side answer under its open row: the question. */
+        sideDetail?: ChatMessage | undefined;
         /** A side answer to an independent review: the request, for its tag. */
         sideReview?: ChatMessage | undefined;
-        /** A side answer posted below the work that went on after its
-         *  question: the question, to link back to. */
-        sideReplyTo?: ChatMessage | undefined;
+        /** Your side question, with its link or note in the next row: that row
+         *  takes most of the gap under the bubble. */
+        noteBelow?: boolean | undefined;
       }
     | {
         kind: "proposed-plan";
@@ -276,7 +279,7 @@ export type MessagesTimelineRow = TimelineRowPlacement &
       }
     | {
         /** A note an agent suggested in this thread, waiting for Keep or
-         *  Discard (docs/design/project-brief-notes.md). Read from the
+         *  Discard. Read from the
          *  computer's project context, not the thread: it is not an approval
          *  or an activity, and nothing that decides the thread needs the user
          *  sees it. Placed after its turn's content (placeNoteSuggestions). */
@@ -317,6 +320,9 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         }>;
       }
     | {
+        /** A side exchange's row in the chat: a review that landed, the
+         *  answer to your question, or the reply to an agent's question
+         *  (sideAnswers.ts). Its steps and answer follow it while it is open. */
         kind: "review-arrival";
         id: string;
         createdAt: string;
@@ -325,24 +331,18 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         delivery: ChatMessage | undefined;
       }
     | {
-        /** A side answer's state line: answering (with Stop), or how it ended
-         *  without a reply. See sideAnswers.ts. */
+        /** The line under your side question: a link down to its row, or how
+         *  it ended without a reply. See sideAnswers.ts. */
         kind: "side-status";
         id: string;
         createdAt: string;
         sideTurnId: SideTurnId;
         participantId: ThreadParticipantId | null;
-        /** The question, or an agent's request with how it ended. */
         question: ChatMessage;
-        /** The answer, once there is one: `answered-below` links to it. */
-        answerMessageId: MessageId | null;
-        state: "answering" | "stopping" | "failed" | "stopped" | "answered-below";
+        /** The exchange's row, which `answered-below` links to. */
+        rowId: string;
+        state: "failed" | "stopped" | "answered-below";
         error: string | null;
-        /** The user's side question has its controls in the box. */
-        compact: boolean;
-        /** The step the answer is on (sideAnswerLiveWork); null between
-         *  steps, and while the working row names it instead. */
-        liveStep: string | null;
       }
   );
 
@@ -358,6 +358,13 @@ export const NO_STABLE_TIMELINE_ROWS: StableMessagesTimelineRowsState = {
   result: [],
   shared: NO_TIMELINE_ROWS_SHARED,
 };
+
+export function hasAnswerFooter(row: Extract<MessagesTimelineRow, { kind: "message" }>) {
+  return (
+    row.turnSummary !== null ||
+    (row.sideDetail !== undefined && !row.assistantTurnInProgress && !row.message.streaming)
+  );
+}
 
 export function resolveAssistantMessageCopyState({
   text,
@@ -498,7 +505,7 @@ export const deriveRememberedMessagesTimelineRows = threadMemoOfInput(
   { roomAgentNames: (left, right) => shallow(left, right) },
 );
 
-export function deriveMessagesTimelineRows(input: {
+type TimelineRowsInput = {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   isWorking: boolean;
   /** Agents still running or waiting, whichever turn spawned them. The working
@@ -523,7 +530,8 @@ export function deriveMessagesTimelineRows(input: {
   sideAnswers?: ReadonlyArray<SideAnswerView> | undefined;
   /** Finished exchanges still showing their result in the box before insertion. */
   pendingSideTurnIds?: ReadonlySet<SideTurnId> | undefined;
-  expandedSideTurnIds?: ReadonlySet<SideTurnId> | undefined;
+  /** Side exchange rows the reader opened (true) or folded (false). */
+  openedSideTurns?: ReadonlyMap<SideTurnId, boolean> | undefined;
   /** The room's open requests, by the message that made them: an agent's
    *  ask its call stopped waiting for (`replyAsMessage`) is no longer what
    *  the call is on. */
@@ -536,9 +544,196 @@ export function deriveMessagesTimelineRows(input: {
   roomAgentNames?: RoomAgentNames | null | undefined;
   /** Notes agents suggested in this thread, still waiting for the user. */
   noteSuggestions?: ReadonlyArray<ProjectNoteSuggestion> | undefined;
-}): MessagesTimelineRow[] {
+};
+
+interface CompletedPrefix {
+  input: TimelineRowsInput;
+  userIndex: number;
+  rows: MessagesTimelineRow[];
+  shownPageIds: Set<string>;
+}
+
+// deriveTimelineEntries rebuilds the envelopes on every chunk. The payloads
+// are immutable and survive until their thread leaves the detail cache.
+const completedPrefixes = new WeakMap<object, CompletedPrefix>();
+
+function payload(entry: TimelineEntry): object {
+  switch (entry.kind) {
+    case "message":
+      return entry.message;
+    case "work":
+      return entry.entry;
+    case "page":
+      return entry.page;
+    case "command-request":
+      return entry.request;
+    case "workflow-run":
+      return entry.run;
+    case "mcp-app":
+      return entry.app;
+    case "proposed-plan":
+      return entry.proposedPlan;
+    case "moved-in":
+      return entry.movedIn;
+    case "fork-context":
+      return entry.forkContext;
+    case "subagent-result":
+      return entry.result;
+    case "subagent-live":
+      return entry.live;
+  }
+}
+
+function samePrefix(prefix: CompletedPrefix, input: TimelineRowsInput, userIndex: number) {
+  const prior = prefix.input;
+  if (
+    prefix.userIndex !== userIndex ||
+    prior.activeTurnId !== input.activeTurnId ||
+    prior.workingParticipantId !== input.workingParticipantId ||
+    !shallow(
+      prior.turnDiffSummaryByAssistantMessageId,
+      input.turnDiffSummaryByAssistantMessageId,
+    ) ||
+    !shallow(prior.revertTurnCountByUserMessageId, input.revertTurnCountByUserMessageId)
+  )
+    return false;
+  for (let i = 0; i <= userIndex; i++) {
+    const a = prior.timelineEntries[i]!;
+    const b = input.timelineEntries[i]!;
+    if (
+      a !== b &&
+      (a.kind !== b.kind ||
+        a.id !== b.id ||
+        a.createdAt !== b.createdAt ||
+        (payload(a) !== payload(b) &&
+          !(a.kind === "work" && b.kind === "work" && samePlainValue(a.entry, b.entry))))
+    )
+      return false;
+  }
+  // A request time can change a previous answer's worked duration.
+  return sameRequests(prior.timelineEntries, input.timelineEntries, userIndex);
+}
+
+function sameRequests(a: readonly TimelineEntry[], b: readonly TimelineEntry[], start: number) {
+  const nextRequest = (entries: readonly TimelineEntry[], index: number) => {
+    for (; index < entries.length; index++) {
+      const entry = entries[index]!;
+      if (entry.kind === "work" && entry.entry.providerLifecyclePhase === "preparing") break;
+    }
+    return index;
+  };
+  let i = start;
+  let j = start;
+  while (true) {
+    i = nextRequest(a, i);
+    j = nextRequest(b, j);
+    if (i === a.length || j === b.length) return i === a.length && j === b.length;
+    if (a[i++]!.createdAt !== b[j++]!.createdAt) return false;
+  }
+}
+
+// A user message resets stretches, folding and turn summaries. Only split
+// there when no placement, lifecycle or tracker can cross that boundary.
+function independentExchange(input: TimelineRowsInput): number {
+  const { timelineEntries, activeTurnId, liveAgentTrackerKeys } = input;
+  if (
+    !input.isWorking ||
+    input.sideAnswers?.length ||
+    input.noteSuggestions?.length ||
+    liveAgentTrackerKeys?.turnIds.size ||
+    liveAgentTrackerKeys?.spawnCallIds.size
+  )
+    return -1;
+  let concrete = false;
+  for (let i = timelineEntries.length - 1; i > 0; i--) {
+    const entry = timelineEntries[i]!;
+    if (entry.kind === "message") {
+      if (entry.message.sideTurnId !== undefined || entry.message.fromAgent !== undefined)
+        return -1;
+      if (startsExchange(entry.message)) return concrete ? i : -1;
+      if (
+        entry.message.role !== "assistant" ||
+        (entry.message.turnId ?? null) !== (activeTurnId ?? null)
+      )
+        return -1;
+      concrete = true;
+    } else if (entry.kind === "work") {
+      const work = entry.entry;
+      if (
+        (work.turnId != null && work.turnId !== activeTurnId) ||
+        (work.modelFallback && (activeTurnId == null || work.modelFallback.turnId !== activeTurnId))
+      )
+        return -1;
+      if (
+        !work.providerLifecyclePhase &&
+        !isSubagentAttributedEntry(entry) &&
+        (work.turnId ?? null) === (activeTurnId ?? null)
+      )
+        concrete = true;
+    } else if (entry.kind === "page" || entry.kind === "command-request") {
+      const turn = entry.kind === "page" ? entry.page.turnId : entry.request.turnId;
+      if (turn != null && turn !== activeTurnId) return -1;
+    } else return -1;
+  }
+  return -1;
+}
+
+function canKeepPrefix(input: TimelineRowsInput, userIndex: number) {
+  const active = input.activeTurnId ?? null;
+  for (let i = 0; i < userIndex; i++) {
+    const entry = input.timelineEntries[i]!;
+    if (active != null && concreteTimelineEntryTurnId(entry) === active) return false;
+    if (entry.kind === "work") {
+      const work = entry.entry;
+      if (
+        (work.turnId == null && isRunningCommandWorkEntry(work)) ||
+        (work.modelFallback && work.modelFallback.turnId === active) ||
+        (work.providerLifecyclePhase && active == null)
+      )
+        return false;
+    }
+  }
+  return true;
+}
+
+export function deriveMessagesTimelineRows(input: TimelineRowsInput): MessagesTimelineRow[] {
+  const userIndex = independentExchange(input);
+  if (userIndex < 0) return deriveRows(input);
+  const key = payload(input.timelineEntries.find((entry) => entry.kind === "message")!);
+  const prefix = completedPrefixes.get(key);
+  if (prefix && samePrefix(prefix, input, userIndex)) {
+    const tail = deriveRows(
+      { ...input, timelineEntries: input.timelineEntries.slice(userIndex) },
+      new Set(prefix.shownPageIds),
+    );
+    // Keep the user's original padding, which depends on the row above.
+    return prefix.rows.concat(tail.slice(1));
+  }
+  const rows = deriveRows(input);
+  if (canKeepPrefix(input, userIndex)) {
+    const boundary = rows.findLastIndex(
+      (row) => row.kind === "message" && startsExchange(row.message),
+    );
+    const shownPageIds = new Set<string>();
+    for (let i = 0; i < boundary; i++) {
+      const row = rows[i]!;
+      if (row.kind === "page") shownPageIds.add(row.page.pageId);
+    }
+    completedPrefixes.set(key, {
+      input,
+      userIndex,
+      rows: rows.slice(0, boundary + 1),
+      shownPageIds,
+    });
+  }
+  return rows;
+}
+
+function deriveRows(
+  input: TimelineRowsInput,
+  shownPageIds = new Set<string>(),
+): MessagesTimelineRow[] {
   const nextRows: MessagesTimelineRow[] = [];
-  const shownPageIds = new Set<string>();
   const visibleTimelineEntries = settleTurnsAboveResponse(
     deriveVisibleTimelineEntries(input),
     input.isWorking ? (input.activeTurnId ?? null) : null,
@@ -548,7 +743,7 @@ export function deriveMessagesTimelineRows(input: {
       ? []
       : planSideExchanges({
           views: input.sideAnswers ?? [],
-          expanded: input.expandedSideTurnIds ?? NO_EXPANDED_SIDE_ANSWERS,
+          opened: input.openedSideTurns ?? NO_OPENED_SIDE_TURNS,
         });
   const sideBreaks = sideExchangeBreaks(sidePlans);
   // Turn-request markers are hidden once a turn settles, so read them from
@@ -805,20 +1000,11 @@ export function deriveMessagesTimelineRows(input: {
     input.isWorking || liveAgentCount > 0
       ? takeLiveAgentTrackers(settledRows, input.liveAgentTrackerKeys ?? NO_LIVE_AGENT_TRACKER_KEYS)
       : { rows: settledRows, tracker: NO_TAKEN_TRACKER };
-  // The side answer the working row narrates, if any: its own line leaves the
-  // step to the working row.
-  let narratedSideTurnId: SideTurnId | null = null;
   if (input.isWorking) {
     // The working row is the turn's one fixed anchor: it renders for the whole
     // turn, whatever the tail is, so the live node, the timer, and the agent
     // tracker never teleport between homes. Its word is the step running now.
-    const { narrates, ...anchor } = resolveLiveAnchor(
-      nextRows,
-      visibleTimelineEntries,
-      input,
-      sidePlans,
-    );
-    narratedSideTurnId = narrates;
+    const anchor = resolveLiveAnchor(nextRows, visibleTimelineEntries, input, sidePlans);
     rows.push({
       ...UNPLACED,
       kind: "working",
@@ -885,8 +1071,6 @@ export function deriveMessagesTimelineRows(input: {
   return placeRows(
     placeNoteSuggestions(
       placeSideExchanges(foldFinishedStretches(rows, input.isWorking), sidePlans, {
-        roomAgentNames: input.roomAgentNames ?? null,
-        narratedSideTurnId,
         pending: input.pendingSideTurnIds,
       }),
       input.noteSuggestions ?? [],
@@ -1018,7 +1202,7 @@ function takeLiveAgentTrackers(
       };
 }
 
-const NO_EXPANDED_SIDE_ANSWERS: ReadonlySet<SideTurnId> = new Set();
+const NO_OPENED_SIDE_TURNS: ReadonlyMap<SideTurnId, boolean> = new Map();
 
 /** How long a stretch of work took: its first step's start to its last
  *  finished step's end. Null while nothing in it has finished. */
@@ -1138,7 +1322,7 @@ function placeRows(
   // A review's details extend the reviewer's line. Opening one never
   // changes where the caller's line starts or ends.
   const detail = (row: MessagesTimelineRow) =>
-    (row.kind === "work" || row.kind === "message") && row.sideReview !== undefined;
+    (row.kind === "work" || row.kind === "message") && row.sideDetail !== undefined;
   const hasDetails = rows.some(detail);
   const agentLines = hasDetails
     ? placeAgentLines(
@@ -1155,14 +1339,14 @@ function placeRows(
   const agentsOwn = (row: MessagesTimelineRow) => isAgentRow(row) && !isSideRow(row);
   let above: MessagesTimelineRow | undefined;
   return rows.map((row, index) => {
-    if ((row.kind === "work" || row.kind === "message") && row.sideReview) {
+    if ((row.kind === "work" || row.kind === "message") && row.sideDetail) {
       const placement =
         row.kind === "message" || !rows[index + 1] || !detail(rows[index + 1]!) ? "end" : "through";
       return withAgentLine(row, {
         placement: arrival?.placement === "through" ? "through" : arrival ? "past" : placement,
         nested: arrival ? placement : null,
         heads: false,
-        agent: row.sideReview.participantId ?? null,
+        agent: row.sideDetail.participantId ?? null,
         turnId: null,
         echoesAnswer: false,
         asWritten: null,
@@ -1298,6 +1482,9 @@ function placeAgentLines(
     } else if (row.kind === "side-status") {
       answerer.set(row.sideTurnId, row.participantId);
       asker.set(row.sideTurnId, row.question.fromAgent?.participantId);
+    } else if (row.kind === "review-arrival") {
+      answerer.set(row.view.sideTurnId, row.view.participantId);
+      asker.set(row.view.sideTurnId, row.view.askedBy?.participantId);
     }
   }
   // Who answers `sideTurnId`, the thread's own agent included; `fallback`
@@ -1491,9 +1678,13 @@ function placeAgentLines(
     if (!isAnswer(rows[start]!)) {
       for (let cursor = start + 1; cursor < rows.length; cursor += 1) {
         const row = rows[cursor]!;
+        // A review someone else asked for ends the stretch. The answer to
+        // your own question lands on the line of the agent that kept working.
         if (
           breaksStretch(row) ||
-          (row.kind === "review-arrival" && row.view.askedBy?.participantId !== agent)
+          (row.kind === "review-arrival" &&
+            row.view.askedBy?.participantId !== agent &&
+            !(row.view.kind === "ask" && row.view.askedBy === null))
         ) {
           break;
         }
@@ -1891,9 +2082,8 @@ function resolveWorkingAnchorLabel(
  * there is one ("Waiting for approval", "Thinking"), else the step running
  * right now in the active exchange ("Reading service.ts"), else "Working".
  * While the agent's one running step is an ask or review another agent is
- * still answering, the row says what that agent is doing instead (`narrates`
- * names that answer): the call itself has nothing new to say until the
- * answer comes back.
+ * still answering, the row says who it is waiting for: the answer's own row
+ * shows what that agent is doing.
  */
 function resolveLiveAnchor(
   rows: ReadonlyArray<MessagesTimelineRow>,
@@ -1910,13 +2100,12 @@ function resolveLiveAnchor(
 ): {
   readonly label: string;
   readonly thought: string | null;
-  readonly narrates: SideTurnId | null;
 } {
   const { roomAgentNames } = input;
   const thought = resolveLiveThought(visibleTimelineEntries);
   const label = resolveWorkingAnchorLabel(visibleTimelineEntries, input.activeStatusLabel);
   if (label !== "Working") {
-    return { label, thought, narrates: null };
+    return { label, thought };
   }
   const lastUserIndex = rows.findLastIndex(
     (row) => row.kind === "message" && startsExchange(row.message),
@@ -1954,17 +2143,21 @@ function resolveLiveAnchor(
           ? `${agent} is working`
           : label,
       thought,
-      narrates: null,
     };
   }
-  const narrated = waitedOn ? narrateSideAnswer(waitedOn, roomAgentNames) : null;
-  if (waitedOn && narrated) {
-    return { ...narrated, narrates: waitedOn.sideTurnId };
+  // An agent's question has its reply's row in the chat, which shows the
+  // answerer's step. The working row says who its agent is waiting for.
+  const answerer = waitedOn ? roomAgentNames?.get(roomAgentKey(waitedOn.participantId)) : undefined;
+  if (answerer !== undefined) {
+    const agent = roomAgentNames?.get(roomAgentKey(input.workingParticipantId ?? null));
+    return {
+      label: agent ? `${agent} is waiting for ${answerer}` : `Waiting for ${answerer}`,
+      thought,
+    };
   }
   return {
     label: liveActivityLabel(running.map(({ step }) => step)) ?? label,
     thought,
-    narrates: null,
   };
 }
 
@@ -1993,32 +2186,6 @@ function sideAnswerAwaitedBy(
         openAgentRequestByMessageId?.get(view.question.id)?.replyAsMessage !== true,
     ) ?? null
   );
-}
-
-/**
- * A side answer in the working row's words: the agent's name and the step it
- * is running ("GPT-6.1-Sol: Reading service.ts"), else that it is still at it
- * ("GPT-6.1-Sol is reviewing"), with the newest words of a thought it is
- * having. Null when the room has no name for the agent.
- */
-function narrateSideAnswer(
-  view: SideAnswerView,
-  roomAgentNames: RoomAgentNames | null | undefined,
-): { readonly label: string; readonly thought: string | null } | null {
-  const name = roomAgentNames?.get(roomAgentKey(view.participantId));
-  if (name === undefined) {
-    return null;
-  }
-  const { step, thought } = sideAnswerLiveWork(view, roomAgentNames);
-  return {
-    label:
-      view.state === "stopping"
-        ? `${name} is stopping`
-        : step !== null
-          ? `${name}: ${step}`
-          : `${name} is ${view.kind === "review" ? "reviewing" : "answering"}`,
-    thought,
-  };
 }
 
 /** The newest words of the thought running right now, when the newest step in
@@ -2413,6 +2580,30 @@ function workRowMatchesActiveTurn(
   return row.groupedEntries.some((entry) => entry.turnId === activeTurnId);
 }
 
+// At a turn boundary, stabilization may keep older objects than the next
+// prefix cache does. Recognize either identity on subsequent chunks.
+const sourcesByResult = new WeakMap<MessagesTimelineRow[], MessagesTimelineRow[]>();
+
+// A working label and an unfinished answer cannot add a finished tool
+// call or clear a sign-in step. Only the author line can change here.
+function keepsSharedRows(a: MessagesTimelineRow, b: MessagesTimelineRow) {
+  if (a.kind === "working" && b.kind === "working") return true;
+  return (
+    a.kind === "message" &&
+    b.kind === "message" &&
+    a.message.role === "assistant" &&
+    b.message.role === "assistant" &&
+    a.message.streaming &&
+    b.message.streaming &&
+    a.message.id === b.message.id &&
+    a.message.requestId === undefined &&
+    b.message.requestId === undefined &&
+    a.message.sideTurnId === undefined &&
+    b.message.sideTurnId === undefined &&
+    a.agentLine?.heads === b.agentLine?.heads
+  );
+}
+
 /**
  * The rows with each unchanged row's previous object reused, and what they
  * share with every row (timelineRowsShared.ts); `previous` itself while
@@ -2422,22 +2613,54 @@ export function computeStableMessagesTimelineRows(
   rows: MessagesTimelineRow[],
   previous: StableMessagesTimelineRowsState,
 ): StableMessagesTimelineRowsState {
-  const next = new Map<string, MessagesTimelineRow>();
-  let anyChanged = rows.length !== previous.byId.size;
+  const prior = previous.result;
+  let start = 0;
+  const source = sourcesByResult.get(prior);
+  while (start < rows.length && (rows[start] === prior[start] || rows[start] === source?.[start]))
+    start++;
+  if (start === rows.length && start === prior.length) return previous;
 
-  const result = rows.map((row, index) => {
-    const prevRow = previous.byId.get(row.id);
-    const nextRow = prevRow && isRowUnchanged(prevRow, row) ? prevRow : row;
-    next.set(row.id, nextRow);
-    if (!anyChanged && previous.result[index] !== nextRow) {
-      anyChanged = true;
+  let changed = rows.length !== prior.length;
+  let keepShared = !changed;
+  const result = rows.slice();
+  for (let i = 0; i < start; i++) result[i] = prior[i]!;
+  let suffix: Map<string, MessagesTimelineRow> | undefined;
+  const movedRow = (id: string) => {
+    if (start === 0) return previous.byId.get(id);
+    if (!suffix) {
+      suffix = new Map();
+      for (let i = start; i < prior.length; i++) suffix.set(prior[i]!.id, prior[i]!);
     }
-    return nextRow;
-  });
+    return suffix.get(id);
+  };
+  for (let index = start; index < rows.length; index++) {
+    const row = rows[index]!;
+    const atIndex = prior[index];
+    const old = atIndex?.id === row.id ? atIndex : movedRow(row.id);
+    const next = old && (old === row || isRowUnchanged(old, row)) ? old : row;
+    result[index] = next;
+    if (next !== atIndex) {
+      changed = true;
+      if (keepShared && (!atIndex || !keepsSharedRows(atIndex, next))) keepShared = false;
+    }
+  }
+  if (!changed) return previous;
+  sourcesByResult.set(result, rows);
 
-  return anyChanged
-    ? { byId: next, result, shared: deriveTimelineRowsShared(result, previous.shared) }
-    : previous;
+  // Streaming normally updates rows in place. Build the full index only
+  // when a later render needs to find a row that moved.
+  let byId: Map<string, MessagesTimelineRow> | undefined;
+  return {
+    result,
+    get byId() {
+      if (!byId) {
+        byId = new Map();
+        for (const row of result) byId.set(row.id, row);
+      }
+      return byId;
+    },
+    shared: keepShared ? previous.shared : deriveTimelineRowsShared(result, previous.shared),
+  };
 }
 
 /** Shallow field comparison per row variant — avoids deep equality cost. */
@@ -2516,7 +2739,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.view.error === other.view.error &&
         a.view.participantId === other.view.participantId &&
         a.view.askedBy?.participantId === other.view.askedBy?.participantId &&
-        a.view.steps.length === other.view.steps.length &&
+        // A live reply's row names the step it is on.
+        sameWorkLogEntries(a.view.steps, other.view.steps) &&
         a.delivery?.id === other.delivery?.id &&
         a.expanded === other.expanded
       );
@@ -2535,16 +2759,14 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.error === bs.error &&
         a.participantId === bs.participantId &&
         a.question === bs.question &&
-        a.answerMessageId === bs.answerMessageId &&
-        a.compact === bs.compact &&
-        a.liveStep === bs.liveStep
+        a.rowId === bs.rowId
       );
     }
 
     case "work": {
       const bw = b as typeof a;
       return (
-        a.sideReview === bw.sideReview &&
+        a.sideDetail === bw.sideDetail &&
         a.isLive === bw.isLive &&
         a.liveStartedAt === bw.liveStartedAt &&
         a.inActiveExchange === bw.inActiveExchange &&
@@ -2568,8 +2790,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.assistantModelFallback === bm.assistantModelFallback &&
         a.assistantTurnDiffSummary === bm.assistantTurnDiffSummary &&
         a.revertTurnCount === bm.revertTurnCount &&
+        a.sideDetail === bm.sideDetail &&
         a.sideReview === bm.sideReview &&
-        a.sideReplyTo === bm.sideReplyTo
+        a.noteBelow === bm.noteBelow
       );
     }
   }
@@ -2825,7 +3048,7 @@ function estimateRowContentHeight(
   // Every TimelineRowContent reserves pl-5 (20px) for the agent lane, or pl-10
   // (40px) when nested under a side answer.
   const laneWidth = row.agentLine?.nested
-    ? (row.kind === "work" || row.kind === "message") && row.sideReview
+    ? (row.kind === "work" || row.kind === "message") && row.sideDetail
       ? 56
       : 40
     : 20;
@@ -2835,17 +3058,23 @@ function estimateRowContentHeight(
       if (row.message.role === "assistant") {
         const hasChangedFiles =
           !row.assistantTurnInProgress && (row.assistantTurnDiffSummary?.files.length ?? 0) > 0;
-        const authorLineHeight = hasAuthorLine
-          ? AUTHOR_LINE_PX + (row.sideReplyTo !== undefined && contentWidth < 380 ? 16 : 0)
-          : 0;
+        const authorLineHeight = hasAuthorLine ? AUTHOR_LINE_PX : 0;
+        const footer = hasAnswerFooter(row);
+        const bottomPadding = footer ? 8 : 4;
         return (
-          8 +
+          4 +
+          bottomPadding +
           authorLineHeight +
           estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 8)) +
-          (row.turnSummary ? 38 : 0) +
+          (footer ? 6 + 28 : 0) +
           // The turn's changes, a card whose header wraps on a phone.
           (hasChangedFiles ? (contentWidth < 430 ? 110 : 88) : 0)
         );
+      }
+      if (row.message.fromAgent !== undefined && row.message.sideTurnId !== undefined) {
+        // An agent's question on the side: one step, up to three 20px lines
+        // until it is opened.
+        return 4 + 20 * Math.min(3, estimateTextLines(row.message.text, contentWidth - 40));
       }
       if (
         row.message.role === "user" &&
@@ -2871,12 +3100,15 @@ function estimateRowContentHeight(
         const files = row.message.attachments?.some((attachment) => attachment.type === "file")
           ? 36
           : 0;
+        // A link or note under the bubble takes 10px of its gap (pb-1.5).
+        const gap = row.noteBelow ? -10 : 0;
         if (shouldCollapseUserMessage(text)) {
-          return 252 + images + files;
+          return 252 + images + files + gap;
         }
         // The bubble takes 80% of the content box, less its padding.
         return (
           78 +
+          gap +
           estimateTextLines(text, Math.max(80, contentWidth * 0.8 - 34)) * TEXT_LINE_PX +
           images +
           files
@@ -2954,10 +3186,21 @@ function estimateRowContentHeight(
       return 150 + 20 * Math.min(row.request.command.split("\n").length, 12);
     case "review-group":
       return 40 + (row.members[0]!.view.question.text.length * 7 > contentWidth ? 40 : 20);
-    case "review-arrival":
-      return width < 512 ? 56 : 36;
+    case "review-arrival": {
+      // Open, a line under the row says why it ended (ReviewArrival).
+      const { view } = row;
+      const outcome =
+        row.expanded &&
+        !sideLive(view) &&
+        (view.answer === null ||
+          (view.kind === "ask" &&
+            view.askedBy !== null &&
+            ["stopped", "timeout", "cancelled"].includes(view.question.requestOutcome ?? "")));
+      return (width < 512 ? 56 : 36) + (outcome ? 24 : 0);
+    }
     case "side-status":
-      return 30;
+      // One 16px line, then pb-2.
+      return 24;
   }
 }
 

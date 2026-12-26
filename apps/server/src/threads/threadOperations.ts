@@ -152,7 +152,8 @@ export function threadStatus(
     (session !== null &&
       (session.activeTurnId !== null ||
         session.status === "running" ||
-        session.status === "starting"))
+        session.status === "starting")) ||
+    thread.verificationStatus === "running"
   ) {
     return statusOf("working");
   }
@@ -278,7 +279,7 @@ export const summarizeThread = (
     readonly titleOf: (threadId: ThreadId) => string | undefined;
     /** Threads a scheduled-task card waits in (ScheduledTasks.waitingThreadIds). */
     readonly scheduleAnswerWaiting?: ReadonlySet<ThreadId>;
-    /** The project's lead chat, when it has one (docs/design/lead-chat.md). */
+    /** The project's lead chat, when it has one. */
     readonly leadThreadId?: ThreadId | null;
     /** Its pull requests as already known; see AgentThreadSummary.pullRequests. */
     readonly pullRequests?: ThreadSummary["pullRequests"];
@@ -366,8 +367,15 @@ export function listThreadAgents(
   const agents: Array<PeerAgent> = [];
   const unavailable: Array<ThreadAgentsResult["unavailable"][number]> = [];
   for (const provider of providers) {
-    // Providers the user never turned on are not worth a line.
-    if (!provider.enabled || !provider.installed) continue;
+    // Providers the user never turned on are not worth a line. An enabled
+    // provider whose first check hasn't finished counts as not installed yet,
+    // so list it as still being checked until that check decides.
+    if (
+      !provider.enabled ||
+      (!provider.installed && provider.statusReason !== "provider_probe_pending")
+    ) {
+      continue;
+    }
     if (input.only !== undefined && provider.instanceId !== input.only) continue;
     const refusal = childAgentRefusal(provider, input.interactionMode);
     const name = childAgentProviderName(provider);

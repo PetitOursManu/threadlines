@@ -208,7 +208,7 @@ export const CodexResumeCursorSchema = Schema.Struct({
   threadId: Schema.String,
   /**
    * The rollout's absolute path, when this home's Codex may not know it yet:
-   * a session a move carried here (docs/design/fleet.md, Part 3d). Resumed by
+   * a session a move carried here. Resumed by
    * path, as a side answer's copy is.
    */
   rolloutPath: Schema.optional(Schema.String),
@@ -441,7 +441,7 @@ export interface CodexSessionRuntimeShape {
     CodexSessionRuntimeError
   >;
   /**
-   * MCP Apps (docs/mcp-apps.md), through this thread's MCP servers with no
+   * MCP Apps, through this thread's MCP servers with no
    * model turn: a server's `ui://` resource, a tool call (no approval prompt;
    * the caller has decided it may run), and one server's tools as it
    * declares them now.
@@ -521,6 +521,13 @@ export interface CodexSessionRuntimeRealtimeStartInput {
   readonly outputModality?: "audio" | "text";
 }
 
+export interface CodexGoalSettings {
+  readonly model: string;
+  /** Absent: the model's default. */
+  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly serviceTier?: CodexServiceTierOverride;
+}
+
 export interface CodexSessionRuntimeSetGoalInput {
   readonly objective?: string;
   readonly status?: EffectCodexSchema.V2ThreadGoalSetParams__ThreadGoalStatus;
@@ -528,6 +535,9 @@ export interface CodexSessionRuntimeSetGoalInput {
   /** Codex 0.163+ records only "user" edits in the model's history; older
    *  app-servers ignore the field. */
   readonly origin: "user" | "automatic";
+  /** What the goal's turns run on. Codex starts those turns itself, so there
+   *  is no `turn/start` to carry it. Absent: whatever the thread last used. */
+  readonly settings?: CodexGoalSettings;
   /** Put in the model's history as a developer message just before the goal
    *  is set, so the turns Codex runs for the goal read it (a lead chat's
    *  role). Best effort: an app-server that refuses it still gets the goal. */
@@ -765,8 +775,8 @@ function buildThreadForkParams(input: {
 
 /**
  * What a provider thread opened for this session keeps as its developer
- * instructions: the user's own from Codex's config, then the project's brief
- * (docs/design/project-brief-notes.md). Set on the thread rather than per
+ * instructions: the user's own from Codex's config, then the project's brief.
+ * Set on the thread rather than per
  * turn, because a goal's cold start runs with no `turn/start`. Codex replaces
  * the config's value with the thread's, so the config's comes first; without
  * it (it could not be read) the brief is left out rather than the user's
@@ -940,7 +950,9 @@ export function buildTurnStartParams(input: {
             value: [
               CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
               ...(input.computerTools ? [buildComputerInstructions()] : []),
-            ].join("\n\n"),
+            ]
+              .filter((section) => section.length > 0)
+              .join("\n\n"),
           },
           ...(input.interactionMode === "default"
             ? {
@@ -1166,6 +1178,18 @@ function isCodexRequestTimeoutError(error: unknown): boolean {
   );
 }
 
+/** For a goal on a model Codex names no default effort for. Every model it lists takes this one. */
+const FALLBACK_GOAL_EFFORT: EffectCodexSchema.V2TurnStartParams__ReasoningEffort = "medium";
+
+/** An app-server that predates `method` names it in the refusal. */
+export function isUnsupportedCodexMethodError(error: unknown, method: string): boolean {
+  return (
+    isCodexAppServerRequestError(error) &&
+    (error.code === -32601 ||
+      (error.code === -32600 && error.errorMessage.includes(`unknown variant \`${method}\``)))
+  );
+}
+
 function withCodexRequestTimeout<A, R>(
   operation: string,
   effect: Effect.Effect<A, CodexErrors.CodexAppServerError, R>,
@@ -1180,6 +1204,20 @@ function withCodexRequestTimeout<A, R>(
     ),
   );
 }
+
+// The trace writer serializes failed exits, and RPC errors can include user
+// configuration. Restore the original exit only after the span has ended.
+export const withCodexStartupSpan =
+  (name: string, mode?: "start" | "resume" | "fork") =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    effect.pipe(
+      Effect.exit,
+      Effect.tap((exit) =>
+        Exit.isFailure(exit) ? Effect.annotateCurrentSpan("codex.failed", true) : Effect.void,
+      ),
+      Effect.withSpan(name, { attributes: mode ? { "codex.thread_open_mode": mode } : {} }),
+      Effect.flatten,
+    );
 
 export const openCodexThread = (input: {
   readonly client: CodexThreadOpenClient;
@@ -1209,9 +1247,14 @@ export const openCodexThread = (input: {
   // Codex 0.177 can spend five minutes reading project instructions during
   // session initialization. Leave room for its own error to arrive.
   const open = (
-    operation: string,
+    mode: "start" | "resume" | "fork",
     request: Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError>,
-  ) => withCodexRequestTimeout(operation, request, Duration.seconds(310));
+  ) =>
+    withCodexRequestTimeout(
+      `${mode} a Codex thread`,
+      request,
+      input.lockdown === undefined ? Duration.seconds(310) : CODEX_APP_SERVER_REQUEST_TIMEOUT,
+    ).pipe(withCodexStartupSpan("CodexSessionRuntime.threadOpen", mode));
   const resumeThreadId = input.resumeThreadId;
   const startParams = buildThreadStartParams({
     cwd: input.cwd,
@@ -1225,16 +1268,13 @@ export const openCodexThread = (input: {
   if (input.lockdown !== undefined) {
     const { rolloutPath, sourceProviderThreadId } = input.lockdown;
     if (rolloutPath === undefined || sourceProviderThreadId === undefined) {
-      return withCodexRequestTimeout(
-        "start a Codex thread",
-        input.client.request("thread/start", startParams),
-      );
+      return open("start", input.client.request("thread/start", startParams));
     }
     // The copy lives in this runtime's own home, so resuming it forks the
     // agent's conversation without touching the original.
     const { threadSource: _threadSource, ...resumeParams } = startParams;
-    return withCodexRequestTimeout(
-      "resume a Codex thread",
+    return open(
+      "resume",
       input.client.request("thread/resume", {
         threadId: sourceProviderThreadId,
         path: rolloutPath,
@@ -1290,16 +1330,16 @@ export const openCodexThread = (input: {
                 ),
               )
           : stableFork();
-      return open("fork a Codex thread", forkRequest);
+      return open("fork", forkRequest);
     }
-    return open("start a Codex thread", input.client.request("thread/start", startParams));
+    return open("start", input.client.request("thread/start", startParams));
   }
 
   // `threadSource` classifies newly created/forked threads. Resume does not
   // accept that field and retains the source already stored by Codex.
   const { threadSource: _threadSource, ...resumeParams } = startParams;
   const resume = open(
-    "resume a Codex thread",
+    "resume",
     input.client.request("thread/resume", {
       threadId: resumeThreadId,
       ...(input.resumePath !== undefined ? { path: input.resumePath } : {}),
@@ -1336,9 +1376,7 @@ export const openCodexThread = (input: {
           cause: error.message,
         }).pipe(
           Effect.andThen(input.onResumeFallback?.(error.message) ?? Effect.void),
-          Effect.andThen(
-            open("start a Codex thread", input.client.request("thread/start", startParams)),
-          ),
+          Effect.andThen(open("start", input.client.request("thread/start", startParams))),
         ),
     ),
   );
@@ -2363,6 +2401,7 @@ const makeCodexSessionRuntimeIn = (
       )
       .pipe(
         Effect.provideService(Scope.Scope, runtimeScope),
+        withCodexStartupSpan("CodexSessionRuntime.spawn"),
         Effect.mapError(
           (cause) =>
             new CodexErrors.CodexAppServerSpawnError({
@@ -2409,7 +2448,11 @@ const makeCodexSessionRuntimeIn = (
             message: classified.message,
           });
         }),
-    }).pipe(Layer.build, Effect.provideService(Scope.Scope, runtimeScope));
+    }).pipe(
+      Layer.build,
+      Effect.provideService(Scope.Scope, runtimeScope),
+      withCodexStartupSpan("CodexSessionRuntime.connect"),
+    );
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
     );
@@ -2522,8 +2565,20 @@ const makeCodexSessionRuntimeIn = (
           providerThreadId,
         );
         if (childParentTurnId && shouldSuppressChildConversationNotification(notification.method)) {
-          // Keep child turns out of the parent's lifecycle, but use them to
-          // track real work after a follow-up instead of guessing from messages.
+          // Keep child turns out of the parent's lifecycle, but forward child
+          // token usage for telemetry (never mapped onto the parent UI meter)
+          // and child status to track real work after a follow-up.
+          if (notification.method === "thread/tokenUsage/updated") {
+            yield* emitEvent({
+              kind: "notification",
+              threadId: options.threadId,
+              method: "subagent/tokenUsage/updated",
+              ...(providerConversationId ? { providerThreadId: providerConversationId } : {}),
+              turnId: childParentTurnId,
+              payload: notification.params,
+            });
+            return;
+          }
           const childStatus = readCollabChildTurnStatus(notification);
           if (childStatus) {
             yield* emitEvent({
@@ -3105,6 +3160,83 @@ const makeCodexSessionRuntimeIn = (
       tier: CodexServiceTierOverride | undefined,
     ): tier is CodexServiceTier =>
       typeof tier === "string" && tier !== DEFAULT_CODEX_SERVICE_TIER_SELECTION;
+    const nextServiceTier = (
+      requested: CodexServiceTierOverride | undefined,
+    ): CodexServiceTierOverride | undefined =>
+      requested !== undefined
+        ? requested
+        : isNonDefaultServiceTier(currentServiceTier)
+          ? null
+          : undefined;
+    const getGoal = Effect.gen(function* () {
+      const providerThreadId = yield* readProviderThreadId;
+      const rawResponse = yield* withCodexRequestTimeout(
+        "read a Codex thread goal",
+        client.raw.request("thread/goal/get", {
+          threadId: providerThreadId,
+        }),
+      );
+      const response = yield* decodeV2ThreadGoalGetResponse(rawResponse).pipe(
+        Effect.mapError((error) =>
+          toProtocolParseError("Invalid thread/goal/get response payload", error),
+        ),
+      );
+      return response.goal ?? null;
+    });
+    /** Codex keeps the status of a goal it holds unless told otherwise, so new
+     *  text or a new budget starts nothing. */
+    const editsHeldGoal = (input: CodexSessionRuntimeSetGoalInput) =>
+      input.status !== undefined
+        ? Effect.succeed(false)
+        : getGoal.pipe(
+            Effect.map((held) => held !== null),
+            Effect.orElseSucceed(() => false),
+          );
+    /** Set what the thread's next turns run on, for turns Codex starts itself. */
+    const applyGoalSettings = Effect.fn("CodexSessionRuntime.applyGoalSettings")(function* (
+      providerThreadId: string,
+      settings: CodexGoalSettings,
+    ) {
+      const model = normalizeCodexModelSlug(settings.model);
+      if (model === undefined) return;
+      // Codex keeps the last effort when none is sent, and the new model may
+      // not take it. Name the default a message would fall back to.
+      const effort =
+        settings.effort ??
+        (yield* requestCodexModelCatalog(client).pipe(
+          Effect.map(
+            (catalog) => catalog.find((entry) => entry.model === model)?.defaultReasoningEffort,
+          ),
+          Effect.timeout(Duration.seconds(3)),
+          Effect.orElseSucceed(() => undefined),
+        )) ??
+        FALLBACK_GOAL_EFFORT;
+      const previousServiceTier = currentServiceTier;
+      const serviceTier = nextServiceTier(settings.serviceTier);
+      if (isNonDefaultServiceTier(serviceTier)) {
+        currentServiceTier = serviceTier;
+      }
+      yield* withCodexRequestTimeout(
+        "set the model for a Codex goal",
+        client.request("thread/settings/update", {
+          threadId: providerThreadId,
+          model,
+          effort,
+          ...(serviceTier !== undefined ? { serviceTier } : {}),
+        }),
+      ).pipe(
+        // Refused, so the thread kept its tier. A lost reply may have set it.
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (isCodexAppServerRequestError(error)) currentServiceTier = previousServiceTier;
+          }),
+        ),
+      );
+      if (serviceTier === null || serviceTier === DEFAULT_CODEX_SERVICE_TIER_SELECTION) {
+        currentServiceTier = null;
+      }
+      yield* updateSession(sessionRef, { model });
+    });
     /**
      * The hash of the project brief the conversation holds, kept in every
      * resume cursor this session writes. A thread Codex creates (start, fork,
@@ -3119,6 +3251,7 @@ const makeCodexSessionRuntimeIn = (
     /** The user's own `developer_instructions` for this folder; none when Codex can't say. */
     const readConfiguredDeveloperInstructions = (cwd: string) =>
       withCodexRequestTimeout("read Codex's config", client.request("config/read", { cwd })).pipe(
+        withCodexStartupSpan("CodexSessionRuntime.configRead"),
         Effect.map((response) => Option.some(response.config.developer_instructions)),
         Effect.catchCause((cause) =>
           Effect.logWarning("codex config could not be read; the project brief is left out", {
@@ -3141,11 +3274,11 @@ const makeCodexSessionRuntimeIn = (
       yield* withCodexRequestTimeout(
         "initialize a Codex session",
         client.request("initialize", buildCodexInitializeParams()),
-      );
+      ).pipe(withCodexStartupSpan("CodexSessionRuntime.initialize"));
       yield* withCodexRequestTimeout(
         "confirm Codex initialization",
         client.notify("initialized", undefined),
-      );
+      ).pipe(withCodexStartupSpan("CodexSessionRuntime.initialized"));
       if (borrowedSignIn?.kind === "chatgpt") {
         yield* withCodexRequestTimeout(
           "sign in a Codex side answer",
@@ -3309,6 +3442,7 @@ const makeCodexSessionRuntimeIn = (
               ],
             }),
           ).pipe(
+            withCodexStartupSpan("CodexSessionRuntime.applyProjectBrief"),
             Effect.as(true),
             Effect.catch((cause) =>
               Effect.logWarning("codex project brief was not added", {
@@ -3399,12 +3533,7 @@ const makeCodexSessionRuntimeIn = (
           const normalizedModel = normalizeCodexModelSlug(
             input.model ?? (yield* Ref.get(sessionRef)).model,
           );
-          const effectiveServiceTier: CodexServiceTierOverride | undefined =
-            input.serviceTier !== undefined
-              ? input.serviceTier
-              : isNonDefaultServiceTier(currentServiceTier)
-                ? null
-                : undefined;
+          const effectiveServiceTier = nextServiceTier(input.serviceTier);
           const [managedWorktree, agentPageAssetsDir] = yield* Effect.all(
             [runsInManagedWorktree, resolveAgentPageAssetsDir],
             { concurrency: "unbounded" },
@@ -3765,6 +3894,21 @@ const makeCodexSessionRuntimeIn = (
               ),
             );
           }
+          // Last before the goal, so a message still on its way can't slip its
+          // own model in between.
+          if (input.settings !== undefined && !(yield* editsHeldGoal(input))) {
+            yield* applyGoalSettings(providerThreadId, input.settings).pipe(
+              // An older app-server still runs the goal, on the last model used.
+              Effect.catchIf(
+                (error) => isUnsupportedCodexMethodError(error, "thread/settings/update"),
+                (cause) =>
+                  Effect.logWarning("codex cannot set the model for a goal", {
+                    threadId: providerThreadId,
+                    cause,
+                  }),
+              ),
+            );
+          }
           const rawResponse = yield* withCodexRequestTimeout(
             "set a Codex thread goal",
             client.raw.request("thread/goal/set", {
@@ -3782,21 +3926,7 @@ const makeCodexSessionRuntimeIn = (
           );
           return response.goal;
         }),
-      getGoal: Effect.gen(function* () {
-        const providerThreadId = yield* readProviderThreadId;
-        const rawResponse = yield* withCodexRequestTimeout(
-          "read a Codex thread goal",
-          client.raw.request("thread/goal/get", {
-            threadId: providerThreadId,
-          }),
-        );
-        const response = yield* decodeV2ThreadGoalGetResponse(rawResponse).pipe(
-          Effect.mapError((error) =>
-            toProtocolParseError("Invalid thread/goal/get response payload", error),
-          ),
-        );
-        return response.goal ?? null;
-      }),
+      getGoal,
       clearGoal: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;
         yield* withCodexRequestTimeout(

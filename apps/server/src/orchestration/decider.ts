@@ -16,12 +16,18 @@ import {
   type OutsideTurnOrigin,
   SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
   type SideTurnId,
+  type SourceProposedPlanReference,
   TurnId,
   type ThreadId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import {
+  APPROVAL_ACTIVITY_KINDS,
+  collectOpenPendingRequests,
+  countPendingUserInputs,
+} from "@threadlines/shared/pendingRequests";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import {
   canonicalHostFromUrl,
@@ -34,6 +40,7 @@ import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import {
   isAnsweringOnTheSide,
   liveSideTurn,
+  reviewToolFailure,
   sideAnswerBlocksTurn,
   sideTurnStartRefusal,
 } from "@threadlines/shared/sideTurns";
@@ -77,10 +84,22 @@ import {
   stopReachOf,
 } from "@threadlines/shared/childThreads";
 import { leadSetRefusal } from "@threadlines/shared/projectLead";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import {
+  activeVerificationRun,
+  isVerificationLive,
+  pendingVerificationRetryRun,
+  verificationRunForRetryMessage,
+} from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
-import { nextUsageAccount, routeUsageSelection, routeUsageSend } from "./usageRouting.ts";
+import {
+  isRoomAccountSwitch,
+  nextUsageAccount,
+  routeUsageSelection,
+  routeUsageSend,
+} from "./usageRouting.ts";
 import {
   type AgentRequestDecision,
   cancelAgentRequestsForLeaving,
@@ -198,6 +217,7 @@ import {
 } from "@threadlines/shared/goalWaitPause";
 import {
   isAutomaticContinue,
+  latestTurnStartFor,
   RESTART_CONTINUE_MESSAGE,
   restartContinueVerdict,
   turnStartingMessage,
@@ -443,7 +463,7 @@ function childEventBase(
 /**
  * The user wrote: a lead chat's pass no longer blocks starting threads. A
  * turn Threadlines started for the user (`keepsPassBlock`: a continue, a
- * restart) keeps that block (docs/design/lead-chat.md, "No fan-out").
+ * restart) keeps that block.
  */
 function resetChildRequestsForUser(
   thread: OrchestrationThread,
@@ -531,7 +551,7 @@ function continuedMessageAccess(
 
 /**
  * A pass whose ceiling is under the thread's access when its turn would
- * start (docs/design/lead-chat.md, "Access"): it never runs and its message
+ * start: it never runs and its message
  * is `notSent`, one line in the thread, and a note for the lead's next turn
  * when it is still there. `from` is where it was refused: taken off the
  * queue (the unqueue marks it), or after the queue let it go, right before
@@ -666,7 +686,7 @@ function goalWithWaitMark(
 /**
  * The user paused, resumed, edited, cleared or stopped the goal: if it is
  * paused for a wait, or the thread waits now, it is the user's for this wait,
- * and nothing automatic undoes their choice (docs/design/goal-wait-pause.md).
+ * and nothing automatic undoes their choice.
  * A scheduled-task card isn't on the thread; a goal waiting only on one and
  * not yet paused is the one case this can't see.
  */
@@ -683,8 +703,8 @@ function goalTakenByUser(
 }
 
 /**
- * Marks an outside agent's message that never reached the agent `notSent`
- * (docs/design/outside-agents.md): the event every client already reads as
+ * Marks an outside agent's message that never reached the agent `notSent`:
+ * the event every client already reads as
  * "never reached the agent" (`thread.continue-at-reset-skipped`, named for
  * its first use). The failure or note beside it says why.
  */
@@ -814,6 +834,64 @@ function refuseSkippedSetup(
           detail: "Setting up a new thread needs the app's connection; this route can't do it.",
         }),
       );
+}
+
+/** Clear a prepared backup on recovery. Only the original click can save it. */
+function settleRoomSwitch(
+  thread: OrchestrationThread,
+  command: Extract<OrchestrationCommand, { type: "thread.session.set" }>,
+  movedOn: boolean,
+): PlannedOrchestrationEvent[] {
+  const { roomSwitchFrom, turnStartedBy: start } = command;
+  const session = thread.session;
+  if (!session || !start || !("messageId" in start) || !start.turnId) return [];
+  if (!thread.participants.some((entry) => entry.pendingUsageSwitch)) return [];
+  const message = thread.messages.find((entry) => entry.id === start.messageId);
+  const id = message?.participantId;
+  if (id == null) return [];
+  const agent = activeParticipants(thread).find((entry) => entry.id === id);
+  if (!agent?.pendingUsageSwitch) return [];
+  const handedOver = session.participantId !== id;
+  if (handedOver) {
+    // Another agent can take the slot after a fast finish. Its binding
+    // says nothing about this delivery. Only confirm the original agent's latest request.
+    if (!movedOn || latestTurnStartFor(thread, id)?.id !== start.messageId) return [];
+  } else if (
+    movedOn &&
+    (thread.latestTurn?.turnId !== start.turnId ||
+      session.activeTurnId != null ||
+      session.status === "starting")
+  ) {
+    return [];
+  }
+  const returned = !handedOver && session.providerInstanceId === agent.modelSelection.instanceId;
+  if (!returned) {
+    const backup = message?.agentModels?.[id]?.modelSelection;
+    if (
+      !backup ||
+      message?.trigger !== "accountSwitch" ||
+      agent.modelSelection.instanceId !== roomSwitchFrom ||
+      agent.modelSelection.model !== backup.model ||
+      backup.instanceId !== agent.pendingUsageSwitch ||
+      (!handedOver && session.providerInstanceId !== backup.instanceId)
+    )
+      return [];
+  }
+  return [
+    {
+      ...childEventBase(command, command.createdAt)(thread.id),
+      type: "thread.participant-updated",
+      payload: {
+        threadId: thread.id,
+        participantId: id,
+        pendingUsageSwitch: null,
+        ...(!returned
+          ? { modelSelection: { ...agent.modelSelection, instanceId: agent.pendingUsageSwitch } }
+          : {}),
+        updatedAt: command.createdAt,
+      },
+    },
+  ];
 }
 
 /**
@@ -1054,8 +1132,8 @@ function continueAtResetWaiting(
  * asked for it (typed it, moved it to another account, or it is a turn a
  * restart cut off that Threadlines continued). With the setting on, also a
  * turn answering its parent's request on this computer, whose request then
- * waits for the continue, and a report turn in a thread no parent waits on
- * (docs/design/lead-chat.md, "Usage limits"). A turn a scheduled run, a
+ * waits for the continue, and a report turn in a thread no parent waits on.
+ * A turn a scheduled run, a
  * linked computer, an outside agent or a room agent started waits for the
  * user: continuing it would not finish the run or answer the request.
  * Never for a turn the user asked to stop.
@@ -1354,8 +1432,8 @@ function decideFollowUpSubmit(
 }
 
 /**
- * An outside agent's message for a thread at work (docs/design/outside-agents.md,
- * "Queued sends"): always queued for the thread's own agent, never steered,
+ * An outside agent's message for a thread at work:
+ * always queued for the thread's own agent, never steered,
  * one per connection per thread, and only where it could send now but for
  * the running turn. It isn't the user writing, so nothing of theirs moves.
  */
@@ -1455,9 +1533,8 @@ function endCheckBacksOnStop(
 }
 
 /**
- * Clears the lead pointer of every project that names one of `threadIds`
- * (docs/design/lead-chat.md: archive and delete end a lead in the same
- * decision). Reads the raw pointer, so a stale one is cleaned up too.
+ * Clears the lead pointer of every project that names one of `threadIds`.
+ * Reads the raw pointer, so a stale one is cleaned up too.
  */
 function leadClearEvents(
   readModel: OrchestrationReadModel,
@@ -1506,10 +1583,65 @@ function heldRequestsOf(
 }
 
 /**
+ * The parent's `awaiting_background` requests held by a child's verification
+ * retry chain: matching the failed verification run's `turnId` so a
+ * `verificationRetry` turn rebinds them instead of settling them early.
+ */
+function verificationHeldRequestsOf(
+  readModel: OrchestrationReadModel,
+  child: OrchestrationThread,
+  retryMessageId: MessageId,
+): {
+  readonly parent: OrchestrationThread;
+  readonly held: OrchestrationThread["childRequests"]["open"];
+  readonly failedTurnId: TurnId;
+} | null {
+  const retryRun = verificationRunForRetryMessage(child.verification, retryMessageId);
+  const failedTurnId = retryRun?.willRetry === true ? (retryRun.turnId ?? null) : null;
+  if (failedTurnId === null || !isAttachedChild(child) || child.parentThreadId === null) {
+    return null;
+  }
+  const parent = readModel.threads.find((entry) => entry.id === child.parentThreadId);
+  if (parent === undefined) return null;
+  const held = parent.childRequests.open.filter(
+    (request) =>
+      request.childThreadId === child.id &&
+      request.remote === undefined &&
+      request.status === "awaiting_background" &&
+      request.candidateTurnId === failedTurnId,
+  );
+  return held.length === 0 ? null : { parent, held, failedTurnId };
+}
+
+function verificationCancelEvents(
+  thread: OrchestrationThread,
+  base: () => Omit<OrchestrationEvent, "sequence" | "type" | "payload">,
+  createdAt: string,
+  reason: "cancelled" | "server_restart" = "cancelled",
+): ReadonlyArray<PlannedOrchestrationEvent> {
+  if (!isVerificationLive(thread.verification)) return [];
+  const targetRunId =
+    activeVerificationRun(thread.verification)?.runId ??
+    pendingVerificationRetryRun(thread.verification)?.runId ??
+    null;
+  return [
+    {
+      ...base(),
+      type: "thread.verification-cancelled",
+      payload: {
+        threadId: thread.id,
+        runId: targetRunId,
+        reason,
+        cancelledAt: createdAt,
+      },
+    },
+  ];
+}
+
+/**
  * A child's wait to continue after a usage limit ends without its continue
  * (Stop, the switch turned off, the user or another message starting a turn,
- * a new failure): the request it held settles in the same decision
- * (docs/design/lead-chat.md, "Rulings after the third review", 6).
+ * a new failure): the request it held settles in the same decision.
  */
 const decideHeldRequestsEnd = Effect.fn("decideHeldRequestsEnd")(function* (input: {
   readonly readModel: OrchestrationReadModel;
@@ -1645,10 +1777,30 @@ export function turnBeingStopped(thread: OrchestrationThread): TurnId | undefine
   );
 }
 
+/**
+ * The persisted user message that `thread.turn.retry` or `thread.turn.resend`
+ * targets. Shared with `OrchestrationEngine` so retry recovery can look up the
+ * message's original `thread.turn-start-requested` event.
+ */
+export function findRetryTargetMessage(
+  thread: OrchestrationThread,
+  command: Extract<OrchestrationCommand, { type: "thread.turn.retry" | "thread.turn.resend" }>,
+): OrchestrationMessage | undefined {
+  const queuedIds = new Set((thread.queuedFollowUps ?? []).map((queued) => queued.messageId));
+  const turnMessages = thread.messages.filter(
+    (message) =>
+      !isTurnAside(message) && message.requestOutcome !== "cancelled" && !queuedIds.has(message.id),
+  );
+  return command.type === "thread.turn.resend"
+    ? turnMessages.find((message) => message.role === "user" && message.id === command.messageId)
+    : turnMessages.findLast((message) => message.role === "user");
+}
+
 export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand")(function* ({
   command: submitted,
   readModel,
   drained,
+  retrySourceProposedPlan,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -1658,6 +1810,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
    * hand-off or reply through while a move waits).
    */
   readonly drained?: OrchestrationQueuedFollowUp | undefined;
+  /**
+   * Internal: original `sourceProposedPlan` recovered from the event log for
+   * the message being retried or resent.
+   */
+  readonly retrySourceProposedPlan?: SourceProposedPlanReference | undefined;
 }): Effect.fn.Return<DecideOrchestrationCommandResult, OrchestrationCommandInvariantError> {
   // Route here so the first message of a draft and an attached child's
   // first request go through the same gate as a later composer send.
@@ -1751,6 +1908,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         projectId: command.projectId,
       });
+      if (
+        command.scripts !== undefined &&
+        command.scripts.filter((script) => script.verifyOnTurnEnd === true).length > 1
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "At most one project script may be set to verify after edits.",
+        });
+      }
       const occurredAt = yield* nowIso;
       return {
         ...withEventBase({
@@ -2293,6 +2459,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ? undefined
           : new Set(alsoDeleteTargets.map((child) => child.id));
       const familyEvents = [
+        ...verificationCancelEvents(
+          thread,
+          () => childEventBase(command, occurredAt)(thread.id),
+          occurredAt,
+        ),
         ...(thread.queuedFollowUps ?? []).flatMap((queued) =>
           peerDeliveryFailure(
             readModel,
@@ -2395,6 +2566,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // parent stops waiting on it.
       const plan = childArchivePlan(readModel, thread);
       const familyEvents: ReadonlyArray<PlannedOrchestrationEvent> = [
+        ...verificationCancelEvents(thread, () => baseFor(thread.id), occurredAt),
         ...expirePeerMessagesForRemovedThreads(
           readModel,
           thread.projectId,
@@ -3151,8 +3323,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               },
             ]
           : [];
+      const reviewFailure =
+        sideTurn.kind === "review" && answer === undefined && command.outcome === "completed"
+          ? reviewToolFailure(thread.activities, command.sideTurnId)
+          : undefined;
+      const outcome = reviewFailure ? "failed" : command.outcome;
+      const error = command.error ?? reviewFailure;
       const recordOutcome: PlannedOrchestrationEvent[] =
-        command.outcome !== "completed" || answer === undefined
+        outcome !== "completed" || answer === undefined
           ? [
               {
                 ...eventBase(),
@@ -3161,17 +3339,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   threadId: command.threadId,
                   activity: {
                     id: EventId.make(`side-answer-outcome:${command.sideTurnId}`),
-                    tone: command.outcome === "failed" ? "error" : "info",
+                    tone: outcome === "failed" ? "error" : "info",
                     kind: SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
                     summary:
-                      command.outcome === "failed"
+                      outcome === "failed"
                         ? "Side answer failed"
-                        : command.outcome === "interrupted"
+                        : outcome === "interrupted"
                           ? "Side answer stopped"
                           : "Side answer ended without a reply",
                     payload: {
-                      outcome: command.outcome,
-                      ...(command.error !== undefined ? { error: command.error } : {}),
+                      outcome,
+                      ...(error !== undefined ? { error } : {}),
                     },
                     turnId: null,
                     sideTurnId: command.sideTurnId,
@@ -3186,11 +3364,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const settleRequest = settleAgentRequestForSideTurn(
         thread,
         sideTurn,
-        command.outcome,
+        outcome,
         answer,
         eventBase,
         command.createdAt,
-        command.error,
+        error,
         command.fromPreviousProcess === true,
       );
       // An invite the user accepted while this answer ran starts its review now.
@@ -3213,9 +3391,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             sideTurnId: command.sideTurnId,
             participantId: sideTurn.participantId,
             messageId: sideTurn.messageId,
-            outcome: command.outcome,
+            outcome,
             ...(answer !== undefined ? { answerMessageId: answer.id } : {}),
-            ...(command.error !== undefined ? { error: command.error } : {}),
+            ...(error !== undefined ? { error } : {}),
             settledAt: command.createdAt,
           },
         },
@@ -3478,8 +3656,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     // A first send (or a goal set on a draft) once its worktree is ready: the
     // thread, its checkout, the first work and the setup script's claim in one
-    // decision, so nothing can reach the thread before it is ready
-    // (docs/design/thread-setup-state.md). The claim comes after the work so
+    // decision, so nothing can reach the thread before it is ready.
+    // The claim comes after the work so
     // the setup rows sit with the agent's first reply, not ahead of the
     // user's message.
     case "thread.start": {
@@ -3550,7 +3728,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
     }
 
-    // A move that waits for the thread to be free (docs/design/fleet.md, Part 3b).
+    // A move that waits for the thread to be free.
     case "thread.move.queue": {
       // A parent with the children that move with it (Part 3f, (g)): all
       // queued in this one decision, the parent first, so no member packs
@@ -4376,7 +4554,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: requestStartRefusal,
         });
       }
-      // An outside agent's turn (docs/design/outside-agents.md): only in a
+      // An outside agent's turn: only in a
       // thread it started (any thread at Work), never above its ceiling,
       // never into a busy thread (an answer's own turn passes over its
       // question). Checked here, in order with the user's own sends and
@@ -4519,6 +4697,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : undefined;
       const switchedAtLimit = command.trigger === "usageLimitReset" && !!automaticSwitchFrom;
       const wait = switchedAtLimit ? usageContinuation(targetThread.session) : null;
+      // A refused switch can leave the last attempted model on the backup.
+      // Ordinary picker changes still use the previously sent model.
+      const lastModel = sentAgentModel(targetThread, participantId);
+      const messageModel =
+        command.modelSelection ??
+        (participant?.pendingUsageSwitch === lastModel.instanceId
+          ? participant.modelSelection
+          : lastModel);
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4560,8 +4746,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 agentModels: messageAgentModels(targetThread, [
                   {
                     participantId,
-                    modelSelection:
-                      command.modelSelection ?? sentAgentModel(targetThread, participantId),
+                    modelSelection: messageModel,
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
                     ...(wait && wait.accountSwitch !== "only"
                       ? { resetAfterSwitch: wait.resetsAt }
@@ -4671,6 +4856,65 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const queuedMessage = targetThread.messages.find(
         (message) => message.id === command.message.messageId,
       );
+      if (command.trigger === "verificationRetry") {
+        const pendingRetry = pendingVerificationRetryRun(targetThread.verification);
+        if (
+          pendingRetry === undefined ||
+          pendingRetry.retryMessageId !== command.message.messageId ||
+          targetThread.verification?.paused === true ||
+          (pendingRetry.turnId !== null && targetThread.latestTurn?.turnId !== pendingRetry.turnId)
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Verification retry is no longer pending.",
+          });
+        }
+      }
+      const verificationHeld =
+        command.trigger === "verificationRetry"
+          ? verificationHeldRequestsOf(readModel, targetThread, command.message.messageId)
+          : null;
+      const retryVerificationRun =
+        command.trigger === "verificationRetry"
+          ? pendingVerificationRetryRun(targetThread.verification)
+          : undefined;
+      const replacedOwedReportEvents: ReadonlyArray<PlannedOrchestrationEvent> =
+        retryVerificationRun?.turnId != null &&
+        (targetThread.childRequests.owedReports ?? []).some((entry) =>
+          isOwedReport(entry, { turnId: retryVerificationRun.turnId! }),
+        )
+          ? [
+              {
+                ...withEventBase({
+                  aggregateKind: "thread",
+                  aggregateId: command.threadId,
+                  occurredAt: command.createdAt,
+                  commandId: command.commandId,
+                }),
+                type: "thread.child-report-dropped",
+                payload: {
+                  threadId: command.threadId,
+                  owed: { turnId: retryVerificationRun.turnId },
+                  turnId: retryVerificationRun.turnId,
+                  createdAt: command.createdAt,
+                },
+              },
+            ]
+          : [];
+      const verificationReboundEvents: ReadonlyArray<PlannedOrchestrationEvent> =
+        verificationHeld === null
+          ? []
+          : verificationHeld.held.map((request) => ({
+              ...childEventBase(command, command.createdAt)(verificationHeld.parent.id),
+              type: "thread.child-request-updated" as const,
+              payload: {
+                threadId: verificationHeld.parent.id,
+                requestId: request.requestId,
+                status: "running" as const,
+                childMessageId: command.message.messageId,
+                updatedAt: command.createdAt,
+              },
+            }));
       const owesReport = turnStartOwesReport(
         readModel,
         targetThread,
@@ -4681,8 +4925,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ? undefined
               : continuedTurnMessage(targetThread, participantId, command.message.messageId),
           answersRequest:
-            command.trigger === "usageLimitReset" &&
-            heldRequestsOf(readModel, targetThread) !== null,
+            (command.trigger === "usageLimitReset" &&
+              heldRequestsOf(readModel, targetThread) !== null) ||
+            verificationHeld !== null,
         },
       );
       const turnStartRequestedEvent: Omit<OrchestrationEvent, "sequence"> = {
@@ -4705,7 +4950,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             (command.trigger === "usageLimitReset" || command.trigger === "serverRestart"))
             ? { requireSharedHistory: true as const }
             : {}),
-          ...(command.modelSelection !== undefined
+          // The message carries a room backup until the provider accepts the turn.
+          // Saving it here would switch the next send even if startup refuses it.
+          ...(command.modelSelection !== undefined && !isRoomAccountSwitch(command)
             ? { modelSelection: command.modelSelection }
             : {}),
           ...(participantId !== null ? { participantId } : {}),
@@ -4730,7 +4977,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { scheduledTaskId: command.scheduledTaskId }
             : {}),
           // A person's own message on a thread that moved here fenced: they
-          // take it over (docs/design/fleet.md, Part 3e). Only a message
+          // take it over. Only a message
           // proven theirs does (turnLiftsMoveFence).
           ...(turnLiftsMoveFence(targetThread, command) ? { liftsMoveFence: true as const } : {}),
           createdAt: command.createdAt,
@@ -4814,14 +5061,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : [];
       return [
         ...expireThreadActionReview(targetThread, turnBase, command.createdAt),
+        ...(command.trigger !== "verificationRetry"
+          ? verificationCancelEvents(targetThread, turnBase, command.createdAt)
+          : []),
+        ...replacedOwedReportEvents,
         // A parent's request still waiting on this child's background work
-        // settles with its answer so far, whatever starts this turn (rule 4).
-        ...settleWaitingAnswer(
-          readModel,
-          targetThread,
-          childEventBase(command, command.createdAt),
-          command.createdAt,
-        ),
+        // settles with its answer so far, whatever starts this turn (rule 4),
+        // unless a verification retry turn is rebinding it instead.
+        ...(verificationHeld !== null
+          ? verificationReboundEvents
+          : settleWaitingAnswer(
+              readModel,
+              targetThread,
+              childEventBase(command, command.createdAt),
+              command.createdAt,
+            )),
         userMessageEvent,
         ...(titleSeedEvent ? [titleSeedEvent] : []),
         ...(handsOverSlot
@@ -4832,6 +5086,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             )
           : []),
         ...(startingSessionEvent ? [startingSessionEvent] : []),
+        ...(isRoomAccountSwitch(command) && command.modelSelection && participantId !== null
+          ? [
+              {
+                ...turnBase(),
+                type: "thread.participant-updated" as const,
+                payload: {
+                  threadId: targetThread.id,
+                  participantId,
+                  pendingUsageSwitch: command.modelSelection.instanceId,
+                  updatedAt: command.createdAt,
+                },
+              },
+            ]
+          : []),
         turnStartRequestedEvent,
         ...requestRunningEvents,
         ...passStartedEvents,
@@ -4949,12 +5217,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Thread '${command.threadId}' was stopped after this message was sent.`,
         });
       }
-      const lastUserMessage =
-        command.type === "thread.turn.resend"
-          ? turnMessages.find(
-              (message) => message.role === "user" && message.id === command.messageId,
-            )
-          : turnMessages.findLast((message) => message.role === "user");
+      const lastUserMessage = findRetryTargetMessage(targetThread, command);
       if (!lastUserMessage) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -5047,6 +5310,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               targetThread,
               sentAgentModel(targetThread, null),
               command.type,
+              undefined,
+              retrySourceProposedPlan,
             )
           : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user
@@ -5125,6 +5390,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(retryParticipantId !== null ? { participantId: retryParticipantId } : {}),
           runtimeMode: targetThread.runtimeMode,
           interactionMode: targetThread.interactionMode,
+          ...(retrySourceProposedPlan !== undefined
+            ? { sourceProposedPlan: retrySourceProposedPlan }
+            : {}),
           ...(lastUserMessage.skills !== undefined ? { skills: lastUserMessage.skills } : {}),
           ...(retryRequestCeiling !== undefined ? { requestCeiling: retryRequestCeiling } : {}),
           ...(lastUserMessage.passBlocked === true ? { passBlocked: true as const } : {}),
@@ -5249,6 +5517,123 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return [unqueuedEvent, ...parentSettles, ...peerNotes];
     }
 
+    case "thread.follow-up.send-now": {
+      const targetThread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const queued = (targetThread.queuedFollowUps ?? []).find(
+        (entry) => entry.messageId === command.messageId,
+      );
+      if (!queued) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Message '${command.messageId}' is not queued on thread '${command.threadId}'; it may already have been sent.`,
+        });
+      }
+      if (!isUserQueuedFollowUp(queued)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Only your own queued messages can be sent now.",
+        });
+      }
+      if (collectOpenPendingRequests(targetThread.activities, APPROVAL_ACTIVITY_KINDS).length > 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Respond to the pending approval before sending a queued message.",
+        });
+      }
+      if (countPendingUserInputs(targetThread.activities).blockingUserInputCount > 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Answer the pending question before sending a queued message.",
+        });
+      }
+      const session = targetThread.session;
+      const addressedAgentId = queued.participantId ?? null;
+      if (session?.status === "running") {
+        const activeTurnId = session.activeTurnId;
+        if (activeTurnId === null || activeTurnId === undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Wait for the current turn to start before steering it.",
+          });
+        }
+        if (addressedAgentId !== sessionSlotParticipantId(session)) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail:
+              "Wait for the current agent to finish before sending a message to another agent.",
+          });
+        }
+        const sendBase = () =>
+          withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          });
+        return [
+          {
+            ...sendBase(),
+            type: "thread.follow-up-unqueued",
+            payload: {
+              threadId: command.threadId,
+              messageId: command.messageId,
+              reason: "sent",
+              createdAt: command.createdAt,
+            },
+          },
+          {
+            ...sendBase(),
+            type: "thread.follow-up-submitted",
+            payload: {
+              threadId: command.threadId,
+              turnId: activeTurnId,
+              messageId: queued.messageId,
+              role: "user",
+              text: queued.text,
+              attachments: queued.attachments,
+              ...(queued.skills !== undefined ? { skills: queued.skills } : {}),
+              ...(queued.participantId !== undefined && queued.participantId !== null
+                ? { participantId: queued.participantId }
+                : {}),
+              ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
+              ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
+              ...(queued.overtakes !== undefined ? { overtakes: queued.overtakes } : {}),
+              fromQueue: true as const,
+              ...(queued.modelSelection !== undefined
+                ? { modelSelection: queued.modelSelection }
+                : {}),
+              runtimeMode: queued.runtimeMode,
+              interactionMode: queued.interactionMode,
+              createdAt: command.createdAt,
+            },
+          },
+        ];
+      }
+      if (session?.status === "starting") {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Wait for the current turn to start before steering it.",
+        });
+      }
+      return yield* decideCommandSequence({
+        readModel,
+        commands: [
+          {
+            type: "thread.follow-up.send-queued",
+            commandId: command.commandId,
+            threadId: command.threadId,
+            messageId: command.messageId,
+            ifIdle: true,
+            createdAt: command.createdAt,
+          },
+        ],
+      });
+    }
+
     case "thread.follow-up.send-queued": {
       const targetThread = yield* requireThread({
         readModel,
@@ -5271,6 +5656,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "Stopped before it was sent.",
+        });
+      }
+      if (
+        command.ifIdle === true &&
+        (targetThread.session?.status === "running" || targetThread.session?.status === "starting")
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "A turn is already running on this thread.",
         });
       }
       const sendBase = () =>
@@ -5797,8 +6191,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       // An outside agent's Stop: only in a thread it started (any thread at
-      // Work), and only while the thread's access is within its ceiling
-      // (docs/design/outside-agents.md).
+      // Work), and only while the thread's access is within its ceiling.
       if (command.fromOutside !== undefined) {
         const refusal = outsideStopRefusal(thread, command.fromOutside);
         if (refusal !== null) {
@@ -5858,6 +6251,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           keepHold: stoppingSwitch,
         }),
         ...childStopEvents(readModel, thread, command, command.createdAt),
+        ...verificationCancelEvents(thread, base, command.createdAt),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
         ...endCheckBacksOnStop(thread, base, command.createdAt),
         // Stop is the user's say: a goal paused for a wait stays as Stop
@@ -6221,13 +6615,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "A workflow is still running. Stop it first.",
         });
       }
-      return {
-        ...withEventBase({
+      const base = () =>
+        withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
           occurredAt: command.createdAt,
           commandId: command.commandId,
-        }),
+        });
+      const cancelEvents = verificationCancelEvents(thread, base, command.createdAt);
+      const revertEvent: PlannedOrchestrationEvent = {
+        ...base(),
         type: "thread.checkpoint-revert-requested",
         payload: {
           threadId: command.threadId,
@@ -6235,6 +6632,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           createdAt: command.createdAt,
         },
       };
+      return cancelEvents.length > 0 ? [...cancelEvents, revertEvent] : revertEvent;
     }
 
     case "thread.session.stop": {
@@ -6292,6 +6690,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command.createdAt,
         ),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
+        ...verificationCancelEvents(thread, base, command.createdAt),
         ...(command.cause !== "cleanup"
           ? endCheckBacksOnStop(thread, base, command.createdAt)
           : []),
@@ -6341,6 +6740,48 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         childEventBase(command, command.createdAt),
       );
+      const namedTurnAccepted =
+        command.turnStartedBy !== undefined &&
+        "messageId" in command.turnStartedBy &&
+        command.turnStartedBy.turnId !== undefined;
+      // Mark the source proposed plan implemented atomically when the provider
+      // accepts a named turn for it. Preserve first implementation and skip
+      // missing, already-implemented, or dismissed plans without rejecting the
+      // session binding.
+      const sourcePlanImplementedEvents: ReadonlyArray<PlannedOrchestrationEvent> = (() => {
+        if (!namedTurnAccepted || command.sourceProposedPlan === undefined) {
+          return [];
+        }
+        const sourceThread = readModel.threads.find(
+          (entry) => entry.id === command.sourceProposedPlan?.threadId,
+        );
+        const sourcePlan = sourceThread?.proposedPlans.find(
+          (entry) => entry.id === command.sourceProposedPlan?.planId,
+        );
+        if (
+          !sourceThread ||
+          !sourcePlan ||
+          sourcePlan.implementedAt !== null ||
+          (sourcePlan.dismissedAt ?? null) !== null
+        ) {
+          return [];
+        }
+        return [
+          {
+            ...childEventBase(command, command.createdAt)(sourceThread.id),
+            type: "thread.proposed-plan-upserted",
+            payload: {
+              threadId: sourceThread.id,
+              proposedPlan: {
+                ...sourcePlan,
+                implementedAt: command.createdAt,
+                implementationThreadId: command.threadId,
+                updatedAt: command.createdAt,
+              },
+            },
+          },
+        ];
+      })();
       const turnAlreadyMovedOn =
         command.turnStartedBy !== undefined &&
         "messageId" in command.turnStartedBy &&
@@ -6356,9 +6797,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             thread.session.activeTurnId !== command.turnStartedBy.turnId) ||
           (thread.latestTurn?.turnId === command.turnStartedBy.turnId &&
             thread.latestTurn.state !== "running"));
-      if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
+      const keepSession = command.keepCurrentSession === true || turnAlreadyMovedOn;
+      const acceptedEvents = [
+        ...peerEvents,
+        ...sourcePlanImplementedEvents,
+        ...settleRoomSwitch(thread, command, keepSession),
+      ];
+      if (keepSession) {
         if (thread.session === null) {
-          return peerEvents;
+          return acceptedEvents;
         }
         const binding = {
           ...withEventBase({
@@ -6377,7 +6824,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             session: thread.session,
           },
         } as const;
-        return peerEvents.length ? [...peerEvents, binding] : binding;
+        return withLeadingEvents(acceptedEvents, binding);
       }
       const project = yield* requireProject({
         readModel,
@@ -6523,7 +6970,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : []),
         ...providerEntryCorrected,
         ...answeredRequests,
-        ...peerEvents,
+        ...acceptedEvents,
       ];
       const switchAvailable =
         command.usageLimit !== undefined &&
@@ -7319,7 +7766,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
       // Resume on a moved thread whose agent hasn't been given the
       // conversation yet: no provider call, the goal waits for the message
-      // that gives it (docs/design/fleet.md, Part 3e, (a)).
+      // that gives it.
       // The user's own pause, resume or edit stands: a goal Threadlines paused
       // for a wait, or one whose thread waits now, is theirs for this wait.
       const unmarked = goalTakenByUser(goalThread, command);
@@ -7387,7 +7834,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     // The goal pauses while the thread waits on a card or on threads it
-    // started, and resumes when that wait ends (docs/design/goal-wait-pause.md).
+    // started, and resumes when that wait ends.
     case "thread.goal.wait.sync": {
       const thread = yield* requireThread({
         readModel,
@@ -7678,11 +8125,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.proposed-plan.upsert": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      const existingPlan = thread.proposedPlans.find(
+        (entry) => entry.id === command.proposedPlan.id,
+      );
+      // Preserve existing implementation and dismissal markers so a late or
+      // stale plan upsert cannot revert an already-accepted or dismissed plan.
+      const implementedAt = existingPlan?.implementedAt ?? command.proposedPlan.implementedAt;
+      const implementationThreadId =
+        existingPlan?.implementedAt !== null && existingPlan?.implementedAt !== undefined
+          ? existingPlan.implementationThreadId
+          : command.proposedPlan.implementationThreadId;
+      const dismissedAt =
+        implementedAt !== null
+          ? null
+          : (existingPlan?.dismissedAt ?? command.proposedPlan.dismissedAt);
       return {
         ...withEventBase({
           aggregateKind: "thread",
@@ -7693,7 +8154,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         type: "thread.proposed-plan-upserted",
         payload: {
           threadId: command.threadId,
-          proposedPlan: command.proposedPlan,
+          proposedPlan: {
+            ...command.proposedPlan,
+            implementedAt,
+            implementationThreadId,
+            dismissedAt,
+          },
         },
       };
     }
@@ -8409,6 +8875,242 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           activity: command.activity,
+        },
+      };
+    }
+
+    case "thread.verification.run": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = yield* requireWorkspaceProject({
+        readModel,
+        command,
+        projectId: thread.projectId,
+      });
+      const script =
+        command.scriptId !== undefined
+          ? project.scripts.find((entry) => entry.id === command.scriptId)
+          : verifyProjectScript(project.scripts);
+      if (!script) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "No verification script is configured for this project.",
+        });
+      }
+      if (
+        thread.latestTurn?.state === "running" ||
+        thread.session?.status === "running" ||
+        thread.session?.status === "starting" ||
+        thread.session?.activeTurnId != null
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Wait for the current turn to finish before running verification.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-requested",
+        payload: {
+          threadId: command.threadId,
+          scriptId: script.id,
+          requestedAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.verification.cancel": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const targetRunId =
+        command.runId ??
+        activeVerificationRun(thread.verification)?.runId ??
+        pendingVerificationRetryRun(thread.verification)?.runId ??
+        null;
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-cancelled",
+        payload: {
+          threadId: command.threadId,
+          runId: targetRunId,
+          reason: command.reason ?? "cancelled",
+          cancelledAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.verification.pause.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const base = () =>
+        withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        });
+      const pauseEvent: PlannedOrchestrationEvent = {
+        ...base(),
+        type: "thread.verification-pause-set",
+        payload: {
+          threadId: command.threadId,
+          paused: command.paused,
+          updatedAt: command.createdAt,
+        },
+      };
+      const cancelEvents = command.paused
+        ? verificationCancelEvents(thread, base, command.createdAt)
+        : [];
+      return cancelEvents.length > 0 ? [pauseEvent, ...cancelEvents] : pauseEvent;
+    }
+
+    case "thread.verification.start": {
+      yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-started",
+        payload: {
+          threadId: command.threadId,
+          run: command.run,
+        },
+      };
+    }
+
+    case "thread.verification.finish": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const existing = thread.verification?.runs.find((entry) => entry.runId === command.runId);
+      if (!existing || existing.status !== "running") {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Verification run is no longer running.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-finished",
+        payload: {
+          threadId: command.threadId,
+          runId: command.runId,
+          turnId: existing.turnId,
+          status: command.status,
+          finishedAt: command.finishedAt,
+          durationMs: command.durationMs,
+          exitCode: command.exitCode,
+          timedOut: command.timedOut,
+          outputTail: command.outputTail,
+          willRetry: command.willRetry,
+          ...(command.retryMessageId !== undefined
+            ? { retryMessageId: command.retryMessageId }
+            : {}),
+          ...(command.exhaustedReason !== undefined
+            ? { exhaustedReason: command.exhaustedReason }
+            : {}),
+        },
+      };
+    }
+
+    case "thread.verification.skip": {
+      yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-skipped",
+        payload: {
+          threadId: command.threadId,
+          run: {
+            runId: command.runId,
+            turnId: command.turnId,
+            rootTurnId: command.turnId,
+            scriptId: command.scriptId,
+            scriptName: command.scriptName,
+            command: command.command,
+            trigger: "auto",
+            status: "skipped",
+            attempt: 0,
+            maxRetries: 0,
+            startedAt: command.createdAt,
+            finishedAt: command.createdAt,
+            durationMs: 0,
+            skipReason: command.skipReason,
+          },
+        },
+      };
+    }
+
+    case "thread.verification.retry.fail": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const existing = verificationRunForRetryMessage(thread.verification, command.retryMessageId);
+      if (!existing || existing.willRetry !== true) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "No verification retry is waiting on that message.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-retry-failed",
+        payload: {
+          threadId: command.threadId,
+          runId: existing.runId,
+          turnId: existing.turnId,
+          retryMessageId: command.retryMessageId,
+          reason: command.reason,
+          ...(command.detail !== undefined ? { detail: command.detail } : {}),
+          failedAt: command.createdAt,
         },
       };
     }

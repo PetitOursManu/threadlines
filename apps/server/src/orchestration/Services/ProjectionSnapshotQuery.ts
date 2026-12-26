@@ -47,6 +47,10 @@ export interface ProjectionSnapshotCounts {
   readonly leadChatCount?: number;
   readonly projectsWithBriefCount?: number;
   readonly projectNoteCount?: number;
+  readonly singleAgentThreadCount?: number;
+  readonly roomThreadCount?: number;
+  readonly roomTwoAgentThreadCount?: number;
+  readonly roomThreePlusAgentThreadCount?: number;
 }
 
 export interface ProjectionSnapshotSequence {
@@ -109,6 +113,30 @@ export interface ProjectionThreadIngestionContext {
   readonly session: OrchestrationSession | null;
   readonly sideTurn: OrchestrationSideTurn | null;
   readonly sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+}
+
+/**
+ * Narrow single-row thread state used by turn-start cancellation, overtake,
+ * and suggestion checks without hydrating full message/activity/checkpoint
+ * history.
+ */
+export interface ProjectionThreadTurnStartGuard {
+  readonly id: ThreadId;
+  readonly archivedAt: IsoDateTime | null;
+  readonly deletedAt: IsoDateTime | null;
+  readonly parentThreadId: ThreadId | null;
+  readonly attachedToParent: boolean;
+  readonly parentAttachmentEpoch: number;
+  readonly agentRequests: OrchestrationThread["agentRequests"];
+  readonly childRequests: OrchestrationThread["childRequests"];
+  readonly pendingMove?: OrchestrationThread["pendingMove"];
+  readonly move?: OrchestrationThread["move"];
+  readonly queuedFollowUps?: OrchestrationThread["queuedFollowUps"];
+  readonly goal: OrchestrationThread["goal"];
+  readonly scheduledRun?: OrchestrationThread["scheduledRun"];
+  readonly remoteOrigin?: OrchestrationThread["remoteOrigin"];
+  readonly outsideOrigin?: OrchestrationThread["outsideOrigin"];
+  readonly outsideWork?: OrchestrationThread["outsideWork"];
 }
 
 /**
@@ -400,7 +428,7 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
-   * Every live thread's key requests (docs/design/secret-requests.md). Used
+   * Every live thread's key requests. Used
    * at startup to settle claimed ones and to set saved files' expiry timers
    * (AgentSecretRequests).
    */
@@ -415,7 +443,7 @@ export interface ProjectionSnapshotQueryShape {
   /**
    * Thread shells picked by id, by project, by the thread that started them
    * (child threads, `parentThreadId`) or by the outside agent that started
-   * them (docs/design/outside-agents.md), built from those threads' rows
+   * them, built from those threads' rows
    * alone: no other thread, no repository identities and no diff rollups
    * (`cumulativeDiffStat` reads null). For callers that must not rebuild
    * the sidebar's whole snapshot to answer one question. Newest activity
@@ -446,6 +474,15 @@ export interface ProjectionSnapshotQueryShape {
   readonly getThreadIngestionContext: (
     threadId: ThreadId,
   ) => Effect.Effect<Option.Option<ProjectionThreadIngestionContext>, ProjectionRepositoryError>;
+
+  /**
+   * Read the narrow single-row thread state needed by turn-start stop, report
+   * cancellation, overtake, and suggestion checks without loading messages,
+   * activities, or checkpoints.
+   */
+  readonly getThreadTurnStartGuardById?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<Option.Option<ProjectionThreadTurnStartGuard>, ProjectionRepositoryError>;
 
   /**
    * List threads that currently carry a move record (in-flight or moved-away),
@@ -499,6 +536,19 @@ export interface ProjectionSnapshotQueryShape {
     threadId: ThreadId,
     options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
+
+  /** Send preparation only. Ordinary turns load only the requested message. */
+  readonly getThreadForTurnStart?: (
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) => Effect.Effect<
+    Option.Option<{
+      readonly thread: OrchestrationThread;
+      readonly first: boolean | undefined;
+      readonly previous: OrchestrationMessage["sentFrom"];
+    }>,
+    ProjectionRepositoryError
+  >;
 
   /**
    * Read every activity of one turn, in thread order. Thread detail keeps only

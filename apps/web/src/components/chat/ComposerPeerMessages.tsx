@@ -6,10 +6,13 @@ import {
   type PeerMessageReceipt,
   type ScopedThreadRef,
 } from "@threadlines/contracts";
-import { ChevronRightIcon, MailIcon } from "lucide-react";
+import * as Schema from "effect/Schema";
+import { ChevronRightIcon, MailIcon, XIcon } from "lucide-react";
 import { memo, useRef, useState } from "react";
 
 import { readEnvironmentApi } from "~/environmentApi";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
+import { LinkifiedText } from "~/lib/linkifiedText";
 import { newCommandId } from "~/lib/utils";
 import { selectThreadByRef, useStore } from "~/store";
 import { addComputerNotConnectedNotice } from "../computerConnectionNotices";
@@ -109,7 +112,7 @@ export function ComposerPeerMessageApproval({
         <dd>{request.mode === "wake" ? "Wake if idle, queue if busy" : "Leave a quiet note"}</dd>
       </dl>
       <blockquote className="my-2 max-h-36 overflow-y-auto border-l-2 border-border pl-3 text-sm whitespace-pre-wrap wrap-anywhere">
-        {request.message}
+        <LinkifiedText text={request.message} threadRef={threadRef} />
       </blockquote>
       {request.canRemember && (
         <p className="mb-2 text-xs text-muted-foreground">
@@ -169,8 +172,10 @@ export function ComposerPeerMessageApproval({
 // Memoized: the composer re-renders on every keystroke, and the notes rarely change.
 export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
   notes,
+  threadRef = null,
 }: {
   notes: ReadonlyArray<PeerMessageIncoming>;
+  threadRef?: ScopedThreadRef | null;
 }) {
   if (notes.length === 0) return null;
   return (
@@ -191,7 +196,9 @@ export const QuietPeerMessageInbox = memo(function QuietPeerMessageInbox({
               {note.senderTitle} ·{" "}
               <time dateTime={note.createdAt}>{new Date(note.createdAt).toLocaleString()}</time>
             </p>
-            <p className="mt-1 text-sm whitespace-pre-wrap wrap-anywhere">{note.message}</p>
+            <p className="mt-1 text-sm whitespace-pre-wrap wrap-anywhere">
+              <LinkifiedText text={note.message} threadRef={threadRef} />
+            </p>
           </li>
         ))}
       </ul>
@@ -211,22 +218,44 @@ function peerReceiptText(receipt: PeerMessageReceipt) {
       ? `${quiet ? "Quiet message" : "Wake request"} to ${destination} denied.`
       : quiet
         ? `Message added to the quiet inbox for ${destination}.`
-        : `Message queued for a turn in ${destination}.`;
+        : `Message sent to ${destination}.`;
   if (receipt.destinationGrantCeiling)
     return text + " Session approval saved for this destination chat.";
   if (decision === "allowSession") return text + " Session approval saved.";
-  if (decision === "remembered") return text + " Sent using this session’s approval.";
+  if (decision === "remembered") return text + " Used this session’s approval.";
   return text;
 }
 
 /** The receipt records acceptance into the recipient's queue or inbox, before a provider runs. */
-export function PeerMessageReceiptLine({ receipt }: { receipt: PeerMessageReceipt }) {
+export function PeerMessageReceiptLine({
+  threadKey,
+  receipt,
+}: {
+  threadKey: string;
+  receipt: PeerMessageReceipt;
+}) {
+  const [dismissedId, setDismissedId] = useLocalStorage(
+    `threadlines:dismissed-peer-receipt:v1:${threadKey}`,
+    "",
+    Schema.String,
+  );
+  const { requestId } = receipt.proposal;
+  if (dismissedId === requestId) return null;
+
   return (
-    <p
-      role="status"
-      className="border-b border-border/65 px-4 py-2 text-xs text-muted-foreground wrap-anywhere sm:px-5"
-    >
-      {peerReceiptText(receipt)}
-    </p>
+    <div className="flex items-center gap-2 border-b border-border/65 px-4 py-1 text-muted-foreground sm:px-5">
+      <p role="status" className="min-w-0 flex-1 text-xs wrap-anywhere">
+        {peerReceiptText(receipt)}
+      </p>
+      <Button
+        key={requestId}
+        variant="ghost"
+        size="icon-xs"
+        aria-label="Dismiss message receipt"
+        onClick={() => setDismissedId(requestId)}
+      >
+        <XIcon aria-hidden="true" />
+      </Button>
+    </div>
   );
 }

@@ -1,6 +1,6 @@
 /**
  * What the `threadlines` command prints for each tool's result, and the exit
- * code it ends with (docs/design/outside-agents.md, "Exit codes"). Short
+ * code it ends with. Short
  * plain text: the status, then the newest reply when it waited. `--json`
  * prints the results as they came instead.
  */
@@ -84,7 +84,7 @@ export function describeRefusal(result: {
     case "conflict":
       return "That request id was already used for a different call.";
     case "unavailable_agent":
-      return "That agent isn't ready in Threadlines. Run threadlines agents to see the ones that are.";
+      return "That agent can't take a thread in Threadlines. Run threadlines agents to see your options.";
     case "failed":
       return "Threadlines couldn't do it.";
     default:
@@ -151,7 +151,7 @@ export function formatAgents(result: AgentsResult): string {
     }
   }
   for (const agent of result.unavailable) {
-    lines.push(`${agent.name} (${agent.instanceId}) isn't ready: ${agent.reason}`);
+    lines.push(`${agent.name} (${agent.instanceId}) can't take a thread: ${agent.reason}`);
   }
   return lines.length === 0 ? "No agents are ready in Threadlines." : lines.join("\n");
 }

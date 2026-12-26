@@ -121,9 +121,9 @@ interface ChatHeaderProps {
   forkContext: ForkHeaderContext | null;
   /** Set on a thread another thread's agent started; it stays after separating. */
   parentContext?: ParentThreadHeaderContext | null | undefined;
-  /** The thread is its project's lead chat (docs/design/lead-chat.md). */
+  /** The thread is its project's lead chat. */
   isLeadChat?: boolean | undefined;
-  /** Set on a thread an agent outside Threadlines started (docs/design/outside-agents.md). */
+  /** Set on a thread an agent outside Threadlines started. */
   outsideOrigin?: OutsideAgentRef | null | undefined;
   backgroundRuns: ReadonlyArray<ThreadBackgroundRunItem>;
   /** The thread the background runs belong to; where their output is read from. */
@@ -138,6 +138,10 @@ interface ChatHeaderProps {
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<void>;
   onUpdateProjectScript: (scriptId: string, input: NewProjectScriptInput) => Promise<void>;
   onDeleteProjectScript: (scriptId: string) => Promise<void>;
+  verificationPaused?: boolean | undefined;
+  verificationRunning?: boolean | undefined;
+  onRunVerification?: (() => void) | undefined;
+  onToggleVerificationPaused?: ((paused: boolean) => void) | undefined;
   onToggleBackgroundRunTerminal: (terminalId: string) => void;
   onStopBackgroundRun: (run: ThreadBackgroundRunItem) => void;
   /** Workflow runs still going, for the activity list. */
@@ -430,6 +434,10 @@ export const ChatHeader = memo(function ChatHeader({
   onAddProjectScript,
   onUpdateProjectScript,
   onDeleteProjectScript,
+  verificationPaused,
+  verificationRunning,
+  onRunVerification,
+  onToggleVerificationPaused,
   onToggleBackgroundRunTerminal,
   onStopBackgroundRun,
   workflowRuns,
@@ -556,6 +564,10 @@ export const ChatHeader = memo(function ChatHeader({
             scripts={activeProjectScripts}
             keybindings={keybindings}
             preferredScriptId={preferredScriptId}
+            verificationPaused={verificationPaused}
+            verificationRunning={verificationRunning}
+            onRunVerification={onRunVerification}
+            onToggleVerificationPaused={onToggleVerificationPaused}
             onRunScript={onRunProjectScript}
             onAddScript={onAddProjectScript}
             onUpdateScript={onUpdateProjectScript}

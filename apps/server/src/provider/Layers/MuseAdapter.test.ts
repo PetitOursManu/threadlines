@@ -32,6 +32,10 @@ import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../../config.ts";
 import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   isProcessRunning,
   startTestAgentProcess,
   type TestAgentProcess,
@@ -356,6 +360,188 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  describe("goal effort", () => {
+    const pick = (effort?: string) => ({
+      instanceId: INSTANCE_ID,
+      model: "muse-spark",
+      ...(effort ? { options: [{ id: "reasoningEffort", value: effort }] } : {}),
+    });
+    /** A thread whose host answers each goal command with the goal it leaves. */
+    const goalThread = (
+      onEffort: Responder = () => ({ status: "accepted" }),
+      snapshot: unknown = { state: { goal: null, reasoningEffort: { reasoningEffort: "low" } } },
+    ) =>
+      Effect.gen(function* () {
+        const made = yield* setup({
+          version: "1.5.0",
+          responder: (call) => {
+            const { method, params } = call;
+            if (method === "session/setReasoningEffort") return onEffort(call);
+            if (method.startsWith("goal/")) return { status: "accepted" };
+            if (method === "session/resume")
+              return {
+                session: { sessionId: params.sessionId, modelId: "muse-spark" },
+                history: { snapshot },
+              };
+            return undefined;
+          },
+        });
+        const { adapter, hosts, threadId } = made;
+        const change = (
+          input: { readonly objective: string } | { readonly status: "active" | "paused" },
+          effort?: string,
+        ) =>
+          Effect.gen(function* () {
+            const host = hosts.at(-1)!;
+            const before = host.calls.length;
+            const fiber = yield* Effect.forkChild(
+              adapter.setThreadGoal({
+                threadId,
+                origin: "user",
+                modelSelection: pick(effort),
+                ...input,
+              }),
+            );
+            const sent = () => host.calls.slice(before).some((c) => c.method.startsWith("goal/"));
+            for (let i = 0; i < 50 && !sent(); i++) yield* Effect.yieldNow;
+            if (sent()) {
+              yield* host.notify("session/goalChanged", {
+                sessionId: SESSION,
+                goal: {
+                  objective: "one",
+                  status: "status" in input ? input.status : "active",
+                  percentComplete: 0,
+                  createdAtMs: 1000,
+                  updatedAtMs: 2000,
+                },
+              });
+            }
+            return yield* Fiber.join(fiber);
+          });
+        const message = (text: string, effort?: string) =>
+          adapter.sendTurn({
+            threadId,
+            messageId: MessageId.make(`message-${text}`),
+            input: text,
+            modelSelection: pick(effort),
+          });
+        /** The effort, goal and message commands so far, in order. */
+        const sent = () =>
+          hosts
+            .flatMap((host) => host.calls)
+            .flatMap(({ method, params }) =>
+              method === "session/setReasoningEffort"
+                ? [`effort ${params.reasoningEffort}`]
+                : method.startsWith("goal/") || method === "turn/start"
+                  ? [method]
+                  : [],
+            );
+        return { ...made, change, message, sent };
+      });
+
+    it.effect("starts, resumes and carries on a goal with the effort picked for it", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread();
+        yield* start();
+        yield* change({ objective: "one" }, "high");
+        yield* change({ status: "paused" }, "low");
+        yield* change({ status: "active" }, "low");
+        yield* message("carry on harder", "max");
+        expect(sent()).toEqual([
+          "effort high",
+          "goal/set",
+          "goal/pause",
+          "effort low",
+          "goal/resume",
+          "effort max",
+          "turn/start",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sends a message in a thread without a goal as before", () =>
+      Effect.gen(function* () {
+        const { start, message, sent } = yield* goalThread();
+        yield* start();
+        yield* message("hello", "max");
+        expect(sent()).toEqual(["turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect.each([
+      { saved: "kept", snapshot: undefined },
+      // Muse leaves the snapshot out of a long conversation.
+      { saved: "may have kept", snapshot: null },
+    ])("clears an effort a reopened session $saved when none is picked", ({ snapshot }) =>
+      Effect.gen(function* () {
+        const { adapter, threadId, change, sent } = yield* goalThread(undefined, snapshot);
+        yield* adapter.startSession({
+          threadId,
+          cwd: workspace(),
+          runtimeMode: "approval-required",
+          resumeCursor: { schemaVersion: 1, sessionId: SESSION },
+        });
+        yield* change({ objective: "one" });
+        expect(sent()).toEqual(["effort null", "goal/set"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sets the effort again after a change that may have landed", () =>
+      Effect.gen(function* () {
+        let answers = 0;
+        const { start, change, sent } = yield* goalThread(() =>
+          answers++ === 0
+            ? new MuseHostError({ operation: "effort", detail: "timed out" })
+            : { status: "accepted" },
+        );
+        yield* start();
+        yield* Effect.flip(change({ objective: "one" }, "high"));
+        yield* change({ objective: "one" });
+        expect(sent()).toEqual(["effort high", "effort null", "goal/set"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sends a message even when Muse refuses its effort for the goal", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread(({ params }) =>
+          params.reasoningEffort === "max"
+            ? new MuseHostError({ operation: "effort", detail: "refused", code: -32030 })
+            : { status: "accepted" },
+        );
+        yield* start();
+        yield* change({ objective: "one" }, "high");
+        yield* message("hello", "max");
+        expect(sent()).toEqual(["effort high", "goal/set", "effort max", "turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("still starts the goal on a Muse Code that can't set the effort", () =>
+      Effect.gen(function* () {
+        const { start, change } = yield* goalThread(
+          () =>
+            new MuseHostError({ operation: "effort", detail: "method not found", code: -32601 }),
+        );
+        yield* start();
+        expect(yield* change({ objective: "one" }, "high")).toMatchObject({ status: "active" });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("doesn't start the goal on another effort when Muse refuses the change", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread(
+          () => new MuseHostError({ operation: "effort", detail: "refused", code: -32030 }),
+        );
+        yield* start();
+        expect((yield* Effect.flip(change({ objective: "one" }, "high"))).message).toContain(
+          "refused",
+        );
+        expect(sent()).toEqual(["effort high"]);
+        yield* message("hello", "high");
+        expect(sent()).toEqual(["effort high", "turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+
   it.effect("uses managed goals for older hosts and unsupported native commands", () =>
     Effect.gen(function* () {
       for (const version of ["1.4.28", "1.5.0"]) {
@@ -637,6 +823,67 @@ describe("MuseAdapter", () => {
         },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "marks idle compaction running then ready and resets ready on noop manual compaction",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, hosts, start, threadId, nextEvent } = yield* setup({
+          responder: (call) => (call.method === "session/compact" ? { status: "noop" } : undefined),
+        });
+        yield* start();
+
+        yield* hosts[0]!.notify("item/started", {
+          sessionId: SESSION,
+          item: {
+            itemId: "idle-compact-1",
+            kind: "compaction",
+            revision: 1,
+            status: "inProgress",
+            trigger: "auto",
+          },
+        });
+        yield* nextEvent(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect((yield* adapter.listSessions())[0]?.status).toBe("running");
+
+        yield* hosts[0]!.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "idle-compact-1",
+            kind: "compaction",
+            revision: 2,
+            status: "failed",
+            outcome: "failed",
+            trigger: "auto",
+            failureReason: "Summary request timed out",
+          },
+        });
+        const completed = yield* nextEvent(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(completed.payload).toMatchObject({
+          itemType: "context_compaction",
+          status: "failed",
+          detail: "Summary request timed out",
+          data: { trigger: "auto", error: "Summary request timed out" },
+        });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+
+        yield* adapter.compactContext!(threadId);
+        const noopReady = yield* nextEvent(
+          (event) =>
+            event.type === "session.state.changed" &&
+            event.payload.state === "ready" &&
+            event.payload.reason === "status:compact_noop",
+        );
+        expect(noopReady.payload).toMatchObject({ state: "ready" });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("uses only a known Muse hint, without sending a second turn", () =>
@@ -1741,5 +1988,205 @@ describe("MuseAdapter", () => {
         yield* relative.adapter.releaseCwdCache!(repoA);
         expect(yield* relative.hosts[0]!.closed).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "records Muse tokenUsage deltas once per viewCursor and ignores contextUsage updates",
+    () => {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+      return Effect.gen(function* () {
+        const { hosts, start, send, nextEvent } = yield* setup({
+          responder: (call) =>
+            call.method === "view/page"
+              ? {
+                  events: [
+                    // Overlapping replayed tokenUsage with the same viewCursor must not double-count.
+                    {
+                      method: "session/tokenUsage",
+                      params: {
+                        sessionId: SESSION,
+                        viewCursor: "cursor-1",
+                        modelId: "muse-spark-1.3",
+                        promptTokens: 500,
+                        usage: {
+                          inputTokens: 500,
+                          cacheReadTokens: 200,
+                          cacheWriteTokens: 50,
+                          outputTokens: 120,
+                          reasoningTokens: 30,
+                        },
+                      },
+                    },
+                    // New missed tokenUsage recovered from the gap must be counted once.
+                    {
+                      method: "session/tokenUsage",
+                      params: {
+                        sessionId: SESSION,
+                        viewCursor: "cursor-2",
+                        modelId: "muse-spark-1.3",
+                        promptTokens: 300,
+                        usage: {
+                          inputTokens: 300,
+                          cachedTokens: 100,
+                          outputTokens: 40,
+                        },
+                      },
+                    },
+                  ],
+                  nextCursor: "cursor-2",
+                }
+              : undefined,
+        });
+        yield* start();
+        const turn = yield* send("count tokens");
+        const host = hosts[0]!;
+
+        // Live contextUsage snapshot must NOT be counted as processed tokens.
+        yield* host.notify("session/contextUsage", {
+          sessionId: SESSION,
+          usedTokens: 9_000,
+          windowTokens: 128_000,
+        });
+
+        // Live tokenUsage with cursor-1.
+        yield* host.notify("session/tokenUsage", {
+          sessionId: SESSION,
+          turnId: turn.turnId,
+          viewCursor: "cursor-1",
+          modelId: "muse-spark-1.3",
+          promptTokens: 500,
+          usage: {
+            inputTokens: 500,
+            cacheReadTokens: 200,
+            cacheWriteTokens: 50,
+            outputTokens: 120,
+            reasoningTokens: 30,
+          },
+        });
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+
+        // Trigger gap recovery which replays cursor-1 and adds cursor-2.
+        yield* host.notify("view/gap", {
+          sessionId: SESSION,
+          after: "cursor-0",
+          next: "cursor-2",
+        });
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+
+        // Subagent item cumulative usage deltas + workflow child usage (never folded into session/tokenUsage).
+        yield* host.notify("item/updated", {
+          sessionId: SESSION,
+          item: {
+            itemId: "sub-1",
+            kind: "subagent",
+            revision: 1,
+            status: "inProgress",
+            turnId: turn.turnId,
+            childSessionId: "child-session-1",
+            usage: { inputTokens: 150, cacheReadTokens: 50, outputTokens: 25 },
+          },
+        });
+        yield* host.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "sub-1",
+            kind: "subagent",
+            revision: 2,
+            status: "completed",
+            turnId: turn.turnId,
+            childSessionId: "child-session-1",
+            usage: { inputTokens: 250, cacheReadTokens: 100, outputTokens: 45 },
+          },
+        });
+        yield* host.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "wf-1",
+            kind: "workflow",
+            revision: 1,
+            status: "completed",
+            turnId: turn.turnId,
+            workflowRunId: "wf-run-1",
+            children: [
+              {
+                childId: "worker-1",
+                attempt: 1,
+                status: "completed",
+                modelId: "muse-wonder-1.0",
+                usage: { inputTokens: 400, cacheReadTokens: 150, outputTokens: 60 },
+              },
+            ],
+          },
+        });
+        yield* nextEvent((event) => event.type === "item.completed");
+        yield* nextEvent((event) => event.type === "item.completed");
+
+        expect(recorded).toEqual([
+          {
+            provider: "muse",
+            model: "muse-spark-1.3",
+            totals: {
+              uncachedInputTokens: 250,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 50,
+              outputTokens: 120,
+              reasoningTokens: 30,
+            },
+          },
+          {
+            provider: "muse",
+            model: "muse-spark-1.3",
+            totals: {
+              uncachedInputTokens: 200,
+              cachedInputTokens: 100,
+              cacheCreationTokens: 0,
+              outputTokens: 40,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: undefined,
+            totals: {
+              uncachedInputTokens: 100,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 25,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: undefined,
+            totals: {
+              uncachedInputTokens: 50,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 20,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: "muse-wonder-1.0",
+            totals: {
+              uncachedInputTokens: 250,
+              cachedInputTokens: 150,
+              cacheCreationTokens: 0,
+              outputTokens: 60,
+              reasoningTokens: 0,
+            },
+          },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testLayer, telemetryLayer)));
+    },
   );
 });

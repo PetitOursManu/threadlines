@@ -127,6 +127,7 @@ describe("settings search", () => {
           computerControl: "windows",
           windowsAppInspection: true,
           windowsAppInteraction: true,
+          windowsAppLaunch: true,
           windowsForegroundControl: true,
         },
         id,
@@ -140,7 +141,11 @@ describe("settings search", () => {
       providers: [],
       keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     }).map((item) => item.key);
+    expect(all).toContain("computer.windowsApprovals");
+    expect(all).toContain("computer.chromeApprovals");
+    expect(all).not.toContain("computer.macApprovals");
     expect(all).toContain("computer.enableWindowsInteraction");
+    expect(all).toContain("computer.enableWindowsLaunch");
     expect(all).toContain("computer.enableWindowsForeground");
     expect(
       search("mouse and keyboard", { surface: "phone", shown: phoneShown }).results[0]?.item.key,

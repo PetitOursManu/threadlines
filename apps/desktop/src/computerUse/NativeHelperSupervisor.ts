@@ -105,6 +105,8 @@ export abstract class NativeHelperSupervisor {
     return this.sendRpc<T>(method, params, timeoutMs);
   }
 
+  protected beforeDispatch?(method: string, proc: ChildProcessWithoutNullStreams): void;
+
   protected async sendRpc<T>(
     method: string,
     params: unknown,
@@ -141,7 +143,12 @@ export abstract class NativeHelperSupervisor {
         // released while a long keystroke/drag loop is still posting CGEvents.
         void (async () => {
           const foreground = this.foregroundBroker && method.startsWith("foreground_");
-          if (method !== "abort" && method !== "cancel_foreground" && this.isRunning()) {
+          if (
+            (this.system !== "Windows" || method !== "overlay_hide") &&
+            method !== "abort" &&
+            method !== "cancel_foreground" &&
+            this.isRunning()
+          ) {
             const aborted = foreground
               ? await this.sendRpc<{ released: boolean }>("cancel_foreground", undefined, 400)
               : await this.call("abort", undefined, 400);
@@ -178,6 +185,7 @@ export abstract class NativeHelperSupervisor {
           : JSON.stringify({ id, method, params });
 
       try {
+        this.beforeDispatch?.(method, proc);
         proc.stdin.write(`${payload}\n`);
       } catch (err) {
         clearTimeout(timer);

@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import {
+  readWindowsProcessSnapshot,
+  teardownWindowsPowerShellWorker,
+} from "@threadlines/shared/windowsPowerShellWorker";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   WindowsComputerUseHelper,
   resolveWindowsHelperBinaryPath,
@@ -20,11 +23,13 @@ vi.mock("node:child_process", async (importOriginal) => {
       if (file !== process.execPath) return original.spawn(file, args, options);
       const script = `
         const lines = require("node:readline").createInterface({input: process.stdin});
-        let pending;
+        let pending,launchEnabled=false;
         const send = msg => process.stdout.write(JSON.stringify(msg) + "\\n");
         lines.on("line", line => {
           const req = JSON.parse(line);
           if (req.method === "foreground_type") return;
+          if(req.method==="set_launch") launchEnabled=req.params.enabled;
+          if(req.method==="installed_apps")return send({id:req.id,ok:true,result:{launchEnabled,owner:process.argv.slice(1)}});
           if (req.method === "cancel_foreground" || req.method==="set_foreground") {
             send({id:req.id,ok:true,result:{released:true}});
             return;
@@ -68,12 +73,43 @@ class ForegroundFixture extends WindowsComputerUseHelper {
     return this.sendRpc(method, params, timeout);
   }
 }
+class LaunchFixture extends WindowsComputerUseHelper {
+  protected override launchArgs() {
+    return ["--managed", "--launch"];
+  }
+  rpc<T>(method: string, params?: unknown) {
+    return this.sendRpc<T>(method, params, 20_000);
+  }
+}
+
 let helper: WindowsComputerUseHelper;
 afterEach(async () => {
   await helper?.stop();
 });
+afterAll(() => {
+  teardownWindowsPowerShellWorker();
+});
 
 describe("Windows inspection helper", () => {
+  it("opens the launch gate before discovery on cold start and after a restart", async () => {
+    helper = new WindowsComputerUseHelper({
+      ...helperOptions,
+      launchCapable: true,
+      launchEnabled: true,
+      managed: true,
+    });
+    const list = () => helper.call("installed_apps");
+    expect(await list()).toMatchObject({
+      result: { launchEnabled: true, owner: expect.arrayContaining(["--launch", "--managed"]) },
+    });
+    const pid = helper.getPid();
+    await helper.setLaunch(false);
+    expect(await list()).toMatchObject({ ok: false });
+    await helper.setLaunch(true);
+    expect(helper.getPid()).toBe(pid);
+    await helper.stop();
+    expect(await list()).toMatchObject({ result: { launchEnabled: true } });
+  });
   it("keeps production launches and method validation foreground-off", async () => {
     for (const interaction of [false, true]) {
       helper = new WindowsComputerUseHelper({ ...helperOptions, managed: true, interaction });
@@ -91,6 +127,11 @@ describe("Windows inspection helper", () => {
         "foreground_drag",
         "foreground_app",
         "_verify",
+        "installed_apps",
+        "launch_info",
+        "launch_app",
+        "_prepare_launch",
+        "_bind_launch",
       ]) {
         expect(await helper.call(name)).toMatchObject({
           ok: false,
@@ -170,7 +211,7 @@ describe("Windows inspection helper", () => {
   });
   it("passes --interaction only by opt-in and downgrades a live helper", async () => {
     helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, managed: true });
-    for (const method of ["window_info", "click", "type", "scroll"])
+    for (const method of ["window_info", "click", "type", "scroll", "menu"])
       expect(await helper.call(method)).toMatchObject({
         ok: true,
         result: { owner: expect.arrayContaining(["--interaction"]) },
@@ -178,6 +219,7 @@ describe("Windows inspection helper", () => {
     for (const method of ["app", "drag", "press", "submit", "set_interaction"])
       expect(await helper.call(method)).toMatchObject({ ok: false });
     await helper.setInteraction(false);
+    expect(await helper.call("menu")).toMatchObject({ ok: false });
     expect(await helper.call("type")).toMatchObject({ ok: false });
     expect(await helper.call("window_info")).toMatchObject({ ok: true });
     await helper.stop();
@@ -226,6 +268,7 @@ describe("Windows inspection helper", () => {
       "press",
       "drag",
       "scroll",
+      "menu",
       "submit",
       "app",
       "overlay_update",
@@ -287,30 +330,96 @@ describe("Windows inspection helper", () => {
   });
 
   // The broker can also own a console host. Only compare the inspection worker.
-  const workerPid = () =>
-    execFileSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${helper.getPid()} AND Name = 'threadlines-computer-use.exe'").ProcessId`,
-      ],
-      { encoding: "utf8", windowsHide: true, timeout: 10_000 },
-    ).trim();
+  // Reuse the shared warm PowerShell snapshot worker instead of cold-starting
+  // powershell.exe and WMI on every check, which can exceed 10s under Windows CI load.
+  const workerPid = async () => {
+    const parentPid = helper.getPid();
+    expect(parentPid).not.toBeNull();
+    const rows = await readWindowsProcessSnapshot(25_000);
+    expect(rows).not.toBeNull();
+    const matches = (rows ?? []).filter(
+      (row) => row.ppid === parentPid && row.exe.toLowerCase() === "threadlines-computer-use.exe",
+    );
+    expect(matches).toHaveLength(1);
+    return String(matches[0]!.pid);
+  };
   const liveBinary = resolveWindowsHelperBinaryPath({});
   const live = process.platform === "win32" && process.arch === "x64" && liveBinary !== null;
+  it.skipIf(!live)(
+    "keeps launch opt-in and rejects private calls, paths and unknown IDs",
+    async () => {
+      const ordinary = new ForegroundFixture({ binaryPath: liveBinary! });
+      helper = ordinary;
+      expect(await ordinary.call("probe")).toMatchObject({
+        result: { canLaunch: expect.any(Boolean), launchEnabled: false },
+      });
+      expect(await ordinary.rpc("installed_apps")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
+      });
+      await ordinary.stop();
+      const launch = new LaunchFixture({ binaryPath: liveBinary! });
+      helper = launch;
+      const probe = await launch.call<{ canLaunch: boolean; canInspect: boolean }>("probe");
+      expect(probe).toMatchObject({
+        ok: true,
+        result: { protocolVersion: 4, canLaunch: expect.any(Boolean) },
+      });
+      if (!probe.ok) throw new Error("Failed launch probe");
+      expect(probe.result.canLaunch).toBe(probe.result.canInspect);
+      expect(probe.result).toMatchObject({ launchEnabled: false, canInteract: false });
+      expect(await launch.rpc("installed_apps")).toMatchObject({ ok: false });
+      expect(await launch.rpc("set_launch", { enabled: true })).toMatchObject({ ok: true });
+      expect(await launch.call("probe")).toMatchObject({
+        result: { launchEnabled: true, canInteract: false },
+      });
+      for (const method of ["_prepare_launch", "_bind_launch"]) {
+        expect(await launch.rpc(method)).toMatchObject({
+          ok: false,
+          error: { code: "UNSUPPORTED_ACTION" },
+        });
+      }
+      const launchId = "00000000-0000-0000-0000-000000000000";
+      for (const params of [
+        { path: "app.exe" },
+        { launchId, args: ["file"] },
+        { launchId, timeoutMs: 8001 },
+      ]) {
+        expect(await launch.rpc("launch_app", params)).toMatchObject({
+          ok: false,
+          error: { code: "INVALID_REQUEST" },
+        });
+      }
+      for (const method of ["launch_info", "launch_app"]) {
+        expect(await launch.rpc(method, { launchId })).toMatchObject({
+          ok: false,
+          error: { code: probe.result.canLaunch ? "TARGET_NOT_FOUND" : "TARGET_ELEVATED" },
+        });
+      }
+      if (probe.result.canLaunch) {
+        expect(await launch.rpc("installed_apps", { query: launchId })).toMatchObject({
+          ok: true,
+          result: { apps: [] },
+        });
+      }
+    },
+    30_000,
+  );
   it.skipIf(!live)(
     "cancels and disables foreground without replacing the native worker",
     async () => {
       const onWorkerReset = vi.fn();
-      const fg = new ForegroundFixture({ binaryPath: liveBinary!, onWorkerReset });
+      const fg = new ForegroundFixture({
+        binaryPath: liveBinary!,
+        onWorkerReset,
+        hasActiveNativeGrants: () => true,
+      });
       helper = fg;
       expect(await fg.call("probe")).toMatchObject({
         ok: true,
         result: { protocolVersion: 4, foregroundEnabled: true },
       });
-      const before = workerPid();
+      const before = await workerPid();
       expect(before).toMatch(/^\d+$/u);
       expect(await fg.rpc("foreground_press", { key: "Alt+Tab" })).toMatchObject({
         ok: false,
@@ -332,10 +441,10 @@ describe("Windows inspection helper", () => {
         ok: true,
         result: { foregroundEnabled: false, readOnly: false },
       });
-      expect(workerPid()).toBe(before);
+      expect(await workerPid()).toBe(before);
       expect(onWorkerReset).not.toHaveBeenCalled();
     },
-    30000,
+    60_000,
   );
   it.skipIf(!live)(
     "changes managed foreground permissions without losing the native worker",
@@ -344,11 +453,12 @@ describe("Windows inspection helper", () => {
         binaryPath: liveBinary!,
         managed: true,
         foregroundCapable: true,
+        hasActiveNativeGrants: () => true,
       });
       expect(await helper.call("probe")).toMatchObject({
         result: { readOnly: true, foregroundEnabled: false },
       });
-      const before = workerPid();
+      const before = await workerPid();
       expect(before).toMatch(/^\d+$/u);
       await helper.setInteraction(true);
       expect(await helper.call("probe")).toMatchObject({
@@ -364,9 +474,9 @@ describe("Windows inspection helper", () => {
       expect(await helper.call("probe")).toMatchObject({
         result: { readOnly: true, foregroundEnabled: false },
       });
-      expect(workerPid()).toBe(before);
+      expect(await workerPid()).toBe(before);
     },
-    30000,
+    60_000,
   );
   it.skipIf(!live)(
     "keeps the same native worker and its window mappings across idle aborts",
@@ -377,11 +487,11 @@ describe("Windows inspection helper", () => {
         hasActiveNativeGrants: () => true,
       });
       expect((await helper.call("probe")).ok).toBe(true);
-      const before = workerPid();
+      const before = await workerPid();
       expect(before).toMatch(/^\d+$/u);
       expect(await helper.call("abort")).toMatchObject({ ok: true });
       expect((await helper.call("probe")).ok).toBe(true);
-      expect(workerPid()).toBe(before);
+      expect(await workerPid()).toBe(before);
       await helper.setInteraction(true);
       expect(await helper.call("probe")).toMatchObject({
         ok: true,
@@ -401,9 +511,9 @@ describe("Windows inspection helper", () => {
         ok: true,
         result: { readOnly: true, canInteract: false },
       });
-      expect(workerPid()).toBe(before);
+      expect(await workerPid()).toBe(before);
     },
-    30_000,
+    60_000,
   );
   it.skipIf(!live)(
     "exits on owner death while stdin is still open",
@@ -432,14 +542,21 @@ describe("Windows inspection helper", () => {
       const start = performance.now();
       const probe = await helper.call("probe");
       console.log(`Cold probe: ${Math.round(performance.now() - start)} ms`, probe);
-      expect(probe).toMatchObject({ ok: true, result: { readOnly: true, accessibility: "ready" } });
+      expect(probe).toMatchObject({
+        ok: true,
+        result: { readOnly: true, accessibility: "ready", ocrReady: expect.any(Boolean) },
+      });
       expect(await helper.call("snapshot", false)).toMatchObject({
         ok: false,
         error: { code: "INVALID_REQUEST" },
       });
       expect(await helper.call("snapshot", { ocr: true })).toMatchObject({
         ok: false,
-        error: { code: "OCR_UNAVAILABLE" },
+        error: { code: "TARGET_NOT_FOUND" },
+      });
+      expect(await helper.call("screenshot", { ocr: true })).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
       });
       await helper.abortInFlight();
       expect((await helper.call("probe")).ok).toBe(true);

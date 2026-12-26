@@ -52,6 +52,11 @@ import {
 import { projectQueryKeys } from "~/lib/projectReactQuery";
 import { providerQueryKeys } from "~/lib/providerReactQuery";
 import { pullRequestQueryKeys } from "~/lib/pullRequestsReactQuery";
+import {
+  markEnvironmentRemoving,
+  unmarkEnvironmentRemoving,
+  unregisterPushForRemovedEnvironment,
+} from "~/pushAlerts/pushRelayCleanup";
 import { getPrimaryKnownEnvironment, readPrimaryEnvironmentDescriptor } from "../primary";
 import { isLoopbackHostname } from "../primary/target";
 import {
@@ -197,6 +202,7 @@ const threadDetails = createThreadDetailSubscriptions({
   readConnection: readEnvironmentConnection,
   subscribeConnections: subscribeEnvironmentConnections,
   applyThreadDetailEvent: applyEnvironmentThreadDetailEvent,
+  isMeteredRoute: isMeteredRelayRoute,
 });
 
 /** How many jump-hinted threads are prewarmed while the hints are on screen. */
@@ -846,6 +852,19 @@ function setRuntimeDisconnected(environmentId: EnvironmentId, reason?: string | 
 function isRelayV2Record(record: SavedEnvironmentRecord | null | undefined): boolean {
   const relay = record?.relay;
   return Boolean(relay && "version" in relay && relay.version === 2);
+}
+
+/**
+ * Whether an environment currently runs over a metered relay rather than a
+ * local or direct (LAN/Tailscale) connection. Relay v2 records default to
+ * metered until `onRoute("direct")` confirms a direct path.
+ */
+function isMeteredRelayRoute(environmentId: EnvironmentId): boolean {
+  const record = getSavedEnvironmentRecord(environmentId);
+  if (!record?.relay) return false;
+  if (!isRelayV2Record(record)) return true;
+  const route = useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.route ?? null;
+  return route !== "direct";
 }
 
 type RelayHoldKind = "offline" | "limit" | "replaced" | "access-removed";
@@ -2097,6 +2116,7 @@ function createSavedEnvironmentClient(
                 resolveTarget: () => resolveSecureRelayTarget(environmentId),
                 onRoute: (route) => {
                   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { route });
+                  threadDetails.reconcileRouteForEnvironment(environmentId);
                   if (route === "relay") {
                     if (relayDirectUpgradePending.delete(environmentId)) {
                       // An upgrade reconnect landed back on relay: stop
@@ -2933,20 +2953,35 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
   }
 }
 
-export async function removeSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
-  clearRelayHold(environmentId);
-  relayOfflineAttempts.delete(environmentId);
-  currentSavedEnvironmentClients.delete(environmentId);
-  await disconnectSavedEnvironment(environmentId);
-  threadDetails.disposeForEnvironment(environmentId);
-  useSavedEnvironmentRegistryStore.getState().remove(environmentId);
-  useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
-  useStore.getState().removeEnvironmentState(environmentId);
-  // Its Terminals page's layout (its threads' terminals go with the cleanup).
-  useTerminalStateStore
-    .getState()
-    .removeTerminalState(scopeThreadRef(environmentId, ThreadId.make(TERMINALS_PAGE_THREAD_ID)));
-  await removeSavedEnvironmentBearerToken(environmentId);
+export async function removeSavedEnvironment(
+  environmentId: EnvironmentId,
+  options?: { readonly replacingPairing: boolean },
+): Promise<void> {
+  markEnvironmentRemoving(environmentId);
+  try {
+    await unregisterPushForRemovedEnvironment({
+      environmentId,
+      record: getSavedEnvironmentRecord(environmentId),
+      // Keep held alerts eligible during replacement. The relay stops sends
+      // immediately and the new pairing takes over the computer's registration.
+      connection: options?.replacingPairing ? null : readEnvironmentConnection(environmentId),
+    });
+    clearRelayHold(environmentId);
+    relayOfflineAttempts.delete(environmentId);
+    currentSavedEnvironmentClients.delete(environmentId);
+    await disconnectSavedEnvironment(environmentId);
+    threadDetails.disposeForEnvironment(environmentId);
+    useSavedEnvironmentRegistryStore.getState().remove(environmentId);
+    useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
+    useStore.getState().removeEnvironmentState(environmentId);
+    // Its Terminals page's layout (its threads' terminals go with the cleanup).
+    useTerminalStateStore
+      .getState()
+      .removeTerminalState(scopeThreadRef(environmentId, ThreadId.make(TERMINALS_PAGE_THREAD_ID)));
+    await removeSavedEnvironmentBearerToken(environmentId);
+  } finally {
+    unmarkEnvironmentRemoving(environmentId);
+  }
 }
 
 type ResolvedRelayPairingTarget = Extract<
@@ -3171,7 +3206,14 @@ export function startEnvironmentConnectionService(
       }
       if (needsPullRequestInvalidation) {
         needsPullRequestInvalidation = false;
-        void queryClient.invalidateQueries({ queryKey: pullRequestQueryKeys.all });
+        // Merge automation can only change open PRs. Leave historical branches alone.
+        void queryClient.invalidateQueries({
+          queryKey: pullRequestQueryKeys.all,
+          predicate: ({ queryKey, state }) =>
+            queryKey[1] !== "lookup" ||
+            (state.data as { pullRequest?: { state: string } } | undefined)?.pullRequest?.state ===
+              "open",
+        });
       }
     },
     {

@@ -871,15 +871,152 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
-  // LegendList pads its content box for one frame so a scroll adjustment can
-  // overshoot content that has not grown yet, then removes the padding only if
-  // the inline value still equals the string it wrote. Browsers re-serialize
-  // CSS lengths (140.46875px reads back as 140.469px), which left the padding
-  // behind forever on fractional-DPR machines: a blank tail below the last row
-  // that scroll-to-bottom lands above. patches/@legendapp__list records the
-  // stored value instead; this replay pins that with a read-back that never
-  // matches the written string.
-  it("clears the list's temporary end padding when the browser rounds the written value", async () => {
+  it.each(["queued", "initial"])(
+    "keeps the selection in place during end scrolling (%s)",
+    async (mode) => {
+      const ref = createRef<LegendListRef>();
+      const renderList = (height: number) => (
+        <div style={{ height: 400, width: 600 }}>
+          <LegendList
+            ref={ref}
+            data={[
+              { id: "text", height },
+              { id: "tail", height: 40 },
+            ]}
+            keyExtractor={(item) => item.id}
+            renderItem={({ item }) => <div style={{ height: item.height }}>{item.id}</div>}
+            estimatedItemSize={200}
+            initialScrollAtEnd={mode === "initial"}
+            maintainScrollAtEnd={mode === "initial" && { animated: false }}
+            maintainVisibleContentPosition={false}
+            style={{ height: "100%" }}
+          />
+        </div>
+      );
+      const screen = await renderTimeline(renderList(600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        const start = list.scrollTop;
+        expect(start).toBe(mode === "initial" ? 240 : 0);
+        const scrolling =
+          mode === "queued" ? ref.current!.scrollToEnd({ animated: false }) : undefined;
+        list.dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
+        );
+        await scrolling;
+        await screen.rerender(renderList(800));
+        await nextFrames(4);
+        expect(list.scrollTop).toBe(start);
+      } finally {
+        window.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" }));
+        await screen.unmount();
+      }
+    },
+  );
+
+  function endFollowingList(ref: React.RefObject<LegendListRef | null>, height: number) {
+    return (
+      <div style={{ height: 400, width: 600 }}>
+        <LegendList
+          ref={ref}
+          data={[height]}
+          keyExtractor={() => "response"}
+          renderItem={({ item }) => (
+            <div data-response style={{ height: item }}>
+              Text
+            </div>
+          )}
+          estimatedItemSize={600}
+          initialScrollAtEnd
+          maintainScrollAtEnd={{ animated: false }}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>
+    );
+  }
+
+  it.each(["touch", "momentum", "mouse"])(
+    "keeps the visible text still when the last row grows during %s",
+    async (gesture) => {
+      const ref = createRef<LegendListRef>();
+      const screen = await renderTimeline(endFollowingList(ref, 600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        expect(list.scrollTop).toBe(200);
+        const textTop = () => list.querySelector("[data-response]")!.getBoundingClientRect().top;
+        const start = textTop();
+        if (gesture === "mouse") {
+          list.dispatchEvent(
+            new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
+          );
+        } else {
+          dispatchTouch(list, "touchstart", 200);
+          if (gesture === "momentum") dispatchTouch(list, "touchend", 200);
+        }
+        await screen.rerender(endFollowingList(ref, 680));
+        await nextFrames(3);
+        expect(textTop()).toBe(start);
+        if (gesture === "touch") dispatchTouch(list, "touchend", 200);
+        if (gesture === "mouse") window.dispatchEvent(new PointerEvent("pointerup"));
+        await waitForListToSettle(list);
+        expect(list.scrollTop).toBe(200);
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it.each(["pointerup", "pointercancel", "contextmenu", "blur"])(
+    "releases a selection outside the list on %s",
+    async (event) => {
+      const ref = createRef<LegendListRef>();
+      const screen = await renderTimeline(endFollowingList(ref, 600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        list.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, pointerType: "mouse" }));
+        window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 2 }));
+        await screen.rerender(endFollowingList(ref, 610));
+        await nextFrames(3);
+        expect(list.scrollTop).toBe(200);
+        window.dispatchEvent(new PointerEvent(event, { pointerId: 1 }));
+        await screen.rerender(endFollowingList(ref, 650));
+        await vi.waitFor(() => expect(list.scrollTop).toBe(250));
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it("does not resume end following under a resting finger", async () => {
+    const ref = createRef<LegendListRef>();
+    const screen = await renderTimeline(endFollowingList(ref, 600));
+    try {
+      const list = ref.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(list);
+      expect(ref.current!.getState().isFollowingEnd).toBe(true);
+      ref.current!.cancelScroll();
+      expect(ref.current!.getState().isFollowingEnd).toBe(false);
+      const following = vi.fn();
+      const unsubscribe = ref.current!.getState().listen("isFollowingEnd", following);
+      dispatchTouch(list, "touchstart", 200);
+      // cancelScroll checks whether to resume after 500 ms.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      unsubscribe();
+      expect(following).not.toHaveBeenCalledWith(true);
+      expect(ref.current!.getState().isFollowingEnd).toBe(false);
+      dispatchTouch(list, "touchend", 200);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  // LegendList adds a spacer for one frame when a scroll adjustment needs
+  // more room than the content has yet. A leftover spacer leaves a blank tail.
+  it("removes the temporary end spacer after fractional row growth", async () => {
     // Exercise the library's anchored mode directly: the chat now disables
     // this mode while following streaming text at the bottom.
     const renderList = (height: number) => (
@@ -900,42 +1037,35 @@ describe("MessagesTimeline with the real virtual list", () => {
       </div>
     );
     const screen = await renderTimeline(renderList(600));
-    let restorePaddingAccessor: (() => void) | null = null;
+    const spacers = new Set<HTMLElement>();
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        for (const node of change.addedNodes) {
+          if (node instanceof HTMLElement && node.getAttribute("aria-hidden") === "true") {
+            spacers.add(node);
+          }
+        }
+      }
+    });
 
     try {
       await new Promise((resolve) => setTimeout(resolve, 300));
       const content = document.querySelector<HTMLElement>(".legend-list-content-container");
       expect(content).not.toBeNull();
-      const style = content!.style;
-      const paddingWrites: string[] = [];
-      Object.defineProperty(style, "paddingBottom", {
-        configurable: true,
-        get: () => {
-          const value = style.getPropertyValue("padding-bottom");
-          return value === "" ? value : `${Number.parseFloat(value).toFixed(1)}px`;
-        },
-        set: (value: string) => {
-          paddingWrites.push(value);
-          style.setProperty("padding-bottom", value);
-        },
-      });
-      restorePaddingAccessor = () => {
-        delete (style as unknown as Record<string, unknown>)["paddingBottom"];
-      };
+      observer.observe(content!, { childList: true });
 
       for (let step = 1; step <= 6; step++) {
         await screen.rerender(renderList(600 + step * 23.46875));
         await nextFrames();
       }
 
-      expect(paddingWrites.length, "replay should exercise the temporary padding").toBeGreaterThan(
-        0,
-      );
+      expect(spacers.size).toBeGreaterThan(0);
       await vi.waitFor(() => {
+        for (const spacer of spacers) expect(spacer.isConnected).toBe(false);
         expect(getComputedStyle(content!).paddingBottom).toBe("0px");
       });
     } finally {
-      restorePaddingAccessor?.();
+      observer.disconnect();
       await screen.unmount();
     }
   });
@@ -1121,6 +1251,18 @@ describe("MessagesTimeline with the real virtual list", () => {
     const tops = { answer: [] as number[], reply: [] as number[] };
     let stopReading = () => {};
     try {
+      // An agent's side question starts folded. Open it to watch the answer.
+      const toggle = await vi.waitFor(() => {
+        const button = document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side-ask"] [data-side-summary] button',
+        );
+        expect(button?.getAttribute("aria-expanded")).toBe("false");
+        return button!;
+      });
+      toggle.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector(`[data-message-id="${answer.id}"]`)).toBeTruthy(),
+      );
       await new Promise((resolve) => setTimeout(resolve, 300));
       stopReading = readAfterEachPaint(() => {
         tops.answer.push(assistantBodyTop(answer.id));
@@ -1471,6 +1613,98 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
+  it("follows the end when the composer grows right after the reader scrolls back down", async () => {
+    const entries = messageEntries(
+      Array.from({ length: 40 }, (_, i) =>
+        chatMessage(`grow-${i}`, i % 2 === 0 ? "user" : "assistant", `${i}. ${FILLER}`, i),
+      ),
+    );
+    const screen = await renderTimeline(
+      <div data-testid="timeline-room" style={{ height: 500, width: 600 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>,
+    );
+    try {
+      const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      const room = document.querySelector<HTMLElement>('[data-testid="timeline-room"]')!;
+      const distanceFromEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight;
+      await waitForListToSettle(list);
+      wheelScroll(list, -120);
+      await nextFrames(2);
+      expect(distanceFromEnd()).toBeGreaterThan(100);
+      wheelScroll(list, 200);
+      await nextFrames(2);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+
+      room.style.height = "370px";
+      await vi.waitFor(() => {
+        expect(list.clientHeight).toBeLessThan(400);
+        expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      });
+
+      // Scrolling up and staying there still leaves the reader alone.
+      wheelScroll(list, -200);
+      await nextFrames(2);
+      const top = list.scrollTop;
+      room.style.height = "300px";
+      await waitForListToSettle(list);
+      expect(Math.abs(list.scrollTop - top)).toBeLessThanOrEqual(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps messages folded when they replace expanded messages after a scroll", async () => {
+    const longText = Array.from({ length: 30 }, (_, i) => `Line ${i} of a long message.`).join(
+      "\n",
+    );
+    const entries = messageEntries(
+      Array.from({ length: 80 }, (_, i) => chatMessage(`long-${i}`, "user", longText, i)),
+    );
+    const screen = await renderTimeline(
+      <div style={{ height: 400, width: 600 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>,
+    );
+    try {
+      const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      await waitForListToSettle(list);
+      // Expand every mounted message so the result is independent of which
+      // slot the list chooses for the first message.
+      const slots = new Set(list.querySelectorAll("[data-timeline-root]"));
+      const buttons = [...list.querySelectorAll("button")].filter(
+        (button) => button.textContent === "Show full message",
+      );
+      expect(buttons.length).toBeGreaterThan(0);
+      for (const button of buttons) button.click();
+      const expanded = '[data-user-message-collapsed="false"]';
+      await vi.waitFor(() => expect(list.querySelector(expanded)).not.toBeNull());
+
+      wheelScroll(list, -list.scrollHeight);
+      await vi.waitFor(() => {
+        expect(
+          list.querySelector('[data-message-id="long-0"] [data-user-message-collapsed="true"]'),
+        ).not.toBeNull();
+        expect(list.querySelector(expanded)).toBeNull();
+      }, AFTER_SCROLL);
+      expect(
+        [...list.querySelectorAll("[data-timeline-root]")].some((slot) => slots.has(slot)),
+      ).toBe(true);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("keeps mounted row DOM and state intact when a live working anchor settles", async () => {
     const turnId = "turn-settles-preserve-dom" as TurnId;
     // Use enough earlier rows that the tail sits far beyond the virtualized
@@ -1683,7 +1917,63 @@ describe("mobile upward scroll stability", () => {
     }
   });
 
-  it("does not revert an upward scroll when a row above grows before the scroll frame flushes", async () => {
+  it.each([
+    {
+      change: "prepend",
+      anchor: "B",
+      from: 100,
+      to: 300,
+      next: ["X", "Y", "A", "B", "C", "D", "E"],
+    },
+    { change: "trim", anchor: "D", from: 300, to: 100, next: ["C", "D", "E"] },
+  ])(
+    "anchors the previously visible row when a $change beats the scroll event",
+    async ({ anchor, from, to, next }) => {
+      const ref = createRef<LegendListRef>();
+      let changeRows = () => {};
+      function List() {
+        const [rows, setRows] = useState(["A", "B", "C", "D", "E"]);
+        useLayoutEffect(() => {
+          changeRows = () => setRows(next);
+        }, []);
+        return (
+          <div style={{ height: 90, width: 600 }}>
+            <LegendList
+              ref={ref}
+              data={rows}
+              keyExtractor={(item) => item}
+              renderItem={({ item }) => (
+                <div data-row={item} style={{ height: 100 }}>
+                  {item}
+                </div>
+              )}
+              estimatedItemSize={100}
+              drawDistance={600}
+              maintainVisibleContentPosition
+              style={{ height: "100%" }}
+            />
+          </div>
+        );
+      }
+      const screen = await renderTimeline(<List />);
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        // Change the rows before the list processes the new scroll offset.
+        list.scrollTop = from;
+        const top = () => list.querySelector(`[data-row="${anchor}"]`)!.getBoundingClientRect().top;
+        const before = top();
+        flushSync(changeRows);
+        await nextFrames(4);
+        expect(top()).toBe(before);
+        expect(list.scrollTop).toBe(to);
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it("uses the live viewport when rows grow before the scroll frame flushes", async () => {
     const resizeRow = new Map<string, (height: number) => void>();
     const listRef = createRef<LegendListRef>();
     const items = Array.from({ length: 24 }, (_, index) => ({
@@ -1725,20 +2015,19 @@ describe("mobile upward scroll stability", () => {
       const beforeScroll = scroller.scrollTop;
       expect(beforeScroll).toBeGreaterThan(800);
 
-      // Scroll up by 200px and resize a mounted row above the viewport in the
-      // same JS turn, before rAF-coalesced emitScroll updates ctx.state.scroll.
+      // Resize a row before the scroll event reaches the list. The first
+      // move leaves row 9 above the viewport. The second puts row 10 below it.
       const movedScroll = beforeScroll - 200;
       scroller.scrollTop = movedScroll;
-      const growAbove = resizeRow.get("row-9");
-      expect(growAbove).toBeDefined();
-      flushSync(() => {
-        growAbove!(240);
-      });
+      flushSync(() => resizeRow.get("row-9")!(240));
       await nextFrames(4);
-
-      // ScrollAdjust must apply +120 relative to live scrollTop (movedScroll),
-      // NOT snap back to beforeScroll + 120.
       expect(Math.abs(scroller.scrollTop - (movedScroll + 120))).toBeLessThanOrEqual(4);
+
+      const jumpedScroll = scroller.scrollTop - 900;
+      scroller.scrollTop = jumpedScroll;
+      flushSync(() => resizeRow.get("row-10")!(240));
+      await nextFrames(4);
+      expect(scroller.scrollTop).toBe(jumpedScroll);
     } finally {
       await screen.unmount();
     }
@@ -2933,29 +3222,36 @@ const riseAgents = new Map(
     },
   ]),
 );
-function reviewViews(count: number): SideAnswerView[] {
+// Two reviews asked by the main agent, or two side questions you asked.
+function reviewViews(count: number, kind: "review" | "ask" = "review"): SideAnswerView[] {
   return [1, 2].map((i) => {
     const id = SideTurnId.make("test-" + i);
     const participantId = ThreadParticipantId.make("agent" + i);
-    const askedBy = { participantId: null };
+    const askedBy = kind === "review" ? { participantId: null } : null;
     const done = i <= count;
-    const question = {
+    const asked = {
       ...chatMessage("question-" + i, "user", "Check the timeout for races.", 85),
-      requestKind: "review" as const,
-      fromAgent: askedBy,
       sideTurnId: id,
       participantId,
-      reviewInput: {
-        batchId: CommandId.make("two"),
-        basis: {
-          kind: "uncommitted" as const,
-          files: 2,
-          capturedAt: "2026-04-13T12:00:05.000Z",
-          truncated: false,
-        },
-        diff: "+test",
-      },
     };
+    const question =
+      kind === "ask"
+        ? asked
+        : {
+            ...asked,
+            requestKind: "review" as const,
+            fromAgent: { participantId: null },
+            reviewInput: {
+              batchId: CommandId.make("two"),
+              basis: {
+                kind: "uncommitted" as const,
+                files: 2,
+                capturedAt: "2026-04-13T12:00:05.000Z",
+                truncated: false,
+              },
+              diff: "+test",
+            },
+          };
     const answer = done
       ? {
           ...chatMessage(
@@ -2976,7 +3272,7 @@ function reviewViews(count: number): SideAnswerView[] {
       askedBy,
       question,
       answer,
-      kind: "review",
+      kind,
       steps: [],
       state: done ? "answered" : "answering",
       error: null,
@@ -3008,10 +3304,18 @@ const riseEntries: TimelineEntry[] = [
   ),
   { id: riseWork.id, kind: "work", entry: riseWork, createdAt: riseWork.createdAt },
 ];
-function RiseList({ count, stop }: { count: number; stop: (id: SideTurnId) => void }) {
+function RiseList({
+  count,
+  stop,
+  kind = "review",
+}: {
+  count: number;
+  stop: (id: SideTurnId) => void;
+  kind?: "review" | "ask";
+}) {
   const [props] = useState(buildProps);
   const [atEnd, setAtEnd] = useState(true);
-  const views = reviewViews(count);
+  const views = reviewViews(count, kind);
   const { column, pending, visible, changed, unseen, setFollowing } = useSideRise(
     "test",
     views,
@@ -3062,16 +3366,19 @@ function RiseList({ count, stop }: { count: number; stop: (id: SideTurnId) => vo
 }
 
 describe("side arrivals on the real list", () => {
+  const stopWatchers = new Set<() => void>();
   afterEach(async () => {
+    for (const stop of stopWatchers) stop();
+    stopWatchers.clear();
     vi.restoreAllMocks();
     useChatFindStore.setState({ available: false, open: false, query: "" });
     queryClient.clear();
     await resetTestPage();
   });
-  async function start(count = 0) {
+  async function start(count = 0, kind: "review" | "ask" = "review") {
     await waitForProductionStyles();
     const stop = vi.fn();
-    const renderList = (n: number) => <RiseList count={n} stop={stop} />;
+    const renderList = (n: number) => <RiseList count={n} stop={stop} kind={kind} />;
     const screen = await renderTimeline(renderList(count));
     const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
     await userEvent.hover(page.getByText("Check the timeout for races.").first());
@@ -3086,6 +3393,13 @@ describe("side arrivals on the real list", () => {
   const arrival = '[data-timeline-row-kind="review-arrival"]';
   const box = () => document.querySelector<HTMLElement>("[data-side-box]");
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitForRiseToFinish = async () => {
+    await vi.waitFor(() => {
+      expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
+      expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+    }, FIND_JUMP_WAIT);
+    await nextFrames(2);
+  };
   it("shows a reviewer's reasoning level by its name", async () => {
     const test = await start();
     try {
@@ -3159,7 +3473,7 @@ describe("side arrivals on the real list", () => {
   }
   // Measuring a descendant alone misses a transform cropped by the list's
   // paint containment. Check the clip, hit target and composer seam every frame.
-  function watchLanding(list: HTMLElement) {
+  function watchLanding(list: HTMLElement, { reviews = true } = {}) {
     const work = document.querySelector<HTMLElement>('[data-timeline-row-id="work-land"]')!;
     const composer = document.querySelector<HTMLElement>("[data-test-composer]")!;
     const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]')!;
@@ -3193,7 +3507,7 @@ describe("side arrivals on the real list", () => {
       if (bottom !== initialBottom || (edge && Math.abs(edge.bottom - bottom) > 0.1))
         failures.add("detached box");
       if (shell && getComputedStyle(shell).overflow !== "hidden") failures.add("unclipped shell");
-      if (shell) {
+      if (shell && reviews) {
         const header = shell.querySelector("[data-side-header]");
         if (!header?.textContent?.includes("Independent reviews"))
           failures.add("empty closing shell");
@@ -3207,9 +3521,9 @@ describe("side arrivals on the real list", () => {
           failures.add("detached closing header");
       }
       if (panel && edge) {
-        const header = panel.querySelector("[data-side-header]")!.getBoundingClientRect();
-        headerTops.push(header.top);
-        if (!hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
+        const header = panel.querySelector("[data-side-header]")?.getBoundingClientRect();
+        if (header) headerTops.push(header.top);
+        if (header && !hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
           failures.add("header left the top edge");
         if (lower.isConnected && Math.abs(lower.getBoundingClientRect().top - initialLower) > 0.1)
           failures.add("lower row moved");
@@ -3248,8 +3562,10 @@ describe("side arrivals on the real list", () => {
     };
     sample();
     const end = readAfterEachPaint(sample);
+    stopWatchers.add(end);
     return () => {
       end();
+      stopWatchers.delete(end);
       expect(points.length).toBeGreaterThan(10);
       expect([...failures]).toEqual([]);
       expect(moves).toBeGreaterThan(0);
@@ -3270,10 +3586,14 @@ describe("side arrivals on the real list", () => {
         for (const count of [1, 2]) {
           const finish = watchLanding(test.list);
           await test.finish(count);
-          await wait(1240);
+          await vi.waitFor(() => {
+            expect(document.querySelectorAll(arrival)).toHaveLength(count);
+            expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
+            expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
+            expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+          }, FIND_JUMP_WAIT);
+          await nextFrames(2);
           const { points, times } = finish();
-          expect(document.querySelectorAll(arrival)).toHaveLength(count);
-          expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
           if (count === 1 && !capped)
             expect(Math.max(...points) - Math.min(...points), points.join(",")).toBeLessThanOrEqual(
               1,
@@ -3297,7 +3617,7 @@ describe("side arrivals on the real list", () => {
       expect(document.querySelector(arrival)).toBeNull();
       await vi.waitFor(
         () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
-        { timeout: 2000, interval: 20 },
+        { ...FIND_JUMP_WAIT, interval: 20 },
       );
       expect(box()).toBeNull();
       const rows = [...document.querySelectorAll(arrival)];
@@ -3306,10 +3626,11 @@ describe("side arrivals on the real list", () => {
         "review-arrival:test-2",
       ]);
       expect(getComputedStyle(rows[0]!.querySelector("[data-side-summary]")!).opacity).toBe("0");
-      await wait(550);
+      // The second flight runs 110ms stagger + 340ms rise after its first painted
+      // frame, and playRise cleans up at 690ms. A busy runner can outlast a fixed wait.
+      await waitForRiseToFinish();
       const { points, times } = finish();
       expectEased(points, times);
-      expect(document.querySelector("[data-side-flight]")).toBeNull();
     } finally {
       await test.close();
     }
@@ -3582,5 +3903,291 @@ describe("side arrivals on the real list", () => {
     } finally {
       await test.close();
     }
+  });
+
+  it("opens an agent's folded side question for a match inside it", async () => {
+    await waitForProductionStyles();
+    const props = buildProps();
+    const id = SideTurnId.make("agent-ask");
+    const participantId = ThreadParticipantId.make("agent1");
+    const askedBy = { participantId: null };
+    const lines = [
+      "Is the timer safe?",
+      "Line two.",
+      "Line three.",
+      "Line four.",
+      "Check the walrus case.",
+    ];
+    const view: SideAnswerView = {
+      sideTurnId: id,
+      participantId,
+      askedBy,
+      kind: "ask",
+      question: {
+        ...chatMessage("agent-question", "user", lines.join("\n"), 85),
+        sideTurnId: id,
+        participantId,
+        fromAgent: askedBy,
+        requestKind: "ask",
+      },
+      answer: {
+        ...chatMessage(
+          "agent-answer",
+          "assistant",
+          "It is safe.\n\nThe pelican case needs a test.",
+          92,
+        ),
+        sideTurnId: id,
+        participantId,
+      },
+      steps: [],
+      state: "answered",
+      error: null,
+    };
+    const screen = await renderTimeline(
+      <div style={{ height: 520, width: 700 }}>
+        <MessagesTimeline
+          {...props}
+          timelineEntries={riseEntries}
+          roomAgents={riseAgents}
+          sideAnswers={[view]}
+        />
+      </div>,
+    );
+    try {
+      const row = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:agent-ask"] [data-side-summary] button',
+        );
+      const step = () =>
+        document.querySelector<HTMLButtonElement>("[data-side-question] button[aria-expanded]");
+      await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+      expect(document.querySelector('[data-timeline-row-id="agent-answer"]')).toBeNull();
+      await vi.waitFor(() => expect(step()?.getAttribute("aria-expanded")).toBe("false"));
+      await openFind("pelican");
+      await vi.waitFor(() => {
+        expect(row()?.getAttribute("aria-expanded")).toBe("true");
+        expect(currentFindHighlight()?.text).toBe("pelican");
+      }, FIND_JUMP_WAIT);
+      await userEvent.fill(page.getByTestId("chat-find-input"), "walrus");
+      await vi.waitFor(() => {
+        expect(step()?.getAttribute("aria-expanded")).toBe("true");
+        expect(currentFindHighlight()?.text).toBe("walrus");
+      }, FIND_JUMP_WAIT);
+    } finally {
+      await screen.unmount();
+    }
+  });
+  describe("your side questions", () => {
+    const toggle = (id: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-timeline-row-id="review-arrival:${id}"] [data-side-summary] button`,
+      );
+    // The list paints each row inside its own box (contain: paint), so the
+    // link and the note must sit inside their rows to show and take clicks.
+    const expectHittable = (element: HTMLElement) => {
+      const r = element.getBoundingClientRect();
+      expect(r.height).toBeGreaterThanOrEqual(16);
+      for (const y of [r.top + 2, r.top + r.height / 2, r.bottom - 2]) {
+        const hit = document.elementFromPoint(r.left + r.width / 2, y);
+        expect(hit && element.contains(hit), `${element.textContent} at ${y}`).toBe(true);
+      }
+    };
+    it("shows the whole link under an answered question and opens its row from it", async () => {
+      const test = await start(1, "ask");
+      try {
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true"),
+        );
+        await userEvent.click(toggle("test-1")!);
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("false"),
+        );
+        const link = page.getByRole("button", { name: "Answered below" });
+        await expect.element(link).toBeVisible();
+        expectHittable(link.element() as HTMLElement);
+        await link.click();
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true"),
+        );
+      } finally {
+        await test.close();
+      }
+    });
+    it("shows the whole note under a question that ended with no answer", async () => {
+      await waitForProductionStyles();
+      const views = reviewViews(0, "ask").map((view) =>
+        view.sideTurnId === "test-1" ? { ...view, state: "stopped" as const } : view,
+      );
+      const screen = await renderTimeline(
+        <div style={{ height: 520, width: 700 }}>
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={riseEntries}
+            roomAgents={riseAgents}
+            sideAnswers={views}
+          />
+        </div>,
+      );
+      try {
+        await waitForListToSettle(
+          document.querySelector<HTMLElement>("[data-chat-messages-list]")!,
+        );
+        const note = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>(
+            '[data-side-answer-status="stopped"]',
+          );
+          expect(element?.textContent).toBe("Stopped before Astra finished.");
+          return element!;
+        });
+        expectHittable(note);
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("lands an answer open on the row it left in the box", async () => {
+      const test = await start(0, "ask");
+      try {
+        expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(2);
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        const finish = watchLanding(test.list, { reviews: false });
+        await test.finish(1);
+        await vi.waitFor(
+          () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(1),
+          { ...FIND_JUMP_WAIT, interval: 20 },
+        );
+        await waitForRiseToFinish();
+        const { points, times } = finish();
+        if (Math.max(...points) - Math.min(...points) > 1) expectEased(points, times);
+        expect(document.querySelectorAll(arrival)).toHaveLength(1);
+        expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true");
+        expect(toggle("test-1")?.textContent).toContain("Answered you");
+        await expect.element(page.getByText("A delayed timer fires twice.").last()).toBeVisible();
+        expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1);
+        expect(page.getByText("Answered below").elements()).toHaveLength(1);
+        const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+        const copy = document.querySelector<HTMLButtonElement>(
+          '[data-message-id="answer-1"] [data-turn-footer] button[aria-label="Copy link"]',
+        )!;
+        await userEvent.hover(page.getByText("Test the pelican case.").last());
+        expect(getComputedStyle(copy.closest("[data-timeline-row-id]")!).paddingBottom).toBe("8px");
+        expectHittable(copy);
+        await userEvent.click(copy);
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(
+          "A delayed timer fires twice.\n\nTest the pelican case.",
+        );
+      } finally {
+        await test.close();
+      }
+    });
+    it("publishes two side questions that finish together in box order", async () => {
+      const test = await start(0, "ask");
+      try {
+        const finish = watchLanding(test.list, { reviews: false });
+        await test.finish(2);
+        expect(document.querySelector(arrival)).toBeNull();
+        await vi.waitFor(
+          () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
+          { ...FIND_JUMP_WAIT, interval: 20 },
+        );
+        expect(box()).toBeNull();
+        expect(
+          [...document.querySelectorAll(arrival)].map((r) =>
+            r.getAttribute("data-timeline-row-id"),
+          ),
+        ).toEqual(["review-arrival:test-1", "review-arrival:test-2"]);
+        // The flights end about 460ms on, as reviews' do. A busy runner can take longer.
+        await waitForRiseToFinish();
+        finish();
+        expect(toggle("test-2")?.getAttribute("aria-expanded")).toBe("true");
+      } finally {
+        await test.close();
+      }
+    });
+    it("counts an answer that lands while you read further up", async () => {
+      const test = await start(0, "ask");
+      let stopReading: (() => void) | undefined;
+      try {
+        wheelScroll(test.list, -1800);
+        await waitForListToSettle(test.list);
+        const bounds = test.list.getBoundingClientRect();
+        const anchor = [...test.list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")].find(
+          (el) => {
+            const r = el.getBoundingClientRect();
+            return r.top >= bounds.top && r.bottom <= bounds.bottom;
+          },
+        )!;
+        const key = anchor.dataset.timelineRowId;
+        const top = anchor.getBoundingClientRect().top;
+        const shifts: number[] = [];
+        stopReading = readAfterEachPaint(() => {
+          const row = test.list.querySelector(`[data-timeline-row-id="${key}"]`);
+          shifts.push(Math.abs((row?.getBoundingClientRect().top ?? Infinity) - top));
+        });
+        await test.finish(1);
+        await vi.waitFor(
+          () =>
+            expect(document.querySelector("[data-side-bottom]")?.getAttribute("aria-label")).toBe(
+              "Scroll to bottom, Astra, A delayed timer fires twice.",
+            ),
+          { timeout: 2500 },
+        );
+        await vi.waitFor(
+          () => expect(document.querySelector("[data-side-flight]")).toBeNull(),
+          FIND_JUMP_WAIT,
+        );
+        stopReading();
+        stopReading = undefined;
+        expect(shifts.length).toBeGreaterThan(10);
+        expect(Math.max(...shifts)).toBeLessThanOrEqual(1);
+        document.querySelector<HTMLButtonElement>("[data-side-bottom]")!.click();
+        await vi.waitFor(() =>
+          expect(document.querySelectorAll(arrival + " .place-arrival-overlay")).toHaveLength(1),
+        );
+        expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true");
+      } finally {
+        stopReading?.();
+        await test.close();
+      }
+    });
+    it("lands without travel for reduced motion", async () => {
+      const original = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((q) =>
+        q.includes("prefers-reduced-motion") ? original("all") : original(q),
+      );
+      const test = await start(0, "ask");
+      try {
+        await test.finish(2);
+        await vi.waitFor(() => expect(document.querySelectorAll(arrival)).toHaveLength(2), {
+          timeout: 2000,
+        });
+        const effects = document.getAnimations().filter((a) => a.id === "side-rise");
+        expect(effects.length).toBeGreaterThan(0);
+        for (const a of effects)
+          expect((a.effect as KeyframeEffect).getKeyframes().some((f) => f.transform)).toBe(false);
+      } finally {
+        await test.close();
+      }
+    });
+    it("holds a hovered answer in the box until the pointer leaves", async () => {
+      const test = await start(0, "ask");
+      try {
+        await userEvent.hover(
+          box()!.querySelector<HTMLElement>('[data-side-seat="test-1"] .side-name')!,
+        );
+        await test.finish(1);
+        await vi.waitFor(
+          () => expect(document.querySelector(arrival)).toBeTruthy(),
+          FIND_JUMP_WAIT,
+        );
+        expect(document.querySelector("[data-side-flight]")).toBeNull();
+        expect(box()?.querySelector('[data-side-seat="test-1"]')).toBeTruthy();
+        await userEvent.hover(page.getByText("Check the timeout for races.").first());
+        await vi.waitFor(() => expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1));
+        expect(box()?.querySelector('[data-side-seat="test-2"]')).toBeTruthy();
+      } finally {
+        await test.close();
+      }
+    });
   });
 });

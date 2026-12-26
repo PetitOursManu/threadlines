@@ -1,13 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import {
+  captureGitConfigFingerprint,
+  gitConfigFingerprintStillHolds,
+  type GitConfigFingerprint,
+} from "./gitConfigFingerprint.ts";
 import { removeWithWindowsRetry, renameWithWindowsRetry } from "../atomicWrite.ts";
 
 /**
@@ -68,6 +76,10 @@ const completeOutput = (result: { readonly stdout: string; readonly stdoutTrunca
     ? Effect.fail(TRUNCATED_GIT_OUTPUT)
     : Effect.succeed(result.stdout);
 
+// On Windows, probing hundreds of missing files costs less than starting Git.
+export const attributeProbeMode = (folderCount: number, platform = process.platform) =>
+  folderCount <= (platform === "win32" ? 1_024 : 2_000) ? "direct" : "check_ignore";
+
 const normalizeCacheDirKey = (dir: string): string => {
   const slashes = dir.replaceAll("\\", "/");
   const trimmed =
@@ -76,6 +88,44 @@ const normalizeCacheDirKey = (dir: string): string => {
     ? `${trimmed[0]!.toLowerCase()}${trimmed.slice(1)}`
     : trimmed;
 };
+
+export const checkoutPathKey = (dir: string) =>
+  dir.startsWith("/") && !dir.startsWith("//")
+    ? dir.replace(/\/+$/u, "") || "/"
+    : normalizeFilesystemPathForComparison(
+        dir
+          .replaceAll("\\", "/")
+          .replace(/^\/\/\?\/UNC\//iu, "//")
+          .replace(/^\/\/\?\//u, ""),
+      );
+
+// Worktree creation and checkpoints use different driver instances.
+interface CheckoutProvenance {
+  readonly head: string;
+  readonly treeId: string;
+  readonly indexPath: string;
+  readonly indexDigest: string;
+  cacheReady?: boolean;
+  indexRefreshed?: boolean;
+  readonly fingerprint: string;
+  readonly createdAt: number;
+}
+const freshCheckouts = new Map<string, CheckoutProvenance>();
+const MAX_FRESH_CHECKOUTS = 64;
+const FRESH_CHECKOUT_MS = 10 * 60_000;
+
+type SeedRejectReason =
+  | "index_unavailable"
+  | "checkout_mismatch"
+  | "config_or_attributes"
+  | "copy_failed"
+  | "preflight_failed"
+  | "tree_mismatch"
+  | "gitlink"
+  | "index_flags"
+  | "status_failed"
+  | "dirty_checkout"
+  | "rules_mismatch";
 
 const errorDetailText = (error: unknown): string => {
   if (typeof error !== "object" || error === null) {
@@ -129,6 +179,14 @@ const recoverNonTimeout = <A, GitError, R, Fallback>(
 /** One line of git output, without its line ending; paths keep their own spaces. */
 const withoutLineEnding = (line: string) => line.replace(/\r?\n$/, "");
 
+interface CheckoutDirs {
+  readonly toplevel: string;
+  readonly gitDir: string;
+  readonly gitCommonDir: string;
+  readonly showPrefix: string;
+  readonly treeId: string | null;
+}
+
 export interface ScratchIndexInput<A, E, R, GitError> {
   readonly cwd: string;
   readonly purpose: ScratchIndexPurpose;
@@ -145,13 +203,7 @@ export interface ScratchIndexInput<A, E, R, GitError> {
    */
   readonly stageCheckout?: boolean;
   /** Pre-resolved checkout directories and tree OID to avoid a duplicate `git rev-parse`. */
-  readonly precomputedDirs?: {
-    readonly toplevel: string;
-    readonly gitDir: string;
-    readonly gitCommonDir: string;
-    readonly showPrefix: string;
-    readonly treeId: string | null;
-  };
+  readonly precomputedDirs?: CheckoutDirs;
   /**
    * True when `tree` is guaranteed to be current `HEAD` (so `git status`
    * against a verified HEAD-parity scratch index can check clean/dirty and list
@@ -161,10 +213,18 @@ export interface ScratchIndexInput<A, E, R, GitError> {
   /**
    * Optional clean-tree fast path invoked instead of `git add -A` + `use` when
    * a verified warm scratch index proves the working tree matches `treeId`
-   * cleanly. Must be side-effect-free on the worktree so it can be retried cold
-   * if conversion rules changed mid-flight.
+   * cleanly (or matches a previously verified staged tree cleanly). Must be
+   * side-effect-free on the worktree so it can be retried cold if conversion
+   * rules changed mid-flight.
    */
   readonly onCleanTree?: (treeOid: string, env: NodeJS.ProcessEnv) => Effect.Effect<A, E, R>;
+  /**
+   * Optional extractor returning the staged tree OID written by `use` (for
+   * example `git write-tree`). When provided alongside `onCleanTree` on a
+   * whole-checkout capture, the verified scratch-index digest remembers that
+   * tree OID so unchanged dirty working trees can reuse it via `onCleanTree`.
+   */
+  readonly extractStagedTreeOid?: (value: A) => string | undefined;
   /** Works in the scratch index, through the environment that selects it. */
   readonly use: (env: NodeJS.ProcessEnv) => Effect.Effect<A, E, R>;
 }
@@ -279,107 +339,93 @@ const parseStatusPorcelainUntracked = (stdout: string): ReadonlyArray<string> =>
   return untracked;
 };
 
+const MAX_FAST_CHECK_IGNORE_PATHS = 256;
+
 /**
- * True when `git status --porcelain=v1 -z` mentions any `.gitattributes` path.
- * A working-tree `.gitattributes` edit can change conversion rules for untouched
- * tracked files, so a cold seed from `.git/index` must bail out to a cold build.
+ * Parses `git status --porcelain=v2 -z` output against a seeded scratch index
+ * to confirm that every entry in the scratch index is already unchanged in the
+ * working tree (`Y === "."`), contains no untracked, unmerged, deleted, renamed,
+ * copied, typechanged, or gitlink (`160000` / submodule) entries, and collects
+ * all staged additions (`A.`) so ignore/attribute rules can still be verified.
+ *
+ * Rejecting gitlinks (`sub !== "N..."` or mode `160000`) guarantees that if a
+ * nested repository's `.git` directory was deleted while keeping its files, the
+ * cached gitlink tree is never reused and a cold `git add -A` stages the files.
  */
-const statusTouchesGitattributes = (stdout: string): boolean => {
+const parseStatusV2ForUnchangedStagedIndex = (
+  stdout: string,
+):
+  | { readonly reusable: true; readonly addedPaths: ReadonlyArray<string> }
+  | { readonly reusable: false } => {
   const entries = stdout.split("\0");
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (!entry || entry.length < 4) {
+  const addedPaths: Array<string> = [];
+  for (const entry of entries) {
+    if (!entry) {
       continue;
     }
-    const xy = entry.slice(0, 2);
-    const filePath = entry.slice(3).replace(/\/$/, "");
-    if (filePath === ".gitattributes" || filePath.endsWith("/.gitattributes")) {
-      return true;
+    if (!entry.startsWith("1 ")) {
+      return { reusable: false };
     }
-    if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
-      const origPath = entries[index + 1];
-      if (origPath === ".gitattributes" || origPath?.endsWith("/.gitattributes")) {
-        return true;
+    let spaceIndex = 1;
+    const fields: Array<string> = [];
+    for (let field = 0; field < 7; field += 1) {
+      const nextSpace = entry.indexOf(" ", spaceIndex + 1);
+      if (nextSpace === -1) {
+        return { reusable: false };
       }
-      index += 1;
+      fields.push(entry.slice(spaceIndex + 1, nextSpace));
+      spaceIndex = nextSpace;
+    }
+    const [xy, sub, mH, mI, mW] = fields;
+    if (
+      xy === undefined ||
+      xy.length !== 2 ||
+      xy[1] !== "." ||
+      sub !== "N..." ||
+      mH === "160000" ||
+      mI === "160000" ||
+      mW === "160000"
+    ) {
+      return { reusable: false };
+    }
+    const filePath = entry.slice(spaceIndex + 1).replace(/\/$/, "");
+    if (filePath.length === 0) {
+      return { reusable: false };
+    }
+    if (xy[0] === "A") {
+      addedPaths.push(filePath);
+      continue;
+    }
+    if (xy[0] !== "M") {
+      return { reusable: false };
     }
   }
-  return false;
+  if (hasUndecodablePath(addedPaths)) {
+    return { reusable: false };
+  }
+  return { reusable: true, addedPaths };
 };
 
-/**
- * Verifies that a read-only copy of `.git/index` is safe to use as a cold
- * HEAD-parity seed: no active attributes files (which also prevents any
- * `filter.*.clean`/`process` driver from matching a path), no `core.autocrlf`
- * conversion, no split-index / fsmonitor / untracked-cache extensions, and
- * every entry in `git ls-files -v -z` is a plain `H` (no `assume-unchanged` or
- * `skip-worktree` flags).
- */
-/** Config-only half of `gitIndexSeedConfigAndFlagsEligible` (checked before copying `.git/index` on Windows). */
 const gitIndexSeedConfigEligible = (settings: ReadonlyArray<ConfigEntry>): boolean => {
-  const autoCrlf = lastValue(settings, "core.autocrlf")?.[1]?.trim().toLowerCase();
-  if (autoCrlf === "true" || autoCrlf === "input") {
-    return false;
-  }
-  if (lastValue(settings, "core.splitindex")?.[1]?.trim().toLowerCase() === "true") {
-    return false;
-  }
-  if (lastValue(settings, "feature.manyfiles")?.[1]?.trim().toLowerCase() === "true") {
-    return false;
-  }
-  const fsMonitor = lastValue(settings, "core.fsmonitor")?.[1]?.trim().toLowerCase();
-  if (
-    fsMonitor !== undefined &&
-    fsMonitor.length > 0 &&
-    fsMonitor !== "false" &&
-    fsMonitor !== "0" &&
-    fsMonitor !== "no" &&
-    fsMonitor !== "off"
-  ) {
-    return false;
-  }
-  const untrackedCache = lastValue(settings, "core.untrackedcache")?.[1]?.trim().toLowerCase();
-  if (untrackedCache === "true" || untrackedCache === "keep") {
-    return false;
-  }
-  return true;
+  const enabled = (key: string) => {
+    const entry = lastValue(settings, key);
+    return entry !== undefined && parseGitBool(entry[1]) !== false;
+  };
+  return (
+    !enabled("core.sparsecheckout") &&
+    !enabled("core.splitindex") &&
+    !enabled("feature.manyfiles") &&
+    !enabled("index.skiphash") &&
+    !enabled("core.fsmonitor") &&
+    !enabled("core.untrackedcache")
+  );
 };
 
-const gitIndexSeedConfigAndFlagsEligible = (
-  settings: ReadonlyArray<ConfigEntry>,
-  verboseStdout: string | null,
-  expectedCount: number,
-): boolean => {
-  if (verboseStdout === null || !gitIndexSeedConfigEligible(settings)) {
-    return false;
-  }
-  const verboseEntries = splitNul(verboseStdout);
-  if (verboseEntries.length !== expectedCount) {
-    return false;
-  }
-  for (const entry of verboseEntries) {
-    if (!entry.startsWith("H ")) {
-      return false;
-    }
-  }
-  return true;
-};
-
-const gitIndexSeedEligible = (
-  settings: ReadonlyArray<ConfigEntry>,
-  verboseStdout: string | null,
-  expectedCount: number,
-  statusStdout: string,
-  hasAnyAttributes: boolean,
-): boolean => {
-  if (hasAnyAttributes || statusTouchesGitattributes(statusStdout)) {
-    return false;
-  }
-  return gitIndexSeedConfigAndFlagsEligible(settings, verboseStdout, expectedCount);
-};
-
-/** Parses `git ls-files -s -z`, returning null if any entry is unmerged (stage != 0). */
-const parseStageZeroIndexEntries = (stdout: string): ReadonlyArray<IndexEntry> | null => {
+/** Only ordinary stage-zero entries qualify. With -v Git marks hidden paths with a non-H flag. */
+const parseStageZeroIndexEntries = (
+  stdout: string,
+  verbose = false,
+): ReadonlyArray<IndexEntry> | null => {
   const raw = splitNul(stdout);
   const parsed: Array<IndexEntry> = [];
   for (const entry of raw) {
@@ -387,7 +433,8 @@ const parseStageZeroIndexEntries = (stdout: string): ReadonlyArray<IndexEntry> |
     if (tab < 0) {
       return null;
     }
-    const fields = entry.slice(0, tab).split(" ");
+    if (verbose && !entry.startsWith("H ")) return null;
+    const fields = entry.slice(verbose ? 2 : 0, tab).split(" ");
     if (fields[2] !== "0") {
       return null;
     }
@@ -458,8 +505,6 @@ interface Rules {
   readonly ignoreCase: boolean;
   /** Sparse checkout: `add -A` leaves files outside the cone alone. */
   readonly sparse: boolean;
-  /** True when any attributes file (tracked, untracked, ignored, info, global, or system) is active. */
-  readonly hasAnyAttributes: boolean;
 }
 
 /**
@@ -552,10 +597,17 @@ export const makeScratchIndexes = Effect.gen(function* () {
   // on repeated clean turns in the same checkout.
   const MAX_VERIFIED_HEAD_PARITY_DIGESTS = 32;
   const verifiedHeadParityDigests = new Set<string>();
-  const readPrivateIndexDigest = (gitDir: string, privateIndexPath: string) =>
+  interface VerifiedStagedIndexEntry {
+    addedPaths?: ReadonlyArray<string>;
+    readonly stagedTreeOid: string;
+    readonly rulesFingerprint: string;
+  }
+  const MAX_VERIFIED_STAGED_INDEX_ENTRIES = 32;
+  const verifiedStagedIndexEntries = new Map<string, VerifiedStagedIndexEntry>();
+  const readIndexDigest = (gitDir: string, indexPath: string) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const file = yield* fileSystem.open(privateIndexPath, { flag: "r" });
+        const file = yield* fileSystem.open(indexPath, { flag: "r" });
         const info = yield* file.stat;
         const size = BigInt(info.size);
         if (size < 32n) {
@@ -565,10 +617,56 @@ export const makeScratchIndexes = Effect.gen(function* () {
         if (Option.isNone(tailOption) || tailOption.value.byteLength !== 32) {
           return null;
         }
+        // Git writes an all-zero trailing checksum under `index.skipHash=true`
+        // (including via `feature.manyFiles=true`). Reject zero checksums so
+        // equal-sized indexes with different contents can never collide.
+        if (tailOption.value.subarray(12).every((byte) => byte === 0)) {
+          return null;
+        }
         const tailHex = Buffer.from(tailOption.value).toString("hex");
-        return `${normalizeCacheDirKey(gitDir)}\0${size}:${tailHex}`;
+        return `${checkoutPathKey(gitDir)}\0${size}:${tailHex}`;
       }),
     ).pipe(Effect.orElseSucceed(() => null));
+  const getVerifiedStagedIndexEntry = (
+    digest: string | null,
+    treeId: string,
+  ): VerifiedStagedIndexEntry | undefined => {
+    if (digest === null) {
+      return undefined;
+    }
+    const key = `${digest}\0${treeId}`;
+    const entry = verifiedStagedIndexEntries.get(key);
+    if (entry === undefined) {
+      return undefined;
+    }
+    verifiedStagedIndexEntries.delete(key);
+    verifiedStagedIndexEntries.set(key, entry);
+    return entry;
+  };
+  const rememberVerifiedStagedIndexEntry = (
+    digest: string | null,
+    treeId: string,
+    entry: VerifiedStagedIndexEntry,
+  ): void => {
+    if (digest === null) {
+      return;
+    }
+    // A verified HEAD index can stage later edits directly after status.
+    if (entry.stagedTreeOid === treeId) {
+      rememberVerifiedHeadParityDigest(digest, treeId);
+      return;
+    }
+    const key = `${digest}\0${treeId}`;
+    if (verifiedStagedIndexEntries.has(key)) {
+      verifiedStagedIndexEntries.delete(key);
+    } else if (verifiedStagedIndexEntries.size >= MAX_VERIFIED_STAGED_INDEX_ENTRIES) {
+      const oldestKey = verifiedStagedIndexEntries.keys().next().value;
+      if (oldestKey !== undefined) {
+        verifiedStagedIndexEntries.delete(oldestKey);
+      }
+    }
+    verifiedStagedIndexEntries.set(key, entry);
+  };
   const isVerifiedHeadParityDigest = (digest: string | null, treeId: string): boolean => {
     if (digest === null) {
       return false;
@@ -596,17 +694,66 @@ export const makeScratchIndexes = Effect.gen(function* () {
     }
     verifiedHeadParityDigests.add(key);
   };
-  // Above this folder count, filter non-existent .gitattributes candidates via
-  // one in-memory `git check-ignore` call instead of opening thousands of
-  // missing files. NTFS stat on missing files is much slower than POSIX.
-  const DIRECT_GITATTRIBUTES_FOLDER_LIMIT = process.platform === "win32" ? 32 : 2_000;
-  // Single-flight background warm builds per checkout gitDir so concurrent
-  // warm-ups coalesce and an arriving turn can join an in-flight warm build.
-  const inFlightWarmByGitDir = new Map<string, Deferred.Deferred<void>>();
-  const WARM_JOIN_TIMEOUT = Duration.seconds(5);
+  interface WarmBuild {
+    readonly treeId: string;
+    readonly done: Deferred.Deferred<void>;
+    readonly cancel: Deferred.Deferred<void>;
+  }
+  const inFlightWarmByGitDir = new Map<string, WarmBuild>();
+  // If a cold capture discovered new folders, include untracked paths before
+  // the next build so their attributes are covered from the start.
+  const needsUntrackedListing = new Set<string>();
+  const foregroundStages = new Map<string, number>();
+  // Cold Windows builds can take over five seconds after a checkout.
+  const WARM_JOIN_TIMEOUT = Duration.seconds(15);
 
   const binaryCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${env.PATH ?? process.env.PATH ?? ""}\0${env.GIT_EXEC_PATH ?? process.env.GIT_EXEC_PATH ?? ""}`;
+
+  const configCache = new Map<string, { fingerprint: GitConfigFingerprint; stdout: string }>();
+  // Watch absent default files too. --show-origin only lists files that
+  // contributed a value, so its output alone cannot prove a cache hit.
+  const readCheckpointConfig = <E>(git: ScratchIndexGit<E>, env: NodeJS.ProcessEnv, root: string) =>
+    Effect.gen(function* () {
+      const live = () => git(["config", "-z", "--list"], env);
+      const effective = { ...process.env, ...env };
+      const hit = configCache.get(root);
+      if (hit && (yield* gitConfigFingerprintStillHolds(hit.fingerprint, effective))) {
+        return { stdout: hit.stdout };
+      }
+      configCache.delete(root);
+      const fingerprint = yield* captureGitConfigFingerprint(root, effective, "scratch");
+      if (!fingerprint) return yield* live();
+      const result = yield* recoverNonTimeout(
+        git(["config", "--show-origin", "--includes", "-z", "--list"], env).pipe(
+          Effect.flatMap(completeOutput),
+        ),
+        null,
+      );
+      if (!result || !result.endsWith("\0") || result.includes("\ufffd")) return yield* live();
+      const fields = result.slice(0, -1).split("\0");
+      const files = new Set(fingerprint.targets.map((target) => path.resolve(target.filePath)));
+      const entries: string[] = [];
+      for (let i = 0; i < fields.length; i += 2) {
+        const origin = fields[i]!;
+        const entry = fields[i + 1];
+        if (
+          !origin.startsWith("file:") ||
+          !files.has(path.resolve(root, origin.slice(5))) ||
+          !entry ||
+          /^include(if)?\./i.test(entry)
+        )
+          return yield* live();
+        // Do not keep unrelated config (including remote credentials).
+        if (/^(core|filter|index|attr|feature)\./.test(entry)) entries.push(entry);
+      }
+      if (!(yield* gitConfigFingerprintStillHolds(fingerprint, { ...process.env, ...env })))
+        return yield* live();
+      const stdout = entries.join("\0") + "\0";
+      if (configCache.size >= 16) configCache.delete(configCache.keys().next().value!);
+      configCache.set(root, { fingerprint, stdout });
+      return { stdout };
+    });
 
   const globalAttrCacheKey = (
     env: NodeJS.ProcessEnv,
@@ -617,11 +764,17 @@ export const makeScratchIndexes = Effect.gen(function* () {
   const systemAttrCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${binaryCacheKey(env)}\0${env.GIT_ATTR_NOSYSTEM ?? process.env.GIT_ATTR_NOSYSTEM ?? ""}\0${env.GIT_CONFIG_NOSYSTEM ?? process.env.GIT_CONFIG_NOSYSTEM ?? ""}\0${env.GIT_CONFIG_SYSTEM ?? process.env.GIT_CONFIG_SYSTEM ?? ""}`;
 
-  const hashFile = (filePath: string) =>
-    fileSystem.readFile(filePath).pipe(
-      Effect.map((bytes) => createHash("sha256").update(bytes).digest("hex")),
-      Effect.orElseSucceed(() => null),
-    );
+  const readAttributeFile = (file: string) =>
+    fileSystem
+      .readFile(file)
+      .pipe(
+        Effect.catch((error) =>
+          error.reason._tag === "NotFound" ? Effect.succeed(null) : Effect.fail(error),
+        ),
+      );
+  const attributeHash = (bytes: Uint8Array | null) =>
+    bytes === null ? null : createHash("sha256").update(bytes).digest("hex");
+  const hashFile = (file: string) => readAttributeFile(file).pipe(Effect.map(attributeHash));
 
   // Paths this process allocated whose removal still failed after retries (for
   // example, a Windows antivirus scanner holding the file past 180 ms). Retried
@@ -694,6 +847,36 @@ export const makeScratchIndexes = Effect.gen(function* () {
           return true;
         }).pipe(Effect.catch(() => removeIndexFiles(targetPath).pipe(Effect.as(false))));
 
+  // A standby can warm before Git refreshes its same-second stat entries.
+  // Copy the refreshed index only when both files still have the original
+  // digest. Never advance a timestamp on an index Git did not refresh.
+  const syncRefreshedCheckout = (checkout: CheckoutProvenance) =>
+    Effect.gen(function* () {
+      if (!checkout.cacheReady || !checkout.indexRefreshed) return;
+      const dir = path.dirname(checkout.indexPath);
+      const cache = path.join(
+        dir,
+        `${SCRATCH_INDEX_CACHE_PREFIX}${checkout.fingerprint}-${checkout.treeId}`,
+      );
+      const copy = path.join(dir, scratchIndexFileName("checkpoint"));
+      yield* Effect.gen(function* () {
+        if (!(yield* seedIndexFromFile(checkout.indexPath, copy, "copy"))) return;
+        if (
+          (yield* readIndexDigest(dir, copy)) !== checkout.indexDigest ||
+          (yield* readIndexDigest(dir, cache)) !== checkout.indexDigest
+        )
+          return;
+        yield* fileSystem.rename(copy, cache);
+      }).pipe(Effect.ignore, Effect.ensuring(removeIndexFiles(copy)));
+    });
+  const standbyIndexRefreshed = (toplevel: string) =>
+    Effect.gen(function* () {
+      const checkout = freshCheckouts.get(checkoutPathKey(toplevel));
+      if (!checkout) return;
+      checkout.indexRefreshed = true;
+      yield* syncRefreshedCheckout(checkout);
+    });
+
   /**
    * Every file neither ignored nor in `tree`. Listed against an index loaded
    * from the tree: against no index at all git checks every committed file
@@ -745,12 +928,14 @@ export const makeScratchIndexes = Effect.gen(function* () {
     readonly treeId: string | null;
     readonly reuseTreeIndexPath?: string;
     readonly onReuseTreeIndexReady?: () => void;
+    readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
     readonly preloadedConfigListing?: {
       readonly stdout: string;
       readonly stdoutTruncated?: boolean;
     };
     readonly preloadedTreeEntries?: ReadonlyArray<IndexEntry>;
     readonly preloadedTreeFolders?: ReadonlyArray<string>;
+    readonly trackedFoldersOnly?: boolean;
     readonly preloadedUntrackedFiles?: ReadonlyArray<string>;
   }) =>
     Effect.gen(function* () {
@@ -776,12 +961,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
         );
       const cachedVersion = gitVersionCache.get(binKey);
       const cachedSystemVar = gitSystemAttrCache.get(sysKey);
-      const preloadedGlobalKey =
-        preloadedSettings !== undefined
-          ? globalAttrCacheKey(input.env, lastValue(preloadedSettings, "core.attributesfile")?.[1])
-          : undefined;
-      const preloadedCachedGlobalVar =
-        preloadedGlobalKey !== undefined ? gitGlobalAttrCache.get(preloadedGlobalKey) : undefined;
+      // Probe the usual global path alongside config and read-tree. An explicit
+      // core.attributesFile gets its own lookup once we know the setting.
+      const predictedAttr =
+        preloadedSettings && lastValue(preloadedSettings, "core.attributesfile")?.[1];
+      const predictedKey = globalAttrCacheKey(input.env, predictedAttr);
+      const cachedPrediction = gitGlobalAttrCache.get(predictedKey);
       const treeCacheKey =
         input.treeId !== null
           ? `${normalizeCacheDirKey(input.gitCommonDir)}\0${input.treeId}`
@@ -812,20 +997,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
                     }),
                   ),
                 ),
-            preloadedGlobalKey === undefined
-              ? Effect.succeed<string | undefined>(undefined)
-              : preloadedCachedGlobalVar !== undefined
-                ? Effect.succeed<string | undefined>(preloadedCachedGlobalVar)
-                : gitVar("GIT_ATTR_GLOBAL").pipe(
-                    Effect.tap((value) =>
-                      Effect.sync(() => {
-                        gitGlobalAttrCache.set(preloadedGlobalKey, value);
-                      }),
-                    ),
-                  ),
+            cachedPrediction !== undefined
+              ? Effect.succeed(cachedPrediction)
+              : gitVar("GIT_ATTR_GLOBAL"),
             input.preloadedConfigListing !== undefined
               ? Effect.succeed(input.preloadedConfigListing)
-              : input.git(["config", "-z", "--list"], input.env),
+              : input.readConfig(),
             input.tree === null
               ? Effect.succeed<ReadonlyArray<IndexEntry>>([])
               : cachedTreeEntries !== undefined
@@ -856,9 +1033,19 @@ export const makeScratchIndexes = Effect.gen(function* () {
                           : Effect.void,
                       ),
                     ),
-            input.preloadedUntrackedFiles !== undefined
-              ? Effect.succeed(null)
-              : listUntracked(input, listingEnv),
+            input.trackedFoldersOnly && input.tree && input.reuseTreeIndexPath
+              ? input
+                  .git(["read-tree", input.tree], {
+                    ...input.env,
+                    GIT_INDEX_FILE: input.reuseTreeIndexPath,
+                  })
+                  .pipe(
+                    Effect.tap(() => Effect.sync(() => input.onReuseTreeIndexReady?.())),
+                    Effect.as(null),
+                  )
+              : input.preloadedUntrackedFiles !== undefined
+                ? Effect.succeed(null)
+                : listUntracked(input, listingEnv),
           ],
           { concurrency: "unbounded" },
         );
@@ -868,21 +1055,24 @@ export const makeScratchIndexes = Effect.gen(function* () {
       const configuredGlobalAttr = lastValue(initialSettings, "core.attributesfile")?.[1];
       const globalKey = globalAttrCacheKey(input.env, configuredGlobalAttr);
       const cachedGlobalVar = gitGlobalAttrCache.get(globalKey);
+      // When the probe raced a config change, never save a custom path under
+      // the default key. Ask Git again with the observed settings.
+      const matchesPrediction =
+        preloadedSettings !== undefined ||
+        (configuredGlobalAttr === undefined &&
+          (preloadedGlobalVar === "" ||
+            path.resolve(input.cwd, preloadedGlobalVar) ===
+              olderGitGlobalAttributes(input, initialSettings)?.[0]));
       const globalVar =
-        preloadedGlobalVar !== undefined
+        cachedGlobalVar ??
+        (matchesPrediction && globalKey === predictedKey
           ? preloadedGlobalVar
-          : cachedGlobalVar !== undefined
-            ? cachedGlobalVar
-            : yield* gitVar("GIT_ATTR_GLOBAL").pipe(
-                Effect.tap((value) =>
-                  Effect.sync(() => {
-                    gitGlobalAttrCache.set(globalKey, value);
-                  }),
-                ),
-              );
+          : yield* gitVar("GIT_ATTR_GLOBAL"));
+      if (cachedGlobalVar === undefined) gitGlobalAttrCache.set(globalKey, globalVar);
       // `ls-files --others` names a nested repository by its folder, `sub/`.
-      const untrackedFiles =
-        input.preloadedUntrackedFiles !== undefined
+      const untrackedFiles = input.trackedFoldersOnly
+        ? []
+        : input.preloadedUntrackedFiles !== undefined
           ? input.preloadedUntrackedFiles
           : splitNul(yield* completeOutput(fileListing!)).map((file) => file.replace(/\/$/, ""));
       const indexedAttributes = new Map<string, string>();
@@ -909,7 +1099,13 @@ export const makeScratchIndexes = Effect.gen(function* () {
         allFolders = foldersOf([...treeEntries.map((entry) => entry.path), ...untrackedFiles]);
       }
       let inTreeAttributes: ReadonlyArray<string>;
-      if (allFolders.length <= DIRECT_GITATTRIBUTES_FOLDER_LIMIT) {
+      // Without a listing even a non-ignored .gitattributes can be absent from HEAD.
+      const probe = input.trackedFoldersOnly ? "direct" : attributeProbeMode(allFolders.length);
+      yield* Effect.annotateCurrentSpan({
+        "scratchIndex.attribute_probe": probe,
+        "scratchIndex.folder_count": allFolders.length,
+      });
+      if (probe === "direct") {
         inTreeAttributes = allFolders.map((folder) =>
           path.join(input.toplevel, folder, ".gitattributes"),
         );
@@ -1052,7 +1248,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
    * named by `sources` as they are now.
    */
   const fingerprintRules = <GitError>(
-    input: { readonly git: ScratchIndexGit<GitError>; readonly env: NodeJS.ProcessEnv },
+    input: {
+      readonly git: ScratchIndexGit<GitError>;
+      readonly env: NodeJS.ProcessEnv;
+      readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
+    },
     sources: RuleSources,
     preloadedSettings?: ReadonlyArray<ConfigEntry>,
     preloadedAttributeHashes?: ReadonlyMap<string, string | null>,
@@ -1062,9 +1262,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
         [
           preloadedSettings !== undefined
             ? Effect.succeed(preloadedSettings)
-            : input
-                .git(["config", "-z", "--list"], input.env)
-                .pipe(Effect.flatMap(completeOutput), Effect.map(parseConfigList)),
+            : input.readConfig().pipe(Effect.flatMap(completeOutput), Effect.map(parseConfigList)),
           Effect.forEach(
             sources.attributeFiles,
             (file) =>
@@ -1081,14 +1279,16 @@ export const makeScratchIndexes = Effect.gen(function* () {
       }
       const ignoreCase = lastValue(settings, "core.ignorecase");
       const sparse = lastValue(settings, "core.sparsecheckout");
-      const attributes = sources.attributeFiles.flatMap((file, index) => {
+      const attributes = sources.attributeFiles.flatMap<[string, string]>((file, index) => {
         const hash = hashes[index] ?? null;
         if (hash !== null) {
-          return [[file, hash]];
+          return [[checkoutPathKey(file), hash]];
         }
         const indexed = sources.indexedAttributes.get(file);
-        return indexed === undefined ? [] : [[file, `tree:${indexed}`]];
+        return indexed === undefined ? [] : [[checkoutPathKey(file), `tree:${indexed}`]];
       });
+      // Direct probes and Git listings visit the same paths in different orders.
+      attributes.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       return {
         fingerprint: createHash("sha256")
           .update(
@@ -1102,9 +1302,128 @@ export const makeScratchIndexes = Effect.gen(function* () {
           .slice(0, 16),
         ignoreCase: ignoreCase !== undefined && parseGitBool(ignoreCase[1]) === true,
         sparse: sparse !== undefined && parseGitBool(sparse[1]) !== false,
-        hasAnyAttributes: attributes.length > 0,
       } satisfies Rules;
     }).pipe((effect) => recoverNonTimeout(effect, null as Rules | null));
+
+  // Forced text normalization can change a committed CRLF blob even when
+  // status reports a pristine checkout. Only allow automatic line endings
+  // and disabled text conversion. Reject filter bindings, including macros.
+  const checkoutAttributesSafe = (bytes: Uint8Array): boolean => {
+    for (const line of Buffer.from(bytes).toString("utf8").split("\n")) {
+      if (/^[ \t]*#/u.test(line)) continue;
+      // A quoted pattern can contain apparent attributes. Leave those to Git.
+      if (line.includes('"') || line.includes("\0")) return false;
+      const fields = line
+        .replace(/^[ \t]+/u, "")
+        .split(/[ \t\r]+/u)
+        .slice(1);
+      for (const field of fields) {
+        if (/^[!-]?(?:filter|ident|working-tree-encoding|crlf)(?:=|$)/u.test(field)) return false;
+        if (/^!?text(?:=|$)/u.test(field) && field !== "text=auto") return false;
+        if (field.startsWith("eol=") && !fields.includes("text=auto")) return false;
+      }
+    }
+    return true;
+  };
+
+  // Best effort. A failed probe leaves the ordinary cold path available.
+  // Return the common directory so creation can reuse this rev-parse.
+  const recordCheckout = <E>(cwd: string, git: ScratchIndexGit<E>, env: NodeJS.ProcessEnv = {}) =>
+    Effect.gen(function* () {
+      const createdAt = yield* Clock.currentTimeMillis;
+      const toplevel = yield* fileSystem.realPath(cwd);
+      const key = checkoutPathKey(toplevel);
+      freshCheckouts.delete(key);
+      const readConfig = () => git(["config", "-z", "--list"], env);
+      const [refs, config] = yield* Effect.all(
+        [
+          git(
+            [
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-common-dir",
+              "--git-path",
+              "index",
+              "--git-path",
+              "hooks/post-checkout",
+              "HEAD^{commit}",
+              "HEAD^{tree}",
+              "--shared-index-path",
+            ],
+            env,
+          ).pipe(Effect.flatMap(completeOutput)),
+          readConfig(),
+        ],
+        { concurrency: 2 },
+      );
+      const [common, index, hook, head, treeId, shared] = withoutLineEnding(refs).split(/\r?\n/);
+      // A hook could have changed the conversion rules before we sampled them.
+      if (
+        !common ||
+        !index ||
+        !hook ||
+        !head ||
+        !treeId ||
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head) ||
+        !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(treeId) ||
+        shared ||
+        !path.isAbsolute(common) ||
+        !path.isAbsolute(index) ||
+        (yield* fileSystem.exists(hook)) ||
+        config.stdoutTruncated ||
+        !gitIndexSeedConfigEligible(parseConfigList(config.stdout))
+      )
+        return;
+      const [gitDir, gitCommonDir] = yield* Effect.all(
+        [fileSystem.realPath(path.dirname(index)), fileSystem.realPath(common)],
+        { concurrency: 2 },
+      );
+      const indexPath = path.join(gitDir, path.basename(index));
+      const indexDigest = yield* readIndexDigest(gitDir, indexPath);
+      if (!indexDigest) return;
+      const input = { git, env, readConfig };
+      const result = yield* readRuleSources({
+        ...input,
+        cwd,
+        toplevel,
+        gitCommonDir,
+        tree: head,
+        treeId,
+        preloadedConfigListing: config,
+        preloadedUntrackedFiles: [],
+      });
+      if (!result || result.sources.treeEntries.some((entry) => entry.mode === "160000")) return;
+      const hashes = new Map<string, string | null>();
+      yield* Effect.forEach(
+        result.sources.attributeFiles,
+        (file) =>
+          Effect.gen(function* () {
+            const bytes = yield* readAttributeFile(file);
+            if (
+              bytes === null
+                ? result.sources.indexedAttributes.has(file)
+                : !checkoutAttributesSafe(bytes)
+            ) {
+              return yield* Effect.fail("unsafe_attributes" as const);
+            }
+            hashes.set(file, attributeHash(bytes));
+          }),
+        { concurrency: 32, discard: true },
+      );
+      const rules = yield* fingerprintRules(input, result.sources, result.initialSettings, hashes);
+      if (!rules) return;
+      if (freshCheckouts.size >= MAX_FRESH_CHECKOUTS)
+        freshCheckouts.delete(freshCheckouts.keys().next().value!);
+      freshCheckouts.set(key, {
+        head,
+        treeId,
+        indexPath,
+        indexDigest,
+        fingerprint: rules.fingerprint,
+        createdAt,
+      });
+      return path.normalize(common);
+    }).pipe(Effect.orElseSucceed(() => undefined));
 
   /**
    * Post-`use` rule check: never lets a git timeout abort an already-succeeded
@@ -1113,7 +1432,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
    * `"timeout"` so callers skip caching without triggering a cold retry.
    */
   const fingerprintRulesAfterUse = <GitError>(
-    input: { readonly git: ScratchIndexGit<GitError>; readonly env: NodeJS.ProcessEnv },
+    input: {
+      readonly git: ScratchIndexGit<GitError>;
+      readonly env: NodeJS.ProcessEnv;
+      readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
+    },
     sources: RuleSources,
   ): Effect.Effect<Rules | null | "timeout"> =>
     fingerprintRules(input, sources).pipe(
@@ -1142,21 +1465,34 @@ export const makeScratchIndexes = Effect.gen(function* () {
       Effect.ignore,
     );
 
+  // Git and the caller may use different symlinks or junctions for the same
+  // directories. Use one spelling for rule probes, index digests and warm joins.
+  const canonicalScratchDirs = (dirs: CheckoutDirs) => {
+    // Only linked worktrees have checkout provenance.
+    if (dirs.gitDir === dirs.gitCommonDir) return Effect.succeed(dirs);
+    return Effect.all(
+      {
+        toplevel: fileSystem.realPath(dirs.toplevel),
+        gitDir: fileSystem.realPath(dirs.gitDir),
+        gitCommonDir: fileSystem.realPath(dirs.gitCommonDir),
+      },
+      { concurrency: 3 },
+    ).pipe(
+      Effect.map((resolved) => ({ ...dirs, ...resolved })),
+      Effect.orElseSucceed(() => dirs),
+    );
+  };
+
   const resolveCheckoutDirsForScratch = <GitError>(input: {
     readonly cwd: string;
     readonly tree: string | null;
     readonly env: NodeJS.ProcessEnv;
     readonly git: ScratchIndexGit<GitError>;
-    readonly precomputedDirs?: ScratchIndexInput<
-      unknown,
-      unknown,
-      unknown,
-      GitError
-    >["precomputedDirs"];
+    readonly precomputedDirs?: CheckoutDirs;
   }) =>
     Effect.gen(function* () {
       if (input.precomputedDirs !== undefined) {
-        return input.precomputedDirs;
+        return yield* canonicalScratchDirs(input.precomputedDirs);
       }
       // The tree's own id last: a cache names the tree it was staged over.
       const revParse = yield* input.git(
@@ -1182,13 +1518,13 @@ export const makeScratchIndexes = Effect.gen(function* () {
       ) {
         return yield* Effect.die(new Error("git rev-parse did not print the checkout's dirs."));
       }
-      return {
+      return yield* canonicalScratchDirs({
         toplevel: resolvedToplevel,
         gitDir: resolvedGitDir,
         gitCommonDir: resolvedGitCommonDir,
         showPrefix: lines[3] ?? "",
         treeId: input.tree === null ? null : lines[4] || null,
-      };
+      });
     });
 
   const entriesMatchTreeExactly = (
@@ -1213,12 +1549,17 @@ export const makeScratchIndexes = Effect.gen(function* () {
 
   const withScratchIndexInternal = <A, E, R, GitError>(
     input: ScratchIndexInput<A, E, R, GitError>,
-    options?: { readonly skipWarmWait?: boolean; readonly cacheOnly?: boolean },
+    warm?: {
+      readonly uncacheableResult: A;
+      readonly dirs: CheckoutDirs;
+      readonly build: WarmBuild;
+    },
   ): Effect.Effect<A, E | GitError, R> =>
     Effect.gen(function* () {
       const baseEnv = input.env ?? {};
       const { toplevel, gitDir, gitCommonDir, showPrefix, treeId } =
-        yield* resolveCheckoutDirsForScratch({
+        warm?.dirs ??
+        (yield* resolveCheckoutDirsForScratch({
           cwd: input.cwd,
           tree: input.tree,
           env: baseEnv,
@@ -1226,14 +1567,8 @@ export const makeScratchIndexes = Effect.gen(function* () {
           ...(input.precomputedDirs !== undefined
             ? { precomputedDirs: input.precomputedDirs }
             : {}),
-        });
-      const gitDirKey = normalizeCacheDirKey(gitDir);
-      if (options?.skipWarmWait !== true) {
-        const inFlightWarm = inFlightWarmByGitDir.get(gitDirKey);
-        if (inFlightWarm !== undefined) {
-          yield* Deferred.await(inFlightWarm).pipe(Effect.timeoutOption(WARM_JOIN_TIMEOUT));
-        }
-      }
+        }));
+      const gitDirKey = checkoutPathKey(gitDir);
       // Empty at the checkout's top: there `add -A -- .` stages all of it.
       const stagesWholeCheckout = input.stageCheckout === true && showPrefix === "";
       // On Windows NTFS, hard-linked files share one memory-mapped section across
@@ -1258,7 +1593,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
           discard: true,
         });
       });
-      const rulesInput = { git: input.git, env: baseEnv };
+      const readConfig = (): ReturnType<ScratchIndexGit<GitError>> =>
+        stagesWholeCheckout && input.purpose === "checkpoint"
+          ? readCheckpointConfig(input.git, baseEnv, toplevel)
+          : input.git(["config", "-z", "--list"], baseEnv);
+      const rulesInput = { git: input.git, env: baseEnv, readConfig };
       const stageWith = (targetEnv: NodeJS.ProcessEnv) =>
         input.git(["add", "-A", "--", "."], { ...targetEnv, LC_ALL: "C", LANGUAGE: "C" });
       const listingWith = (targetEnv: NodeJS.ProcessEnv, args: ReadonlyArray<string>) =>
@@ -1266,7 +1605,33 @@ export const makeScratchIndexes = Effect.gen(function* () {
           .git(args, targetEnv, { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES })
           .pipe(Effect.flatMap(completeOutput));
 
-      return yield* Effect.gen(function* () {
+      const run = Effect.gen(function* () {
+        yield* Effect.annotateCurrentSpan({
+          "scratchIndex.seed": "cold",
+          "scratchIndex.warm_join": "none",
+        });
+        const pending = !warm && inFlightWarmByGitDir.get(gitDirKey);
+        if (pending && pending.treeId !== treeId) {
+          inFlightWarmByGitDir.delete(gitDirKey);
+          yield* Deferred.succeed(pending.cancel, undefined);
+          yield* Effect.annotateCurrentSpan("scratchIndex.warm_join", "tree_changed");
+        } else if (pending) {
+          const [duration, result] = yield* Deferred.await(pending.done).pipe(
+            Effect.timeoutOption(WARM_JOIN_TIMEOUT),
+            Effect.timed,
+          );
+          if (Option.isNone(result)) {
+            // Later captures must not join a cancelled build while Git is still exiting.
+            if (inFlightWarmByGitDir.get(gitDirKey) === pending) {
+              inFlightWarmByGitDir.delete(gitDirKey);
+              yield* Deferred.succeed(pending.cancel, undefined);
+            }
+          }
+          yield* Effect.annotateCurrentSpan({
+            "scratchIndex.warm_join": Option.isSome(result) ? "joined" : "timed_out",
+            "scratchIndex.warm_join_ms": Duration.toMillis(duration),
+          });
+        }
         let preloadedConfigListing:
           | { readonly stdout: string; readonly stdoutTruncated?: boolean }
           | undefined;
@@ -1280,14 +1645,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
         };
         let preloadedLinkedCache: PreloadedLinkedCache | undefined;
 
-        // Pipelined HEAD-parity fast path: when a cache for `treeId` already
-        // exists on disk, seed from it upfront; otherwise on a cold checkout
-        // copy `.git/index` (never mutating it) when verified eligible. Run
-        // `config`, `ls-files -s` (skipped when the private index digest is
-        // already verified HEAD-parity), known `.gitattributes` hashes, and
-        // `git status --porcelain=v1 -z` in one parallel wave so clean checkouts
-        // skip `add -A`/`write-tree` and dirty HEAD-parity checkouts skip
-        // hashing unchanged files.
+        // Only indexes staged under a known conversion fingerprint are safe.
+        // A clean user index can still describe a past autocrlf or filter setting.
+        let freshCheckpoint = false;
         if (
           stagesWholeCheckout &&
           input.tree !== null &&
@@ -1297,11 +1657,6 @@ export const makeScratchIndexes = Effect.gen(function* () {
           const initialDirNames = yield* fileSystem
             .readDirectory(gitDir)
             .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-          const isReadableFile = (filePath: string) =>
-            fileSystem.stat(filePath).pipe(
-              Effect.map((stat) => stat.type === "File"),
-              Effect.orElseSucceed(() => false),
-            );
           const candidateName = initialDirNames.find(
             (entry) => entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) && entry.endsWith(`-${treeId}`),
           );
@@ -1309,71 +1664,42 @@ export const makeScratchIndexes = Effect.gen(function* () {
             candidateName === undefined &&
             initialDirNames.includes("index") &&
             !initialDirNames.some((entry) => entry.startsWith("sharedindex."));
-          // Cold `.git/index` seeding is ineligible whenever any attributes file
-          // exists (`hasAnyAttributes === true`). Check the common root and
-          // `info/attributes` files upfront so we skip copying `.git/index` and
-          // skip running a full `git status` that would be discarded.
-          const hasKnownAttributesFile = canTryGitIndexSeed
-            ? yield* Effect.all(
-                [
-                  isReadableFile(path.join(toplevel, ".gitattributes")),
-                  isReadableFile(path.join(gitCommonDir, "info", "attributes")),
-                ],
-                { concurrency: 2 },
-              ).pipe(Effect.map(([rootAttr, infoAttr]) => rootAttr || infoAttr))
-            : false;
-          let seededFromGitIndex = canTryGitIndexSeed && !hasKnownAttributesFile;
-          // Git for Windows defaults to `core.autocrlf=true`, which makes cold
-          // `.git/index` seeding ineligible. Check `config -z --list` (and
-          // preload `ls-tree`, which both paths reuse) BEFORE copying
-          // `.git/index` and spawning `ls-files -s`/`-v` on Windows.
-          if (seededFromGitIndex && process.platform === "win32") {
-            const treeCacheKey = `${normalizeCacheDirKey(gitCommonDir)}\0${treeId}`;
-            const cachedTree = getCachedTreeEntries(treeCacheKey);
-            const precheck = yield* recoverNonTimeout(
-              Effect.all(
-                {
-                  configListing: input.git(["config", "-z", "--list"], baseEnv),
-                  treeData:
-                    cachedTree !== undefined
-                      ? Effect.succeed(cachedTree)
-                      : input
-                          .git(
-                            ["--no-lazy-fetch", "ls-tree", "-r", "-z", "--full-tree", input.tree!],
-                            baseEnv,
-                            { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES },
-                          )
-                          .pipe(
-                            Effect.flatMap(completeOutput),
-                            Effect.map((stdout) => parseEntries(stdout, 2)),
-                            Effect.map((entries) => setCachedTreeEntries(treeCacheKey, entries)),
-                          ),
-                },
-                { concurrency: "unbounded" },
-              ),
-              null,
+          const checkoutKey = checkoutPathKey(toplevel);
+          let checkout = canTryGitIndexSeed ? freshCheckouts.get(checkoutKey) : undefined;
+          let staleCheckout = false;
+          const forgetCheckout = () => {
+            if (freshCheckouts.get(checkoutKey) === checkout) freshCheckouts.delete(checkoutKey);
+            checkout = undefined;
+            staleCheckout = true;
+          };
+          let rejectReason: SeedRejectReason = "index_unavailable";
+          if (checkout) {
+            // Start from live config even if an earlier checkout used the same path.
+            configCache.delete(toplevel);
+            const elapsed = (yield* Clock.currentTimeMillis) - checkout.createdAt;
+            yield* Effect.annotateCurrentSpan(
+              "scratchIndex.checkout_elapsed_ms",
+              Math.max(0, elapsed),
             );
-            if (precheck === null) {
-              seededFromGitIndex = false;
-            } else {
-              preloadedConfigListing = precheck.configListing;
-              preloadedTreeEntries = precheck.treeData.entries;
-              preloadedTreeFolders = precheck.treeData.folders;
-              const initialSettings = parseConfigList(precheck.configListing.stdout);
-              if (
-                precheck.configListing.stdoutTruncated === true ||
-                cacheUnsafe(initialSettings, baseEnv) ||
-                !gitIndexSeedConfigEligible(initialSettings) ||
-                precheck.treeData.entries.some(
-                  (entry) =>
-                    entry.path === ".gitattributes" || entry.path.endsWith("/.gitattributes"),
-                )
-              ) {
-                seededFromGitIndex = false;
-              }
+            if (
+              elapsed < 0 ||
+              elapsed > FRESH_CHECKOUT_MS ||
+              checkout.treeId !== treeId ||
+              checkoutPathKey(checkout.indexPath) !== checkoutPathKey(path.join(gitDir, "index"))
+            ) {
+              forgetCheckout();
             }
           }
+          // A warm-up needs a reusable cache even for new untracked folders.
+          freshCheckpoint =
+            !warm &&
+            input.purpose === "checkpoint" &&
+            input.extractStagedTreeOid !== undefined &&
+            !initialDirNames.some((entry) => entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX)) &&
+            !needsUntrackedListing.has(gitDirKey);
+          const seededFromGitIndex = checkout !== undefined;
           if (candidateName !== undefined || seededFromGitIndex) {
+            rejectReason = "copy_failed";
             const fast = allocateIndex();
             const preparedSeed =
               candidateName !== undefined
@@ -1382,22 +1708,30 @@ export const makeScratchIndexes = Effect.gen(function* () {
                     fast.indexPath,
                     cacheSeedMode,
                   )
-                : yield* seedIndexFromFile(path.join(gitDir, "index"), fast.indexPath, "copy");
+                : yield* seedIndexFromFile(
+                    checkout?.indexPath ?? path.join(gitDir, "index"),
+                    fast.indexPath,
+                    "copy",
+                  );
             if (preparedSeed) {
               // Read the private index's trailing 32-byte Git index checksum
               // AFTER seeding so neither concurrent renames nor OS inode reuse
               // can fool a verified HEAD-parity hit.
-              const privateIndexDigest = yield* readPrivateIndexDigest(gitDir, fast.indexPath);
+              const privateIndexDigest = yield* readIndexDigest(gitDir, fast.indexPath);
               const verifiedParityDigestHit =
                 !seededFromGitIndex &&
                 candidateName !== undefined &&
                 isVerifiedHeadParityDigest(privateIndexDigest, treeId);
+              const verifiedStagedHit =
+                !seededFromGitIndex && !verifiedParityDigestHit && input.onCleanTree !== undefined
+                  ? getVerifiedStagedIndexEntry(privateIndexDigest, treeId)
+                  : undefined;
               const treeCacheKey = `${normalizeCacheDirKey(gitCommonDir)}\0${treeId}`;
               const cachedTree = getCachedTreeEntries(treeCacheKey);
               const cachedSystemVar = gitSystemAttrCache.get(systemAttrCacheKey(baseEnv));
               const prehashAttrPaths =
                 cachedTree !== undefined &&
-                cachedTree.folders.length <= DIRECT_GITATTRIBUTES_FOLDER_LIMIT
+                attributeProbeMode(cachedTree.folders.length) === "direct"
                   ? [
                       ...cachedTree.folders.map((folder) =>
                         path.join(toplevel, folder, ".gitattributes"),
@@ -1406,18 +1740,49 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       ...(cachedSystemVar ? [path.resolve(input.cwd, cachedSystemVar)] : []),
                     ]
                   : undefined;
+              const checkAddedPaths = (paths: ReadonlyArray<string>) =>
+                recoverNonTimeout(
+                  input
+                    .git(["check-ignore", "--no-index", "-z", "--stdin"], baseEnv, {
+                      stdin: joinNul(paths),
+                      allowNonZeroExit: true,
+                      maxOutputBytes: LISTING_MAX_OUTPUT_BYTES,
+                    })
+                    .pipe(
+                      Effect.map(
+                        (result) =>
+                          result.stdoutTruncated !== true &&
+                          result.exitCode === 1 &&
+                          result.stdout.length === 0,
+                      ),
+                    ),
+                  false,
+                );
+              // The digest and tree identify a previous status listing. Only trust
+              // this new ignore check if status confirms exactly the same paths.
+              const predictedPaths = verifiedStagedHit?.addedPaths;
+              const predictedCheck = predictedPaths?.length
+                ? yield* checkAddedPaths(predictedPaths).pipe(Effect.forkScoped)
+                : undefined;
               const runStatus = () =>
                 input.git(
                   [
-                    "--no-optional-locks",
+                    // The new checkout and its index can share an mtime tick.
+                    // Let Git refresh only our private copy after rechecking it.
+                    ...(seededFromGitIndex ? [] : ["--no-optional-locks"]),
                     "status",
-                    "--porcelain=v1",
+                    verifiedStagedHit !== undefined ? "--porcelain=v2" : "--porcelain=v1",
                     "-z",
                     "--untracked-files=all",
                     "--ignored=no",
+                    ...(seededFromGitIndex ? ["--no-renames"] : []),
                     "--ignore-submodules=dirty",
                   ],
-                  { ...fast.env, GIT_LITERAL_PATHSPECS: "0" },
+                  {
+                    ...fast.env,
+                    GIT_LITERAL_PATHSPECS: "0",
+                    ...(seededFromGitIndex ? { GIT_OPTIONAL_LOCKS: "1" } : {}),
+                  },
                   { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES },
                 );
               const runPrehashedAttributes = () =>
@@ -1457,30 +1822,35 @@ export const makeScratchIndexes = Effect.gen(function* () {
               // `git status`: skipping `status` when the index does not match
               // HEAD avoids scanning the whole working tree only to discard
               // the result and fall through to `stageOverCache`.
-              const loadConfigListing = () =>
-                preloadedConfigListing !== undefined
-                  ? Effect.succeed(preloadedConfigListing)
-                  : input.git(["config", "-z", "--list"], baseEnv);
               const wave1 = seededFromGitIndex
                 ? yield* recoverNonTimeout(
                     Effect.gen(function* () {
+                      if (!checkout || privateIndexDigest !== checkout.indexDigest) {
+                        forgetCheckout();
+                        return null;
+                      }
+                      rejectReason = "preflight_failed";
                       const preflight = yield* Effect.all(
                         {
-                          configListing: loadConfigListing(),
+                          configListing: readConfig(),
                           treeData: loadTreeData(),
-                          cachedEntries: listingWith(fast.env, ["ls-files", "-s", "-z"]).pipe(
-                            Effect.map(parseStageZeroIndexEntries),
+                          cachedEntries: listingWith(fast.env, ["ls-files", "-s", "-v", "-z"]).pipe(
+                            Effect.map((stdout) => parseStageZeroIndexEntries(stdout, true)),
                           ),
-                          verboseFlags: listingWith(fast.env, ["ls-files", "-v", "-z"]),
+                          // A link extension survives disabling core.splitIndex.
+                          refs: listingWith(fast.env, ["rev-parse", "HEAD", "--shared-index-path"]),
                         },
                         { concurrency: "unbounded" },
                       );
                       preloadedConfigListing = preflight.configListing;
                       preloadedTreeEntries = preflight.treeData.entries;
                       preloadedTreeFolders = preflight.treeData.folders;
+                      if (preflight.cachedEntries === null) {
+                        rejectReason = "index_flags";
+                        return null;
+                      }
                       if (
                         preflight.configListing.stdoutTruncated === true ||
-                        preflight.cachedEntries === null ||
                         hasUndecodablePath(preflight.treeData.entries.map((entry) => entry.path)) ||
                         hasUndecodablePath(preflight.cachedEntries.map((entry) => entry.path)) ||
                         !entriesMatchTreeExactly(
@@ -1488,24 +1858,30 @@ export const makeScratchIndexes = Effect.gen(function* () {
                           preflight.treeData.entries,
                         )
                       ) {
+                        rejectReason = "tree_mismatch";
+                        return null;
+                      }
+                      if (preflight.cachedEntries.some((entry) => entry.mode === "160000")) {
+                        rejectReason = "gitlink";
+                        return null;
+                      }
+                      const [head, shared] = withoutLineEnding(preflight.refs).split(/\r?\n/);
+                      // An empty commit changes HEAD without changing the tree.
+                      if (head !== checkout.head) {
+                        forgetCheckout();
+                        rejectReason = "checkout_mismatch";
                         return null;
                       }
                       const initialSettings = parseConfigList(preflight.configListing.stdout);
                       if (
+                        shared ||
                         cacheUnsafe(initialSettings, baseEnv) ||
-                        !gitIndexSeedConfigAndFlagsEligible(
-                          initialSettings,
-                          preflight.verboseFlags,
-                          preflight.cachedEntries.length,
-                        ) ||
-                        preflight.treeData.entries.some(
-                          (entry) =>
-                            entry.path === ".gitattributes" ||
-                            entry.path.endsWith("/.gitattributes"),
-                        )
+                        !gitIndexSeedConfigEligible(initialSettings)
                       ) {
+                        rejectReason = "config_or_attributes";
                         return null;
                       }
+                      rejectReason = "status_failed";
                       const [prehashedAttributes, statusResult] = yield* Effect.all(
                         [runPrehashedAttributes(), runStatus()],
                         { concurrency: 2 },
@@ -1518,14 +1894,13 @@ export const makeScratchIndexes = Effect.gen(function* () {
                     }),
                     null,
                   )
-                : verifiedParityDigestHit
+                : verifiedParityDigestHit || verifiedStagedHit !== undefined
                   ? yield* recoverNonTimeout(
                       Effect.all(
                         {
-                          configListing: input.git(["config", "-z", "--list"], baseEnv),
+                          configListing: readConfig(),
                           treeData: loadTreeData(),
                           cachedEntries: Effect.succeed<ReadonlyArray<IndexEntry> | null>(null),
-                          verboseFlags: Effect.succeed<string | null>(null),
                           prehashedAttributes: runPrehashedAttributes(),
                           statusResult: runStatus(),
                         },
@@ -1537,7 +1912,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       Effect.gen(function* () {
                         const preflight = yield* Effect.all(
                           {
-                            configListing: input.git(["config", "-z", "--list"], baseEnv),
+                            configListing: readConfig(),
                             treeData: loadTreeData(),
                             cachedEntries: listingWith(fast.env, ["ls-files", "-s", "-z"]).pipe(
                               Effect.map(parseStageZeroIndexEntries),
@@ -1585,7 +1960,6 @@ export const makeScratchIndexes = Effect.gen(function* () {
                         );
                         return {
                           ...preflight,
-                          verboseFlags: null as string | null,
                           prehashedAttributes,
                           statusResult,
                         };
@@ -1601,16 +1975,18 @@ export const makeScratchIndexes = Effect.gen(function* () {
                   (wave1.statusResult.exitCode === undefined ||
                     wave1.statusResult.exitCode === 0) &&
                   wave1.statusResult.stdoutTruncated !== true;
-                const exactTreeParity =
-                  statusOk &&
-                  !hasUndecodablePath(wave1.treeData.entries.map((entry) => entry.path)) &&
-                  (verifiedParityDigestHit ||
-                    (wave1.cachedEntries !== null &&
-                      !hasUndecodablePath(wave1.cachedEntries.map((entry) => entry.path)) &&
-                      entriesMatchTreeExactly(wave1.cachedEntries, wave1.treeData.entries)));
-                if (exactTreeParity) {
-                  const untrackedFiles = parseStatusPorcelainUntracked(wave1.statusResult.stdout);
-                  if (!hasUndecodablePath(untrackedFiles)) {
+                if (verifiedStagedHit !== undefined) {
+                  const parsedStatus =
+                    statusOk &&
+                    wave1.configListing.stdoutTruncated !== true &&
+                    !hasUndecodablePath(wave1.treeData.entries.map((entry) => entry.path))
+                      ? parseStatusV2ForUnchangedStagedIndex(wave1.statusResult.stdout)
+                      : ({ reusable: false } as const);
+                  if (
+                    parsedStatus.reusable &&
+                    parsedStatus.addedPaths.length <= MAX_FAST_CHECK_IGNORE_PATHS &&
+                    !cacheUnsafe(parseConfigList(wave1.configListing.stdout), baseEnv)
+                  ) {
                     const fastRuleSources = yield* readRuleSources({
                       ...rulesInput,
                       cwd: input.cwd,
@@ -1621,7 +1997,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       preloadedConfigListing: wave1.configListing,
                       preloadedTreeEntries: wave1.treeData.entries,
                       preloadedTreeFolders: wave1.treeData.folders,
-                      preloadedUntrackedFiles: untrackedFiles,
+                      preloadedUntrackedFiles: parsedStatus.addedPaths,
                     });
                     const fastRules =
                       fastRuleSources === null
@@ -1636,142 +2012,337 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       fastRules === null
                         ? null
                         : `${SCRATCH_INDEX_CACHE_PREFIX}${fastRules.fingerprint}-${treeId}`;
-                    const seedMatches =
+                    const rulesMatch =
                       fastRuleSources !== null &&
                       fastRules !== null &&
                       !fastRules.sparse &&
-                      expectedCacheName !== null &&
-                      (seededFromGitIndex
-                        ? wave1.cachedEntries !== null &&
-                          gitIndexSeedEligible(
-                            fastRuleSources.initialSettings,
-                            wave1.verboseFlags,
-                            wave1.cachedEntries.length,
-                            wave1.statusResult.stdout,
-                            fastRules.hasAnyAttributes,
+                      expectedCacheName === candidateName &&
+                      fastRules.fingerprint === verifiedStagedHit.rulesFingerprint;
+                    const verifyAddedPathsExactCasing = Effect.gen(function* () {
+                      if (!fastRules?.ignoreCase || parsedStatus.addedPaths.length === 0) {
+                        return true;
+                      }
+                      // Reject folder spelling conflicts with HEAD or among added paths.
+                      const spellings = new Map<string, Set<string>>();
+                      for (const folder of wave1.treeData.folders) {
+                        const folded = foldAsciiCase(folder);
+                        spellings.set(folded, (spellings.get(folded) ?? new Set()).add(folder));
+                      }
+                      const addedFolders = foldersOf(parsedStatus.addedPaths);
+                      for (const folder of addedFolders) {
+                        const folded = foldAsciiCase(folder);
+                        const set = (spellings.get(folded) ?? new Set()).add(folder);
+                        spellings.set(folded, set);
+                        if (set.size > 1) {
+                          return false;
+                        }
+                      }
+                      // Verify every added file and parent folder still has the exact
+                      // case-sensitive spelling on disk (catches case-only renames).
+                      const dirEntries = new Map<string, ReadonlySet<string>>();
+                      for (const relPath of parsedStatus.addedPaths) {
+                        const segments = relPath.split("/");
+                        let currentDir = toplevel;
+                        for (const segment of segments) {
+                          let entries = dirEntries.get(currentDir);
+                          if (entries === undefined) {
+                            const listed = yield* fileSystem
+                              .readDirectory(currentDir)
+                              .pipe(Effect.orElseSucceed(() => null));
+                            if (listed === null) {
+                              return false;
+                            }
+                            entries = new Set(listed);
+                            dirEntries.set(currentDir, entries);
+                          }
+                          if (!entries.has(segment)) {
+                            return false;
+                          }
+                          currentDir = path.join(currentDir, segment);
+                        }
+                      }
+                      return true;
+                    });
+                    // The conversion fingerprint omits .gitignore, info/exclude
+                    // and core.excludesFile. Git status treats staged additions
+                    // as tracked, so only --no-index catches new exclusions.
+                    const addedPathsStillValid =
+                      rulesMatch && parsedStatus.addedPaths.length > 0
+                        ? yield* Effect.all(
+                            [
+                              predictedCheck &&
+                              predictedPaths?.length === parsedStatus.addedPaths.length &&
+                              predictedPaths.every((path, i) => path === parsedStatus.addedPaths[i])
+                                ? Fiber.join(predictedCheck)
+                                : checkAddedPaths(parsedStatus.addedPaths),
+                              verifyAddedPathsExactCasing,
+                            ],
+                            { concurrency: 2 },
+                          ).pipe(
+                            Effect.map(([notIgnored, exactCasing]) => notIgnored && exactCasing),
                           )
-                        : expectedCacheName === candidateName);
-                    if (seedMatches) {
+                        : rulesMatch;
+                    if (addedPathsStillValid && fastRuleSources !== null && fastRules !== null) {
+                      verifiedStagedHit.addedPaths = parsedStatus.addedPaths;
                       const hasOtherFastCaches = initialDirNames.some(
                         (entry) =>
                           entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) &&
                           entry !== expectedCacheName,
                       );
-                      // Allocate a fresh scratch index path for cold rebuilds so
-                      // a surviving `.lock` or Windows sharing lock on `fast.indexPath`
-                      // cannot break recovery.
-                      const rebuildColdAndUse = Effect.gen(function* () {
-                        yield* removeIndexFiles(fast.indexPath);
-                        const cold = allocateIndex();
-                        yield* input.git(["read-tree", input.tree!], cold.env);
-                        yield* stageWith(cold.env);
-                        const value = yield* input.use(cold.env);
-                        return { value, indexPath: cold.indexPath } as const;
-                      });
-
+                      const isMissingObjectError = (error: unknown): boolean => {
+                        const message =
+                          typeof error === "object" && error !== null
+                            ? "detail" in error && typeof error.detail === "string"
+                              ? error.detail
+                              : "message" in error && typeof error.message === "string"
+                                ? error.message
+                                : ""
+                            : "";
+                        return /\b(not a valid object|not a tree|missing tree|bad object|invalid object)\b/iu.test(
+                          message,
+                        );
+                      };
+                      const stagedReuseOutcome = yield* input.onCleanTree!(
+                        verifiedStagedHit.stagedTreeOid,
+                        baseEnv,
+                      ).pipe(
+                        Effect.map((value) => ({ ok: true as const, value })),
+                        Effect.catch((error) =>
+                          isMissingObjectError(error)
+                            ? Effect.succeed({ ok: false as const })
+                            : Effect.fail(error),
+                        ),
+                      );
+                      const postRules = stagedReuseOutcome.ok
+                        ? yield* fingerprintRulesAfterUse(rulesInput, fastRuleSources.sources)
+                        : null;
                       if (
-                        wave1.statusResult.stdout.length === 0 &&
-                        input.onCleanTree !== undefined
+                        stagedReuseOutcome.ok &&
+                        (postRules === "timeout" ||
+                          postRules?.fingerprint === fastRules.fingerprint)
                       ) {
-                        const [cleanResult, postRules] = yield* Effect.all(
+                        if (!warm && hasOtherFastCaches) {
+                          yield* removeOtherCaches(gitDir, expectedCacheName!);
+                        }
+                        yield* Effect.annotateCurrentSpan("scratchIndex.seed", "cached_index");
+                        return stagedReuseOutcome.value;
+                      }
+                      // If the reused tree could not be committed (for example,
+                      // GC pruned an unreachable tree) or conversion rules
+                      // drifted mid-flight, rebuild cold into a fresh index.
+                      yield* removeIndexFiles(fast.indexPath);
+                      const cold = allocateIndex();
+                      yield* input.git(["read-tree", input.tree!], cold.env);
+                      yield* stageWith(cold.env);
+                      return yield* input.use(cold.env);
+                    }
+                  }
+                } else {
+                  const exactTreeParity =
+                    statusOk &&
+                    !hasUndecodablePath(wave1.treeData.entries.map((entry) => entry.path)) &&
+                    (verifiedParityDigestHit ||
+                      (wave1.cachedEntries !== null &&
+                        !hasUndecodablePath(wave1.cachedEntries.map((entry) => entry.path)) &&
+                        entriesMatchTreeExactly(wave1.cachedEntries, wave1.treeData.entries)));
+                  if (exactTreeParity) {
+                    const untrackedFiles = parseStatusPorcelainUntracked(wave1.statusResult.stdout);
+                    if (!hasUndecodablePath(untrackedFiles)) {
+                      const fastRuleSources = yield* readRuleSources({
+                        ...rulesInput,
+                        cwd: input.cwd,
+                        toplevel,
+                        gitCommonDir,
+                        tree: input.tree,
+                        treeId,
+                        preloadedConfigListing: wave1.configListing,
+                        preloadedTreeEntries: wave1.treeData.entries,
+                        preloadedTreeFolders: wave1.treeData.folders,
+                        preloadedUntrackedFiles: untrackedFiles,
+                      });
+                      const fastRules =
+                        fastRuleSources === null
+                          ? null
+                          : yield* fingerprintRules(
+                              rulesInput,
+                              fastRuleSources.sources,
+                              fastRuleSources.initialSettings,
+                              wave1.prehashedAttributes,
+                            );
+                      const expectedCacheName =
+                        fastRules === null
+                          ? null
+                          : `${SCRATCH_INDEX_CACHE_PREFIX}${fastRules.fingerprint}-${treeId}`;
+                      const seedMatches =
+                        fastRuleSources !== null &&
+                        fastRules !== null &&
+                        !fastRules.sparse &&
+                        expectedCacheName !== null &&
+                        (seededFromGitIndex
+                          ? checkout !== undefined &&
+                            fastRules.fingerprint === checkout.fingerprint &&
+                            wave1.statusResult.stdout === "" &&
+                            input.onCleanTree !== undefined
+                          : expectedCacheName === candidateName);
+                      rejectReason =
+                        checkout && fastRules?.fingerprint === checkout.fingerprint
+                          ? "dirty_checkout"
+                          : "rules_mismatch";
+                      if (seedMatches) {
+                        yield* Effect.annotateCurrentSpan(
+                          "scratchIndex.seed",
+                          checkout
+                            ? "fresh_checkout"
+                            : verifiedParityDigestHit
+                              ? "cached_index"
+                              : "warm",
+                        );
+                        const hasOtherFastCaches = initialDirNames.some(
+                          (entry) =>
+                            entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) &&
+                            entry !== expectedCacheName,
+                        );
+                        // Allocate a fresh scratch index path for cold rebuilds so
+                        // a surviving `.lock` or Windows sharing lock on `fast.indexPath`
+                        // cannot break recovery.
+                        const rebuildColdAndUse = Effect.gen(function* () {
+                          yield* Effect.annotateCurrentSpan("scratchIndex.seed", "cold");
+                          yield* removeIndexFiles(fast.indexPath);
+                          const cold = allocateIndex();
+                          yield* input.git(["read-tree", input.tree!], cold.env);
+                          yield* stageWith(cold.env);
+                          const value = yield* input.use(cold.env);
+                          return { value, indexPath: cold.indexPath } as const;
+                        });
+
+                        if (
+                          wave1.statusResult.stdout.length === 0 &&
+                          input.onCleanTree !== undefined
+                        ) {
+                          // Recheck after the callback so an edit during reuse forces a rebuild.
+                          const cleanResult = yield* input.onCleanTree(treeId, baseEnv);
+                          const postRules = yield* fingerprintRulesAfterUse(
+                            rulesInput,
+                            fastRuleSources.sources,
+                          );
+                          if (postRules === "timeout") {
+                            return cleanResult;
+                          }
+                          if (postRules?.fingerprint === fastRules.fingerprint) {
+                            let cacheReady = true;
+                            if (seededFromGitIndex) {
+                              const refreshedDigest = yield* readIndexDigest(
+                                gitDir,
+                                fast.indexPath,
+                              );
+                              const renamed = yield* renameWithWindowsRetry(
+                                fileSystem,
+                                fast.indexPath,
+                                path.join(gitDir, expectedCacheName),
+                              ).pipe(
+                                Effect.as(true),
+                                Effect.orElseSucceed(() => false),
+                              );
+                              cacheReady = renamed;
+                              if (renamed) {
+                                rememberVerifiedHeadParityDigest(refreshedDigest, treeId);
+                                if (checkout && refreshedDigest === checkout.indexDigest) {
+                                  checkout.cacheReady = true;
+                                  yield* syncRefreshedCheckout(checkout);
+                                }
+                              }
+                            } else {
+                              rememberVerifiedHeadParityDigest(privateIndexDigest, treeId);
+                            }
+                            if (!warm && cacheReady && hasOtherFastCaches) {
+                              yield* removeOtherCaches(gitDir, expectedCacheName);
+                            }
+                            return cleanResult;
+                          }
+                          return (yield* rebuildColdAndUse).value;
+                        }
+
+                        // Dirty repo with verified HEAD-parity warm index: stage directly.
+                        // If warm staging fails for a non-timeout, non-workspace reason
+                        // (for example, a corrupt or locked seeded index), rebuild cold
+                        // into a fresh index path instead of aborting the checkpoint.
+                        const fastStageSucceeded = yield* stageWith(fast.env).pipe(
+                          Effect.as(true),
+                          Effect.catch((error) =>
+                            isGitTimeoutError(error) || isWorkspaceStagingError(error)
+                              ? Effect.fail(error)
+                              : Effect.succeed(false),
+                          ),
+                        );
+                        if (!fastStageSucceeded) {
+                          return (yield* rebuildColdAndUse).value;
+                        }
+                        const [useOutcome, initialPostRules] = yield* Effect.all(
                           [
-                            input.onCleanTree(treeId, baseEnv),
+                            input.use(fast.env).pipe(
+                              Effect.map((value) => ({
+                                value,
+                                rebuiltCold: false as const,
+                                indexPath: fast.indexPath,
+                              })),
+                              Effect.catch((error) =>
+                                isGitTimeoutError(error)
+                                  ? Effect.fail(error)
+                                  : rebuildColdAndUse.pipe(
+                                      Effect.map((rebuilt) => ({
+                                        value: rebuilt.value,
+                                        rebuiltCold: true as const,
+                                        indexPath: rebuilt.indexPath,
+                                      })),
+                                    ),
+                              ),
+                            ),
                             fingerprintRulesAfterUse(rulesInput, fastRuleSources.sources),
                           ],
                           { concurrency: 2 },
                         );
+                        const postRules = useOutcome.rebuiltCold
+                          ? yield* fingerprintRulesAfterUse(rulesInput, fastRuleSources.sources)
+                          : initialPostRules;
                         if (postRules === "timeout") {
-                          return cleanResult;
-                        }
-                        if (postRules?.fingerprint === fastRules.fingerprint) {
-                          let cacheReady = true;
-                          if (seededFromGitIndex) {
-                            const renamed = yield* renameWithWindowsRetry(
-                              fileSystem,
-                              fast.indexPath,
-                              path.join(gitDir, expectedCacheName),
-                            ).pipe(
-                              Effect.as(true),
-                              Effect.orElseSucceed(() => false),
-                            );
-                            cacheReady = renamed;
-                            if (renamed) {
-                              rememberVerifiedHeadParityDigest(privateIndexDigest, treeId);
-                            }
-                          } else {
-                            rememberVerifiedHeadParityDigest(privateIndexDigest, treeId);
-                          }
-                          if (cacheReady && hasOtherFastCaches) {
-                            yield* removeOtherCaches(gitDir, expectedCacheName);
-                          }
-                          return cleanResult;
-                        }
-                        return (yield* rebuildColdAndUse).value;
-                      }
-
-                      // Dirty repo with verified HEAD-parity warm index: stage directly.
-                      // If warm staging fails for a non-timeout, non-workspace reason
-                      // (for example, a corrupt or locked seeded index), rebuild cold
-                      // into a fresh index path instead of aborting the checkpoint.
-                      const fastStageSucceeded = yield* stageWith(fast.env).pipe(
-                        Effect.as(true),
-                        Effect.catch((error) =>
-                          isGitTimeoutError(error) || isWorkspaceStagingError(error)
-                            ? Effect.fail(error)
-                            : Effect.succeed(false),
-                        ),
-                      );
-                      if (!fastStageSucceeded) {
-                        return (yield* rebuildColdAndUse).value;
-                      }
-                      const [useOutcome, initialPostRules] = yield* Effect.all(
-                        [
-                          input.use(fast.env).pipe(
-                            Effect.map((value) => ({
-                              value,
-                              rebuiltCold: false as const,
-                              indexPath: fast.indexPath,
-                            })),
-                            Effect.catch((error) =>
-                              isGitTimeoutError(error)
-                                ? Effect.fail(error)
-                                : rebuildColdAndUse.pipe(
-                                    Effect.map((rebuilt) => ({
-                                      value: rebuilt.value,
-                                      rebuiltCold: true as const,
-                                      indexPath: rebuilt.indexPath,
-                                    })),
-                                  ),
-                            ),
-                          ),
-                          fingerprintRulesAfterUse(rulesInput, fastRuleSources.sources),
-                        ],
-                        { concurrency: 2 },
-                      );
-                      const postRules = useOutcome.rebuiltCold
-                        ? yield* fingerprintRulesAfterUse(rulesInput, fastRuleSources.sources)
-                        : initialPostRules;
-                      if (postRules === "timeout") {
-                        return useOutcome.value;
-                      }
-                      if (postRules?.fingerprint !== fastRules.fingerprint) {
-                        if (useOutcome.rebuiltCold) {
                           return useOutcome.value;
                         }
-                        return (yield* rebuildColdAndUse).value;
+                        if (postRules?.fingerprint !== fastRules.fingerprint) {
+                          if (useOutcome.rebuiltCold) {
+                            return useOutcome.value;
+                          }
+                          return (yield* rebuildColdAndUse).value;
+                        }
+                        const stagedTreeOid = input.extractStagedTreeOid?.(useOutcome.value);
+                        const savedDigest =
+                          typeof stagedTreeOid === "string" && stagedTreeOid.length > 0
+                            ? yield* readIndexDigest(gitDir, useOutcome.indexPath)
+                            : null;
+                        const renamed = yield* renameWithWindowsRetry(
+                          fileSystem,
+                          useOutcome.indexPath,
+                          path.join(gitDir, expectedCacheName),
+                        ).pipe(
+                          Effect.as(true),
+                          Effect.orElseSucceed(() => false),
+                        );
+                        if (renamed) {
+                          if (
+                            savedDigest !== null &&
+                            typeof stagedTreeOid === "string" &&
+                            stagedTreeOid.length > 0
+                          ) {
+                            rememberVerifiedStagedIndexEntry(savedDigest, treeId, {
+                              stagedTreeOid,
+                              rulesFingerprint: fastRules.fingerprint,
+                            });
+                          }
+                          if (!warm && hasOtherFastCaches) {
+                            yield* removeOtherCaches(gitDir, expectedCacheName);
+                          }
+                        }
+                        return useOutcome.value;
                       }
-                      const renamed = yield* renameWithWindowsRetry(
-                        fileSystem,
-                        useOutcome.indexPath,
-                        path.join(gitDir, expectedCacheName),
-                      ).pipe(
-                        Effect.as(true),
-                        Effect.orElseSucceed(() => false),
-                      );
-                      if (renamed && hasOtherFastCaches) {
-                        yield* removeOtherCaches(gitDir, expectedCacheName);
-                      }
-                      return useOutcome.value;
                     }
                   }
                 }
@@ -1780,6 +2351,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 yield* removeIndexFiles(fast.indexPath);
               }
             }
+          }
+          if (candidateName === undefined) {
+            yield* Effect.annotateCurrentSpan(
+              "scratchIndex.seed_reject_reason",
+              staleCheckout ? "checkout_mismatch" : rejectReason,
+            );
           }
         }
 
@@ -1793,6 +2370,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
         let prebuiltTreeIndexReady = false;
         let prebuiltTreeIndexConsumed = false;
         const ruleSourcesResult = yield* readRuleSources({
+          trackedFoldersOnly: freshCheckpoint,
           ...rulesInput,
           cwd: input.cwd,
           toplevel,
@@ -2138,15 +2716,14 @@ export const makeScratchIndexes = Effect.gen(function* () {
             return { warm: false as const, indexPath: cold.indexPath, env: cold.env };
           });
 
-        if (
-          options?.cacheOnly === true &&
-          (sources === null || rules === null || cacheName === null)
-        ) {
+        if (warm !== undefined && (sources === null || rules === null || cacheName === null)) {
           yield* consumePreloadedLinkedCache();
-          return yield* input.use(allocateIndex().env);
+          return warm.uncacheableResult;
         }
 
-        const built = yield* build(yield* findCache);
+        // Never apply a tracked-only fingerprint to an existing index.
+        const built = yield* build(freshCheckpoint ? null : yield* findCache);
+        if (built.warm) yield* Effect.annotateCurrentSpan("scratchIndex.seed", "warm");
         if (sources === null || rules === null || cacheName === null) {
           return yield* built.warm && stagesWholeCheckout
             ? input.use(built.env).pipe(
@@ -2232,7 +2809,51 @@ export const makeScratchIndexes = Effect.gen(function* () {
           const cold = yield* build(null);
           return yield* input.use(cold.env);
         }
-        // Last writer wins; only remove older caches once the replacement lands.
+        const stagedTreeOid =
+          stagesWholeCheckout && treeId !== null
+            ? input.extractStagedTreeOid?.(useOutcome.value)
+            : undefined;
+        // A clean tree proves that every staged folder was fingerprinted.
+        // For a dirty tree check the actual staged directories. Never reuse
+        // blobs from a folder whose attributes we missed before staging.
+        if (freshCheckpoint && stagedTreeOid !== treeId) {
+          const folders =
+            stagedTreeOid && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(stagedTreeOid)
+              ? yield* listingWith(baseEnv, [
+                  "ls-tree",
+                  "-d",
+                  "-r",
+                  "-z",
+                  "--full-tree",
+                  stagedTreeOid,
+                ]).pipe(
+                  // ls-tree -d also lists gitlinks. They have no child paths in our index.
+                  Effect.map((stdout) =>
+                    parseEntries(stdout, 2)
+                      .filter((entry) => entry.mode !== "160000")
+                      .map((entry) => entry.path),
+                  ),
+                  Effect.orElseSucceed(() => null),
+                )
+              : null;
+          const covered = new Set(foldersOf(sources.treeEntries.map((entry) => entry.path)));
+          if (
+            !folders ||
+            hasUndecodablePath(folders) ||
+            folders.some((folder) => !covered.has(folder))
+          ) {
+            if (needsUntrackedListing.size >= 32)
+              needsUntrackedListing.delete(needsUntrackedListing.keys().next().value!);
+            needsUntrackedListing.add(gitDirKey);
+            return useOutcome.value;
+          }
+        }
+        const savedDigest =
+          typeof stagedTreeOid === "string" && stagedTreeOid.length > 0
+            ? yield* readIndexDigest(gitDir, useOutcome.indexPath)
+            : null;
+        if (warm && inFlightWarmByGitDir.get(gitDirKey) !== warm.build) return useOutcome.value;
+        // Only a foreground capture removes older caches once the replacement lands.
         const renamed = yield* renameWithWindowsRetry(
           fileSystem,
           useOutcome.indexPath,
@@ -2241,16 +2862,45 @@ export const makeScratchIndexes = Effect.gen(function* () {
           Effect.as(true),
           Effect.orElseSucceed(() => false),
         );
-        if (renamed && hasOtherCaches) {
-          yield* removeOtherCaches(gitDir, cacheName);
+        if (renamed) {
+          needsUntrackedListing.delete(gitDirKey);
+          if (
+            treeId !== null &&
+            savedDigest !== null &&
+            typeof stagedTreeOid === "string" &&
+            stagedTreeOid.length > 0
+          ) {
+            rememberVerifiedStagedIndexEntry(savedDigest, treeId, {
+              stagedTreeOid,
+              rulesFingerprint: rules.fingerprint,
+            });
+          }
+          if (!warm && hasOtherCaches) {
+            yield* removeOtherCaches(gitDir, cacheName);
+          }
         }
         return useOutcome.value;
-      }).pipe(Effect.ensuring(cleanupAllAllocated));
+      }).pipe(Effect.scoped, Effect.ensuring(cleanupAllAllocated));
+      if (warm || !input.stageCheckout) return yield* run;
+      // Foreground captures may overlap. Only the last one releases the checkout for warming.
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() =>
+          foregroundStages.set(gitDirKey, (foregroundStages.get(gitDirKey) ?? 0) + 1),
+        ),
+        () => run,
+        () =>
+          Effect.sync(() => {
+            const remaining = foregroundStages.get(gitDirKey)! - 1;
+            if (remaining === 0) foregroundStages.delete(gitDirKey);
+            else foregroundStages.set(gitDirKey, remaining);
+          }),
+      );
     });
 
   const withScratchIndex = <A, E, R, GitError>(
     input: ScratchIndexInput<A, E, R, GitError>,
-  ): Effect.Effect<A, E | GitError, R> => withScratchIndexInternal(input);
+  ): Effect.Effect<A, E | GitError, R> =>
+    withScratchIndexInternal(input).pipe(Effect.withSpan("scratchIndex.stage"));
 
   /**
    * Single-flight background cache pre-warmer for a checkout. Skips immediately
@@ -2274,22 +2924,29 @@ export const makeScratchIndexes = Effect.gen(function* () {
       }
       const tree = input.tree;
       const treeId = dirs.treeId;
-      const gitDirKey = normalizeCacheDirKey(dirs.gitDir);
+      const gitDirKey = checkoutPathKey(dirs.gitDir);
       // Reserve `dirs.gitDir` atomically before reading the directory so
       // concurrent warm-ups never race past `readDirectory` and build twice.
       yield* Effect.acquireUseRelease(
         Effect.sync(() => {
+          if (foregroundStages.has(gitDirKey)) return undefined;
           const existing = inFlightWarmByGitDir.get(gitDirKey);
           if (existing !== undefined) {
             return { owner: false as const, existing };
           }
-          const done = Deferred.makeUnsafe<void>();
-          inFlightWarmByGitDir.set(gitDirKey, done);
-          return { owner: true as const, done };
+          const build = {
+            treeId,
+            done: Deferred.makeUnsafe<void>(),
+            cancel: Deferred.makeUnsafe<void>(),
+          };
+          inFlightWarmByGitDir.set(gitDirKey, build);
+          return { owner: true as const, build };
         }),
         (reservation) => {
+          if (!reservation)
+            return Effect.annotateCurrentSpan("scratchIndex.warm_join", "warm_skipped");
           if (!reservation.owner) {
-            return Deferred.await(reservation.existing);
+            return Deferred.await(reservation.existing.done);
           }
           return Effect.gen(function* () {
             const names = yield* fileSystem
@@ -2303,7 +2960,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
             ) {
               return;
             }
-            yield* withScratchIndexInternal(
+            yield* withScratchIndexInternal<string | undefined, GitError, never, GitError>(
               {
                 cwd: input.cwd,
                 purpose: "checkpoint",
@@ -2311,30 +2968,31 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 ...(input.treeIsHead === true
                   ? {
                       treeIsHead: true,
-                      onCleanTree: () => Effect.void,
+                      onCleanTree: (oid) => Effect.succeed(oid),
                     }
                   : {}),
                 env: baseEnv,
                 git: input.git,
                 stageCheckout: true,
-                precomputedDirs: dirs,
-                use: () => Effect.void,
+                use: (env) =>
+                  input.git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+                extractStagedTreeOid: (oid) => oid,
               },
-              { skipWarmWait: true, cacheOnly: true },
+              { uncacheableResult: undefined, dirs, build: reservation.build },
             );
-          });
+          }).pipe(Effect.raceFirst(Deferred.await(reservation.build.cancel)));
         },
         (reservation) =>
-          reservation.owner
+          reservation?.owner
             ? Effect.suspend(() => {
-                if (inFlightWarmByGitDir.get(gitDirKey) === reservation.done) {
+                if (inFlightWarmByGitDir.get(gitDirKey) === reservation.build) {
                   inFlightWarmByGitDir.delete(gitDirKey);
                 }
-                return Deferred.succeed(reservation.done, undefined).pipe(Effect.asVoid);
+                return Deferred.succeed(reservation.build.done, undefined).pipe(Effect.asVoid);
               })
             : Effect.void,
       );
-    });
+    }).pipe(Effect.withSpan("scratchIndex.warm"));
 
-  return { withScratchIndex, warmScratchIndex } as const;
+  return { withScratchIndex, warmScratchIndex, recordCheckout, standbyIndexRefreshed } as const;
 });

@@ -9,6 +9,7 @@ import {
   type ModelSelection,
   type OrchestrationAgentPage,
   type OrchestrationCommandRequest,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationWorkflowRun,
   type OrchestrationThreadActivity,
   type ProviderDriverKind,
@@ -16,7 +17,9 @@ import {
   type ScopedThreadRef,
   type ServerProvider,
   type ThreadBootstrapCreateThread,
+  type ThreadGoalStatus,
   type ThreadId,
+  type ThreadParticipantId,
   type ThreadStartBootstrap,
   type TurnId,
 } from "@threadlines/contracts";
@@ -32,6 +35,7 @@ import {
   isTemporaryWorktreeBranch,
 } from "@threadlines/shared/git";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
@@ -131,11 +135,16 @@ export function isScrollMetricsAtEnd(input: {
  * scrolls the list without any of the list's own input listeners hearing it,
  * so following would otherwise pull the list back down on the next layout
  * change. Following only ever moves toward the end and streaming never lowers
- * the offset, so neither trips this; content that got shorter (a fold closing)
- * can only clamp the offset up, so it is ignored.
+ * the offset, so neither trips this. The browser lowers the offset itself when
+ * the content gets shorter (a fold closing) or the list gets taller (a send
+ * emptying the message box, a phone keyboard closing), so those are ignored.
  */
 export function createUpwardScrollDetector() {
-  let last: { readonly scrollOffset: number; readonly contentLength: number } | null = null;
+  let last: {
+    readonly scrollOffset: number;
+    readonly viewportLength: number;
+    readonly contentLength: number;
+  } | null = null;
   let climbed = 0;
   return {
     /** True when this report is the reader leaving the end. */
@@ -145,8 +154,16 @@ export function createUpwardScrollDetector() {
       readonly contentLength: number;
     }): boolean {
       const previous = last;
-      last = { scrollOffset: metrics.scrollOffset, contentLength: metrics.contentLength };
-      if (previous === null || metrics.contentLength < previous.contentLength) {
+      last = {
+        scrollOffset: metrics.scrollOffset,
+        viewportLength: metrics.viewportLength,
+        contentLength: metrics.contentLength,
+      };
+      if (
+        previous === null ||
+        metrics.contentLength < previous.contentLength ||
+        metrics.viewportLength > previous.viewportLength
+      ) {
         climbed = 0;
         return false;
       }
@@ -1821,6 +1838,24 @@ export function firstWorkNeedsWorktree(input: {
 }
 
 /**
+ * Whether a goal change saves the message box's pick on the thread first, so
+ * the goal's work runs on it. Only a change that starts work does. An existing
+ * goal takes a new model, effort or speed, but never another account: that
+ * would hand the thread over and end the goal.
+ */
+export function goalSavesModelPick(input: {
+  readonly hasGoal: boolean;
+  readonly status: ThreadGoalStatus | undefined;
+  readonly pickedInstanceId: ProviderInstanceId;
+  /** The account the thread's own agent runs the existing goal on. */
+  readonly goalInstanceId: ProviderInstanceId;
+}): boolean {
+  return (
+    !input.hasGoal || (input.status === "active" && input.pickedInstanceId === input.goalInstanceId)
+  );
+}
+
+/**
  * What a thread's first work (a send, or a goal set on it) takes to the
  * server: the thread to make while it is still a draft, and the worktree to
  * cut when it goes into a new one, with its setup script. The server makes
@@ -2266,8 +2301,7 @@ export function buildExpiredTerminalContextToastCopy(
  * New worktrees whose setup script this device asked to bring forward when it
  * starts, by scoped thread key, with when it asked. Kept outside ChatView: a
  * first send's thread arrives together with its first turn, which promotes
- * the draft and mounts a new ChatView before the script has started
- * (docs/design/thread-setup-state.md).
+ * the draft and mounts a new ChatView before the script has started.
  */
 const setupTerminalRevealsByThreadKey = new Map<string, string>();
 
@@ -2509,6 +2543,62 @@ export interface SteeringHandoffState {
   readonly threadKey: string;
   readonly createdAt: string;
   readonly status: SteeringHandoffStatus;
+  /**
+   * When a queued message was sent now as a steer, this holds the exact queued
+   * object from before unqueueing so reconciliation waits for that entry to
+   * leave (or be replaced by a requeue) before treating a queued entry as a
+   * server requeue.
+   */
+  readonly queuedEntryBeforeSend?: unknown;
+}
+
+export type QueuedFollowUpSendNowMode = "steer" | "send";
+
+/**
+ * How a queued message can be sent immediately, or null when it must wait:
+ * - `"steer"` when the agent it is for is running a turn with an active turn id
+ * - `"send"` when nothing is running and nothing blocks starting its turn
+ */
+export function resolveQueuedFollowUpSendNowMode(input: {
+  readonly followUp: Pick<
+    OrchestrationQueuedFollowUp,
+    | "messageId"
+    | "fromAgent"
+    | "fromThread"
+    | "fromOutside"
+    | "afterMove"
+    | "scheduledTaskId"
+    | "participantId"
+  >;
+  readonly supported: boolean;
+  readonly blocked: boolean;
+  readonly sessionStatus: ThreadSession["orchestrationStatus"] | null | undefined;
+  readonly activeTurnId: TurnId | null | undefined;
+  readonly sessionParticipantId: ThreadParticipantId | null | undefined;
+  readonly isWorking: boolean;
+  readonly waitingOnBackgroundTasks: boolean;
+  readonly voiceActive: boolean;
+  readonly sideAnswerBlocksFollowUpAgent: boolean;
+}): QueuedFollowUpSendNowMode | null {
+  if (!input.supported || input.blocked) return null;
+  if (!isUserQueuedFollowUp(input.followUp)) {
+    return null;
+  }
+  const followUpAgentId = input.followUp.participantId ?? null;
+  const holderAgentId = input.sessionParticipantId ?? null;
+  if (input.sessionStatus === "running" && input.activeTurnId != null) {
+    return followUpAgentId === holderAgentId ? "steer" : null;
+  }
+  if (input.isWorking || input.sessionStatus === "running" || input.sessionStatus === "starting") {
+    return null;
+  }
+  if (input.sideAnswerBlocksFollowUpAgent) {
+    return null;
+  }
+  if ((input.waitingOnBackgroundTasks || input.voiceActive) && followUpAgentId !== holderAgentId) {
+    return null;
+  }
+  return "send";
 }
 
 export const THREAD_DETAIL_STALL_PROBE_INTERVAL_MS = 5_000;
@@ -2535,6 +2625,8 @@ export function reconcileSteeringHandoffStatuses<T extends SteeringHandoffState>
   readonly failedMessageIds: ReadonlySet<string>;
   /** Steers the server queued instead: the queue list shows them from here. */
   readonly queuedMessageIds: ReadonlySet<string>;
+  /** Current queued objects by messageId, to distinguish an unqueued-pending steer from a requeue. */
+  readonly queuedEntriesById?: ReadonlyMap<string, unknown> | undefined;
 }): Record<string, T> {
   const { activeThreadKey } = input;
   if (!activeThreadKey) {
@@ -2547,18 +2639,32 @@ export function reconcileSteeringHandoffStatuses<T extends SteeringHandoffState>
     if (message.threadKey !== activeThreadKey || message.status !== "queued") {
       continue;
     }
-    if (input.failedMessageIds.has(message.id) || input.queuedMessageIds.has(message.id)) {
+    if (input.failedMessageIds.has(message.id)) {
+      delete next[id];
+      changed = true;
+      continue;
+    }
+    const isQueued = input.queuedMessageIds.has(message.id);
+    const waitingForInitialUnqueue =
+      isQueued &&
+      message.queuedEntryBeforeSend !== undefined &&
+      input.queuedEntriesById?.get(message.id) === message.queuedEntryBeforeSend;
+    if (isQueued && !waitingForInitialUnqueue) {
       delete next[id];
       changed = true;
       continue;
     }
     const hasAcceptedTurn = input.latestTurn?.requestedAt === message.createdAt;
     const hasVisibleServerMessage = input.serverMessageIds.has(message.id);
-    if (!hasAcceptedTurn && !hasVisibleServerMessage) {
+    if (hasAcceptedTurn || hasVisibleServerMessage) {
+      next[id] = { ...message, status: "read", queuedEntryBeforeSend: undefined };
+      changed = true;
       continue;
     }
-    next[id] = { ...message, status: "read" };
-    changed = true;
+    if (!isQueued && message.queuedEntryBeforeSend !== undefined) {
+      next[id] = { ...message, queuedEntryBeforeSend: undefined };
+      changed = true;
+    }
   }
 
   return changed ? next : input.messagesById;
@@ -2860,8 +2966,17 @@ export const deriveThreadTimelineEntries = threadMemo(
 
 /** Whether a context compaction is under way (it holds the Compact control). */
 export const deriveThreadContextCompactionInProgress = threadMemo(
-  (activities: ReadonlyArray<OrchestrationThreadActivity>) =>
-    hasActiveContextCompactionActivity(activities),
+  (
+    activities: ReadonlyArray<OrchestrationThreadActivity>,
+    participantId: ThreadParticipantId | null,
+    sessionStatus: string | null,
+    activeTurnId: TurnId | null,
+  ) =>
+    hasActiveContextCompactionActivity(activities, {
+      participantId,
+      sessionStatus,
+      activeTurnId,
+    }),
 );
 
 /** Each assistant message's turn diff, when the diff names that message in the same turn. */

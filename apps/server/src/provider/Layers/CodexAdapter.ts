@@ -88,10 +88,16 @@ import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import { ServerConfig } from "../../config.ts";
 import {
+  TokenUsageTelemetry,
+  tokenTotalsFromInclusiveInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   CODEX_THREAD_SOURCE,
   CodexResumeCursorSchema,
   CodexSessionRuntimeThreadIdMissingError,
   makeCodexSessionRuntime,
+  withCodexStartupSpan,
+  type CodexGoalSettings,
   type CodexSessionRuntimeError,
   type CodexSessionRuntimeOptions,
   type CodexSessionRuntimeShape,
@@ -738,7 +744,11 @@ interface CodexSuggestionState {
   /** Turns a person started, with the model each runs on, until they end. */
   readonly awaiting: Map<
     TurnId,
-    { readonly model: string | undefined; readonly ready: Effect.Effect<boolean> }
+    {
+      readonly model: string | undefined;
+      readonly fallbackModel?: string | undefined;
+      readonly ready: Effect.Effect<boolean>;
+    }
   >;
   /**
    * The last few turns that ended before `sendTurn` had their id to mark
@@ -796,6 +806,12 @@ interface CodexTurnProgress {
   sent?: { readonly turnId: TurnId; readonly resend?: ProviderTurnResend };
   /** Turns the agent has answered in, or someone has steered into. */
   readonly workedTurnIds: Set<TurnId>;
+  /** Turns observed on this live session (started, sent, or completed) for late token attribution. */
+  readonly observedTurnIds: Set<TurnId>;
+  /** Model associated with each turn (including reroutes), so late usage matches its turn's model. */
+  readonly modelByTurnId: Map<TurnId, string>;
+  /** Most recently requested or reported model for this session's turns. */
+  activeModel?: string | undefined;
 }
 
 function mapCodexRuntimeError(
@@ -961,6 +977,121 @@ function normalizeCodexTokenUsage(
     ...(lastReasoningOutputTokens !== undefined ? { lastReasoningOutputTokens } : {}),
     compactsAutomatically: true,
   };
+}
+
+interface CodexCumulativeTokenTotals {
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly cacheWriteInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningOutputTokens: number;
+  readonly totalTokens: number;
+}
+
+function readCodexCumulativeTotals(
+  raw: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"]["total"],
+): CodexCumulativeTokenTotals {
+  const inputTokens = Math.max(0, Math.round(raw.inputTokens ?? 0));
+  const cachedInputTokens = Math.max(0, Math.round(raw.cachedInputTokens ?? 0));
+  const cacheWriteInputTokens = Math.max(0, Math.round(raw.cacheWriteInputTokens ?? 0));
+  const outputTokens = Math.max(0, Math.round(raw.outputTokens ?? 0));
+  const reasoningOutputTokens = Math.max(0, Math.round(raw.reasoningOutputTokens ?? 0));
+  const totalTokens = Math.max(
+    inputTokens + outputTokens,
+    Math.round(raw.totalTokens ?? inputTokens + outputTokens),
+  );
+  return {
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  };
+}
+
+function maxCodexCumulativeTotals(
+  a: CodexCumulativeTokenTotals,
+  b: CodexCumulativeTokenTotals,
+): CodexCumulativeTokenTotals {
+  return {
+    inputTokens: Math.max(a.inputTokens, b.inputTokens),
+    cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
+    cacheWriteInputTokens: Math.max(a.cacheWriteInputTokens, b.cacheWriteInputTokens),
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+    reasoningOutputTokens: Math.max(a.reasoningOutputTokens, b.reasoningOutputTokens),
+    totalTokens: Math.max(a.totalTokens, b.totalTokens),
+  };
+}
+
+function extractCodexTokenUsageDelta(
+  lastByThread: Map<string, CodexCumulativeTokenTotals>,
+  key: string,
+  usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
+  allowLocalAccounting: boolean,
+) {
+  const currentTotal = readCodexCumulativeTotals(usage.total);
+  const prev = lastByThread.get(key);
+
+  if (!allowLocalAccounting) {
+    // Replayed or unknown-turn notifications before/outside any live turn only
+    // advance the monotonic high-water baseline so an out-of-order replay never
+    // counts historical spend or rewinds the baseline backward.
+    lastByThread.set(key, prev ? maxCodexCumulativeTotals(prev, currentTotal) : currentTotal);
+    return null;
+  }
+
+  lastByThread.set(key, currentTotal);
+
+  const lastDelta = tokenTotalsFromInclusiveInput({
+    inputTokens: usage.last.inputTokens,
+    cachedInputTokens: usage.last.cachedInputTokens,
+    cacheCreationTokens: usage.last.cacheWriteInputTokens,
+    outputTokens: usage.last.outputTokens,
+    reasoningTokens: usage.last.reasoningOutputTokens,
+  });
+
+  if (prev === undefined) {
+    return lastDelta;
+  }
+
+  const totalReset =
+    currentTotal.totalTokens < prev.totalTokens ||
+    currentTotal.inputTokens < prev.inputTokens ||
+    currentTotal.outputTokens < prev.outputTokens;
+  if (totalReset) {
+    return lastDelta;
+  }
+
+  const dInput = currentTotal.inputTokens - prev.inputTokens;
+  const dCached = Math.max(0, currentTotal.cachedInputTokens - prev.cachedInputTokens);
+  const dCacheWrite = Math.max(0, currentTotal.cacheWriteInputTokens - prev.cacheWriteInputTokens);
+  const dOutput = currentTotal.outputTokens - prev.outputTokens;
+  const dReasoning = Math.max(0, currentTotal.reasoningOutputTokens - prev.reasoningOutputTokens);
+  if (dInput === 0 && dCached === 0 && dCacheWrite === 0 && dOutput === 0 && dReasoning === 0) {
+    return null;
+  }
+  const clampedCached = Math.min(dInput, dCached);
+  const clampedCacheWrite = Math.min(Math.max(0, dInput - clampedCached), dCacheWrite);
+  return tokenTotalsFromInclusiveInput({
+    inputTokens: dInput,
+    cachedInputTokens: clampedCached,
+    cacheCreationTokens: clampedCacheWrite,
+    outputTokens: dOutput,
+    reasoningTokens: dReasoning,
+  });
+}
+
+const MAX_CODEX_TURN_MODELS = 50;
+function rememberCodexTurnModel(map: Map<TurnId, string>, turnId: TurnId, model: string): void {
+  map.delete(turnId);
+  map.set(turnId, model);
+  if (map.size > MAX_CODEX_TURN_MODELS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
 }
 
 /** Codex stamps goal timestamps as int64 epoch values without documenting the
@@ -1718,7 +1849,7 @@ function runtimeEventBase(
 }
 
 /**
- * A finished MCP tool call whose tool ships an app (docs/mcp-apps.md), as the
+ * A finished MCP tool call whose tool ships an app, as the
  * step's `mcpApp`. Codex names the app on the call itself. A call that failed
  * with no result gives its view the error as an error result.
  */
@@ -3416,6 +3547,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverConfig = yield* Effect.service(ServerConfig);
+  const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
   const nativeEventLogger =
     options?.nativeEventLogger ??
     (options?.nativeEventLogPath !== undefined
@@ -3431,6 +3563,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const standbyRuntimes = yield* makeStandbyRegistry<{
     readonly runtime: CodexSessionRuntimeShape;
   }>();
+  // The registry reports a miss for both an empty slot and a mismatch.
+  // Keep this observation tied to the warm-up scope and never emit its contents.
+  const standbyLaunches = new Map<ThreadId, { scope: Scope.Closeable; fingerprint: string }>();
   /** Monotonic counter bumped when MCP servers or plugins change from Settings. */
   let extensionsGeneration = 0;
 
@@ -3776,6 +3911,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 computerTools: runtimeInput.computerTools === true,
               })
             : undefined;
+        const standbyLaunch = standbyLaunches.get(input.threadId);
         const rawAdoptedStandby =
           standbyFingerprint !== undefined
             ? yield* standbyRuntimes.take(
@@ -3783,6 +3919,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 standbyFingerprint,
                 undefined,
                 (scope) => {
+                  if (standbyLaunches.get(input.threadId)?.scope === scope) {
+                    standbyLaunches.delete(input.threadId);
+                  }
                   ownedScope = scope;
                 },
               )
@@ -3805,6 +3944,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   Effect.as(undefined),
                 )
               : undefined;
+
+        const decision = adoptedStandby
+          ? { "codex.standby_decision": "adopted" }
+          : sideAnswer !== undefined
+            ? { "codex.standby_decision": "ineligible", "codex.standby_reason": "side_answer" }
+            : rawAdoptedStandby !== undefined
+              ? {
+                  "codex.standby_decision": "miss_mismatch",
+                  "codex.standby_reason": "process_exited",
+                }
+              : standbyLaunch !== undefined && standbyLaunch.fingerprint !== standbyFingerprint
+                ? {
+                    "codex.standby_decision": "miss_mismatch",
+                    "codex.standby_reason": "launch_options",
+                  }
+                : { "codex.standby_decision": "miss_empty" };
+        yield* Effect.annotateCurrentSpan(decision);
 
         const sessionScope = adoptedStandby
           ? adoptedStandby.scope
@@ -3850,7 +4006,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           yield* processes.track(input.threadId, runtime.process);
         }
 
-        const turnProgress: CodexTurnProgress = { workedTurnIds: new Set() };
+        const requestedModel = normalizeModelSlug(runtimeInput.model);
+        const turnProgress: CodexTurnProgress = {
+          workedTurnIds: new Set(),
+          observedTurnIds: new Set(),
+          modelByTurnId: new Map(),
+          activeModel: requestedModel ?? undefined,
+        };
+        const lastCodexTotalsByThread = new Map<string, CodexCumulativeTokenTotals>();
+        const childModelByProviderThread = new Map<string, string>();
         const suggestions: CodexSuggestionState = {
           allowed: input.promptSuggestions !== false && !input.lockdown,
           awaiting: new Map(),
@@ -3866,7 +4030,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         };
         let resendingTurn = false;
         const shownWarnings = new Set<string>();
-        const requestedModel = normalizeModelSlug(runtimeInput.model);
         // Codex sends the HTTPS warning without a turn id. Keep it with the
         // running turn until we know whether the switch worked.
         let runningTurn:
@@ -3916,6 +4079,38 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* options.releaseRealtimeAudio(event.threadId);
             }
             yield* writeNativeEvent(event);
+            if (event.method === "subagent/tokenUsage/updated") {
+              if (Option.isSome(tokenTelemetry)) {
+                const payload = readPayload(
+                  EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification,
+                  event.payload,
+                );
+                if (payload) {
+                  const childThreadKey =
+                    payload.threadId ?? event.providerThreadId ?? "__subagent__";
+                  const isLocalChildTurn =
+                    runningTurn !== undefined ||
+                    (event.turnId !== undefined && turnProgress.observedTurnIds.has(event.turnId));
+                  const delta = extractCodexTokenUsageDelta(
+                    lastCodexTotalsByThread,
+                    childThreadKey,
+                    payload.tokenUsage,
+                    isLocalChildTurn,
+                  );
+                  if (delta !== null) {
+                    tokenTelemetry.value.record({
+                      provider: PROVIDER,
+                      model:
+                        childModelByProviderThread.get(childThreadKey) ??
+                        turnProgress.activeModel ??
+                        requestedModel,
+                      totals: delta,
+                    });
+                  }
+                }
+              }
+              return;
+            }
             if (event.method === "skills/changed") {
               if (sideAnswer === undefined) {
                 yield* scheduleSkillsRefresh(input.threadId);
@@ -3963,6 +4158,42 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               threadUsage.providerThreadId = event.providerThreadId;
             }
+            if (event.method === "thread/tokenUsage/updated" && Option.isSome(tokenTelemetry)) {
+              const payload = readPayload(
+                EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification,
+                event.payload,
+              );
+              if (payload) {
+                const threadKey = payload.threadId ?? event.providerThreadId ?? "__main__";
+                const payloadTurnId =
+                  typeof payload.turnId === "string" && payload.turnId.length > 0
+                    ? TurnId.make(payload.turnId)
+                    : undefined;
+                const effectiveTurnId = payloadTurnId ?? event.turnId;
+                const isLocalMainTurn =
+                  effectiveTurnId !== undefined
+                    ? turnProgress.observedTurnIds.has(effectiveTurnId) ||
+                      effectiveTurnId === runningTurn?.id
+                    : runningTurn !== undefined;
+                const delta = extractCodexTokenUsageDelta(
+                  lastCodexTotalsByThread,
+                  threadKey,
+                  payload.tokenUsage,
+                  isLocalMainTurn,
+                );
+                if (delta !== null) {
+                  const turnModel =
+                    effectiveTurnId !== undefined
+                      ? turnProgress.modelByTurnId.get(effectiveTurnId)
+                      : undefined;
+                  tokenTelemetry.value.record({
+                    provider: PROVIDER,
+                    model: turnModel ?? turnProgress.activeModel ?? requestedModel,
+                    totals: delta,
+                  });
+                }
+              }
+            }
             const mappedEvents = (yield* withUsageLimitReset(
               mapToRuntimeEvents(event, event.threadId),
             )).map((runtimeEvent) => {
@@ -4008,6 +4239,40 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             for (const current of runtimeEvents) {
+              if (
+                current.type === "subagent.metadata.updated" &&
+                current.payload.agentThreadId !== undefined
+              ) {
+                const subagentModel = current.payload.resolvedModel ?? current.payload.model;
+                if (subagentModel !== undefined) {
+                  childModelByProviderThread.set(current.payload.agentThreadId, subagentModel);
+                }
+              }
+              if (
+                (current.type === "turn.started" ||
+                  current.type === "turn.completed" ||
+                  current.type === "turn.aborted") &&
+                current.turnId !== undefined
+              ) {
+                turnProgress.observedTurnIds.add(current.turnId);
+              }
+              if (current.type === "turn.started" && current.payload.model !== undefined) {
+                const startedModel = normalizeModelSlug(current.payload.model) ?? undefined;
+                turnProgress.activeModel = startedModel;
+                if (current.turnId !== undefined && startedModel !== undefined) {
+                  rememberCodexTurnModel(turnProgress.modelByTurnId, current.turnId, startedModel);
+                }
+              }
+              if (current.type === "model.rerouted") {
+                const reroutedModel = normalizeModelSlug(current.payload.toModel) ?? undefined;
+                if (reroutedModel !== undefined) {
+                  turnProgress.activeModel = reroutedModel;
+                  const targetTurnId = current.turnId ?? runningTurn?.id;
+                  if (targetTurnId !== undefined) {
+                    rememberCodexTurnModel(turnProgress.modelByTurnId, targetTurnId, reroutedModel);
+                  }
+                }
+              }
               const startsTurn =
                 current.type === "turn.started" && current.turnId !== runningTurn?.id;
               const endsTurn =
@@ -4190,9 +4455,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           yield* scheduleSkillsRefresh(input.threadId);
         }
 
-        return started;
+        return { ...started, standbyAdopted: adoptedStandby !== undefined };
       }),
-    );
+    ).pipe(withCodexStartupSpan("CodexAdapter.startSession"));
 
   const resolveAttachment = Effect.fn("resolveAttachment")(function* (
     method: "turn/start" | "turn/steer",
@@ -4337,6 +4602,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       })
       .pipe(Effect.mapError((cause) => mapCodexRuntimeError(input.threadId, "turn/start", cause)));
     // A cross-driver handoff's seed goes once, with this turn: no resend for it.
+    session.turnProgress.observedTurnIds.add(turn.turnId);
+    if (model !== undefined) {
+      const normalized = normalizeModelSlug(model) ?? undefined;
+      session.turnProgress.activeModel = normalized;
+      if (normalized !== undefined) {
+        rememberCodexTurnModel(session.turnProgress.modelByTurnId, turn.turnId, normalized);
+      }
+    } else if (session.turnProgress.activeModel !== undefined) {
+      rememberCodexTurnModel(
+        session.turnProgress.modelByTurnId,
+        turn.turnId,
+        session.turnProgress.activeModel,
+      );
+    }
     session.turnProgress.sent = {
       turnId: turn.turnId,
       ...(input.resend !== undefined && pendingContextSeedText === undefined
@@ -4356,9 +4635,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       // A turn quicker than its own start reply has ended already.
       const ended = session.suggestions.endedUnmarked.get(turn.turnId);
       session.suggestions.endedUnmarked.delete(turn.turnId);
+      const fallbackModel = session.turnProgress.activeModel;
       if (ended === undefined) {
         session.suggestions.awaiting.set(turn.turnId, {
           model,
+          ...(fallbackModel !== undefined ? { fallbackModel } : {}),
           ready: input.suggestionReady ?? Effect.succeed(true),
         });
       } else if (ended.completed) {
@@ -4370,6 +4651,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           suggestions: session.suggestions,
           turnId: turn.turnId,
           model,
+          ...(fallbackModel !== undefined ? { fallbackModel } : {}),
           ready: input.suggestionReady ?? Effect.succeed(true),
           completedEventId: ended.eventId,
         });
@@ -4412,7 +4694,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     function* (input: ProviderStartReviewInput) {
       const session = yield* requireSession(input.threadId);
       yield* reloadMcpServersIfStale(session);
-      return yield* session.runtime
+      const reviewTurn = yield* session.runtime
         .startReview({
           target: input.target,
           ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
@@ -4420,6 +4702,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         .pipe(
           Effect.mapError((cause) => mapCodexRuntimeError(input.threadId, "review/start", cause)),
         );
+      if (reviewTurn.turnId !== null) {
+        session.turnProgress.observedTurnIds.add(reviewTurn.turnId);
+        if (session.turnProgress.activeModel !== undefined) {
+          rememberCodexTurnModel(
+            session.turnProgress.modelByTurnId,
+            reviewTurn.turnId,
+            session.turnProgress.activeModel,
+          );
+        }
+      }
+      return reviewTurn;
     },
   );
 
@@ -4562,17 +4855,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       Effect.mapError(mapMcpAppError(threadId, "mcpServerStatus/list")),
     );
 
+  /** The model settings a goal's own turns need. A pause or a budget change starts none. */
+  const goalSettings = (
+    input: Parameters<NonNullable<CodexAdapterShape["setThreadGoal"]>>[0],
+  ): CodexGoalSettings | undefined => {
+    const startsWork =
+      input.status === "active" || (input.status === undefined && input.objective !== undefined);
+    const selection = input.modelSelection;
+    if (!startsWork || selection?.instanceId !== boundInstanceId) return undefined;
+    const effort = getModelSelectionStringOptionValue(selection, "reasoningEffort");
+    const serviceTier = resolveCodexAppServerServiceTier(selection, {
+      instanceId: boundInstanceId,
+    });
+    return {
+      model: selection.model,
+      ...(effort ? { effort: effort as EffectCodexSchema.V2TurnStartParams__ReasoningEffort } : {}),
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
+    };
+  };
+
   const setThreadGoal: NonNullable<CodexAdapterShape["setThreadGoal"]> = (input) =>
     requireSession(input.threadId).pipe(
-      Effect.flatMap((session) =>
-        session.runtime.setGoal({
-          origin: input.origin,
-          ...(input.objective !== undefined ? { objective: input.objective } : {}),
-          ...(input.status !== undefined ? { status: input.status } : {}),
-          ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-          ...(input.context !== undefined ? { context: input.context } : {}),
-        }),
-      ),
+      Effect.flatMap((session) => {
+        const settings = goalSettings(input);
+        return session.runtime
+          .setGoal({
+            origin: input.origin,
+            ...(input.objective !== undefined ? { objective: input.objective } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+            ...(settings !== undefined ? { settings } : {}),
+            ...(input.context !== undefined ? { context: input.context } : {}),
+          })
+          .pipe(
+            // The runtime knows whether Codex took the model. Usage is counted against it.
+            Effect.tap(() =>
+              settings === undefined
+                ? Effect.void
+                : session.runtime.getSession.pipe(
+                    Effect.map(({ model }) => {
+                      session.turnProgress.activeModel = normalizeModelSlug(model) ?? undefined;
+                    }),
+                  ),
+            ),
+          );
+      }),
       Effect.map(normalizeCodexThreadGoal),
       Effect.mapError((cause) =>
         cause._tag === "ProviderAdapterSessionNotFoundError"
@@ -5034,6 +5361,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly runtime: CodexSessionRuntimeShape;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly fallbackModel?: string | undefined;
     readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) =>
@@ -5041,6 +5369,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       const { promptSuggestions } = input;
       if (!(yield* promptSuggestions.shouldSuggest) || !(yield* input.ready)) return;
       const effort = yield* promptSuggestions.effortFor(input.model);
+      const consentSnapshot = Option.isSome(tokenTelemetry)
+        ? tokenTelemetry.value.captureConsent()
+        : null;
       const sample = yield* input.runtime.sampleThread({
         expectedTurnId: input.turnId,
         prompt: CODEX_SUGGESTION_PROMPT,
@@ -5050,6 +5381,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       const inspected = inspectCodexSuggestionFromSample(sample.text);
       const suggestion = inspected.accepted ? inspected.suggestion : undefined;
       // Samples write no transcript, so their usage is only here.
+      if (Option.isSome(tokenTelemetry)) {
+        const sampleTotals = tokenTotalsFromInclusiveInput({
+          inputTokens: sample.inputTokens,
+          cachedInputTokens: sample.cachedInputTokens,
+          outputTokens: sample.outputTokens,
+        });
+        if (sampleTotals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: PROVIDER,
+              model: input.model ?? input.fallbackModel,
+              totals: sampleTotals,
+            },
+            consentSnapshot,
+          );
+        }
+      }
       yield* Effect.annotateCurrentSpan({
         "codex.suggestion.kept": inspected.accepted,
         ...(!inspected.accepted ? { "codex.suggestion.filter_reason": inspected.reason } : {}),
@@ -5084,6 +5432,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly suggestions: CodexSuggestionState;
     readonly turnId: TurnId;
     readonly model: string | undefined;
+    readonly fallbackModel?: string | undefined;
     readonly ready: Effect.Effect<boolean>;
     readonly completedEventId: EventId;
   }) {
@@ -5132,6 +5481,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         suggestions,
         turnId: event.turnId,
         model: awaited.model,
+        ...(awaited.fallbackModel !== undefined ? { fallbackModel: awaited.fallbackModel } : {}),
         ready: awaited.ready,
         completedEventId: event.eventId,
       });
@@ -5315,18 +5665,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   );
 
   /**
-   * Zero-session-artifact standby warm-up for brand-new drafts: spawns and
-   * initializes `codex app-server` (`initialize` + `initialized`) before
-   * `thread/start`, leaving no Codex rollout or temp page-assets folder on disk
-   * if the draft is abandoned.
+   * Initialize the app server for a draft or an idle thread. Only a claimed
+   * server opens or resumes a rollout and creates the page assets folder.
    */
   const warmUpStandby: NonNullable<CodexAdapterShape["warmUpStandby"]> = (input) =>
     Effect.gen(function* () {
       if (
         adapterClosed ||
+        // Every regular app-server inherits this thread's browser MCP token
+        // at spawn. A scheduled new thread cannot borrow that process.
         input.poolOnly === true ||
         input.lockdown !== undefined ||
-        input.resumeCursor !== undefined ||
         input.forkFrom !== undefined ||
         !input.cwd?.trim() ||
         sessions.has(input.threadId)
@@ -5383,6 +5732,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       const createRuntime = options?.makeRuntime ?? makeCodexSessionRuntime;
       yield* standbyRuntimes.warmUp(input.threadId, fingerprint, (standbyScope) =>
         Effect.gen(function* () {
+          standbyLaunches.set(input.threadId, { scope: standbyScope, fingerprint });
+          yield* Scope.addFinalizer(
+            standbyScope,
+            Effect.sync(() => {
+              if (standbyLaunches.get(input.threadId)?.scope === standbyScope) {
+                standbyLaunches.delete(input.threadId);
+              }
+            }),
+          );
           if (options?.launchGate) {
             yield* holdLaunchGate(
               options.launchGate,

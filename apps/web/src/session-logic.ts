@@ -64,6 +64,7 @@ import {
   type ExtensionMcpOAuthActionIntent,
 } from "./mcpAuthStatus";
 import { filterSupersededManualContextCompactionActivities } from "./lib/contextCompactionActivities";
+import { formatContextWindowTokens } from "./lib/contextWindow";
 import { keyedMemo } from "./lib/derivationMemo";
 import {
   THREAD_MOVE_FAILED_ACTIVITY_KIND,
@@ -148,7 +149,7 @@ export interface WorkLogEntry {
   webLinks?: ReadonlyArray<WorkLogWebLink>;
   id: string;
   /** The app a finished MCP tool call's tool ships: the chat shows it as a
-   *  card under the step (docs/mcp-apps.md). */
+   *  card under the step. */
   mcpApp?: McpAppRef;
   eventSequence?: number | undefined;
   createdAt: string;
@@ -517,7 +518,7 @@ export interface MovedInEntry {
   readonly fromLabel: string;
   readonly movedAt: string;
   /**
-   * What its agent got here (docs/design/fleet.md, Part 3d): its own session
+   * What its agent got here: its own session
    * (`memory`), or a summary of the conversation. `fell_back`: the later
    * line that says a carried session couldn't be resumed here, so it got a
    * summary instead.
@@ -526,15 +527,15 @@ export interface MovedInEntry {
   /**
    * What came along besides the conversation ("its goal", "2 queued
    * messages"), and what didn't, each a full sentence with why, in the
-   * server's plain words (docs/design/fleet.md, Part 3e). Empty on the
+   * server's plain words. Empty on the
    * fell-back line, and for a move from before they were said.
    */
   readonly brought: ReadonlyArray<string>;
   readonly left: ReadonlyArray<string>;
 }
 
-/** An MCP app card: the finished tool call whose tool ships the app
- *  (docs/mcp-apps.md). */
+/** An MCP app card: the finished tool call whose tool ships the app.
+ */
 export interface McpAppEntry {
   readonly toolCallId: string;
   readonly ref: McpAppRef;
@@ -3170,16 +3171,18 @@ function toDerivedWorkLogEntry(
         : null;
   const detail = moveFailureReason
     ? moveFailureReason
-    : isTaskActivity
-      ? !taskDetailAsLabel &&
-        payload &&
-        typeof payload.detail === "string" &&
-        payload.detail.length > 0
-        ? stripTrailingExitCode(payload.detail).output
-        : null
-      : (runtimeWarningDisplay?.detail ??
-        extractRuntimeActivityDetail(activity, payload) ??
-        extractToolDetail(payload, title ?? activity.summary));
+    : activity.kind === "context-compaction"
+      ? extractContextCompactionDetail(payload)
+      : isTaskActivity
+        ? !taskDetailAsLabel &&
+          payload &&
+          typeof payload.detail === "string" &&
+          payload.detail.length > 0
+          ? stripTrailingExitCode(payload.detail).output
+          : null
+        : (runtimeWarningDisplay?.detail ??
+          extractRuntimeActivityDetail(activity, payload) ??
+          extractToolDetail(payload, title ?? activity.summary));
   const toolCallId = isTaskActivity ? null : extractToolCallId(payload);
   const browserReceipt = deriveBrowserReceipt(payload);
   const entry: DerivedWorkLogEntry = {
@@ -4265,6 +4268,88 @@ function summarizeCodexStreamDisconnect(detail: string | null): string | null {
     return "Network error while connecting to the Codex responses endpoint.";
   }
   return normalized;
+}
+
+function formatCompactionTriggerLabel(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  switch (value.trim().toLowerCase()) {
+    case "manual":
+      return "Manual";
+    case "idle":
+      return "Idle";
+    case "auto":
+    case "automatic":
+    case "overflow":
+    case "threshold":
+      return "Auto";
+    default:
+      return null;
+  }
+}
+
+function asPositiveCompactionTokens(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : null;
+}
+
+function extractContextCompactionDetail(payload: Record<string, unknown> | null): string | null {
+  if (!payload) {
+    return null;
+  }
+  const status = asTrimmedString(payload.status);
+  const detailRecord = asRecord(payload.detail);
+  const compactMetadata = asRecord(detailRecord?.compact_metadata);
+  const trigger =
+    formatCompactionTriggerLabel(payload.trigger) ??
+    formatCompactionTriggerLabel(compactMetadata?.trigger) ??
+    formatCompactionTriggerLabel(detailRecord?.trigger);
+
+  if (status === "failed") {
+    const rawError =
+      asTrimmedString(payload.error) ??
+      asTrimmedString(detailRecord?.compact_error) ??
+      asTrimmedString(detailRecord?.error) ??
+      asTrimmedString(payload.detail);
+    const error =
+      rawError && rawError.toLowerCase() !== "context compaction failed" ? rawError : null;
+    const parts = [trigger, error].filter((part): part is string => part !== null);
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  const preTokens =
+    asPositiveCompactionTokens(payload.preTokens) ??
+    asPositiveCompactionTokens(detailRecord?.preTokens) ??
+    asPositiveCompactionTokens(compactMetadata?.pre_tokens);
+  const postTokens =
+    asPositiveCompactionTokens(payload.postTokens) ??
+    asPositiveCompactionTokens(detailRecord?.postTokens) ??
+    asPositiveCompactionTokens(compactMetadata?.post_tokens);
+  const tokenSummary =
+    preTokens !== null && postTokens !== null
+      ? `${formatContextWindowTokens(preTokens)} to ${formatContextWindowTokens(postTokens)} tokens`
+      : preTokens !== null
+        ? `from ${formatContextWindowTokens(preTokens)} tokens`
+        : postTokens !== null
+          ? `to ${formatContextWindowTokens(postTokens)} tokens`
+          : null;
+  const parts = [trigger, tokenSummary].filter((part): part is string => part !== null);
+  if (parts.length > 0) {
+    return parts.join(" · ");
+  }
+
+  const directDetail = asTrimmedString(payload.detail);
+  if (
+    directDetail &&
+    !/^(?:status:)?compacting$/iu.test(directDetail) &&
+    directDetail.toLowerCase() !== "context compacted" &&
+    directDetail.toLowerCase() !== "compacting context..."
+  ) {
+    return directDetail;
+  }
+  return null;
 }
 
 function extractRuntimeActivityDetail(
@@ -5708,7 +5793,7 @@ export function deriveTimelineEntries(
     ...(page.placementSequence !== undefined ? { eventSequence: page.placementSequence } : {}),
     page,
   }));
-  // A command card stands where its agent asked (docs/terminal-command-runs.md).
+  // A command card stands where its agent asked.
   const commandRequestRows: TimelineEntry[] = commandRequests.map((request) => ({
     id: `command-request:${request.requestId}`,
     kind: "command-request",
